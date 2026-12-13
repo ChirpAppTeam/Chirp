@@ -5,25 +5,23 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
-	"time"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/sqliteutil"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 )
 
 const SQLiteVersion = "3.54.1"
-const SchemaVersion = 26
+const SchemaVersion = 101
 const DefaultRoomID = "friends"
-const DefaultRoomDisplayName = "公开大厅"
 const DefaultRoomDescription = "一个房间，几个朋友，随时聊聊。"
 
 var (
@@ -38,36 +36,31 @@ var schemaDDL string
 var schemaSQL = schemaDDL + fmt.Sprintf("\nPRAGMA user_version=%d;\n", SchemaVersion)
 
 type Store struct {
-	db         *sql.DB
-	path       string
-	changes    Changes
-	checkpoint atomic.Pointer[CheckpointStats]
-	writerWait telemetry.Latency
+	db      *sql.DB
+	path    string
+	changes Changes
+	// Only the serving instance issues pickups. ResetRuntime clears
+	// leftover boxes before serving again.
+	pairUntil sync.Map // SHA-384 claim digest ([48]byte) -> time.Time
+	// One marker per account in the serving process. Only the login write
+	// transaction may check or change it. It grants no access on its own.
+	logins sync.Map // account -> loginContinuity
 }
 
 type Member struct {
-	IsAdmin             bool   `json:"is_admin,omitempty"`
-	ID                  string `json:"id"`
-	DisplayName         string `json:"display_name"`
-	Enabled             bool   `json:"enabled"`
-	CreatedAt           string `json:"created_at"`
-	UpdatedAt           string `json:"updated_at"`
-	LastLoginAt         string `json:"last_login_at,omitempty"`
-	LoginID             string `json:"-"`
-	CredentialExpiresAt int64  `json:"credential_expires_at,omitempty"`
-	JoinSequence        int64  `json:"-"`
+	ID          string
+	Device      []byte
+	DisplayName string
+	IsAdmin     bool
+	LoginID     string
 }
 
 type RoomConfig struct {
-	RoomID           string `json:"room_id"`
-	DisplayName      string `json:"display_name"`
-	Description      string `json:"description"`
-	PasswordRequired bool   `json:"password_required"`
-	IsDefault        bool   `json:"is_default"`
-}
-
-type Engine struct {
-	Version string `json:"sqlite_version"`
+	RoomID           string `cbor:"room_id"`
+	DisplayName      string `cbor:"display_name"`
+	Description      string `cbor:"description"`
+	PasswordRequired bool   `cbor:"password_required"`
+	IsDefault        bool   `cbor:"is_default"`
 }
 
 // Open accepts a filesystem path only, so callers cannot disable locking or
@@ -118,16 +111,9 @@ func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 // Path identifies the database file so other local storage cannot reclaim it.
 func (s *Store) Path() string { return s.path }
 
-func (s *Store) Engine(ctx context.Context) (Engine, error) {
-	var e Engine
-	err := s.db.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&e.Version)
-	return e, err
-}
-
 func (s *Store) beginWrite(ctx context.Context) (*sql.Tx, error) {
 	// The driver uses BEGIN IMMEDIATE on every connection, waiting up to 10s
 	// for other processes. No read snapshot is taken before the writer lock.
-	defer s.writerWait.ObserveSince(time.Now())
 	return s.db.BeginTx(ctx, nil)
 }
 
@@ -147,104 +133,13 @@ func (s *Store) write(ctx context.Context, query string, args ...any) (sql.Resul
 	return result, nil
 }
 
-func (s *Store) MemberByCredential(ctx context.Context, token string) (Member, error) {
-	var m Member
-	err := s.db.QueryRowContext(ctx, "SELECT id, display_name, enabled, created_at, updated_at, login_id, credential_expires_at, last_login_at, room_join_sequence FROM members WHERE credential_hash = ? AND (credential_expires_at > ? OR enabled = 0)", tokenHash(token), time.Now().Unix()).Scan(&m.ID, &m.DisplayName, &m.Enabled, &m.CreatedAt, &m.UpdatedAt, &m.LoginID, &m.CredentialExpiresAt, &m.LastLoginAt, &m.JoinSequence)
-	if errors.Is(err, sql.ErrNoRows) {
-		return m, ErrNotFound
-	}
-	return m, err
-}
-
-func (s *Store) ListMembers(ctx context.Context) ([]Member, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id, display_name, enabled, created_at, updated_at, last_login_at, login_id, credential_expires_at, is_admin FROM members ORDER BY created_at, id")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	members := []Member{}
-	for rows.Next() {
-		var m Member
-		if err := rows.Scan(&m.ID, &m.DisplayName, &m.Enabled, &m.CreatedAt, &m.UpdatedAt, &m.LastLoginAt, &m.LoginID, &m.CredentialExpiresAt, &m.IsAdmin); err != nil {
-			return nil, err
-		}
-		members = append(members, m)
-	}
-	return members, rows.Err()
-}
-
-func (s *Store) DisableMember(ctx context.Context, id string) error {
-	tx, err := s.beginWrite(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err = blacklistAccount(ctx, tx, id); err != nil {
-		return err
-	}
-	return s.commitChange(tx, "member/"+id)
+func validHex(value string, bytes int) bool {
+	data, err := hex.DecodeString(value)
+	return err == nil && len(data) == bytes && hex.EncodeToString(data) == value
 }
 
 func validName(name string) bool {
 	return name != "" && utf8.ValidString(name) && utf8.RuneCountInString(name) <= 80 && !strings.ContainsFunc(name, unicode.IsControl)
-}
-
-func (s *Store) UpdateMember(ctx context.Context, id, name string, enabled bool) (Member, error) {
-	name = strings.TrimSpace(name)
-	if !validName(name) {
-		return Member{}, ErrInvalidName
-	}
-	tx, err := s.beginWrite(ctx)
-	if err != nil {
-		return Member{}, err
-	}
-	defer tx.Rollback()
-	scope := ""
-	if enabled {
-		if err := accountAllowed(ctx, tx, id); errors.Is(err, ErrNotApproved) {
-			return Member{}, ErrNotFound
-		} else if err != nil {
-			return Member{}, err
-		}
-	} else {
-		if err := blacklistAccount(ctx, tx, id); err != nil {
-			return Member{}, err
-		}
-		scope = "member/" + id
-	}
-
-	var m Member
-	err = tx.QueryRowContext(ctx, `UPDATE members SET display_name=?, profile_revision=profile_revision+1, updated_at=?
-		WHERE id=? RETURNING id, display_name, enabled, created_at, updated_at, is_admin`,
-		name, time.Now().UTC().Format(time.RFC3339), id).Scan(&m.ID, &m.DisplayName, &m.Enabled, &m.CreatedAt, &m.UpdatedAt, &m.IsAdmin)
-	if err != nil {
-		return Member{}, err
-	}
-	if err := s.commitChange(tx, scope); err != nil {
-		return Member{}, err
-	}
-	return m, nil
-}
-
-func (s *Store) DeleteMember(ctx context.Context, id string) error {
-	tx, err := s.beginWrite(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err = blacklistAccount(ctx, tx, id); err != nil {
-		return err
-	}
-	// Retain only the public WebAuthn verification material so a valid old
-	// passkey receives an explicit ban result after account deletion.
-	if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO retired_passkeys(credential_id,account_id,nickname,credential_json,status) SELECT c.id,a.id,a.nickname,c.credential_json,'blacklisted' FROM passkey_accounts a JOIN passkey_credentials c ON c.account_id=a.id WHERE a.member_id=?", id); err != nil {
-		return err
-	}
-	result, err := tx.ExecContext(ctx, "DELETE FROM members WHERE id = ?", id)
-	if err := changed(result, err); err != nil {
-		return err
-	}
-	return s.commitChange(tx, "member/"+id)
 }
 
 func changed(result sql.Result, err error) error {

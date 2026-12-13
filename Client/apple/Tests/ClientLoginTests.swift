@@ -1,276 +1,358 @@
-import CryptoKit
 import ChirpMLS
 import Foundation
-import LocalAuthentication
 import Testing
 #if SWIFT_PACKAGE
 @testable import ChirpCore
 #else
+import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 @testable import Chirp
 #endif
 
-@Test func loginUsesFreshPKCEAndStrictCallback() throws {
-    let login = try ClientLoginRequest(connection: testServerConnection)
-    let other = try ClientLoginRequest(connection: testServerConnection)
-    #expect(login.verifier != other.verifier && login.state != other.state)
-    let query = URLComponents(url: login.authorizationURL, resolvingAgainstBaseURL: false)!.queryItems!
-    #expect(login.authorizationURL.host == "keys.example.test")
-    #expect(query.first(where: { $0.name == "code_challenge" })?.value == login.challenge)
-    #expect(!login.authorizationURL.absoluteString.contains(login.verifier))
-    let code = String(repeating: "c", count: 43)
-    #expect(try login.code(from: URL(string: "cn.youzifeile.chirp://auth/callback?code=\(code)&state=\(login.state)")!) == code)
-    for value in [
-        "cn.youzifeile.chirp://other/callback?code=\(code)&state=\(login.state)",
-        "cn.youzifeile.chirp://auth/wrong?code=\(code)&state=\(login.state)",
-        "cn.youzifeile.chirp://auth/callback?code=\(code)&state=\(other.state)",
-        "cn.youzifeile.chirp://auth/callback?code=\(code)&state=\(login.state)&state=\(login.state)",
-        "cn.youzifeile.chirp://auth/callback?code=short&state=\(login.state)",
-        "https://keys.example.test/?code=\(code)&state=\(login.state)",
-    ] {
-        #expect(throws: (any Error).self) { try login.code(from: URL(string: value)!) }
-    }
+@Test func backupMustRoundTripFromDiskWithCorrectPassword() async throws {
+    let core = try v6Core(), password = Data("independent recovery password".utf8)
+    var draft = try await Enrollment.register(core, name: "Member", password: password)
+    #expect(!draft.backupExported && !draft.checked)
+    draft.didExportBackup(for: "another request")
+    #expect(!draft.backupExported)
+    #expect(throws: ClientFailure(.loginIncomplete)) { try draft.prepared() }
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appending(path: "account.chirpkey"), backup = try #require(draft.backup)
+    try backup.write(to: url, options: .atomic)
+    draft.didExportBackup(for: try #require(draft.device.pendingRequest))
+    #expect(draft.backupExported && !draft.checked)
+    #expect(throws: ClientFailure(.loginIncomplete)) { try draft.prepared() }
+    let file = try RecoveryFile.read(url)
+    await #expect(throws: ClientFailure(.identityChanged)) { try await draft.readBack(core, file: Data(), password: password) }
+    #expect(draft.backupExported && !draft.checked)
+    await #expect(throws: MLSError.self) { try await draft.readBack(core, file: file, password: Data("incorrect password!".utf8)) }
+    #expect(!draft.checked)
+    try await draft.readBack(core, file: file, password: password)
+    #expect(draft.checked)
+    let account = draft.device.bundle.account
+    #expect(throws: ClientFailure(.loginIncomplete)) { try draft.correctNickname("River") }
+    #expect(draft.name == "Member" && draft.checked)
+    #expect(draft.device.bundle.account == account && draft.backup == backup)
+    try Data(repeating: 0, count: 4097).write(to: url)
+    #expect(throws: MLSError.self) { try RecoveryFile.read(url) }
 }
 
-// Fixture callers supply a signed device in the wire response. Production
-// activation and resumption separately pin the locally selected signing key.
-extension ClientSession {
-    init(data: Data, connection: ServerConnection, expectedDevice: V5Device? = nil) throws {
-        let response = try JSONDecoder().decode(Response.self, from: data)
-        try self.init(response: response, connection: connection, expectedDevice: expectedDevice ?? response.deviceIdentity)
+@Test func onlyExplicitRegistrationFormRejectionAllowsNicknameCorrection() async throws {
+    let core = try v6Core(), password = Data("independent recovery password".utf8)
+    var draft = try await Enrollment.register(core, name: "Admin", password: password)
+    let backup = try #require(draft.backup)
+    try await draft.readBack(core, file: backup, password: password)
+    let frozen = try draft.prepared()
+    for failure in [ClientFailure(.networkFailure), ClientFailure(.invalid, httpStatus: 500),
+                    ClientFailure(.applicationNotReceived), ClientFailure(.registrationRejected)] {
+        var retry = frozen
+        retry.handleFormRejection(failure)
+        #expect(retry.awaitingReceipt && !retry.needsNicknameCorrection)
+        #expect(try retry.prepared().device.cbor == frozen.device.cbor)
     }
-}
-
-func fixtureDeviceJSON() throws -> Any {
-    try JSONSerialization.jsonObject(with: JSONEncoder().encode(V5TestIdentity("client-session").device))
-}
-
-@Test func loginSessionRejectsInvalidExpiryAndIdentity() throws {
-    func data(expiry: Double, identity: String) throws -> Data {
-        try JSONSerialization.data(withJSONObject: ["device_identity": fixtureDeviceJSON(), "member": ["id": "member_test", "display_name": "Oliver"], "credential": "chirp_" + String(repeating: "a", count: 43), "expires_at": expiry, "participant_identity": identity])
-    }
-    let valid = try ClientSession(data: data(expiry: Date().timeIntervalSince1970 + 72000, identity: "member_test.login_test"), connection: testServerConnection)
-    #expect(valid.member.id == "member_test")
-    let response = try data(expiry: valid.expiresAt.timeIntervalSince1970, identity: valid.participantIdentity)
-    let wrongDevice = try V5TestIdentity("other-login-device").device
-    #expect(throws: V5IdentityError.self) {
-        try ClientSession(data: response, connection: testServerConnection, expectedDevice: wrongDevice)
-    }
-    var incomplete = try #require(JSONSerialization.jsonObject(with: response) as? [String: Any])
-    incomplete.removeValue(forKey: "device_identity")
-    #expect(throws: DecodingError.self) {
-        try ClientSession(data: JSONSerialization.data(withJSONObject: incomplete), connection: testServerConnection)
-    }
-    for (expiry, identity) in [(Date().timeIntervalSince1970 - 1, "member_test.login_test"), (Date().timeIntervalSince1970 + 90000, "member_test.login_test"), (Date().timeIntervalSince1970 + 3600, "member_other.login_test")] {
-        #expect(throws: (any Error).self) { try ClientSession(data: data(expiry: expiry, identity: identity), connection: testServerConnection) }
-    }
-}
-
-@MainActor private final class TestLoginVault: LoginVault {
-    var saved: SavedLogin?
-    var hasSavedLogin: Bool { saved != nil }
-    var expiration: Date? { saved?.expiresAt }
-    var authenticate: () async throws -> Void = {}
-    var saveFailure: ClientFailure?
-    var reads = 0
-    var saves = 0
-    func save(_ login: SavedLogin) throws {
-        saves += 1
-        if let saveFailure { throw saveFailure }
-        saved = login
-    }
-    func open() async throws -> SavedLogin {
-        reads += 1
-        try await authenticate()
-        guard let saved else { throw ClientFailure(.loginExpired) }
-        return saved
-    }
-    func clear() { saved = nil }
-    func cancel() {}
-}
-
-@Suite @MainActor struct SavedLoginTests {
-    private let token = "resume-v1_" + String(repeating: "r", count: 43)
-
-    private func session(until expiry: Date = Date().addingTimeInterval(3600)) throws -> ClientSession {
-        let device = try V5TestIdentity("resumption").device
-        let data = try JSONSerialization.data(withJSONObject: [
-            "member": ["id": "member_test", "display_name": "Oliver"], "participant_identity": "member_test.login_test",
-            "credential": "chirp_" + String(repeating: "a", count: 43), "expires_at": expiry.timeIntervalSince1970,
-            "device_identity": try JSONSerialization.jsonObject(with: JSONEncoder().encode(device))])
-        return try ClientSession(data: data, connection: testServerConnection, expectedDevice: device)
-    }
-
-    private func wait(until ready: () -> Bool) async throws {
-        let end = ContinuousClock.now.advanced(by: .seconds(3))
-        while !ready(), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(5)) }
-        try #require(ready())
-    }
-
-    @Test func coldLaunchPromptsOnceAndWarmReturnsKeepTheSameSession() async throws {
-        let vault = TestLoginVault(), session = try session(until: Date().addingTimeInterval(20 * 3600))
-        let original = LoginSession(vault: vault)
-        original.accept(session, savedLogin: try #require(SavedLogin(session: session, token: token)))
-        let ticket = try #require(vault.saved)
-        let json = String(decoding: try JSONEncoder().encode(ticket), as: UTF8.self)
-        #expect(!json.contains(session.credential))
-        #expect(ticket.expiresAt == session.expiresAt)
-        var restores = 0, activations = 0
-        let login = LoginSession(vault: vault, restore: { _ in restores += 1; return session })
-        login.onSessionChange = { _ in activations += 1 }
-        #expect(login.isLocked && login.session == nil && restores == 0)
-        vault.authenticate = { throw LAError(.userCancel) }
-        login.enterForeground()
-        try await wait { !login.isUnlocking }
-        login.enterForeground() // The system prompt itself can produce another active event.
-        login.leaveForeground()
-        login.enterForeground()
-        #expect(vault.reads == 1 && restores == 0 && login.isLocked && login.session == nil)
-        vault.authenticate = {}
-        login.unlock()
-        login.unlock()
-        try await wait { !login.isUnlocking }
-        #expect(restores == 1 && vault.reads == 2 && !login.isLocked && login.session != nil)
-        #expect(login.session?.expiresAt == session.expiresAt)
-        for _ in 0..<2 {
-            login.leaveForeground()
-            #expect(!login.isLocked && login.session?.credential == session.credential)
-            login.enterForeground()
-            #expect(!login.isUnlocking && login.session?.credential == session.credential)
+    for code in [ClientErrorCode.reservedNickname, .invalid] {
+        var rejected = frozen
+        rejected.handleFormRejection(ClientFailure(code, httpStatus: 400))
+        #expect(rejected.needsNicknameCorrection && rejected.staged && rejected.checked)
+        #expect(throws: ClientFailure(.loginIncomplete)) { try rejected.prepared() }
+        for invalid in ["   ", " Admin ", "a\nb"] {
+            #expect(throws: ClientFailure(.invalid)) { try rejected.correctNickname(invalid) }
         }
-        #expect(vault.reads == 2 && restores == 1 && activations == 1)
-        #expect(vault.saves == 1 && vault.expiration == ticket.expiresAt)
-        login.clear()
-        #expect(vault.saved == nil && login.session == nil)
-        original.clear()
+        try rejected.correctNickname("  River  ")
+        #expect(!rejected.needsNicknameCorrection && rejected.name == "River")
+        #expect(throws: ClientFailure(.loginIncomplete)) { try rejected.correctNickname("Other") }
+        let updated = try rejected.prepared()
+        #expect(updated.backup == backup && updated.device.bundle == frozen.device.bundle)
+        #expect(updated.device.pendingRequest == frozen.device.pendingRequest)
     }
-
-    @Test func keychainWriteFailureNeedsPasskeyOnlyAfterProcessExit() throws {
-        let vault = TestLoginVault(), live = try session()
-        let login = LoginSession(vault: vault)
-        login.leaveForeground()
-        vault.saveFailure = ClientFailure(.secureLoginFailed)
-        login.accept(live, savedLogin: try #require(SavedLogin(session: live, token: token)))
-        login.enterForeground()
-        login.leaveForeground()
-        login.enterForeground()
-        #expect(login.session?.credential == live.credential && !login.isLocked && !login.isUnlocking)
-        let restarted = LoginSession(vault: vault)
-        restarted.enterForeground()
-        #expect(restarted.session == nil && !restarted.isLocked && !restarted.isUnlocking)
-        #expect(vault.saved == nil && vault.reads == 0 && vault.saves == 1)
-        login.clear()
-    }
-
-    @Test func aNewProcessCanReadTheReferenceImmediatelyAfterSave() throws {
-        let id = UUID().uuidString
-        let directory = FileManager.default.temporaryDirectory.appending(path: id)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let reference = LoginReferenceStore.Reference(account: UUID(), expiresAt: Date(timeIntervalSince1970: 1_800_000_000))
-        let store = LoginReferenceStore(directory: directory)
-        #expect(store.load() == nil)
-        try store.save(reference)
-        let restarted = LoginReferenceStore(directory: directory)
-        let saved = try #require(restarted.load())
-        #expect(saved.account == reference.account && saved.expiresAt == reference.expiresAt)
-        restarted.clear()
-        #expect(store.load() == nil)
-    }
-
-    @Test func transientRestoreFailureCanRetryAndRevocationForgetsTheGrant() async throws {
-        let vault = TestLoginVault(), session = try session()
-        vault.saved = SavedLogin(session: session, token: token)
-        var rejection = ClientFailure(.networkUnavailable)
-        let login = LoginSession(vault: vault, restore: { _ in throw rejection })
-        login.enterForeground()
-        try await wait { !login.isUnlocking }
-        #expect(login.isLocked && vault.saved != nil && login.unlockFailure == rejection)
-        rejection = ClientFailure(.invalidAuthorization)
-        login.unlock()
-        try await wait { !login.isUnlocking }
-        #expect(!login.isLocked && login.session == nil && vault.saved == nil && login.message == rejection)
-    }
-
-    @Test func lateAuthenticationCannotRestoreAfterLeavingOrClearing() async throws {
-        let vault = TestLoginVault(), session = try session()
-        vault.saved = SavedLogin(session: session, token: token)
-        var pending: CheckedContinuation<Void, Never>?
-        vault.authenticate = { await withCheckedContinuation { pending = $0 } }
-        var restores = 0
-        let login = LoginSession(vault: vault, restore: { _ in restores += 1; return session })
-        login.enterForeground()
-        try await wait { pending != nil }
-        login.leaveForeground()
-        pending?.resume()
-        pending = nil
-        #expect(login.isLocked && login.session == nil)
-        login.enterForeground()
-        #expect(!login.isUnlocking && vault.reads == 1)
-        login.unlock()
-        try await wait { pending != nil }
-        login.clear()
-        pending?.resume()
-        await Task.yield()
-        #expect(restores == 0 && !login.isLocked && login.session == nil && vault.saved == nil)
-    }
-
-    @Test(arguments: [false, true])
-    func warmAndColdLoginWorkInTheFinalHourAndEndAtTheOriginalCutoff(cold: Bool) async throws {
-        let issued = Date()
-        let live = try session(until: issued.addingTimeInterval(20 * 3600))
-        let ticket = try #require(SavedLogin(session: live, token: token))
-        #expect(ticket.expiresAt == live.expiresAt)
-        var now = issued
-        let vault = TestLoginVault()
-        if cold { vault.saved = ticket }
-        var restores = 0, ends = 0
-        let login = LoginSession(vault: vault, now: { now }, restore: { _ in restores += 1; return live })
-        login.onSessionChange = { if $0 == nil { ends += 1 } }
-        if !cold { login.accept(live, savedLogin: ticket); login.leaveForeground() }
-        now = live.expiresAt.addingTimeInterval(-1)
-        login.enterForeground()
-        try await wait { !login.isUnlocking }
-        #expect(!login.isLocked && vault.reads == (cold ? 1 : 0) && restores == (cold ? 1 : 0))
-        #expect(login.session?.expiresAt == live.expiresAt && vault.saved?.expiresAt == live.expiresAt)
-        now = live.expiresAt
-        login.enterForeground()
-        #expect(login.session == nil && vault.saved == nil && ends == 1 && login.message == ClientFailure(.loginExpired))
-        // A cold start at the identical boundary goes directly to Passkey.
-        vault.saved = ticket
-        let restarted = LoginSession(vault: vault, now: { now })
-        restarted.enterForeground()
-        #expect(!restarted.isLocked && restarted.session == nil && vault.saved == nil && vault.reads == (cold ? 1 : 0))
-    }
-
-    @Test func coldRestoreFinishingAtExpiryDiscardsTheLateCredential() async throws {
-        let live = try session(), vault = TestLoginVault()
-        vault.saved = SavedLogin(session: live, token: token)
-        var now = live.expiresAt.addingTimeInterval(-1)
-        var pending: CheckedContinuation<Void, Never>?
-        let login = LoginSession(vault: vault, now: { now }, restore: { _ in
-            await withCheckedContinuation { pending = $0 }
-            return live
-        })
-        login.enterForeground()
-        try await wait { pending != nil }
-        now = live.expiresAt
-        pending?.resume()
-        try await wait { !login.isUnlocking }
-        #expect(login.session == nil && vault.saved == nil && login.message == ClientFailure(.loginExpired))
-    }
-
-    @Test func expirationTimerEndsAnOpenSessionAndErasesTheReceipt() async throws {
-        let vault = TestLoginVault(), short = try session(until: Date().addingTimeInterval(0.3))
-        let login = LoginSession(vault: vault)
-        login.accept(short, savedLogin: try #require(SavedLogin(session: short, token: token)))
-        try await wait { login.session == nil }
-        #expect(vault.saved == nil && login.message == ClientFailure(.loginExpired))
-    }
+    var recovery = try await Enrollment.recover(core, file: backup, password: password).prepared()
+    recovery.handleFormRejection(ClientFailure(.invalid, httpStatus: 400))
+    #expect(!recovery.needsNicknameCorrection && recovery.name == nil)
 }
 
-@MainActor
-extension LoginSession {
-    func acceptFixture(_ session: ClientSession) throws {
-        let grant = try #require(SavedLogin(session: session, token: "resume-v1_" + String(repeating: "r", count: 43)))
-        accept(session, savedLogin: grant)
+@Test func offlineRecoveryBindsFreshDeviceToBackedUpAccount() async throws {
+    let original = try v6Core(), password = Data("offline recovery password".utf8)
+    let registration = try await Enrollment.register(original, name: "Member", password: password)
+    let backup = try #require(registration.backup)
+    let fresh = try MLSClient(sid: original.sid, origin: original.origin)
+    let recovery = try await Enrollment.recover(fresh, file: backup, password: password)
+    let old = registration.device, new = recovery.device
+    #expect(recovery.checked)
+    #expect(new.bundle.account == old.bundle.account)
+    #expect(new.bundle.root == old.bundle.root)
+    #expect(new.syncKey == old.syncKey)
+    #expect(new.bundle.chain.count == 1)
+    let first = try fresh.verify(old.bundle), replacement = try fresh.verify(new.bundle)
+    // Even explicit replacement consent cannot sacrifice an activation key.
+    #expect(try old.replacementRequired(by: old, approved: nil, core: fresh) == nil)
+    for candidate in [new, nil] {
+        #expect(throws: ClientFailure(.activationRequired)) {
+            try old.replacementRequired(by: candidate, approved: first.fingerprint, core: fresh)
+        }
     }
+    var differentRequest = old
+    differentRequest.application = .init(id: try MLSClient.randomID().hexString, name: "Member")
+    #expect(throws: ClientFailure(.activationRequired)) {
+        try old.replacementRequired(by: differentRequest, approved: nil, core: fresh)
+    }
+    let another = try await Enrollment.recover(fresh, file: backup, password: password)
+    #expect(try new.replacementRequired(by: new, approved: nil, core: fresh) == nil)
+    for candidate in [another.device, nil] {
+        #expect(try new.replacementRequired(by: candidate, approved: first.fingerprint, core: fresh) == replacement.fingerprint)
+        #expect(try new.replacementRequired(by: candidate, approved: replacement.fingerprint, core: fresh) == nil)
+    }
+    #expect(replacement.id != first.id)
+    #expect(replacement.signing != first.signing)
+    #expect(replacement.login != first.login)
+    #expect(replacement.peer != first.peer)
+    #expect(try fresh.publicKeys(new.keys) == [replacement.signing, replacement.login, replacement.peer])
 }
+
+@Test func recoveryFilenameUsesLocalCalendarAndSafeNickname() {
+    #if os(iOS)
+    let platform = "iOS"
+    #else
+    let platform = "macOS"
+    #endif
+    let date = Date(timeIntervalSince1970: 17 * 3600)
+    let zone = TimeZone(secondsFromGMT: 8 * 3600)!
+    let file = RecoveryFile.filename(nickname: " .小林/🍊:A ", now: date, timeZone: zone)
+    #expect(file == "小林_🍊_A_\(platform)_1970-01-02.chirpkey")
+    #expect(RecoveryFile.filename(nickname: "...").hasPrefix("Chirp_"))
+    #expect(RecoveryFile.filename(nickname: String(repeating: "🍊", count: 80)).utf8.count <= 255)
+}
+
+@MainActor @Test func onlyTransportInterruptionsCanRetryLogin() {
+    #expect(ApplicationSession.transportInterrupted(POSIXError(.ENOTCONN)))
+    #expect(ApplicationSession.transportInterrupted(URLError(.networkConnectionLost)))
+    #expect(ApplicationSession.transportInterrupted(URLError(.notConnectedToInternet)))
+    #expect(!ApplicationSession.transportInterrupted(URLError(.serverCertificateUntrusted)))
+    #expect(ApplicationSession.transportInterrupted(ClientFailure(.networkFailure)))
+    #expect(!ApplicationSession.transportInterrupted(ClientFailure(.denied, httpStatus: 403)))
+    #expect(!ApplicationSession.transportInterrupted(ClientFailure(.identityBlacklisted)))
+    #expect(!ApplicationSession.transportInterrupted(ClientFailure(.authorizationStale)))
+    #expect(!ApplicationSession.transportInterrupted(MLSError.rejected))
+    #expect(!ApplicationSession.transportInterrupted(CancellationError()))
+}
+
+@MainActor @Test func onlyUntouchedSavedInvitationsResumeOncePerLaunch() {
+    let saved = ApplicationSession(savedInvite: "saved")
+    #expect(saved.resumingLaunch)
+    #expect(saved.takeLaunchInvitation() == "saved")
+    #expect(!saved.resumingLaunch)
+    #expect(saved.takeLaunchInvitation() == nil)
+
+    let external = ApplicationSession(savedInvite: "saved")
+    external.invite = "opened from a link"
+    #expect(!external.resumingLaunch)
+    #expect(external.takeLaunchInvitation() == nil)
+    external.invite = "saved"
+    #expect(external.takeLaunchInvitation() == nil)
+
+    let fresh = ApplicationSession(savedInvite: "")
+    #expect(!fresh.resumingLaunch)
+    fresh.invite = "scanned"
+    #expect(fresh.takeLaunchInvitation() == nil)
+}
+
+@MainActor @Test func clearAccountsForgetsTheSiteAndDraftButKeepsAppPreferencesAndExports() async throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    let root = URL.temporaryDirectory.appending(path: suite)
+    defer {
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: root)
+    }
+    let cache = AttachmentCache(directory: root.appending(path: "cache"))
+    let lease = try cache.begin()
+    try Data([1]).write(to: lease.directory.appending(path: "attachment"))
+    let exported = root.appending(path: "saved.chirpkey")
+    try Data([2]).write(to: exported)
+    defaults.set("saved", forKey: "v6-selected-invitation")
+    defaults.set("en", forKey: AppLanguage.preferenceKey)
+    defaults.set(true, forKey: ClientLog.preference)
+    let app = ApplicationSession(defaults: defaults)
+    #expect(!app.canClearLocalAccounts)
+    await #expect(throws: CancellationError.self) { try await app.clearLocalAccounts(cache: cache) {} }
+    app.signInManually(ClientFailure(.localUnlockFailed))
+    app.draft = try await Enrollment.register(v6Core(), name: "Test", password: Data("independent recovery password".utf8))
+    await #expect(throws: ClientFailure(.localUnlockFailed)) {
+        try await app.clearLocalAccounts(cache: cache) { throw ClientFailure(.localUnlockFailed) }
+    }
+    #expect(app.canClearLocalAccounts)
+    try await app.clearLocalAccounts(cache: cache) {}
+    #expect(app.invite.isEmpty && !app.needsManualSignIn && !app.resumingLaunch)
+    #expect(app.draft == nil && app.failure == nil && app.api == nil)
+    #expect(ApplicationSession(defaults: defaults).takeLaunchInvitation() == nil)
+    #expect(cache.size() == 0)
+    #expect(throws: CancellationError.self) { try lease.check() }
+    #expect(try Data(contentsOf: exported) == Data([2]))
+    #expect(AppLanguage.load(from: defaults) == .english && defaults.bool(forKey: ClientLog.preference))
+}
+
+@MainActor @Test func manualSignInCancelsAutomaticWorkAndKeepsTheInvitation() async {
+    let app = ApplicationSession(savedInvite: "saved")
+    app.resumeOnLaunch()
+    #expect(app.resumingLaunch && app.busy)
+    app.signInManually()
+    app.becameInactive()
+    app.checkOnWake()
+    await Task.yield()
+    #expect(app.needsManualSignIn && app.invite == "saved")
+    #expect(!app.resumingLaunch && !app.reconnecting && !app.checkingOnWake)
+    #expect(!app.busy && !app.signedIn && app.failure == nil && app.takeLaunchInvitation() == nil)
+    app.invite = ""
+    #expect(!app.needsManualSignIn)
+}
+
+#if DEBUG
+@MainActor @Test(arguments: [false, true])
+func enrollmentKeepsItsRequestAcrossALostReplyAndApproval(recovering: Bool) async throws {
+    let core = try v6Core(), password = Data("account backup for enrollment test".utf8)
+    var draft = try await Enrollment.register(core, name: "  Robin  ", password: password)
+    let backup = try #require(draft.backup)
+    if recovering {
+        draft = try await Enrollment.recover(core, file: backup, password: password)
+    } else {
+        try await draft.readBack(core, file: backup, password: password)
+    }
+    draft = try draft.prepared()
+    #expect(draft.staged && draft.awaitingReceipt)
+    let local = draft.device
+    // Reopen exactly the bytes staged before the request was sent.
+    let staged = try LocalDevice(local.cbor.data, core: core, account: local.bundle.account)
+    let id = try #require(staged.pendingRequest)
+    #expect(id.utf8.count == 64 && id == local.pendingRequest)
+    #expect(staged.activating == !recovering)
+    let fingerprint = try core.verify(local.bundle).fingerprint.hexString
+    let kind = recovering ? "recover" : "register"
+    func receipt(_ request: String, _ state: String) -> CBOR {
+        .map(["request": .text(request), "account": .bytes(local.bundle.account),
+              "kind": .text(kind), "fingerprint": .text(fingerprint), "state": .text(state)])
+    }
+    var sends = 0
+    let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { path, fields, _ in
+        #expect(path == "/" + kind)
+        #expect(try fields.field("request").string == id)
+        #expect(try fields.field("cert").blob == local.bundle.chain.last)
+        if !recovering { #expect(try fields.field("name").string == "Robin") }
+        sends += 1
+        if sends == 1 { throw URLError(.networkConnectionLost) }
+        return (200, receipt(id, sends == 2 ? "pending" : "approved"))
+    }
+    defer { api.close() }
+    await #expect(throws: URLError.self) { try await draft.submit(api) }
+    #expect(throws: ClientFailure(.loginIncomplete)) { try draft.correctNickname("River") }
+    #expect(draft.name == (recovering ? nil : "Robin"))
+    let pending = try await draft.submit(api)
+    #expect(pending.id == staged.pendingRequest && !pending.approved)
+    let approved = try await draft.submit(api)
+    #expect(approved.id == staged.pendingRequest && approved.approved)
+    var restored = try Enrollment(resumingUnsent: staged)
+    #expect(restored.checked && restored.staged && !restored.awaitingReceipt)
+    #expect(restored.name == draft.name && restored.device.bundle == draft.device.bundle)
+    #expect(throws: ClientFailure(.loginIncomplete)) { try restored.correctNickname("River") }
+    #expect(restored.name == (recovering ? nil : "Robin"))
+    #expect(try restored.prepared().device.pendingRequest == id)
+    #expect(try !api.checkReceipt(receipt(id, "pending"), for: staged).approved)
+    #expect(try api.checkReceipt(receipt(id, "approved"), for: staged).approved)
+    #expect(throws: ClientFailure(.registrationRejected)) { try api.checkReceipt(receipt(id, "rejected"), for: staged) }
+    #expect(throws: MLSError.self) { try api.checkReceipt(receipt("different", "approved"), for: staged) }
+}
+
+@MainActor @Test func applicationStatusRequiresAMatchingServerReceipt() async throws {
+    let core = try v6Core()
+    var device = try v6Device(core)
+    let id = try MLSClient.randomID().hexString
+    device.application = .init(id: id, name: "Robin")
+    let fingerprint = try core.verify(device.bundle).fingerprint.hexString
+    let clock = NetworkClock(query: { [NetworkTimeSample(utc: Date(), received: .now, roundTrip: .zero)] })
+    @MainActor final class Lookup { var reply: (Int, CBOR)? }
+    let lookup = Lookup()
+    let api = try APIClient(testSite: ServerConnection(invite: v6Invite()), clock: clock) { path, request, _ in
+        if path == "/activate/challenge" { return (404, .text("NOT_FOUND")) }
+        #expect(path == "/request")
+        #expect(try request.field("request").string == id)
+        guard let reply = lookup.reply else { throw URLError(.timedOut) }
+        return reply
+    }
+    defer { api.close() }
+    var receipt: Enrollment.Receipt?
+    func check() async throws {
+        receipt = nil
+        _ = try await api.loginChallenge(device) { receipt = $0 }
+    }
+    await #expect(throws: URLError.self) { try await check() }
+    #expect(receipt == nil)
+    lookup.reply = (404, .text("NOT_FOUND"))
+    await #expect(throws: ClientFailure(.applicationNotReceived)) { try await check() }
+    #expect(receipt == nil)
+    func response(_ state: String, request: String) -> (Int, CBOR) {
+        (200, .map(["request": .text(request), "account": .bytes(device.bundle.account), "kind": .text("register"),
+                    "fingerprint": .text(fingerprint), "state": .text(state)]))
+    }
+    lookup.reply = response("approved", request: "different")
+    await #expect(throws: MLSError.self) { try await check() }
+    #expect(receipt == nil)
+    lookup.reply = response("rejected", request: id)
+    await #expect(throws: ClientFailure(.registrationRejected)) { try await check() }
+    #expect(receipt == nil)
+    lookup.reply = response("pending", request: id)
+    await #expect(throws: ClientFailure(.registrationPending)) { try await check() }
+    #expect(receipt == .init(id: id, fingerprint: fingerprint, approved: false))
+    lookup.reply = response("approved", request: id)
+    await #expect(throws: ClientFailure(.notFound, httpStatus: 404)) { try await check() }
+    #expect(receipt == .init(id: id, fingerprint: fingerprint, approved: true))
+}
+#endif
+
+#if DEBUG && !SWIFT_PACKAGE
+@MainActor @Test(arguments: [false, true])
+func registrationShowsAnEditorOnlyAfterFormRejection(rejected: Bool) async throws {
+    let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { _, _, _ in throw URLError(.badURL) }
+    defer { api.close() }
+    let app = ApplicationSession(savedInvite: "")
+    let password = Data("test account password".utf8)
+    var draft = try await Enrollment.register(api.native, name: "Admin", password: password)
+    let backup = try #require(draft.backup)
+    try await draft.readBack(api.native, file: backup, password: password)
+    if rejected {
+        draft = try draft.prepared()
+        draft.handleFormRejection(ClientFailure(.reservedNickname, httpStatus: 400))
+    }
+    app.draft = draft
+    let form = IdentitySetupView(app: app, api: api, mode: .register) {}
+    #if os(macOS)
+    let host = NSHostingView(rootView: form.frame(width: 410))
+    let window = NSWindow(contentRect: NSRect(origin: CGPoint(x: -4000, y: -4000), size: host.fittingSize),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    window.contentView = host
+    window.orderFront(nil)
+    defer { window.orderOut(nil) }
+    host.layoutSubtreeIfNeeded()
+    func hasEditor(_ view: NSView) -> Bool {
+        if let field = view as? NSTextField, field.isEditable { return true }
+        return view.subviews.contains { hasEditor($0) }
+    }
+    #expect(hasEditor(host) == rejected)
+    #else
+    let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: form)
+    window.rootViewController = host
+    window.isHidden = false
+    defer { window.isHidden = true }
+    host.view.layoutIfNeeded()
+    func hasEditor(_ view: UIView) -> Bool {
+        view is UITextField || view.subviews.contains { hasEditor($0) }
+    }
+    #expect(hasEditor(host.view) == rejected)
+    #endif
+}
+#endif

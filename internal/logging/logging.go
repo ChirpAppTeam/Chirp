@@ -9,31 +9,14 @@ import (
 	"time"
 )
 
-type Options struct {
-	Level     slog.Level
-	Directory string
-	ServerURL string // VictoriaLogs base URL; empty selects local files.
-}
-
-// Open selects exactly one sink. Diagnostics never go back through that sink.
-func Open(options Options) (*slog.Logger, io.Closer, error) {
-	diagnostic := newDiagnostic(os.Stderr)
-	var sink io.WriteCloser
-	var err error
-	if options.ServerURL != "" {
-		sink, err = newRemoteWriter(options.ServerURL, diagnostic)
-	} else {
-		directory := options.Directory
-		if directory == "" {
-			directory = "log"
-		}
-		sink, err = newDailyWriter(directory, diagnostic)
-	}
+// File writer diagnostics go directly to stderr to avoid recursion.
+func Open(directory string, level slog.Level) (*slog.Logger, io.Closer, error) {
+	sink, err := newDailyWriter(directory, newDiagnostic(os.Stderr))
 	if err != nil {
 		return nil, nil, err
 	}
 	host, _ := os.Hostname()
-	logger := slog.New(slog.NewJSONHandler(sink, &slog.HandlerOptions{Level: options.Level})).With("service", "chirp", "instance", host)
+	logger := slog.New(slog.NewJSONHandler(sink, &slog.HandlerOptions{Level: level})).With("service", "chirp", "instance", host)
 	return logger, sink, nil
 }
 

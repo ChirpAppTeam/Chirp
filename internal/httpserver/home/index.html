@@ -1,0 +1,192 @@
+{{- $zh := eq . "zh-CN" -}}
+<!doctype html>
+<html lang="{{.}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  {{if $zh}}
+  <meta name="description" content="Chirp 是为朋友们准备的自托管语音房间。查看 iPhone 和 Mac 加入指南，从连接站点、注册账号到第一次开麦。">
+  <title>Chirp · 和朋友聊一会儿</title>
+  {{else}}
+  <meta name="description" content="Chirp brings friends together in self-hosted voice rooms. Learn how to connect, register, and join your first call on iPhone or Mac.">
+  <title>Chirp · Catch up with friends</title>
+  {{end}}
+  <link rel="icon" href="assets/chirp.png" type="image/png">
+  <link rel="stylesheet" href="assets/home.css">
+</head>
+<body id="top">
+  <header class="hero">
+    <div class="wrap masthead">
+      <div class="brand"><img src="assets/chirp.png" alt="" width="44" height="44">Chirp</div>
+      <nav aria-label="{{if $zh}}页面导航{{else}}Page navigation{{end}}">
+        <a href="#join">{{if $zh}}加入指南{{else}}Guide{{end}}</a>
+        <a href="#faq">{{if $zh}}常见问题{{else}}FAQ{{end}}</a>
+      </nav>
+      <label class="scene" title="{{if $zh}}切换昼夜{{else}}Switch between light and dark modes{{end}}">
+        <input type="checkbox" id="scene" role="switch">
+        <span class="sr-only night-label">{{if $zh}}夜间模式{{else}}Dark mode{{end}}</span>
+        <span class="sr-only day-label">{{if $zh}}日间模式{{else}}Light mode{{end}}</span>
+        <svg class="moon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/>
+          <path d="M17 3v6m-3-3h6"/>
+        </svg>
+        <svg class="sun" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/>
+        </svg>
+      </label>
+    </div>
+
+    <div class="wrap intro">
+      <p class="eyebrow">
+        <svg viewBox="0 0 40 24" aria-hidden="true">
+          <path d="M2 11v2m6-6v10M14 2v20m6-14v8m6-12v16m6-10v4m6-3v2"/>
+        </svg>
+        {{if $zh}}自托管语音房间{{else}}Self-hosted voice rooms{{end}}
+      </p>
+      {{if $zh}}
+      <h1>和朋友<br>聊一会儿<span>。</span></h1>
+      <p class="description">最多 10 人一起通话、发消息、分享文件。</p>
+      {{else}}
+      <h1>Catch up <br>with friends<span>.</span></h1>
+      <p class="description">Talk, text, and share files in groups of up to 10.</p>
+      {{end}}
+      <a class="guide-link" href="#join">{{if $zh}}如何加入{{else}}How to join{{end}}
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16m-7-7 7 7 7-7"/></svg>
+      </a>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="join" aria-labelledby="join-title" tabindex="-1">
+      <div class="guide-heading">
+        <h2 id="join-title">{{if $zh}}加入这个站点{{else}}Join this server{{end}}</h2>
+        <fieldset class="platform">
+          <legend class="sr-only">{{if $zh}}选择使用 Chirp 的设备{{else}}Choose your device{{end}}</legend>
+          <label>
+            <input type="radio" name="platform" value="iphone" checked>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="5.5" y="2" width="13" height="20" rx="3"/>
+              <path d="M10.5 18.5h3"/>
+            </svg>iPhone
+          </label>
+          <label>
+            <input type="radio" name="platform" value="mac">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3.5" y="4" width="17" height="13" rx="1.5"/>
+              <path d="M2 17h20v1a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z"/>
+            </svg>Mac
+          </label>
+        </fieldset>
+      </div>
+
+      <ol class="steps" role="list">
+        <li>
+          <div class="step-icon" aria-hidden="true">
+            <svg viewBox="0 0 32 32">
+              <path d="M3 10V5a2 2 0 0 1 2-2h5m12 0h5a2 2 0 0 1 2 2v5M3 22v5a2 2 0 0 0 2 2h5m12 0h5a2 2 0 0 0 2-2v-5"/>
+              <path d="M9 9h4v4H9zM19 9h4v4h-4zM9 19h4v4H9zm10 0h1v2h3v2m-4 0h.1"/>
+            </svg>
+          </div>
+          {{if $zh}}
+          <h3>连接服务器</h3>
+          <p>向管理员索取连接码。<span class="iphone">在 iPhone 上打开 Chirp，扫码或点「输入连接码」粘贴。</span><span class="mac">在 Mac 上打开 Chirp，点「粘贴连接码」或「导入二维码图片」。</span>与管理员核对服务器地址和根指纹后再连接。</p>
+          {{else}}
+          <h3>Connect to Chirp</h3>
+          <p>Ask your admin for a connection link.
+            <span class="iphone">On iPhone, open Chirp and scan the QR code or tap <strong>Enter Link</strong> to paste the link.</span>
+            <span class="mac">On Mac, open Chirp and choose <strong>Paste Connection Link</strong> or <strong>From Image</strong>.</span>
+            Check the server address and root fingerprint with your admin before connecting.</p>
+          {{end}}
+        </li>
+        <li>
+          <div class="step-icon" aria-hidden="true">
+            <svg viewBox="0 0 32 32">
+              <circle cx="13" cy="10" r="5.5"/>
+              <path d="M3 27v-2a7 7 0 0 1 7-7h5.5M19 23l3 3 7-8"/>
+            </svg>
+          </div>
+          {{if $zh}}
+          <h3>注册账号</h3>
+          <p>设置昵称和恢复密码，导出 <code>.chirpkey</code> 恢复文件，再从保存位置打开并校验。提交申请后，私下与管理员核对申请编号和完整设备指纹。</p>
+          {{else}}
+          <h3>Create an account</h3>
+          <p>Choose a nickname and recovery password. Export your <code>.chirpkey</code> recovery file, then reopen it to verify the backup. Submit your request and privately confirm the request ID and full device fingerprint with your admin.</p>
+          {{end}}
+        </li>
+        <li>
+          <div class="step-icon" aria-hidden="true">
+            <svg viewBox="0 0 32 32">
+              <rect x="11.5" y="3" width="9" height="17" rx="4.5"/>
+              <path d="M6.5 15v.5a9.5 9.5 0 0 0 19 0V15M16 25v4m-4 0h8"/>
+            </svg>
+          </div>
+          {{if $zh}}
+          <h3>加入房间</h3>
+          <p>获批后在原设备登录，打开「好友」。<span class="iphone">在 iPhone 上点「出示核验码」。</span><span class="mac">在 Mac 上点「我的核验码」。</span>朋友扫码后，双方逐组核对安全码。确认后选同一房间，点「静音加入」，通话就绪后再开麦。</p>
+          {{else}}
+          <h3>Join a room</h3>
+          <p>Once approved, sign in on the same device and open <strong>Friends</strong>.
+            <span class="iphone">On iPhone, tap <strong>Show Code</strong>.</span>
+            <span class="mac">On Mac, click <strong>My verification code</strong>.</span>
+            Have your friend scan it, then compare each group of digits. Once you both confirm, pick the same room and select <strong>Join muted</strong>. Unmute when the call is ready.</p>
+          {{end}}
+        </li>
+      </ol>
+    </section>
+
+    <section id="faq" aria-labelledby="faq-title" tabindex="-1">
+      <h2 id="faq-title">{{if $zh}}常见问题{{else}}Common questions{{end}}</h2>
+      <div class="questions">
+        <details>
+          {{if $zh}}
+          <summary>能直接在网页上通话吗？</summary>
+          <p>请在 iPhone 或 Mac 上使用 Chirp 客户端注册、登录和通话。这个页面只提供使用说明，无需输入连接码、密码或上传恢复文件。</p>
+          {{else}}
+          <summary>Can I join a call in my browser?</summary>
+          <p>Use the Chirp app on iPhone or Mac to register, sign in, and make calls. This page is a guide. You won’t need to enter a connection link or password here, or upload a recovery file.</p>
+          {{end}}
+        </details>
+        <details>
+          {{if $zh}}
+          <summary>已有账号，换设备怎么登录？</summary>
+          <p>新设备连接同一站点后，选「由已有设备授权本机」。用旧设备的「授权新设备」扫码，双方核对数字并确认。旧设备无法使用时，选「恢复账号」，用恢复文件和密码申请登记，等待管理员审批。</p>
+          <p>同一账号只能在一台设备上登录。新设备登录后，旧设备会退出，正在进行的通话也会结束。</p>
+          {{else}}
+          <summary>How do I sign in on a new device?</summary>
+          <p>Connect the new device to the same server and choose <strong>Authorize with an Existing Device</strong>. On your old device, choose <strong>Authorize a new device</strong> and scan the code. Compare the numbers and confirm on both devices.</p>
+          <p>If you no longer have access to the old device, choose <strong>Recover account</strong>. Use your recovery file and password to request approval from your admin.</p>
+          <p>You can only be signed in on one device at a time. Signing in on the new device signs you out on the old one and ends any call in progress there.</p>
+          {{end}}
+        </details>
+        <details>
+          {{if $zh}}
+          <summary>进房后一直在等待，怎么办？</summary>
+          <p>在「候场」查看还有哪些设备待核验，逐一发起或接受核验。异地也可以直接在「好友」中选择对方发起核验，无需扫码。</p>
+          <p>请当面或通过其他可信的通话方式比对三组四位安全码，保留开头的零。任何一组不符就取消核验。全部确认后，等应用完成配钥即可通话。</p>
+          {{else}}
+          <summary>Why am I still waiting to join a room?</summary>
+          <p>Open <strong>Waiting</strong> to see which devices still need verification. Send or accept a request for each one. If you’re apart, select the person in <strong>Friends</strong> to start verification without scanning a code.</p>
+          <p>Compare all three groups of four digits in person or over a separate call you trust. Include any leading zeros. Cancel if any digits differ. Once everyone confirms, Chirp sets up encryption and connects the call.</p>
+          {{end}}
+        </details>
+        <details>
+          {{if $zh}}
+          <summary>离开房间后还能看聊天和文件吗？</summary>
+          <p>离房会清空本机的本次聊天和房内附件缓存，重新加入也不会补发历史消息。想保留的文件请在离开前另存。其他人已经保存的副本不会随你离房而删除。</p>
+          {{else}}
+          <summary>What happens to messages and files when I leave?</summary>
+          <p>Leaving clears the room’s chat and cached attachments from your device. Rejoining won’t bring them back. Save any files you want to keep before you leave. Other people keep any copies they’ve saved.</p>
+          {{end}}
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <div class="brand"><img src="assets/chirp.png" alt="" width="32" height="32">Chirp</div>
+    <a href="#top">{{if $zh}}回到顶部{{else}}Back to top{{end}}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></a>
+  </footer>
+</body>
+</html>

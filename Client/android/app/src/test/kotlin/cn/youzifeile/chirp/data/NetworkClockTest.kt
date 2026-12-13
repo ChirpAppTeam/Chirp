@@ -18,6 +18,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NetworkClockTest {
+    @Test fun suspendingAnUnfinishedCheckDoesNotDelayTheNextResume() = runTest {
+        var attempts = 0
+        val clock = NetworkClock({ 1000 }, { 1000 }) {
+            if (++attempts == 1) kotlinx.coroutines.awaitCancellation()
+            listOf(NetworkTimeSample(1000, 1000, 10))
+        }
+        val first = launch(start = CoroutineStart.UNDISPATCHED) { clock.check(false) {} }
+        first.cancel()
+        first.join()
+        clock.check(false) {}
+        assertEquals(2, attempts)
+        assertTrue(clock.read().ready)
+    }
+
     @Test fun signedOffsetUsesElapsedTimeAndAcceptsBothTwoSecondBoundaries() = runTest {
         var elapsed = 3_000L
         val origin = 1_800_000_000_000L
@@ -127,6 +141,9 @@ class NetworkClockTest {
         assertNull(NtpTime.estimateUtc(reply().putLong(32, 0), nonce, 1000))
         assertNull(NtpTime.estimateUtc(reply().putLong(40, 0), nonce, 1000))
         assertNull(NtpTime.estimateUtc(reply().putLong(32, 0x80000000L), nonce, 1000))
+        assertNull(NtpTime.estimateUtc(reply().putLong(32, 0x40000001L), nonce, 1000))
+        assertNull(NtpTime.estimateUtc(reply().putLong(40, 0x40000001L), nonce, 500))
+        assertEquals(rolloverMillis + 251, NtpTime.estimateUtc(reply().putLong(32, 0x40000000L), nonce, 2))
         assertNull(NtpTime.estimateUtc(reply(), nonce, 499))
         assertNull(NtpTime.estimateUtc(reply(), nonce, 4001))
     }

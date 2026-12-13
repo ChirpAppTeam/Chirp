@@ -1,0 +1,160 @@
+#if !SWIFT_PACKAGE
+import SwiftUI
+import Testing
+@testable import Chirp
+
+@MainActor
+struct ChirpThemeTests {
+    private typealias T = ChirpTheme
+
+    private struct RGB {
+        let red, green, blue, alpha: Double
+
+        func over(_ other: RGB, fraction: Double? = nil) -> RGB {
+            let a = fraction ?? alpha
+            return RGB(red: red * a + other.red * (1 - a),
+                       green: green * a + other.green * (1 - a),
+                       blue: blue * a + other.blue * (1 - a), alpha: 1)
+        }
+
+        var luminance: Double {
+            func linear(_ c: Double) -> Double {
+                c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+        }
+
+        func contrast(_ other: RGB) -> Double {
+            let a = luminance, b = other.luminance
+            return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+        }
+    }
+
+    private func resolve(_ color: Color, dark: Bool) throws -> RGB {
+        #if os(macOS)
+        let appearance = try #require(NSAppearance(named: dark ? .darkAqua : .aqua))
+        var rgb: NSColor?
+        appearance.performAsCurrentDrawingAppearance {
+            rgb = NSColor(color).usingColorSpace(.sRGB)
+        }
+        let c = try #require(rgb)
+        return RGB(red: c.redComponent, green: c.greenComponent, blue: c.blueComponent, alpha: c.alphaComponent)
+        #else
+        let traits = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+        let c = UIColor(color).resolvedColor(with: traits)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        try #require(c.getRed(&r, green: &g, blue: &b, alpha: &a))
+        return RGB(red: r, green: g, blue: b, alpha: a)
+        #endif
+    }
+
+    @Test(arguments: [false, true])
+    func contrast(dark: Bool) throws {
+        func check(_ foreground: Color, _ background: Color, minimum: Double = 4.5) throws {
+            let bg = try resolve(background, dark: dark)
+            let fg = try resolve(foreground, dark: dark).over(bg)
+            let ratio = fg.contrast(bg)
+            #expect(ratio >= minimum, "\(foreground) on \(background), dark = \(dark)")
+        }
+
+        let surfaces = [T.canvas, T.surface, T.raised, T.surfaceSubtle, T.hero, T.chatCanvas,
+                        T.accentSubtle, T.hover, T.selectedBackground, T.controlFill]
+        try check(T.onAccent, T.chatOwnBubble)
+        for bg in surfaces {
+            for fg in [T.ink, T.secondary, T.muted, T.link, T.selectedForeground,
+                       T.success.foreground, T.warning.foreground, T.danger.foreground, T.info.foreground] {
+                try check(fg, bg)
+            }
+            for cue in [T.icon, T.focusRing, T.border, T.accent] {
+                try check(cue, bg, minimum: 3)
+            }
+        }
+        for fill in [T.accent, T.accentHover, T.accentActive, T.danger.foreground,
+                     T.destructiveHover, T.destructiveActive] {
+            try check(T.onAccent, fill)
+            for bg in [T.canvas, T.surface, T.raised, T.hero] { try check(fill, bg, minimum: 3) }
+        }
+        try check(T.disabledForeground, T.disabledBackground)
+        try check(T.border, T.disabledBackground, minimum: 3)
+        try check(T.ink, T.warning.background)
+        try check(T.accent, T.warning.background, minimum: 3)
+        for pair in T.avatars { try check(pair.ink, pair.fill) }
+        for status in [T.success, T.warning, T.danger, T.info] {
+            try check(status.foreground, status.background)
+            for bg in [status.background, T.canvas, T.surface, T.raised] {
+                try check(status.border, bg, minimum: 3)
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func compositedSurfaces(dark: Bool) throws {
+        let canvas = try resolve(T.canvas, dark: dark)
+        let hero = try resolve(T.hero, dark: dark)
+        for step in 0...100 {
+            let gradient = hero.over(canvas, fraction: Double(step) / 100)
+            for color in [T.ink, T.secondary, T.accent] {
+                let text = try resolve(color, dark: dark)
+                #expect(text.contrast(gradient) >= 4.5)
+            }
+        }
+        // A white camera guide sits inside the scrim. White footage is the worst case.
+        let white = try resolve(.white, dark: dark)
+        let edge = try resolve(T.overlay, dark: dark).over(white)
+        #expect(white.contrast(edge) >= 3)
+        // Worst case for the title is white water behind the text column.
+        let sea = try resolve(T.sea, dark: dark)
+        #expect(white.contrast(white.over(sea, fraction: TidePanorama.roomTextOpacity)) >= 4.5)
+
+        // The solid speaking ring overlaps a translucent halo on the member tile.
+        let ring = try resolve(T.accent, dark: dark)
+        let halo = try resolve(T.speakingHalo, dark: dark)
+        for fill in [T.surface, T.hero, T.selectedBackground] {
+            let adjacent = try halo.over(resolve(fill, dark: dark))
+            #expect(ring.contrast(adjacent) >= 3)
+        }
+    }
+
+    @Test func panoramaKeepsBothWingtipsVisible() {
+        let samples: [(TidePanorama.Placement, CGSize)] = [
+            (.roomCard, CGSize(width: 284, height: 108)),
+            (.roomCard, CGSize(width: 640, height: 108)),
+            (.welcomePanel, CGSize(width: 312, height: 500)),
+            (.welcomePanel, CGSize(width: 312, height: 900)),
+            (.welcomePanel, CGSize(width: 497, height: 720)),
+            (.roomCover, CGSize(width: 360, height: 208)),
+            (.roomCover, CGSize(width: 416, height: 134)),
+            (.roomCover, CGSize(width: 820, height: 208)),
+            (.rotation, CGSize(width: 350, height: 108)),
+            (.rotation, CGSize(width: 384, height: 94)),
+        ]
+        for (placement, size) in samples {
+            let frame = placement.imageFrame(in: size)
+            let viewport = CGRect(origin: .zero, size: size)
+            if placement != .welcomePanel { #expect(frame.contains(viewport)) }
+            // Bounds of the painted wings in both versions of the 2172 × 724 panorama.
+            let wings = CGRect(x: frame.minX + frame.width * 0.595, y: frame.minY + frame.height * 0.295,
+                               width: frame.width * 0.168, height: frame.height * 0.333)
+            #expect(viewport.contains(wings))
+            if placement == .roomCover { #expect(wings.minX > size.width * 0.61) }
+            if placement == .welcomePanel { #expect(abs(wings.midX - viewport.midX) < size.width * 0.01) }
+            if placement == .rotation { #expect(wings.minX > size.width / 2) }
+        }
+        #expect(TidePanorama.Placement.roomCover.imageFrame(in: CGSize(width: 0, height: 178)) == .zero)
+    }
+
+    @Test(arguments: [false, true])
+    func catalogMatchesBrand(dark: Bool) throws {
+        let system = try resolve(Color("AccentColor"), dark: dark)
+        let primary = try resolve(T.accent, dark: dark)
+        #expect(abs(system.red - primary.red) < 0.005)
+        #expect(abs(system.green - primary.green) < 0.005)
+        #expect(abs(system.blue - primary.blue) < 0.005)
+        #if os(macOS)
+        #expect(NSImage(named: "ChirpBrandMark") != nil)
+        #else
+        #expect(UIImage(named: "ChirpBrandMark") != nil)
+        #endif
+    }
+}
+#endif

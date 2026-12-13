@@ -1,8 +1,8 @@
 package cn.youzifeile.chirp.media
 
-import cn.youzifeile.chirp.data.LogEvent
-import cn.youzifeile.chirp.data.LogOutcome
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -11,7 +11,11 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import androidx.core.telecom.CallEndpointCompat
 import cn.youzifeile.chirp.data.ChirpException
+import cn.youzifeile.chirp.data.LogEvent
+import cn.youzifeile.chirp.data.LogOutcome
 import cn.youzifeile.chirp.data.verify
 import io.livekit.android.AudioOptions
 import io.livekit.android.LiveKit
@@ -19,18 +23,25 @@ import io.livekit.android.LiveKitOverrides
 import io.livekit.android.RoomOptions
 import io.livekit.android.audio.AudioProcessorOptions
 import io.livekit.android.audio.NoAudioHandler
+import io.livekit.android.room.participant.LocalParticipant
 import io.livekit.android.room.track.LocalAudioTrackOptions
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import livekit.org.webrtc.*
+import livekit.org.webrtc.audio.AudioProcessingImplementation
+import livekit.org.webrtc.audio.ChirpAudioDeviceRoutes
 import livekit.org.webrtc.audio.JavaAudioDeviceModule
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
-internal data class AudioDevice(val id: Int, val name: String, val type: Int)
-internal enum class MicrophoneTestPhase { Idle, Starting, Measuring, Stopping, Playing }
+internal data class AudioDevice(val id: Int, val name: String, val type: Int) {
+    val builtInOutput get() = type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+        type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+}
+internal const val MIC_TEST_DURATION_MS = 10_000L
+internal enum class MicrophoneTestPhase { Idle, Starting, Measuring, Stopping, PreparingPlayback, Playing }
 internal data class AudioState(
     val preset: AudioPreset = AudioPreset.RNNoise,
     val activation: Boolean = false,
@@ -38,87 +49,253 @@ internal data class AudioState(
     val reading: CaptureReading = CaptureReading(),
     val inputs: List<AudioDevice> = emptyList(),
     val input: Int = 0,
+    val actualInput: AudioDevice? = null,
     val outputs: List<AudioDevice> = emptyList(),
     val output: Int = 0,
+    val preferredOutput: Int = output,
     val test: MicrophoneTestPhase = MicrophoneTestPhase.Idle,
     val progress: Float = 0f,
     val error: String? = null,
     val applied: Boolean = false,
+    val unconfirmed: Boolean = false,
+    val changingPreset: Boolean = false,
     val fellBack: Boolean = false,
-)
+    val cleanupFailed: Boolean = false,
+) {
+    val actualOutput: AudioDevice?
+        get() = outputs.singleOrNull { it.id == output && output != 0 }
+
+    fun observedDevices(inputs: List<AudioDevice>, outputs: List<AudioDevice>, actualOutput: Int): AudioState {
+        val lostInput = input != 0 && inputs.none { it.id == input }
+        val lostOutput = preferredOutput != 0 && outputs.none { it.id == preferredOutput }
+        return copy(inputs = inputs, outputs = outputs, output = actualOutput,
+            input = if (lostInput) 0 else input, preferredOutput = if (lostOutput) 0 else preferredOutput,
+            fellBack = lostInput || lostOutput || fellBack)
+    }
+
+    // AudioManager IDs cannot be compared with Telecom's endpoint UUIDs.
+    // Carry a built-in choice into the call only if there is no headset.
+    fun initialEndpoint(current: Int, available: List<Int>): Int? {
+        if (preferredOutput == 0 || current !in available ||
+            outputs.any { !it.builtInOutput } ||
+            available.any { it != CallEndpointCompat.TYPE_SPEAKER && it != CallEndpointCompat.TYPE_EARPIECE }) return null
+        val target = when (outputs.singleOrNull { it.id == preferredOutput }?.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> CallEndpointCompat.TYPE_SPEAKER
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> CallEndpointCompat.TYPE_EARPIECE
+            else -> return null
+        }
+        return target.takeIf { current != target && available.count { type -> type == target } == 1 }
+    }
+}
 
 internal fun AudioPreset.options() = LocalAudioTrackOptions(noiseSuppression = webRtcNoise,
     echoCancellation = true, autoGainControl = true, typingNoiseDetection = false)
 
-internal class AudioControl(private val context: Context, private val busy: () -> Boolean, private val unrecoverable: () -> Unit = {}) {
+private fun LocalParticipant.processing(): PresetObservation? {
+    val state = chirpAudioProcessing()?.takeIf { it.hasAudioProcessingModule } ?: return null
+    val noise = when (state.noiseSuppression.effective) {
+        AudioProcessingImplementation.SOFTWARE -> true
+        AudioProcessingImplementation.DISABLED -> false
+        else -> null
+    }
+    return PresetObservation(state.echoCancellation.effective == AudioProcessingImplementation.SOFTWARE, noise,
+        state.autoGainControl.effective == AudioProcessingImplementation.SOFTWARE)
+}
+
+private fun AudioDeviceInfo.display() = AudioDevice(id, productName.toString(), type)
+
+internal class AudioControl(
+    private val context: Context,
+    private val busy: () -> Boolean,
+    private val changingAudio: () -> Boolean = { false },
+    private val presetBlocked: () -> Boolean = changingAudio,
+    private val unrecoverable: (String) -> Unit = {},
+) {
     val settings = CaptureSettings()
     private val mutable = MutableStateFlow(AudioState())
     val state = mutable.asStateFlow()
     private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val manager = context.getSystemService(AudioManager::class.java)
     private var processor: RNNoiseProcessor? = null
+    private var metering: Job? = null
+    private var lastObservation = -1L
     private var inputTarget: ((AudioDeviceInfo?) -> Unit)? = null
     private var presetTarget: ((AudioPreset) -> Unit)? = null
     private var settingsOwner: String? = null
     private var modeBefore: Int? = null
+    private var defaultTestSpeaker = true
     private var testJob: Job? = null
     private var testOwner: String? = null
+    private var sampleDeadline = 0L
     private var playback: Job? = null
     private val callback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = refreshDevices()
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = refreshDevices()
     }
     private val outputChanged = AudioManager.OnCommunicationDeviceChangedListener { refreshDevices() }
+    private val modeChanged = AudioManager.OnModeChangedListener { mode ->
+        if (mode != AudioManager.MODE_NORMAL && mode != AudioManager.MODE_IN_COMMUNICATION &&
+            state.value.test != MicrophoneTestPhase.Idle) {
+            stopTest()
+            reportError("AUDIO_TEST_INTERRUPTED")
+        }
+    }
 
     init {
         manager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
         refreshDevices()
-        jobs.launch {
-            while (isActive) {
-                val reading = processor?.reading ?: CaptureReading()
-                mutable.update { it.copy(reading = reading, applied = reading.processing && !reading.failed && reading.preset == it.preset) }
-                if (reading.failed && busy()) { mutable.update { it.copy(error = "MICROPHONE_UNAVAILABLE") }; unrecoverable() }
-                delay(100)
-            }
-        }
     }
 
     fun reportError(code: String) = mutable.update { it.copy(error = code) }
 
-    fun configure(preset: AudioPreset, activation: Boolean, threshold: Float) {
-        val old = settings.preset
+    fun retryPreset() {
+        if (!state.value.unconfirmed || state.value.changingPreset) return
+        val selected = settings.selected
+        jobs.launch {
+            try { change(selected.preset, selected.activation, selected.threshold, reapply = true) }
+            catch (e: ChirpException) { reportError(e.code) }
+        }
+    }
+
+    suspend fun change(preset: AudioPreset, activation: Boolean, threshold: Float, reapply: Boolean = false) {
+        verify(!state.value.changingPreset, "AUDIO_TEST_BUSY")
+        val owner = processor
+        val previous = settings.selected
+        if (previous.preset != preset || reapply) verify(!presetBlocked(), "AUDIO_PRESET_FAILED")
+        if (owner == null || !owner.capturing || (previous.preset == preset && !reapply)) {
+            configure(preset, activation, threshold, reapply)
+            return
+        }
+        val apply = presetTarget ?: throw ChirpException("AUDIO_PRESET_FAILED")
+        val next = CaptureSettings.Selection(preset, activation, activationThreshold(threshold))
+        mutable.update { it.copy(changingPreset = true, applied = false, unconfirmed = false, error = null) }
+        var confirmed = false
         try {
-            presetTarget?.invoke(preset)
-            settings.preset = preset; settings.activation = activation; settings.threshold = threshold.coerceIn(-80f, -10f)
+            applyLivePreset(previous, next, current = { processor === owner }, install = { choice ->
+                apply(choice.preset)
+                owner.tryPreset(choice)
+                resetObservation(owner)
+            }) {
+                withTimeoutOrNull(3_000) {
+                    while (processor === owner && owner.capturing) {
+                        if (state.value.applied && state.value.reading.preset == preset) return@withTimeoutOrNull true
+                        delay(25)
+                    }
+                    false
+                } == true
+            }
+            confirmed = true
+            LogEvent.selectPreset.record()
+        } catch (e: ChirpException) {
+            LogEvent.selectPreset.record(LogOutcome.failed, e.code)
+            if (e.code == "CLIENT_AUDIO_PRESET_RECOVERY_FAILED") unrecoverable(e.code)
+            throw e
+        } finally {
+            owner.finishPreset(confirmed)
+            if (processor === owner) mutable.update { it.copy(changingPreset = false, preset = settings.preset,
+                activation = settings.activation, threshold = settings.threshold) }
+        }
+    }
+
+    fun resetObservation(owner: RNNoiseProcessor) {
+        if (processor !== owner) return
+        lastObservation = -1L
+        mutable.update { it.copy(reading = CaptureReading(), applied = false, unconfirmed = false) }
+    }
+
+    fun configure(preset: AudioPreset, activation: Boolean, threshold: Float, reapply: Boolean = false) {
+        val old = settings.preset
+        val applying = old != preset || reapply
+        if (applying) verify(state.value.test == MicrophoneTestPhase.Idle, "AUDIO_TEST_BUSY")
+        try {
+            if (applying) {
+                presetTarget?.invoke(preset)
+                lastObservation = -1L
+                LogEvent.selectPreset.record()
+            }
+            if (settings.activation != activation) {
+                (if (activation) LogEvent.enableVoiceActivation else LogEvent.disableVoiceActivation).record()
+            }
+            if (settings.threshold != threshold) LogEvent.changeActivationThreshold.record()
+            processor?.configure(preset, activation, threshold, reapply)
+                ?: settings.update(preset, activation, threshold)
             mutable.update { it.copy(preset = preset, activation = activation, threshold = settings.threshold,
-                applied = it.applied && it.preset == preset, error = null) }
+                applied = it.applied && !applying, unconfirmed = it.unconfirmed && !applying, error = null) }
         } catch (_: Exception) {
-            try { presetTarget?.invoke(old) } catch (_: Exception) { mutable.update { it.copy(error = "CLIENT_AUDIO_PRESET_RECOVERY_FAILED") }; unrecoverable(); throw ChirpException("CLIENT_AUDIO_PRESET_RECOVERY_FAILED") }
+            try { presetTarget?.invoke(old) } catch (_: Exception) {
+                val reason = "CLIENT_AUDIO_PRESET_RECOVERY_FAILED"
+                reportError(reason)
+                unrecoverable(reason)
+                throw ChirpException(reason)
+            }
             throw ChirpException("AUDIO_PRESET_FAILED")
         }
     }
 
-    fun attach(value: RNNoiseProcessor, module: JavaAudioDeviceModule?, apply: (AudioPreset) -> Unit) {
+    fun attach(value: RNNoiseProcessor, module: JavaAudioDeviceModule, participant: LocalParticipant, apply: (AudioPreset) -> Unit) {
+        verify(processor == null, "AUDIO_TEST_BUSY")
         processor = value
-        inputTarget = { device -> module?.let { livekit.org.webrtc.audio.ChirpAudioDeviceRoutes.setInput(it, device) } }
+        inputTarget = { device -> ChirpAudioDeviceRoutes.setInput(module, device) }
         presetTarget = apply
         inputTarget?.invoke(inputInfo(state.value.input)); apply(settings.preset)
+        lastObservation = -1L
+        metering = jobs.launch {
+            var observed: PresetObservation? = null
+            var routed: AudioDevice? = null
+            while (isActive && processor === value) {
+                delay(100)
+                val reading = value.reading
+                val now = SystemClock.elapsedRealtime()
+                val preset = value.selected.preset
+                if (!reading.processing || reading.failed || reading.preset != preset) {
+                    observed = null
+                    routed = null
+                    lastObservation = -1L
+                } else if (lastObservation < 0 || now - lastObservation >= 1_000) {
+                    observed = runCatching { participant.processing() }.getOrNull()
+                    routed = runCatching { ChirpAudioDeviceRoutes.recordingSource(module)?.routedDevice?.display() }.getOrNull()
+                    lastObservation = now
+                }
+                val applied = observed?.confirms(preset, reading) == true
+                mutable.update { it.copy(reading = reading, applied = applied, actualInput = routed,
+                    unconfirmed = lastObservation >= 0 && !applied) }
+                if (reading.failed && busy()) {
+                    reportError("MICROPHONE_UNAVAILABLE")
+                    unrecoverable("MICROPHONE_UNAVAILABLE")
+                    break
+                }
+            }
+        }
     }
 
     fun detach(value: RNNoiseProcessor) {
         if (processor !== value) return
+        metering?.cancel()
+        metering = null
         processor = null; inputTarget = null; presetTarget = null
-        mutable.update { it.copy(reading = CaptureReading(), applied = false) }
+        mutable.update { it.copy(reading = CaptureReading(), applied = false, unconfirmed = false,
+            changingPreset = false, actualInput = null) }
     }
 
     fun openSettings(owner: String) {
+        settingsOwner?.takeIf { it != owner }?.let { stopTest(owner = it) }
         settingsOwner = owner
-        if (!busy() && modeBefore == null) {
+        if (!busy() && modeBefore == null && manager.mode == AudioManager.MODE_NORMAL) {
             modeBefore = manager.mode
             manager.mode = AudioManager.MODE_IN_COMMUNICATION
             manager.addOnCommunicationDeviceChangedListener(context.mainExecutor, outputChanged)
-            manager.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                ?.let(::setIdleOutput)
+            manager.addOnModeChangedListener(context.mainExecutor, modeChanged)
+            // An explicit system choice cancels the initial speaker default for local tests.
+            // Opening settings must never move a headset user's playback to the speaker.
+            val devices = manager.availableCommunicationDevices
+            val preferred = devices.singleOrNull { it.id == state.value.preferredOutput }
+            fun builtIn(device: AudioDeviceInfo) = device.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ||
+                device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            if (preferred != null && (!builtIn(preferred) || devices.all(::builtIn))) {
+                if (!setIdleOutput(preferred)) reportError("AUDIO_ROUTE_UNAVAILABLE")
+            } else if (defaultTestSpeaker && devices.all(::builtIn)) {
+                devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }?.let(::setIdleOutput)
+            }
         }
         refreshDevices()
     }
@@ -127,10 +304,52 @@ internal class AudioControl(private val context: Context, private val busy: () -
         if (settingsOwner != owner) return
         settingsOwner = null
         stopTest(owner = owner)
-        if (!busy()) releaseIdleRoute()
+        val recording = testJob
+        val playing = playback
+        jobs.launch {
+            recording?.join()
+            playing?.join()
+            if (settingsOwner == null && !busy()) releaseIdleRoute()
+        }
     }
 
     fun resumeSettingsIfIdle() { settingsOwner?.let { if (!busy()) openSettings(it) } }
+
+    // A headset can become active between drawing a quick switch and releasing
+    // the finger. Its platform callback might still be queued on the main thread.
+    fun currentCallOutput(): AudioDevice? = try {
+        manager.communicationDevice?.display() ?: state.value.actualOutput
+    } catch (_: SecurityException) {
+        state.value.actualOutput
+    } catch (_: IllegalStateException) {
+        state.value.actualOutput
+    }
+
+    // The system can already be playing audio while Telecom is still missing its
+    // first endpoint callback. Observe the route, but never select one by AudioManager
+    // ID during a call. Only this call's own Telecom endpoints are actionable.
+    suspend fun observeCallOutput() {
+        fun updateOutput(device: AudioDeviceInfo?) {
+            mutable.update { it.copy(output = device?.id ?: 0) }
+        }
+        val call = currentCoroutineContext()
+        val listener = AudioManager.OnCommunicationDeviceChangedListener { if (call.isActive) updateOutput(it) }
+        try {
+            manager.addOnCommunicationDeviceChangedListener(context.mainExecutor, listener)
+            try {
+                updateOutput(manager.communicationDevice)
+                awaitCancellation()
+            } finally {
+                manager.removeOnCommunicationDeviceChangedListener(listener)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: SecurityException) {
+            updateOutput(null)
+        } catch (_: IllegalStateException) {
+            updateOutput(null)
+        }
+    }
 
     suspend fun prepareForCall() {
         val capture = testJob
@@ -141,21 +360,25 @@ internal class AudioControl(private val context: Context, private val busy: () -
         player?.join()
         mutable.update { it.copy(test = MicrophoneTestPhase.Idle, progress = 0f) }
         releaseIdleRoute()
+        verify(!state.value.cleanupFailed, "AUDIO_TEST_CLEANUP_FAILED")
     }
 
     private fun releaseIdleRoute() {
         val previous = modeBefore ?: return
         modeBefore = null
         manager.removeOnCommunicationDeviceChangedListener(outputChanged)
+        manager.removeOnModeChangedListener(modeChanged)
         manager.clearCommunicationDevice()
         manager.mode = previous
     }
 
     private fun inputInfo(id: Int): AudioDeviceInfo? = manager.getDevices(AudioManager.GET_DEVICES_INPUTS).find { it.id == id }
     fun chooseInput(id: Int) {
+        if (state.value.test != MicrophoneTestPhase.Idle || state.value.changingPreset || changingAudio()) return
         val info = inputInfo(id)
         if (id != 0 && info == null) { LogEvent.selectInput.record(LogOutcome.failed, "AUDIO_ROUTE_UNAVAILABLE"); mutable.update { it.copy(error = "AUDIO_ROUTE_UNAVAILABLE") }; return }
-        LogEvent.selectInput.measure(started = true) { inputTarget?.invoke(info) }
+        try { LogEvent.selectInput.measure(started = true) { inputTarget?.invoke(info) } }
+        catch (_: Exception) { return reportError("AUDIO_ROUTE_UNAVAILABLE") }
         mutable.update { it.copy(input = id, error = null, fellBack = false) }
     }
 
@@ -164,36 +387,47 @@ internal class AudioControl(private val context: Context, private val busy: () -
     } catch (_: IllegalArgumentException) { false } // The device disconnected after enumeration.
 
     fun chooseIdleOutput(id: Int) {
-        if (busy()) return
+        if (busy() || state.value.test != MicrophoneTestPhase.Idle) return
+        if (modeBefore == null) return reportError("AUDIO_ROUTE_UNAVAILABLE")
         val ok = if (id == 0) { manager.clearCommunicationDevice(); true }
             else manager.availableCommunicationDevices.find { it.id == id }?.let(::setIdleOutput) == true
         LogEvent.preferOutput.record(if (ok) LogOutcome.succeeded else LogOutcome.failed, if (ok) null else "AUDIO_ROUTE_UNAVAILABLE")
-        mutable.update { it.copy(error = if (ok) null else "AUDIO_ROUTE_UNAVAILABLE") }
+        if (ok) {
+            defaultTestSpeaker = false
+            mutable.update { it.copy(preferredOutput = id, fellBack = false, error = null) }
+        } else reportError("AUDIO_ROUTE_UNAVAILABLE")
         refreshDevices()
     }
 
     private fun refreshDevices() {
-        fun AudioDeviceInfo.display() = AudioDevice(id, productName.toString(), type)
         val inputTypes = setOf(
             AudioDeviceInfo.TYPE_BUILTIN_MIC, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
             AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_ACCESSORY, AudioDeviceInfo.TYPE_USB_HEADSET,
             AudioDeviceInfo.TYPE_BLE_HEADSET)
         val inputs = manager.getDevices(AudioManager.GET_DEVICES_INPUTS).filter { it.type in inputTypes }.map { it.display() }
         val outputs = manager.availableCommunicationDevices.map { it.display() }
-        val lost = state.value.input != 0 && inputs.none { it.id == state.value.input }
-        if (lost) inputTarget?.invoke(null)
+        val previous = state.value
         val output = manager.communicationDevice?.id ?: 0
-        mutable.update { it.copy(inputs = inputs, outputs = outputs, output = output,
-            input = if (lost) 0 else it.input, fellBack = lost || it.fellBack) }
+        mutable.update { it.observedDevices(inputs, outputs, output) }
+        if (previous.input != state.value.input)
+            runCatching { inputTarget?.invoke(null) }.onFailure { reportError("AUDIO_ROUTE_UNAVAILABLE") }
+        if (previous.preferredOutput != state.value.preferredOutput && modeBefore != null && !busy())
+            manager.clearCommunicationDevice()
     }
 
     fun startTest(owner: String) {
+        if (state.value.cleanupFailed || busy() || testJob?.isCompleted == false || playback?.isCompleted == false ||
+            settingsOwner != owner) return
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            return reportError("MICROPHONE_PERMISSION")
+        if (modeBefore == null) openSettings(owner)
+        if (modeBefore == null || manager.mode != AudioManager.MODE_IN_COMMUNICATION && manager.mode != AudioManager.MODE_NORMAL)
+            return reportError("AUDIO_TEST_INTERRUPTED")
         LogEvent.microphoneTestStarted.record()
-        if (busy() || testJob?.isActive == true || playback?.isActive == true || settingsOwner != owner) return
         testOwner = owner
         mutable.update { it.copy(test = MicrophoneTestPhase.Starting, error = null) }
         testJob = jobs.launch {
-            val capture = RNNoiseProcessor(MediaGate("local-test"), settings).apply { testing = true }
+            val capture = RNNoiseProcessor(MediaGate(), settings).apply { testing = true }
             var room: io.livekit.android.room.Room? = null
             var track: io.livekit.android.room.track.LocalAudioTrack? = null
             var peer: PeerConnection? = null
@@ -222,21 +456,40 @@ internal class AudioControl(private val context: Context, private val busy: () -
                 }
                 val deviceModule = room.lkObjects.audioDeviceModule as? JavaAudioDeviceModule ?: throw ChirpException("MICROPHONE_UNAVAILABLE")
                 module = deviceModule
-                attach(capture, deviceModule) { local.applyOptions(it.options()).getOrThrow() }
+                attach(capture, deviceModule, room.localParticipant) { local.applyOptions(it.options()).getOrThrow() }
                 // Prewarming deliberately withholds frames from native processing.
                 // Start the local ADM explicitly after the capture holder exists.
                 verify(deviceModule.requestStartRecording(livekit.org.webrtc.audio.AudioProcessingOptions(true,
                     settings.preset.webRtcNoise, true, true)), "MICROPHONE_UNAVAILABLE")
                 withTimeout(3000) { while (!capture.reading.processing) { verify(!capture.reading.failed, "MICROPHONE_UNAVAILABLE"); delay(25) } }
+                val started = SystemClock.elapsedRealtime()
+                sampleDeadline = started + MIC_TEST_DURATION_MS
                 mutable.update { it.copy(test = MicrophoneTestPhase.Measuring) }
-                repeat(100) { delay(100); verify(!capture.reading.failed, "MICROPHONE_UNAVAILABLE") }
+                while (true) {
+                    val elapsed = SystemClock.elapsedRealtime() - started
+                    mutable.update { it.copy(progress = (elapsed.toFloat() / MIC_TEST_DURATION_MS).coerceIn(0f, 1f)) }
+                    if (elapsed >= MIC_TEST_DURATION_MS) break
+                    delay(minOf(100L, MIC_TEST_DURATION_MS - elapsed))
+                    verify(context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+                        "MICROPHONE_PERMISSION")
+                    val reading = capture.reading
+                    verify(reading.processing && !reading.failed, "MICROPHONE_UNAVAILABLE")
+                }
             } catch (_: TimeoutCancellationException) { mutable.update { it.copy(error = "MICROPHONE_UNAVAILABLE") } }
             catch (e: CancellationException) { throw e }
             catch (error: Exception) {
-                LogEvent.captureFailed.record(LogOutcome.failed, "MICROPHONE_UNAVAILABLE")
-                mutable.update { it.copy(error = "MICROPHONE_UNAVAILABLE") }
+                val reason = if (error is ChirpException && error.code == "MICROPHONE_PERMISSION") error.code else "MICROPHONE_UNAVAILABLE"
+                LogEvent.captureFailed.record(LogOutcome.failed, reason)
+                mutable.update { it.copy(error = reason) }
             }
             finally {
+                // A timeout or device error ends the recording before releasing
+                // WebRTC. A user-initiated stop already owns the next transition.
+                sampleDeadline = 0L
+                val finishing = state.value.test == MicrophoneTestPhase.Starting ||
+                    state.value.test == MicrophoneTestPhase.Measuring
+                if (finishing) mutable.update { it.copy(test = MicrophoneTestPhase.Stopping) }
+                capture.finishSample(false)
                 detach(capture)
                 val cleaned = withContext(NonCancellable + Dispatchers.IO) {
                     var ok = true
@@ -254,29 +507,43 @@ internal class AudioControl(private val context: Context, private val busy: () -
                     release { capture.close() }
                     ok
                 }
-                if (!cleaned) mutable.update { it.copy(error = "MICROPHONE_UNAVAILABLE") }
-                if (state.value.test != MicrophoneTestPhase.Stopping) mutable.update { it.copy(test = MicrophoneTestPhase.Idle) }
+                // A second recorder cannot prove that a previously disposed native peer shut down.
+                if (!cleaned) mutable.update { it.copy(cleanupFailed = true, error = "AUDIO_TEST_CLEANUP_FAILED") }
+                if (finishing) mutable.update { it.copy(test = MicrophoneTestPhase.Idle, progress = 0f) }
             }
         }
     }
 
     fun stopTest(play: Boolean = false, owner: String? = null) {
-        if (state.value.test != MicrophoneTestPhase.Idle) (if (play) LogEvent.microphoneTestPlayback else LogEvent.microphoneTestStopped).record()
         if (owner != null && testOwner != owner) return
+        val phase = state.value.test
+        if (phase == MicrophoneTestPhase.Idle || phase == MicrophoneTestPhase.Stopping ||
+            play && phase != MicrophoneTestPhase.Measuring) return
+        // The last displayed meter value can be older than a queued tap.
+        val listen = play && SystemClock.elapsedRealtime() < sampleDeadline
+        (if (listen) LogEvent.microphoneTestPlayback else LogEvent.microphoneTestStopped).record()
+        if (phase == MicrophoneTestPhase.PreparingPlayback) {
+            // Revoke the preview without interrupting the recorder cleanup or
+            // allowing another capture before it finishes. The job wipes the PCM.
+            mutable.update { it.copy(test = MicrophoneTestPhase.Stopping) }
+            return
+        }
         val pending = testJob
         val previous = playback
         if (pending?.isActive != true && previous?.isActive != true) return
-        val sample = if (play && state.value.test == MicrophoneTestPhase.Measuring) processor?.sampleCopy() else null
+        val sample = processor?.finishSample(listen)
+        mutable.update { it.copy(test = if (listen) MicrophoneTestPhase.PreparingPlayback else MicrophoneTestPhase.Stopping) }
         pending?.cancel()
         previous?.cancel()
-        mutable.update { it.copy(test = MicrophoneTestPhase.Stopping) }
         playback = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
             var output: AudioTrack? = null
             try {
                 previous?.join()
                 pending?.join()
+                if (state.value.test != MicrophoneTestPhase.PreparingPlayback ||
+                    state.value.cleanupFailed || settingsOwner != testOwner) return@launch
                 if (sample == null || sample.second.isEmpty()) {
-                    if (play) mutable.update { it.copy(error = "MICROPHONE_NO_SAMPLE") }
+                    mutable.update { it.copy(error = "MICROPHONE_NO_SAMPLE") }
                     return@launch
                 }
                 val (rate, pcm) = sample

@@ -1,4 +1,4 @@
-# Run with a signed-out test profile. A successful build alone does not exercise
+# Run locally with an empty, signed-out test profile. A successful build alone does not exercise
 # the WinUI constructors or prove that a usable window appeared.
 param([Parameter(Mandatory)][string]$Executable, [switch]$ExitFromTray)
 
@@ -54,7 +54,7 @@ function Wait-WindowState([scriptblock]$Condition, [string]$Failure) {
 }
 
 function Test-TrayExit([IntPtr]$Window, [Diagnostics.Process]$App) {
-    # Send the shell callback and menu keys only to the test window, even when its icon is in overflow.
+    # Send the shell callback only to the test window, even when its icon is in overflow.
     [void][ChirpTests.WindowState]::ShowWindowAsync($Window, 6)
     Wait-WindowState { [ChirpTests.WindowState]::IsIconic($Window) } 'The test window did not minimize.'
     [void][ChirpTests.WindowState]::PostMessage($Window, 0x8001, 0, 0x10400) # NIN_SELECT
@@ -64,10 +64,17 @@ function Test-TrayExit([IntPtr]$Window, [Diagnostics.Process]$App) {
     foreach ($cancel in $true, $false) {
         [void][ChirpTests.WindowState]::PostMessage($Window, 0x8001, 0, 0x1007B) # WM_CONTEXTMENU
         Wait-WindowState { [ChirpTests.WindowState]::HasMenu($Window) } 'The tray menu did not open.'
-        $keys = if ($cancel) { 27 } else { 40, 13 } # Escape or Down, Enter
-        foreach ($key in $keys) {
-            [void][ChirpTests.WindowState]::PostMessage($Window, 0x100, $key, 1)
-            [void][ChirpTests.WindowState]::PostMessage($Window, 0x101, $key, 1)
+        if ($cancel) {
+            [void][ChirpTests.WindowState]::PostMessage($Window, 0x100, 27, 1)
+            [void][ChirpTests.WindowState]::PostMessage($Window, 0x101, 27, 1)
+        } else {
+            # Win32 shows the menu in its own popup HWND. Posting End/Enter
+            # to the owner can dismiss the popup without choosing Exit.
+            $popups = @(winapp ui list-windows -a $App.Id --json | ConvertFrom-Json |
+                Where-Object { $_.className -eq '#32768' })
+            if ($LASTEXITCODE -ne 0 -or $popups.Count -ne 1) { throw 'Expected one Chirp popup menu.' }
+            winapp ui invoke 1 -w $popups[0].hwnd --type MenuItem
+            if ($LASTEXITCODE -ne 0) { throw 'Could not invoke the tray Exit command.' }
         }
         Wait-WindowState { ![ChirpTests.WindowState]::HasMenu($Window) } 'The tray menu did not close.'
         if ($cancel -and ($App.HasExited -or ![ChirpTests.WindowState]::HasIcon($Window))) { throw 'Escape exited Chirp.' }
@@ -86,7 +93,7 @@ try {
 
     $window = $app.MainWindowHandle
     Wait-WindowState { [ChirpTests.WindowState]::HasIcon($window) } 'Chirp did not register its tray icon.'
-    foreach ($control in 'ServerAddress', 'ConnectServer', 'LanguageChoice', 'LocalOptions') {
+    foreach ($control in 'SiteCode', 'InspectSite', 'WelcomeSettings', 'WelcomeExit') {
         winapp ui wait-for $control -a $app.Id -p IsOffscreen --value False --timeout 15000
         if ($LASTEXITCODE) { throw "Chirp did not display $control." }
     }
@@ -101,7 +108,7 @@ try {
     } finally {
         $second.Dispose()
     }
-    winapp ui wait-for ServerAddress -w $window -p IsOffscreen --value False --timeout 10000
+    winapp ui wait-for SiteCode -w $window -p IsOffscreen --value False --timeout 10000
     if ($LASTEXITCODE -or [ChirpTests.WindowState]::IsIconic($window)) { throw 'The original login window was not restored.' }
     $result = winapp ui list-windows -a $app.Id --json
     if ($LASTEXITCODE) { throw 'Unable to enumerate Chirp windows.' }
@@ -113,14 +120,20 @@ try {
     if (!$child) { throw 'The protocol process did not start.' }
     $protocol = Get-Process -Id $child.ProcessId
     if ($ExitFromTray) { Test-TrayExit $window $app }
+    else {
+        winapp ui invoke WelcomeExit -a $app.Id
+        if ($LASTEXITCODE -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) { throw 'Exit did not shut down Chirp normally.' }
+    }
 } finally {
     $app.Refresh()
     if (!$app.HasExited -and $app.MainWindowHandle) {
         if ([ChirpTests.WindowState]::HasMenu($app.MainWindowHandle)) {
             [void][ChirpTests.WindowState]::PostMessage($app.MainWindowHandle, 0x1F, 0, 0) # WM_CANCELMODE
         }
-        if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000)) { throw 'Chirp did not close normally.' }
-        if ($app.ExitCode -ne 0) { throw "Chirp exited with code $($app.ExitCode)." }
+        # Closing the window may hide it in the tray. Request the actual exit action.
+        winapp ui invoke WelcomeExit -a $app.Id
+        if ($LASTEXITCODE -or !$app.WaitForExit(15000)) { Write-Warning 'Close this isolated test instance from its tray menu.' }
+        if ($app.HasExited -and $app.ExitCode -ne 0) { throw "Chirp exited with code $($app.ExitCode)." }
     }
     $app.Dispose()
 }

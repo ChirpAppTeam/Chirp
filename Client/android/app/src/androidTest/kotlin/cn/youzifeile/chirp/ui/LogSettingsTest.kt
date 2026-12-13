@@ -7,6 +7,9 @@ import android.content.Intent
 import android.database.DatabaseUtils
 import android.database.sqlite.SQLiteDatabase
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.core.content.FileProvider
@@ -36,7 +39,8 @@ class LogSettingsTest {
         val monitor = object : Instrumentation.ActivityMonitor() {
             override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
                 if (intent.action != Intent.ACTION_CREATE_DOCUMENT) return null
-                assertTrue(intent.getStringExtra(Intent.EXTRA_TITLE)!!.endsWith(".chirplog"))
+                val title = intent.getStringExtra(Intent.EXTRA_TITLE).orEmpty()
+                assertTrue(title.matches(Regex("""Android_\d{4}-\d{2}-\d{2}_\d{6}Z\.chirplog""")))
                 return if (++picks == 1) Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null)
                 else Instrumentation.ActivityResult(Activity.RESULT_OK, Intent().setData(uri))
             }
@@ -72,6 +76,53 @@ class LogSettingsTest {
             assertTrue(document.length() > 0)
         } finally {
             instrument.removeMonitor(monitor)
+            runBlocking { logs.clear() }
+            logs.close()
+            directory.delete()
+            document.delete()
+            activity.deleteSharedPreferences(id)
+        }
+    }
+
+    @Test fun unavailablePickerReleasesTheSnapshotAndRecordsFailureSeparatelyFromCancellation() {
+        val activity = compose.activity
+        val id = UUID.randomUUID().toString()
+        val directory = File(activity.noBackupFilesDir, "log-failure-$id")
+        val logs = ClientLog(ChirpLogStore(directory), activity.getSharedPreferences(id, Context.MODE_PRIVATE), emptySet())
+        val document = File.createTempFile("example-", ".chirplog", activity.cacheDir)
+        var attempts = 0
+        val registry = TestDocumentPicker { contract ->
+            check(contract is ActivityResultContracts.CreateDocument)
+            if (++attempts == 1) throw android.content.ActivityNotFoundException("PRIVATE_PICKER_MESSAGE")
+            null
+        }
+        try {
+            logs.start()
+            logs.setEnabled(true)
+            compose.setContent {
+                CompositionLocalProvider(LocalActivityResultRegistryOwner provides registry) {
+                    ChirpTheme { LogSettings(activity, logs) {} }
+                }
+            }
+            val export = compose.onNodeWithText(activity.getString(R.string.export_logs))
+            export.performScrollTo().performClick()
+            val message = activity.getString(R.string.logs_export_failed)
+            compose.waitUntil(5_000) { compose.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
+            export.assertIsEnabled().performClick()
+            compose.waitUntil(5_000) { attempts == 2 && compose.onAllNodes(hasText(activity.getString(R.string.export_logs)) and isEnabled())
+                .fetchSemanticsNodes().isNotEmpty() }
+            runBlocking {
+                val next = checkNotNull(logs.prepareExport())
+                logs.finishExport(next) { document.outputStream() }
+            }
+            SQLiteDatabase.openDatabase(document.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                for (outcome in listOf("failed", "cancelled")) {
+                    assertEquals(1L, DatabaseUtils.longForQuery(db,
+                        "SELECT count(*) FROM settings WHERE event='exportLogs' AND outcome=?", arrayOf(outcome)))
+                }
+            }
+            assertFalse(document.readBytes().decodeToString().contains("PRIVATE_PICKER_MESSAGE"))
+        } finally {
             runBlocking { logs.clear() }
             logs.close()
             directory.delete()

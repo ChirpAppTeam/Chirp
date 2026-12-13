@@ -71,7 +71,40 @@ import Testing
 }
 
 #if !SWIFT_PACKAGE
-@Test @MainActor func pausedSamplesAndRetiredCaptureCallbacksStaySilentAfterRekey() async throws {
+import AVFoundation
+
+@Test func remoteActivityNeedsRecentAudioAndAuthentication() throws {
+    let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+    let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+    pcm.frameLength = 480
+    let samples = try #require(pcm.floatChannelData?[0])
+    let meter = RemoteVoiceActivity()
+    samples.update(repeating: 0, count: 480)
+    meter.render(pcmBuffer: pcm)
+    #expect(!meter.isActive(authenticated: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)))
+
+    samples.update(repeating: 0.1, count: 480)
+    meter.render(pcmBuffer: pcm)
+    let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+    #expect(!meter.isActive(authenticated: nil, now: now))
+    #expect(meter.isActive(authenticated: now, now: now))
+    let later = now + 1_000_000_000
+    #expect(!meter.isActive(authenticated: later, now: later))
+    let nextTrack = RemoteVoiceActivity()
+    nextTrack.render(pcmBuffer: pcm)
+    #expect(!nextTrack.isActive(authenticated: now))
+
+    let mono = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1, interleaved: true))
+    let decoded = try #require(AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 480))
+    decoded.frameLength = 480
+    let integers = try #require(decoded.int16ChannelData?[0])
+    integers.update(repeating: 1024, count: 480)
+    let incoming = RemoteVoiceActivity()
+    incoming.render(pcmBuffer: decoded)
+    #expect(incoming.isActive(authenticated: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)))
+}
+
+@Test @MainActor func revokedAndUnconfirmedCaptureGatesStaySilent() throws {
     let control = VoiceActivationControl()
     func processor(for gate: MediaContentGate, reusing previous: CaptureAudioProcessor? = nil) -> CaptureAudioProcessor {
         let processor = CaptureAudioProcessor.configure(for: .appleOnly, voiceActivation: control, reusing: previous,
@@ -87,7 +120,7 @@ import Testing
         return Set(pcm)
     }
     let old = MediaContentGate()
-    old.install(keyDeadline: .now.advanced(by: .seconds(120)))
+    old.install(round: Data(repeating: 1, count: 32), keyDeadline: .now.advanced(by: .seconds(120)))
     let first = processor(for: old)
     defer { CaptureAudioProcessor.remove(first) }
     try #require(old.authorize(until: .now.advanced(by: .seconds(3))))
@@ -97,7 +130,7 @@ import Testing
     #expect(frame(200, through: first) == [0])
 
     let current = MediaContentGate()
-    current.install(keyDeadline: .now.advanced(by: .seconds(120)))
+    current.install(round: Data(repeating: 1, count: 32), keyDeadline: .now.advanced(by: .seconds(120)))
     let resumed = processor(for: current, reusing: first)
     defer { CaptureAudioProcessor.remove(resumed) }
     #expect(resumed !== first)
@@ -108,17 +141,33 @@ import Testing
     #expect(frame(200, through: first) == [0])
     #expect(frame(300, through: resumed) == [300])
 
-    // A membership handoff keeps the receive gate and installs a fresh capture delegate.
-    resumed.retire()
-    await #expect(throws: CancellationError.self) { try await resumed.waitForRetiredCapture(until: .now) }
+    current.install(round: Data(repeating: 1, count: 32), keyDeadline: .now.advanced(by: .seconds(120)))
     #expect(frame(350, through: resumed) == [0])
-    try await resumed.waitForRetiredCapture(until: .now.advanced(by: .seconds(1)))
-    try #require(current.handoff(keyDeadline: .now.advanced(by: .seconds(120)), lease: .now.advanced(by: .seconds(3))))
-    let promoted = processor(for: current, reusing: resumed)
-    defer { CaptureAudioProcessor.remove(promoted) }
-    #expect(promoted !== resumed && current.permitsReceiving() && !current.permitsCapture())
+    try #require(current.authorize(until: .now.advanced(by: .seconds(3))))
+    #expect(current.permitsReceiving() && !current.permitsCapture())
     current.microphone(true)
-    #expect(frame(400, through: resumed) == [0])
-    #expect(frame(500, through: promoted) == [500])
+    #expect(frame(400, through: first) == [0])
+    #expect(frame(500, through: resumed) == [500])
+
+    let window = try #require(current.captureWindow())
+    try #require(current.authorize(until: .now.advanced(by: .seconds(3))))
+    #expect(current.captureWindow() === window)
+    #expect(current.captureRound(at: window.openedMS) == nil)
+    #expect(current.captureRound(at: UInt64.max) == nil)
+    var samples = [Float](repeating: 600, count: 480)
+    var switched = false
+    samples.withUnsafeMutableBufferPointer { buffer in
+        resumed.process(frames: buffer.count, channels: 1) { _ in
+            if !switched {
+                switched = true
+                current.microphone(false)
+                current.microphone(true)
+            }
+            return buffer.baseAddress!
+        }
+    }
+    #expect(switched && current.captureWindow() !== window)
+    #expect(samples.allSatisfy { $0 == 0 })
+    #expect(frame(700, through: resumed) == [700])
 }
 #endif

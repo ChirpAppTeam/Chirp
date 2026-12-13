@@ -31,8 +31,10 @@ internal sealed interface LogDetails {
     data object Version : LogDetails {
         override fun json(errorCode: String?) = buildJsonObject {
             put("platform", "android")
-            put("app_version", BuildConfig.VERSION_NAME)
-            put("app_build", BuildConfig.CLIENT_BUILD)
+            if (validDiagnosticVersion(BuildConfig.VERSION_NAME, BuildConfig.CLIENT_BUILD)) {
+                put("app_version", BuildConfig.VERSION_NAME)
+                put("app_build", BuildConfig.CLIENT_BUILD)
+            }
             put("os_version", Build.VERSION.RELEASE.takeIf { it.matches(Regex("""\d+(\.\d+)*""")) } ?: Build.VERSION.SDK_INT.toString())
         }
     }

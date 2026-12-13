@@ -1,261 +1,333 @@
 package cn.youzifeile.chirp.data
 
+import cn.youzifeile.chirp.media.Admission
+import java.io.FileNotFoundException
 import java.io.IOException
-import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.transform
-import kotlinx.serialization.json.JsonArray
+import java.io.RandomAccessFile
+import java.net.ProtocolException
+import java.nio.charset.CharacterCodingException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardCopyOption
+import java.time.DateTimeException
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.SSLException
+import kotlin.random.Random
+import kotlinx.coroutines.*
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 
-internal fun ChirpException.temporaryAttachmentError() =
-    code != "MAINTENANCE_ACTIVE" && (status == 408 || status == 429 || status in 500..599)
-
-internal data class DeliverySummary(val pending: Int, val received: Int, val skipped: Int) {
-    val total get() = pending + received + skipped
+internal val Exception.retryTransfer: Boolean get() = when (this) {
+    is ChirpException -> code != "MAINTENANCE" && code != "ATTACHMENT_INVALID" &&
+        (status in setOf(408, 429) || status >= 500 || code == "CLIENT_NETWORK_TIMEOUT")
+    is ProtocolException, is SSLException, is CharacterCodingException, is FileNotFoundException -> false
+    is IOException, is TimeoutCancellationException -> true
+    else -> false
 }
 
-internal enum class ServerCopy { Pending, Removed, Unknown }
+private const val CHUNK_TIMEOUT_MS = 30_000L
+private const val ERROR_BODY_LIMIT = 4096
+private const val LAST_RETRY_MS = 253402300799000L
 
-internal data class DeliveryReport(val counts: DeliverySummary, val revision: ULong, val expiresAt: Long,
-    val terminal: Boolean, val copyState: ServerCopy? = null)
+/** Keep only a local code and a time. Neither the response text nor arbitrary server keys enter the UI or logs. */
+internal class AttachmentHttpFailure(code: String, status: Int, val retryAtMillis: Long?, val waitMillis: Long) :
+    ChirpException(code, status)
 
-internal fun readDelivery(value: JsonObject, state: String, revision: ULong, expiresAt: Long): DeliveryReport? {
-    if ("delivery" !in value) return null
-    val d = value.obj("delivery")
-    val counts = DeliverySummary(d.int("pending"), d.int("received"), d.int("skipped"))
-    val terminal = state in setOf("delivered", "cancelled", "expired")
-    verify(listOf(counts.pending, counts.received, counts.skipped).all { it in 0..255 } &&
-        counts.total <= 255 && (!terminal || counts.pending == 0) && expiresAt in 1..MAX_TIMESTAMP)
-    val copy = if (terminal && "server_copy" in value) when (value.text("server_copy")) {
-        "removed" -> ServerCopy.Removed
-        "cleanup_pending" -> ServerCopy.Pending
-        else -> ServerCopy.Unknown
-    } else null
-    return DeliveryReport(counts, revision, expiresAt, terminal, copy)
+private fun retryDeadline(header: String?, now: Long): Long? {
+    val value = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val deadline = if (value.all { it in '0'..'9' }) {
+        val seconds = value.toLongOrNull() ?: return null
+        if (seconds > (LAST_RETRY_MS - now) / 1000) return null
+        now + seconds * 1000
+    } else try {
+        ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+    } catch (_: DateTimeException) { return null }
+    return deadline.takeIf { it > now && it <= LAST_RETRY_MS }
 }
 
-internal data class RemoteAttachment(
-    val id: String,
-    val size: Long,
-    val digest: String,
-    val state: String,
-    val chunks: Int,
-    val hashes: List<String>,
-    val revision: ULong,
-    val completedAt: Long,
-    val expiresAt: Long,
-    val delivery: DeliveryReport? = null,
+internal fun Response.attachmentFailure(now: Long = System.currentTimeMillis()): AttachmentHttpFailure {
+    val deadline = if (code == 429 || code >= 500)
+        retryDeadline(headers.values("Retry-After").singleOrNull(), now) else null
+    val source = body.source()
+    if (body.contentLength() > ERROR_BODY_LIMIT || source.request(ERROR_BODY_LIMIT + 1L))
+        return AttachmentHttpFailure("ATTACHMENT_INVALID", code, deadline, deadline?.minus(now) ?: 0L)
+    val text = source.readUtf8()
+    // A pending download and a conflicting upload both use 409. An expired and a
+    // cancelled transfer both use 410. Do not infer cancellation from a proxy error.
+    val detail = if ((code == 409 || code == 410) && text.count { it == '{' || it == '[' } <= 32) try {
+        val envelope = Json.parseToJsonElement(text) as? JsonObject
+        val error = envelope?.get("error") as? JsonObject
+        (error?.get("code") as? JsonPrimitive)?.takeIf { it.isString }?.content
+    } catch (_: IllegalArgumentException) { null } else null
+    val failure = when (code) {
+        400, 416 -> "ATTACHMENT_INVALID"
+        404 -> "ATTACHMENT_UNAVAILABLE"
+        408 -> "UPLOAD_TIMEOUT"
+        409 -> if (detail == "ATTACHMENT_PENDING") "ATTACHMENT_PENDING" else "ATTACHMENT_CONFLICT"
+        410 -> when (detail) {
+            "ATTACHMENT_CANCELLED", "ATTACHMENT_EXPIRED" -> detail
+            else -> "ATTACHMENT_UNAVAILABLE"
+        }
+        413 -> "ATTACHMENT_QUOTA"
+        429 -> "ATTACHMENT_BUSY"
+        503 -> if (text == "MAINTENANCE\n") "MAINTENANCE" else "ATTACHMENT_TRANSFER_FAILED"
+        else -> "ATTACHMENT_TRANSFER_FAILED"
+    }
+    return AttachmentHttpFailure(failure, code, deadline, deadline?.minus(now) ?: 0L)
+}
+
+/** Retry waits use a duration from receipt of the response. Only the display uses wall time. */
+internal fun Exception.chunkRetryDelay(attempt: Int, remainingMillis: Long, jitter: Long = Random.nextLong(151)): Long? {
+    if (attempt !in 0..2 || !retryTransfer) return null
+    val serverDelay = (this as? AttachmentHttpFailure)?.waitMillis ?: 0L
+    val wait = maxOf(serverDelay, 250L shl attempt, if (this is ChirpException && status == 429) 1000L else 0L) + jitter
+    return wait.takeIf { it < remainingMillis }
+}
+
+internal fun Response.attachmentRange(start: Int, size: Int, total: Int): ByteArray {
+    if (!isSuccessful) throw attachmentFailure()
+    val end = start + size - 1
+    verify(code == 206 && headers.values("Content-Range") == listOf("bytes $start-$end/$total") &&
+        headers.values("Content-Type") == listOf("application/octet-stream") &&
+        headers.values("Content-Length") == listOf(size.toString()) && body.contentLength() == size.toLong() &&
+        header("Content-Encoding") == null, "ATTACHMENT_INTEGRITY")
+    val source = body.source()
+    verify(!source.request(size + 1L), "ATTACHMENT_INTEGRITY")
+    return source.readByteArray().also { verify(it.size == size, "ATTACHMENT_INTEGRITY") }
+}
+
+/** Control stays on the logged-in tunnel. Each outer request consumes a distinct method- and range-bound ticket. */
+internal class AttachmentTransport(
+    private val api: Gateway, private val place: Admission, val bandwidth: AttachmentBandwidth = AttachmentBandwidth(),
 ) {
-    fun verifyInfo(info: AttachmentInfo) {
-        verify(id == info.id && size == info.cipherSize && digest == info.digest, "ATTACHMENT_INTEGRITY")
-        verify(state in setOf("expired", "delivered", "cancelled") || expiresAt > System.currentTimeMillis() / 1000,
-            "ATTACHMENT_EXPIRED")
-    }
-
-    fun requireActive() {
-        if (state == "cancelled") throw ChirpException("ATTACHMENT_CANCELLED")
-        if (state == "expired") throw ChirpException("ATTACHMENT_EXPIRED")
-    }
-
-    fun supersedes(previous: RemoteAttachment?): Boolean {
-        if (previous == null) return true
-        if (revision < previous.revision) return false
-        return when (previous.state) {
-            "cancelled", "expired", "delivered" -> state == previous.state
-            "completed" -> state in setOf("completed", "expired", "delivered")
-            else -> true
-        }
-    }
-}
-
-internal data class AttachmentRevision(val server: String, val revision: ULong)
-internal data class AttachmentCatalog(val version: AttachmentRevision, val files: Map<String, RemoteAttachment>)
-
-internal class AttachmentTransport(private val session: SessionRepository, private val entry: Admission,
-    private val bandwidth: AttachmentBandwidth = AttachmentBandwidth()) {
-    private val base = session.api("rooms", entry.room.id, "attachments")
-    fun newWorkGuard() = session.newWorkGuard()
-    private val http = session.http
-
-    fun watch(): Flow<AttachmentRevision> = http.events(request("events").header("Accept", "text/event-stream").build(), operation = LogEvent.attachmentEvents).transform { event ->
-        when (event.name) {
-            "revoked" -> throw ChirpException("ADMISSION_EXPIRED")
-            "unavailable" -> throw ChirpException("ATTACHMENT_UNAVAILABLE")
-            "state" -> {
-                val hint = parseObject(event.data.encodeToByteArray())
-                emit(version(hint))
+    private data class Ticket(val transfer: String, val token: String, val expires: Long) {
+        companion object {
+            fun parse(row: Fields) = Ticket(row.id("transfer_id"), row.text("token"), row.long("expires_at")).also {
+                it.token.from64(48).fill(0)
+                verify(it.expires in (nowSeconds() + 1)..253402300799, "ATTACHMENT_EXPIRED")
             }
-            else -> throw ChirpException("ATTACHMENT_UNAVAILABLE")
         }
     }
-
-    private fun version(value: JsonObject): AttachmentRevision {
-        val server = value.text("server_id")
-        val revision = value.unsigned("revision")
-        verify(value.text("room_id") == entry.room.id && server.isNotBlank() && server.encodeToByteArray().size <= 128 && revision > 0UL)
-        return AttachmentRevision(server, revision)
+    private val first = ConcurrentHashMap<String, Pair<Int, Ticket>>()
+    private suspend fun file(operation: String, id: String, data: Fields = emptyMap()): Fields {
+        verify(fileIDPattern.matches(id), "ATTACHMENT_INVALID")
+        return api.post("/files/$operation", place.fields + fields("id" to id) + data).obj()
     }
 
-    suspend fun catalog(): AttachmentCatalog {
-        val (_, value) = http.json(request().build(), limit = NETWORK_CHUNK.toLong(), operation = LogEvent.attachmentCatalog)
-        val version = version(value)
-        val entries = (value["attachments"] as? JsonArray)?.map(::remote) ?: throw ChirpException("INVALID_RESPONSE")
-        val map = entries.associateBy(RemoteAttachment::id)
-        verify(map.size == entries.size && entries.size <= 4096)
-        return AttachmentCatalog(version, map)
+    suspend fun reserve(info: AttachmentInfo, round: String): RemoteFile {
+        verify(info.sender == place.entry && info.room == place.room && entryIDPattern.matches(round))
+        val ticket = Ticket.parse(file("reserve", info.id, fields("round" to round, "size" to info.ciphertextSize, "sha384" to info.digest)))
+        val report = state(info)
+        verify(report.transfer == ticket.transfer && report.expires == ticket.expires, "ATTACHMENT_INVALID")
+        report.requireActive()
+        if (report.uploaded < info.chunks) first[info.id] = report.uploaded to ticket
+        return report
     }
-
-    suspend fun reserve(info: AttachmentInfo, recipients: List<String>, check: () -> Unit): RemoteAttachment {
-        verify(info.sender == entry.identity && recipients.size <= 256 && recipients.all(entryIdentityPattern::matches),
-            "ATTACHMENT_INVALID")
-        val body = buildJsonObject {
-            put("id", info.id)
-            put("entry_id", entry.entryID)
-            put("ciphertext_size", info.cipherSize)
-            put("ciphertext_sha256", info.digest)
-            put("recipients", JsonArray(recipients.map(::JsonPrimitive)))
+    suspend fun state(info: AttachmentInfo): RemoteFile {
+        val row = file("state", info.id)
+        verify("chunk_sha384" in row)
+        val hashes = row["chunk_sha384"]?.array().orEmpty().map { it.str() }
+        return RemoteFile.parse(row["file"], hashes).check(info)
+    }
+    suspend fun catalog(): FileCatalog {
+        val row = api.post("/files/catalog", place.fields).obj()
+        val revision = row.long("revision")
+        verify("files" in row && revision > 0)
+        val list = row["files"]?.array().orEmpty().map { RemoteFile.parse(it) }
+        verify(list.all { it.room == place.room } && list.distinctBy { it.id }.size == list.size)
+        return FileCatalog(revision, list)
+    }
+    suspend fun events(notify: (Long) -> Unit): Nothing = api.events("/files/events", place.fields) {
+        val revision = it.long("revision")
+        verify(revision > 0, "ATTACHMENT_INVALID")
+        notify(revision)
+    }
+    suspend fun pause(info: AttachmentInfo) = RemoteFile.parse(file("pause", info.id)).check(info)
+    suspend fun cancel(info: AttachmentInfo): RemoteFile {
+        first.remove(info.id)
+        return RemoteFile.parse(file("cancel", info.id)).check(info)
+    }
+    suspend fun received(info: AttachmentInfo) =
+        RemoteFile.parse(file("received", info.id, fields("sha384" to info.digest))).check(info).also {
+            verify(it.state.uploaded, "ATTACHMENT_INVALID")
         }
-        val response = try {
-            retry(check) { http.json(request().jsonPost(body).build(), setOf(201), operation = LogEvent.attachmentReserve).second }
-        } catch (e: ChirpException) {
-            session.refreshAfter(e)
-            throw e
+
+    private suspend fun request(report: RemoteFile, index: Int, method: String, range: String? = null): Request.Builder {
+        val args = fields("method" to method).toMutableMap()
+        if (index > 0) args["index"] = index
+        if (range != null) args["range"] = range
+        val reserved = if (method == "PUT") first.remove(report.id) else null
+        val ticket = reserved?.takeIf { it.first == index }?.second ?: Ticket.parse(file("ticket", report.id, args))
+        verify(report.transfer == ticket.transfer && ticket.expires == report.expires &&
+            nowSeconds() < ticket.expires, "ATTACHMENT_UNAVAILABLE")
+        return Request.Builder().url("${api.site.origin}/v6/transfers/${report.transfer}/chunks/$index")
+            .header("Authorization", "Bearer ${ticket.token}").header("Cache-Control", "no-store")
+            .header("Accept-Encoding", "identity").apply { if (range != null) header("Range", range) }
+    }
+    private suspend fun <T : Any> chunk(
+        report: RemoteFile, size: Int, upload: Boolean, check: () -> Unit, authorize: suspend () -> Unit, block: suspend (Int) -> T,
+    ): T {
+        fun live() { check(); report.requireActive() }
+        suspend fun checkPermit() {
+            live()
+            if (!upload) { authorize(); live() }
         }
-        return remote(response).also { it.verifyInfo(info) }
+        // Time spent waiting for a poor call to recover consumes the overall transfer deadline.
+        val count = bandwidth.acquire(size, upload, ::checkPermit)
+        live()
+        authorize()
+        val started = System.nanoTime()
+        return withTimeoutOrNull(CHUNK_TIMEOUT_MS) {
+            for (attempt in 0..3) {
+                live()
+                if (attempt != 0) {
+                    var remaining = count
+                    while (remaining > 0) remaining -= bandwidth.acquire(remaining, upload, ::checkPermit)
+                }
+                authorize()
+                live()
+                val event = if (upload) LogEvent.uploadChunk else LogEvent.downloadChunk
+                try { return@withTimeoutOrNull event.measure { block(count) } }
+                catch (e: Exception) {
+                    ensureActive()
+                    val elapsed = (System.nanoTime() - started) / 1_000_000
+                    val wait = e.chunkRetryDelay(attempt, CHUNK_TIMEOUT_MS - elapsed) ?: throw e
+                    delay(wait)
+                }
+            }
+            invalid("ATTACHMENT_TRANSFER_FAILED")
+        } ?: invalid("CLIENT_NETWORK_TIMEOUT")
     }
 
-    // Read-only progress. Never use this result to schedule a transfer or
-    // replace a locally verified file. Cleanup can change without a new SSE.
-    suspend fun delivery(info: AttachmentInfo): DeliveryReport? {
-        verify(info.sender == entry.identity, "ATTACHMENT_UNAVAILABLE")
-        val value = http.json(request(info.id).build(), timeout = 5_000, limit = NETWORK_CHUNK.toLong(),
-            operation = LogEvent.attachmentStatus).second
-        val detail = remote(value)
-        detail.verifyInfo(info)
-        return detail.delivery
-    }
-
-    suspend fun status(info: AttachmentInfo, check: () -> Unit): RemoteAttachment {
-        val response = retry(check) { http.json(request(info.id).build(), operation = LogEvent.attachmentStatus).second }
-        return remote(response).also {
-            it.verifyInfo(info)
-            verify(it.hashes.size == it.chunks)
+    private suspend fun <T : Any> transfer(block: suspend CoroutineScope.() -> T): T =
+        withinTransferLimit {
+            try { withContext(Dispatchers.IO, block) }
+            catch (_: FileNotFoundException) { invalid("ATTACHMENT_CACHE_FAILED") }
         }
-    }
 
-    suspend fun uploadChunk(info: AttachmentInfo, index: Int, bytes: ByteArray, check: () -> Unit) {
-        val body = bytes.toRequestBody("application/octet-stream".toMediaType())
-        retry(check) {
-            bandwidth.acquire(bytes.size, upload = true, check = check)
-            check()
-            http.json(request(info.id, "chunks", index.toString()).put(body).build(), setOf(204), timeout = 30_000, operation = LogEvent.uploadChunk)
-        }
-    }
-
-    suspend fun downloadChunk(info: AttachmentInfo, index: Int, length: Int, check: () -> Unit): ByteArray {
-        require(length in 1..NETWORK_CHUNK)
-        val get = request(info.id, "chunks", index.toString()).build()
-        var chunk: ByteArray? = null
-        var offset = 0
-        while (offset < length) {
-            val part = retry(check) {
-                val count = minOf(length - offset, bandwidth.downloadBurstBytes)
-                bandwidth.acquire(count, upload = false, check = check)
+    suspend fun upload(info: AttachmentInfo, lease: AttachmentLease, authorize: suspend () -> Unit,
+                       progress: suspend (Float) -> Unit): RemoteFile = transfer {
+        verify(info.sender == place.entry)
+        val caller = currentCoroutineContext()
+        fun check() { caller.ensureActive(); lease.check(info.id) }
+        check()
+        authorize()
+        AttachmentCrypto.decrypt(info, lease, check = ::check)
+        val report = state(info)
+        report.requireActive()
+        lease.file(info.id).inputStream().use { source ->
+            var offset = 0L
+            for (index in 0 until report.uploaded) {
                 check()
-                http.downloadChunkPart(get, offset, count, length)
+                val data = source.readExactly(info.netSize(index))
+                verify(sha384(data).hex() == report.hashes[index], "ATTACHMENT_INTEGRITY")
+                offset += data.size
             }
-            if (part.size == length) return part
-            if (chunk == null) chunk = ByteArray(length)
-            part.copyInto(chunk, offset)
-            offset += part.size
-        }
-        return checkNotNull(chunk)
-    }
-
-    suspend fun complete(info: AttachmentInfo, check: () -> Unit): RemoteAttachment {
-        val state = action(info, "complete", check)
-        verify(state.state in setOf("completed", "delivered"))
-        return state
-    }
-
-    suspend fun cancel(info: AttachmentInfo): RemoteAttachment {
-        val result = http.json(request(info.id, "cancel").post(ByteArray(0).toRequestBody()).build(), timeout = 3_000, operation = LogEvent.attachmentCancel).second
-        return remote(result).also { it.verifyInfo(info) }
-    }
-
-    suspend fun pause(info: AttachmentInfo) {
-        http.json(request(info.id, "pause").post(ByteArray(0).toRequestBody()).build(), timeout = 3_000, operation = LogEvent.attachmentPause)
-    }
-
-    suspend fun received(info: AttachmentInfo, check: () -> Unit) =
-        action(info, "received", check, buildJsonObject { put("ciphertext_sha256", info.digest) })
-
-    private suspend fun action(info: AttachmentInfo, operation: String, check: () -> Unit,
-        body: JsonObject? = null): RemoteAttachment {
-        val payload = body?.jsonBody() ?: ByteArray(0).toRequestBody()
-        val response = retry(check) {
-            http.json(request(info.id, operation).post(payload).build(), timeout = 30_000, operation = if (operation == "complete") LogEvent.attachmentComplete else LogEvent.attachmentReceived).second
-        }
-        return remote(response).also { it.verifyInfo(info) }
-    }
-
-    private fun request(vararg suffix: String): Request.Builder =
-        base.path(*suffix).request(session.login.credential).header("X-Chirp-Entry", entry.entryID)
-
-    private fun remote(element: kotlinx.serialization.json.JsonElement): RemoteAttachment {
-        val value = element as? JsonObject ?: throw ChirpException("INVALID_RESPONSE")
-        val id = value.text("id")
-        val digest = value.text("ciphertext_sha256")
-        val size = value.long("ciphertext_size")
-        val chunks = value.int("uploaded_chunks")
-        val state = value.text("state")
-        val revision = value.unsigned("revision")
-        val completedAt = value.long("completed_at")
-        val hashes = (value["chunk_sha256"] as? JsonArray)?.map {
-            (it as? JsonPrimitive)?.takeIf { primitive -> primitive.isString }?.content
-                ?: throw ChirpException("INVALID_RESPONSE")
-        }.orEmpty()
-        verify(value.text("room_id") == entry.room.id && value.int("protocol_version") == 3 &&
-            value.int("chunk_bytes") == NETWORK_CHUNK && revision > 0UL && completedAt >= 0 &&
-            attachmentIDPattern.matches(id) && digestPattern.matches(digest) &&
-            size in 16..(MAX_ATTACHMENT + 8192) && chunks in 0..((size + NETWORK_CHUNK - 1) / NETWORK_CHUNK).toInt() &&
-            hashes.size <= chunks && hashes.all(digestPattern::matches) &&
-            state in setOf("reserved", "uploading", "paused", "completed", "delivered", "cancelled", "expired"))
-        val uploaded = state == "completed" || state == "delivered"
-        val expiresAt = value.long("expires_at")
-        verify(value.long("updated_at") > 0 && expiresAt > 0 &&
-            (state != "reserved" || chunks == 0) &&
-            (!uploaded || (chunks == ((size + NETWORK_CHUNK - 1) / NETWORK_CHUNK).toInt() && completedAt > 0)) &&
-            (completedAt == 0L || uploaded || state == "expired"))
-        // Bad optional display data must not interrupt an otherwise verifiable
-        // transfer. All checks on the attachment and its ciphertext still apply.
-        val delivery = try { readDelivery(value, state, revision, expiresAt) } catch (_: ChirpException) { null }
-        return RemoteAttachment(id, size, digest, state, chunks, hashes, revision, completedAt, expiresAt, delivery)
-    }
-
-    private suspend fun <T> retry(check: () -> Unit, operation: suspend () -> T): T {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
-        repeat(4) { attempt ->
-            check()
-            try {
-                val result = operation()
+            progress(offset.toFloat() / info.ciphertextSize)
+            if (report.state.uploaded) {
+                first.remove(info.id)
+                return@transfer report
+            }
+            for (index in report.uploaded until info.chunks) {
                 check()
-                return result
-            } catch (e: IOException) {
-                if (attempt == 3 || e is ChirpException && !e.temporaryAttachmentError()) throw e
-                val retryAfter = (e as? ChirpException)?.retryAfterSeconds ?: 0
-                val wait = maxOf(250L shl attempt, TimeUnit.SECONDS.toMillis(retryAfter))
-                if (wait >= TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())) throw e
-                delay(wait)
+                val data = source.readExactly(info.netSize(index))
+                chunk(report, data.size, true, ::check, authorize) {
+                    val req = request(report, index, "PUT").put(data.toRequestBody("application/octet-stream".toMediaType())).build()
+                    authorize()
+                    check()
+                    report.requireActive()
+                    api.outer.fetch(req) { response ->
+                        if (!response.isSuccessful) throw response.attachmentFailure()
+                        verify(response.code == 204 && response.body.source().exhausted(), "ATTACHMENT_INVALID")
+                    }
+                }
+                check()
+                offset += data.size
+                progress(offset.toFloat() / info.ciphertextSize)
             }
         }
-        error("Unreachable")
+        authorize()
+        check()
+        RemoteFile.parse(file("complete", info.id)).check(info).also {
+            it.requireActive()
+            verify(it.transfer == report.transfer && it.state.uploaded, "ATTACHMENT_INVALID")
+        }
+    }
+
+    suspend fun download(info: AttachmentInfo, lease: AttachmentLease, authorize: suspend () -> Unit,
+                         progress: suspend (Float) -> Unit) = transfer {
+        val caller = currentCoroutineContext()
+        fun check() { caller.ensureActive(); lease.check(info.id) }
+        var remote: RemoteFile
+        do {
+            check()
+            authorize()
+            remote = state(info)
+            remote.requireActive()
+            verify(remote.state != FileState.delivered, "ATTACHMENT_EXPIRED")
+            if (remote.state != FileState.completed) delay(2000)
+        } while (remote.state != FileState.completed)
+        val partial = lease.file(info.id, true)
+        val destination = lease.file(info.id)
+        verify(Files.notExists(partial.toPath(), NOFOLLOW_LINKS) || Files.isRegularFile(partial.toPath(), NOFOLLOW_LINKS),
+            "ATTACHMENT_CACHE_FAILED")
+        RandomAccessFile(partial, "rw").use { out ->
+            val prefix = verifiedAttachmentPrefix(out, info.ciphertextSize, remote.hashes, ::check)
+            var offset = prefix.bytes
+            var previous = prefix.partial
+            progress((offset + previous).toFloat() / info.ciphertextSize)
+            for (index in prefix.chunks until info.chunks) {
+                val count = info.netSize(index)
+                val data = ByteArray(count)
+                out.seek(offset)
+                if (previous > 0) out.readFully(data, 0, previous)
+                var retained = previous
+                previous = 0
+                while (true) {
+                    var start = retained
+                    while (start < count) {
+                        val bytes = chunk(remote, count - start, false, ::check, authorize) { size ->
+                            val end = start + size - 1
+                            val req = request(remote, index, "GET", "bytes=$start-$end").get().build()
+                            authorize()
+                            check()
+                            remote.requireActive()
+                            api.outer.fetch(req) { response -> response.attachmentRange(start, size, count) }
+                        }
+                        authorize()
+                        check()
+                        remote.requireActive()
+                        out.write(bytes)
+                        bytes.copyInto(data, start)
+                        start += bytes.size
+                        if (start < count) progress((offset + start).toFloat() / info.ciphertextSize)
+                    }
+                    if (sha384(data).hex() == remote.hashes[index]) break
+                    out.setLength(offset)
+                    // An aligned tail from an interrupted range is not independently authenticated.
+                    // Replace it once with a fresh complete chunk before declaring an integrity error.
+                    verify(retained > 0, "ATTACHMENT_INTEGRITY")
+                    retained = 0
+                    progress(offset.toFloat() / info.ciphertextSize)
+                }
+                offset += count
+                progress(offset.toFloat() / info.ciphertextSize)
+            }
+            out.fd.sync()
+        }
+        try { AttachmentCrypto.decrypt(info, lease, partial, ::check) }
+        catch (e: ChirpException) { partial.delete(); throw e }
+        authorize()
+        check()
+        remote.requireActive()
+        Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        Unit
     }
 }

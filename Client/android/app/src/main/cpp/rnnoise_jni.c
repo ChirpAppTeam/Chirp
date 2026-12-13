@@ -25,6 +25,13 @@ Java_cn_youzifeile_chirp_media_RNNoiseProcessor_create(JNIEnv *env, jobject self
 }
 
 JNIEXPORT jboolean JNICALL
+Java_cn_youzifeile_chirp_media_RNNoiseProcessor_reset(JNIEnv *env, jobject self, jlong handle) {
+    (void)env; (void)self;
+    Capture *capture = (Capture *)(intptr_t)handle;
+    return capture && chirp_rnnoise_reset(capture->denoiser) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_cn_youzifeile_chirp_media_RNNoiseProcessor_process(JNIEnv *env, jobject self, jlong handle, jobject buffer, jint frames) {
     (void)self;
     Capture *capture = (Capture *)(intptr_t)handle;

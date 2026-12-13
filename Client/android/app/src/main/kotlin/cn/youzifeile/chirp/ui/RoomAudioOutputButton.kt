@@ -1,13 +1,10 @@
 package cn.youzifeile.chirp.ui
 
+import android.media.AudioDeviceInfo
 import android.os.ParcelUuid
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -17,31 +14,17 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.telecom.CallEndpointCompat
 import cn.youzifeile.chirp.R
+import cn.youzifeile.chirp.media.AudioDevice
 import cn.youzifeile.chirp.media.CallState
-
-private fun CallState.alternateBuiltInOutput(): CallEndpointCompat? {
-    if (endpoints.size != 2 || endpoints.none { it.identifier == endpoint?.identifier }) return null
-    val alternate = when (endpoint?.type) {
-        CallEndpointCompat.TYPE_SPEAKER -> CallEndpointCompat.TYPE_EARPIECE
-        CallEndpointCompat.TYPE_EARPIECE -> CallEndpointCompat.TYPE_SPEAKER
-        else -> return null
-    }
-    return endpoints.singleOrNull { it.type == alternate }
-}
 
 internal fun CallEndpointCompat.endpointIcon(): Int = when (type) {
     CallEndpointCompat.TYPE_EARPIECE -> R.drawable.ic_earpiece
@@ -49,13 +32,32 @@ internal fun CallEndpointCompat.endpointIcon(): Int = when (type) {
     else -> R.drawable.ic_speaker
 }
 
+private fun AudioDevice?.outputIcon(): Int = when (this?.type) {
+    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> R.drawable.ic_earpiece
+    null, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> R.drawable.ic_speaker
+    else -> R.drawable.ic_headphones
+}
+
 @Composable
-internal fun CallOutputOptions(call: CallState, choose: (CallEndpointCompat) -> Unit) {
+internal fun CallOutputOptions(
+    call: CallState, changingPreset: Boolean, observed: AudioDevice?, choose: (CallEndpointCompat) -> Unit,
+) {
+    if (call.endpoints.isEmpty()) {
+        val detail = if (call.chatVisible) R.string.audio_managed_detail else R.string.output_pending_detail
+        Detail(stringResource(detail), Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
+        return
+    }
     val colors = MaterialTheme.colorScheme
+    val current = call.reportedEndpoint(observed)
     Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        call.endpoints.forEach { endpoint ->
-            val selected = call.endpoint?.identifier == endpoint.identifier
-            val enabled = call.canChangeOutput
+        // Telecom can report several same-name Bluetooth devices under one identifier.
+        // Show one explanation in place of several indistinguishable radio buttons.
+        val routes = remember(call.endpoints) { call.endpoints.groupBy { it.identifier } }
+        routes.forEach { (id, matches) ->
+            val endpoint = matches.first()
+            val ambiguous = matches.size != 1
+            val selected = !ambiguous && current?.identifier == id && current.type == endpoint.type
+            val enabled = !ambiguous && call.canChangeOutput(changingPreset)
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = if (selected) colors.secondaryContainer else colors.surfaceContainerLowest,
@@ -77,12 +79,14 @@ internal fun CallOutputOptions(call: CallState, choose: (CallEndpointCompat) -> 
                     ) {
                         Glyph(endpoint.endpointIcon(), Modifier.padding(7.dp).size(18.dp))
                     }
-                    Text(
-                        endpoint.outputLabel(),
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                    )
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            endpoint.outputLabel(),
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                        if (ambiguous) Detail(stringResource(R.string.audio_duplicate_endpoint))
+                    }
                     RadioButton(selected, onClick = null, enabled = enabled)
                 }
             }
@@ -92,100 +96,66 @@ internal fun CallOutputOptions(call: CallState, choose: (CallEndpointCompat) -> 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun RoomAudioOutputButton(call: CallState, modifier: Modifier, choose: (CallEndpointCompat) -> Unit) {
+internal fun RowScope.RoomAudioOutputButton(
+    call: CallState, changingPreset: Boolean, observed: AudioDevice? = null, clearFailure: () -> Unit = {},
+    choose: (CallEndpointCompat, CallEndpointCompat?) -> Unit,
+) {
     var showDevices by rememberSaveable(call.entryID) { mutableStateOf(false) }
     var requested by rememberSaveable(call.entryID) { mutableStateOf<ParcelUuid?>(null) }
     val view = LocalView.current
-    val current = call.endpoint
-    val alternate = call.alternateBuiltInOutput()
+    val current = call.reportedEndpoint(observed)
+    val failed = call.failure?.code == "AUDIO_ROUTE_UNAVAILABLE"
+    val alternate = call.alternateBuiltInOutput(observed)
     val pickerTitle = stringResource(R.string.audio_output_device)
-    val currentName = current?.outputLabel()
-    val action = when (alternate?.type) {
-        CallEndpointCompat.TYPE_SPEAKER -> stringResource(R.string.audio_use_speaker)
-        CallEndpointCompat.TYPE_EARPIECE -> stringResource(R.string.audio_use_earpiece)
-        else -> pickerTitle
+    val currentName = call.outputName(observed)
+    val (action, caption) = when (alternate?.type) {
+        CallEndpointCompat.TYPE_SPEAKER -> R.string.audio_use_speaker to R.string.call_to_speaker
+        CallEndpointCompat.TYPE_EARPIECE -> R.string.audio_use_earpiece to R.string.call_to_earpiece
+        else -> R.string.audio_output_device to R.string.call_output
     }
-    val icon = (alternate ?: current)?.endpointIcon() ?: R.drawable.ic_speaker
     val dismiss = {
         showDevices = false
         requested = null
+        if (failed) clearFailure()
     }
-    val select: (CallEndpointCompat) -> Unit = { endpoint ->
+    val select: (CallEndpointCompat, CallEndpointCompat?) -> Unit = { endpoint, quickFrom ->
         view.chirpHaptic()
-        if (endpoint.identifier == current?.identifier) dismiss()
+        if (endpoint.identifier == current?.identifier && endpoint.type == current.type) dismiss()
         else {
+            if (failed) clearFailure()
             requested = endpoint.identifier
-            choose(endpoint)
+            choose(endpoint, quickFrom)
         }
     }
-    LaunchedEffect(requested, current?.identifier, call.routeChanging, call.error, call.endpoints) {
-        if (requested != null && !call.routeChanging) {
-            if (requested == current?.identifier) dismiss()
-            else if (call.error == "AUDIO_ROUTE_UNAVAILABLE" || call.endpoints.none { it.identifier == requested }) {
+    LaunchedEffect(requested, current, call.routeChanging, failed, call.endpoints) {
+        if (failed && !call.routeChanging) {
+            requested = null
+            showDevices = true
+        } else if (requested != null && !call.routeChanging) {
+            val target = call.endpoints.singleOrNull { it.identifier == requested }
+            if (target != null && target.identifier == current?.identifier && target.type == current.type) dismiss()
+            else if (target == null || current == null) {
                 requested = null
                 showDevices = true
             }
         }
     }
 
-    val enabled = call.canChangeOutput && call.endpoints.isNotEmpty()
-    val externalActive = current?.type in setOf(CallEndpointCompat.TYPE_BLUETOOTH, CallEndpointCompat.TYPE_WIRED_HEADSET)
-    val corner by animateDpAsState(
-        if (externalActive || showDevices) 16.dp else 26.dp,
-        spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
-        label = "Output button corner",
-    )
+    val enabled = call.canChangeOutput(changingPreset) && (call.chatVisible || call.endpoints.isNotEmpty())
     val scheme = MaterialTheme.colorScheme
-    val container by animateColorAsState(
-        if (!enabled) scheme.onSurface.copy(alpha = .12f)
-        else if (externalActive) scheme.secondaryContainer else scheme.surfaceContainerHighest,
-        animationSpec = tween(180),
-        label = "Output button fill",
-    )
-    val content by animateColorAsState(
-        if (!enabled) scheme.onSurface.copy(alpha = .38f)
-        else if (externalActive) scheme.onSecondaryContainer else scheme.onSurface,
-        animationSpec = tween(180),
-        label = "Output button content",
-    )
-    val shape = RoundedCornerShape(corner)
-    Surface(
-        modifier
-            .fillMaxHeight()
-            .minimumInteractiveComponentSize()
-            .clip(shape)
-            .combinedClickable(
-                enabled = enabled,
-                role = Role.Button,
-                onLongClickLabel = pickerTitle,
-                onLongClick = { view.chirpHaptic(); showDevices = true },
-                onClick = { if (alternate == null) { view.chirpHaptic(); showDevices = true } else select(alternate) },
-            )
-            .semantics {
-                contentDescription = action
-                if (currentName != null) stateDescription = currentName
-            },
-        shape = shape,
-        color = container,
-        contentColor = content,
-    ) {
-        Column(
-            Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+    // The icon and label describe the destination. A changed route cancels any tap in progress.
+    key(call.entryID, current?.identifier, current?.type, alternate?.identifier, alternate?.type) {
+        DeckAction(
+            icon = (alternate ?: current)?.endpointIcon() ?: observed.outputIcon(),
+            caption = caption,
+            action = action,
+            enabled = enabled,
+            busy = call.routeChanging,
+            state = if (call.routeChanging) stringResource(R.string.audio_route_changing) else currentName,
+            longClickLabel = pickerTitle,
+            onLongClick = { showDevices = true },
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                Glyph(icon, Modifier.size(20.dp))
-                if (alternate == null) Glyph(R.drawable.ic_expand_more, Modifier.size(14.dp))
-            }
-            Text(
-                if (alternate == null) currentName ?: pickerTitle else action,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Medium,
-                textAlign = TextAlign.Center,
-            )
+            if (alternate == null || current == null) showDevices = true else select(alternate, current)
         }
     }
     if (showDevices) {
@@ -201,7 +171,7 @@ internal fun RoomAudioOutputButton(call: CallState, modifier: Modifier, choose: 
             contentColor = scheme.onSurface,
         ) {
             Column(
-                Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Row(
@@ -217,16 +187,20 @@ internal fun RoomAudioOutputButton(call: CallState, modifier: Modifier, choose: 
                         Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleLarge,
                     )
-                    TextButton(onClick = dismiss) { Text(stringResource(R.string.close)) }
+                    MuteCallButton()
+                    IconButton(onClick = dismiss) { Glyph(R.drawable.ic_close, label = stringResource(R.string.close)) }
                 }
                 if (call.routeChanging) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                     Text(stringResource(R.string.audio_route_changing), style = MaterialTheme.typography.bodyMedium)
                 }
-                if (call.error == "AUDIO_ROUTE_UNAVAILABLE" || call.endpoints.isEmpty()) {
-                    ErrorNote("AUDIO_ROUTE_UNAVAILABLE")
+                if (failed) ErrorNote("AUDIO_ROUTE_UNAVAILABLE")
+                if (call.endpoints.isEmpty() && currentName != null) {
+                    Text(currentName, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleMedium)
+                } else if (current == null && currentName != null) {
+                    Detail(stringResource(R.string.audio_actual_output, currentName), Modifier.padding(horizontal = 16.dp))
                 }
-                CallOutputOptions(call, select)
+                CallOutputOptions(call, changingPreset, observed) { select(it, null) }
             }
         }
     }

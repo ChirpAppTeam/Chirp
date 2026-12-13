@@ -1,394 +1,183 @@
 <Page x:Class="Chirp.MainPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:local="using:Chirp">
+    xmlns:local="using:Chirp"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <Grid>
-    <VisualStateManager.VisualStateGroups>
-      <VisualStateGroup x:Name="RoomTrustStates">
-        <VisualState x:Name="NormalRoom"/>
-        <VisualState x:Name="RoomAwaitingVerification">
-          <VisualState.Setters>
-            <Setter Target="RoomFrame.Background" Value="{ThemeResource RoomVerificationCanvasBrush}"/>
-            <Setter Target="RoomCover.Background" Value="{ThemeResource RoomVerificationSurfaceBrush}"/>
-            <Setter Target="ChatPanel.Background" Value="{ThemeResource RoomVerificationCanvasBrush}"/>
-            <Setter Target="ChatComposer.Background" Value="{ThemeResource RoomVerificationSurfaceBrush}"/>
-          </VisualState.Setters>
-        </VisualState>
-      </VisualStateGroup>
-    </VisualStateManager.VisualStateGroups>
+    <Grid x:Name="WorkspaceRoot">
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
-    <InfoBar x:Name="ClockNotice" AutomationProperties.AutomationId="NetworkClockNotice"
-             IsClosable="False" IsOpen="False" Visibility="Collapsed" Margin="12,8,12,0">
-      <StackPanel x:Name="ClockActions" Orientation="Horizontal" Spacing="8">
-        <Button x:Name="ClockSettings" Click="ClockSettingsClick" AutomationProperties.AutomationId="OpenTimeSettings"/>
-        <Button x:Name="ClockRetry" Click="ClockRetryClick" AutomationProperties.AutomationId="RetryClockCheck"/>
+    <ScrollViewer x:Name="NoticeList" MaxHeight="168" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+      <StackPanel>
+        <InfoBar x:Name="Banner" AutomationProperties.AutomationId="Banner" IsOpen="False" IsClosable="True"/>
+        <InfoBar x:Name="VerificationNotice" AutomationProperties.AutomationId="VerificationNotice" IsOpen="False" IsClosable="False"/>
+        <InfoBar x:Name="LinkNotice" AutomationProperties.AutomationId="LinkNotice" IsOpen="False" IsClosable="True"/>
+        <InfoBar x:Name="ClockNotice" AutomationProperties.AutomationId="ClockNotice" IsOpen="False" IsClosable="False"/>
+        <InfoBar x:Name="ServiceNotice" AutomationProperties.AutomationId="ServiceNotice" IsOpen="False" IsClosable="False" Severity="Warning"/>
+        <InfoBar x:Name="EntryNotice" AutomationProperties.AutomationId="EntryNotice" IsOpen="False" IsClosable="False"/>
+        <InfoBar x:Name="Invitation" AutomationProperties.AutomationId="Invitation" IsOpen="False" IsClosable="True"/>
       </StackPanel>
-    </InfoBar>
-    <ScrollViewer x:Name="LoginGrid" Grid.Row="1" SizeChanged="LoginSizeChanged"
-                  VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
-      <Grid x:Name="LoginViewport" Padding="24">
-        <Border x:Name="LoginCard" Style="{StaticResource ChirpCard}" Padding="0" CornerRadius="12" MaxWidth="1000" VerticalAlignment="Center">
-          <Border.Shadow><ThemeShadow/></Border.Shadow>
-          <Grid>
-            <Grid.ColumnDefinitions>
-              <ColumnDefinition x:Name="BrandColumn" Width="1.06*"/>
-              <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-            <Border x:Name="BrandPanel" Grid.Column="0" Background="{ThemeResource SignInBackdropBrush}"
-                    BorderBrush="{ThemeResource EdgeBrush}" BorderThickness="0,0,1,0"
-                    CornerRadius="11,0,0,11" MinHeight="448">
-              <Grid Padding="0,32" RowSpacing="14">
-                <Grid.RowDefinitions>
-                  <RowDefinition Height="Auto"/>
-                  <RowDefinition Height="*"/>
-                  <RowDefinition Height="Auto"/>
-                </Grid.RowDefinitions>
-                <StackPanel Orientation="Horizontal" Spacing="10" Margin="32,0">
-                  <ContentPresenter x:Name="LoginBrandMark" VerticalAlignment="Center"/>
-                  <TextBlock Text="Chirp" FontSize="20" FontWeight="SemiBold"
-                             FontFamily="Segoe UI Variable Display, Segoe UI, Microsoft YaHei UI"
-                             Foreground="{ThemeResource SignInTextBrush}" VerticalAlignment="Center"/>
-                </StackPanel>
-                <ContentControl Grid.Row="1" Margin="12,0" MaxHeight="168" Style="{StaticResource ChirpRibbon}"
-                                Foreground="{ThemeResource CoverRibbonBrush}"/>
-                <StackPanel Grid.Row="2" Spacing="8" Margin="32,0">
-                  <Border Width="28" Height="4" CornerRadius="2" HorizontalAlignment="Left"
-                          Background="{ThemeResource BrandBrush}"/>
-                  <TextBlock x:Name="WelcomeHeading" Style="{StaticResource ChirpHeading}" FontSize="29"
-                             Foreground="{ThemeResource SignInTextBrush}"/>
-                  <TextBlock x:Name="WelcomeDesc" Style="{StaticResource ChirpBody}" FontSize="14"
-                             Foreground="{ThemeResource SignInSecondaryBrush}"/>
-                </StackPanel>
-              </Grid>
-            </Border>
-
-            <StackPanel x:Name="LoginForm" Grid.Column="1" MaxWidth="490" Padding="38,34" VerticalAlignment="Center" Spacing="20">
-              <Border x:Name="LockEmblem" Style="{StaticResource ChirpInset}" Width="48" Height="48" CornerRadius="12"
-                      HorizontalAlignment="Left" Visibility="Collapsed">
-                <FontIcon Glyph="&#xE8D7;" FontSize="22" Style="{StaticResource ChirpBrandIcon}"
-                          AutomationProperties.AccessibilityView="Raw"/>
-              </Border>
-              <StackPanel Spacing="6">
-                <TextBlock x:Name="LoginHeading" Style="{StaticResource ChirpHeading}" FontSize="30"
-                           AutomationProperties.HeadingLevel="Level1"/>
-                <TextBlock x:Name="LoginIntro" Style="{StaticResource ChirpSecondary}" FontSize="14"/>
-              </StackPanel>
-              <Grid x:Name="LoginSteps" ColumnSpacing="8" Visibility="Collapsed">
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="Auto"/>
-                  <ColumnDefinition Width="20"/>
-                  <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <Border x:Name="StepConnectPill" CornerRadius="11" Padding="10,4" BorderThickness="1">
-                  <StackPanel Orientation="Horizontal" Spacing="6">
-                    <FontIcon x:Name="StepConnectIcon" FontSize="11" AutomationProperties.AccessibilityView="Raw"/>
-                    <TextBlock x:Name="StepConnectText" FontSize="12" FontWeight="SemiBold"/>
-                  </StackPanel>
-                </Border>
-                <Border Grid.Column="1" Height="1" VerticalAlignment="Center" Background="{ThemeResource EdgeBrush}"/>
-                <Border x:Name="StepAuthPill" Grid.Column="2" CornerRadius="11" Padding="10,4" BorderThickness="1">
-                  <StackPanel Orientation="Horizontal" Spacing="6">
-                    <FontIcon Glyph="&#xE8D7;" x:Name="StepAuthIcon" FontSize="11" AutomationProperties.AccessibilityView="Raw"/>
-                    <TextBlock x:Name="StepAuthText" FontSize="12" FontWeight="SemiBold"/>
-                  </StackPanel>
-                </Border>
-              </Grid>
-              <StackPanel Spacing="10">
-                <TextBox x:Name="Address" AutomationProperties.AutomationId="ServerAddress" MinHeight="38"
-                         PlaceholderText="chirp.example.com" TextChanged="AddressChanged" KeyDown="AddressKey"/>
-                <Button x:Name="ConnectButton" AutomationProperties.AutomationId="ConnectServer" Click="ConnectClick"
-                        HorizontalAlignment="Stretch" Style="{StaticResource ChirpPrimary}"/>
-                <StackPanel x:Name="AuthActions" Spacing="8" Visibility="Collapsed">
-                  <Button x:Name="Passkey" AutomationProperties.AutomationId="PasskeyLogin" HorizontalAlignment="Stretch"
-                          Style="{StaticResource ChirpPrimary}" Click="PasskeyClick"/>
-                  <Button x:Name="Phone" HorizontalAlignment="Stretch" Style="{StaticResource ChirpButton}" Click="PhoneClick"/>
-                  <HyperlinkButton x:Name="Register" HorizontalAlignment="Center" Padding="10,6" Click="RegisterClick"/>
-                </StackPanel>
-                <StackPanel x:Name="UnlockActions" Spacing="8" Visibility="Collapsed">
-                  <Button x:Name="UnlockButton" AutomationProperties.AutomationId="UnlockLogin" HorizontalAlignment="Stretch"
-                          Style="{StaticResource ChirpPrimary}" Click="UnlockClick"/>
-                  <Button x:Name="UsePasskey" AutomationProperties.AutomationId="ReplaceSavedLogin" HorizontalAlignment="Stretch"
-                          Style="{StaticResource ChirpButton}" Click="UsePasskeyClick"/>
-                </StackPanel>
-                <ProgressBar x:Name="Working" IsIndeterminate="True" Visibility="Collapsed"/>
-                <InfoBar x:Name="LoginNotice" IsOpen="False" IsClosable="True"/>
-              </StackPanel>
-              <Border Style="{StaticResource ChirpDivider}" Margin="0,2,0,0"/>
-              <Grid ColumnSpacing="8">
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="Auto"/>
-                  <ColumnDefinition Width="*"/>
-                  <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <FontIcon Glyph="&#xF2B7;" FontSize="15" Foreground="{ThemeResource QuietBrush}"
-                          VerticalAlignment="Center" AutomationProperties.AccessibilityView="Raw"/>
-                <ComboBox x:Name="LanguageChoice" Grid.Column="1" Width="106" Height="32" HorizontalAlignment="Left"
-                          VerticalAlignment="Center" SelectionChanged="LanguageChanged"/>
-                <DropDownButton x:Name="LocalOptions" Grid.Column="2" Width="106" Height="32" Padding="6,4" VerticalAlignment="Center">
-                  <DropDownButton.Flyout>
-                    <MenuFlyout>
-                      <MenuFlyoutItem x:Name="ApproveSaved" Click="ApproveSavedClick" Visibility="Collapsed">
-                        <MenuFlyoutItem.Icon><SymbolIcon Symbol="Permissions"/></MenuFlyoutItem.Icon>
-                      </MenuFlyoutItem>
-                      <MenuFlyoutItem x:Name="ManageLogs" Click="LogSettingsClick">
-                        <MenuFlyoutItem.Icon><SymbolIcon Symbol="Document"/></MenuFlyoutItem.Icon>
-                      </MenuFlyoutItem>
-                      <MenuFlyoutSeparator/>
-                      <MenuFlyoutItem x:Name="ClearDevice" Click="ClearLocalClick">
-                        <MenuFlyoutItem.Icon><SymbolIcon Symbol="Delete"/></MenuFlyoutItem.Icon>
-                      </MenuFlyoutItem>
-                    </MenuFlyout>
-                  </DropDownButton.Flyout>
-                </DropDownButton>
-              </Grid>
-            </StackPanel>
-          </Grid>
-        </Border>
-      </Grid>
     </ScrollViewer>
-
-    <NavigationView x:Name="Nav" Grid.Row="1" Visibility="Collapsed" IsBackButtonVisible="Collapsed"
-                    IsPaneToggleButtonVisible="False" IsSettingsVisible="False"
-                    OpenPaneLength="256" CompactPaneLength="48" ExpandedModeThresholdWidth="1000" CompactModeThresholdWidth="0"
-                    AlwaysShowHeader="False" KeyboardAcceleratorPlacementMode="Hidden" SelectionChanged="Navigated" ItemInvoked="NavInvoked">
-      <NavigationView.KeyboardAccelerators>
-        <KeyboardAccelerator Key="B" Modifiers="Control,Shift" Invoked="ChatShortcut"/>
-      </NavigationView.KeyboardAccelerators>
-      <NavigationView.PaneFooter>
-        <StackPanel Spacing="4" Margin="4,4,4,6">
-          <Button x:Name="ReturnCallButton" Style="{StaticResource ChirpActiveButton}"
-                  HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
-                  Padding="8,7" MinHeight="40" Visibility="Collapsed" Click="ReturnCallClick">
-            <Grid ColumnSpacing="10">
-              <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-              <ContentPresenter x:Name="ReturnCallIcon" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-              <StackPanel x:Name="ReturnCallIdentity" Grid.Column="1" VerticalAlignment="Center" Spacing="1">
-                <TextBlock x:Name="ReturnCallTitle" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxLines="1"/>
-                <TextBlock x:Name="ReturnCallRoom" Style="{StaticResource ChirpSecondary}" FontSize="11.5" TextTrimming="CharacterEllipsis" MaxLines="1"/>
-              </StackPanel>
-              <FontIcon x:Name="ReturnCallArrow" Grid.Column="2" Glyph="&#xE72A;" FontSize="11" VerticalAlignment="Center"
-                        AutomationProperties.AccessibilityView="Raw"/>
-            </Grid>
-          </Button>
-          <Button x:Name="ProfileButton" Style="{StaticResource ChirpRowButton}" Padding="6,6" MinHeight="44" Click="ProfileClick">
-            <Grid ColumnSpacing="10">
-              <Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-              <ContentPresenter x:Name="SidebarAvatar" Width="28" Height="28" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-              <StackPanel x:Name="SidebarIdentity" Grid.Column="1" VerticalAlignment="Center" Spacing="1">
-                <TextBlock x:Name="SidebarName" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxLines="1"/>
-                <TextBlock x:Name="ProfileLabel" Style="{StaticResource ChirpSecondary}" FontSize="11.5" TextTrimming="CharacterEllipsis" MaxLines="1"/>
-              </StackPanel>
-              <FontIcon x:Name="ProfileChevron" Grid.Column="2" Glyph="&#xE76C;" FontSize="11"
-                        Foreground="{ThemeResource QuietBrush}" VerticalAlignment="Center"
-                        AutomationProperties.AccessibilityView="Raw"/>
-            </Grid>
-          </Button>
-        </StackPanel>
-      </NavigationView.PaneFooter>
-      <Border x:Name="RoomFrame" Background="{ThemeResource WorkspaceLayerBrush}" BorderBrush="{ThemeResource CardStrokeBrush}"
-              BorderThickness="1" CornerRadius="8" Margin="0,2,12,10">
+    <Grid Grid.Row="1" x:Name="Welcome" Background="{ThemeResource ChirpSurfaceBrush}">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition x:Name="ArtColumn" Width="0"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+      <Border x:Name="Art" Margin="16,12,0,16" CornerRadius="24" Background="{ThemeResource ChirpSeaCloseBrush}" Visibility="Collapsed">
         <Grid>
-          <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-          </Grid.RowDefinitions>
-          <Grid Background="{ThemeResource PanelBrush}"
-                CornerRadius="7,7,0,0" BorderBrush="{ThemeResource EdgeBrush}" BorderThickness="0,0,0,1">
-            <Border x:Name="RoomCover" CornerRadius="7,7,0,0" Background="{ThemeResource RoomCoverBrush}"/>
-            <Grid x:Name="HeaderContent" Padding="24,18" ColumnSpacing="10">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/><ColumnDefinition x:Name="HeaderArtColumn" Width="0"/>
-                <ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="Auto"/>
-              </Grid.ColumnDefinitions>
-              <StackPanel VerticalAlignment="Center" Spacing="8">
-                <StackPanel x:Name="HeaderTitle" Spacing="4">
-                  <TextBlock x:Name="WorkspaceTitle" Style="{StaticResource ChirpHeading}" FontSize="28"
-                             MaxLines="2" TextTrimming="CharacterEllipsis" AutomationProperties.HeadingLevel="Level1"/>
-                  <TextBlock x:Name="RoomDescription" Style="{StaticResource ChirpSecondary}" FontSize="14"
-                             MaxLines="2" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
-                </StackPanel>
-                <Grid x:Name="HeaderContext" ColumnSpacing="6" Visibility="Collapsed">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                  <FontIcon x:Name="RoomKindIcon" FontSize="13" Style="{StaticResource ChirpBrandIcon}" VerticalAlignment="Center"
-                            AutomationProperties.AccessibilityView="Raw"/>
-                  <TextBlock x:Name="WorkspaceSubtitle" Grid.Column="1" Style="{StaticResource ChirpSecondary}" FontSize="13.5"/>
-                </Grid>
-                <local:ActionWrapPanel x:Name="HeaderBadges" Visibility="Collapsed"/>
-              </StackPanel>
-              <ContentControl x:Name="RoomRibbon" Grid.Column="1" Style="{StaticResource ChirpRibbon}"
-                              MaxWidth="210" Height="72" HorizontalAlignment="Right" VerticalAlignment="Center"
-                              Foreground="{ThemeResource RoomRibbonBrush}"/>
-              <Button x:Name="RoomDetails" Grid.Column="2" Width="38" MinHeight="38" Padding="0" VerticalAlignment="Center"
-                      Style="{StaticResource ChirpButton}" Click="RoomDetailsClick" Visibility="Collapsed">
-                <Button.KeyboardAccelerators><KeyboardAccelerator Key="I" Modifiers="Control,Menu"/></Button.KeyboardAccelerators>
-                <FontIcon Glyph="&#xE946;" FontSize="15" AutomationProperties.AccessibilityView="Raw"/>
-              </Button>
-              <ToggleButton x:Name="ChatToggle" Grid.Column="3" MinHeight="38" Padding="12,6" CornerRadius="6" VerticalAlignment="Center"
-                            Checked="ChatToggled" Unchecked="ChatToggled" Visibility="Collapsed">
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                  <FontIcon Glyph="&#xE8BD;" FontSize="15" AutomationProperties.AccessibilityView="Raw"/>
-                  <TextBlock x:Name="ChatToggleLabel" VerticalAlignment="Center"/>
-                  <InfoBadge x:Name="ChatUnread" Visibility="Collapsed" VerticalAlignment="Center"
-                             AutomationProperties.AccessibilityView="Raw"/>
-                </StackPanel>
-              </ToggleButton>
-              <Button x:Name="DiagnosticsButton" Grid.Column="4" Width="38" MinHeight="38" Padding="0"
-                      VerticalAlignment="Center" Style="{StaticResource ChirpButton}" Click="DiagnosticsClick"
-                      AutomationProperties.AutomationId="DiagnosticsButton">
-                <FontIcon Glyph="&#xE9D9;" FontSize="17"/>
-              </Button>
-            </Grid>
-          </Grid>
-          <ScrollViewer Grid.Row="1" MaxHeight="184" VerticalScrollMode="Auto" VerticalScrollBarVisibility="Auto">
-            <StackPanel Spacing="4" Margin="16,0">
-              <InfoBar x:Name="JoinNotice" IsOpen="False" IsClosable="False" AutomationProperties.AutomationId="JoinNotice">
-                <InfoBar.ActionButton>
-                  <Button x:Name="CancelJoinButton" Click="CancelJoinClick" AutomationProperties.AutomationId="CancelJoin"/>
-                </InfoBar.ActionButton>
-              </InfoBar>
-              <InfoBar x:Name="MaintenanceNotice" IsOpen="False" IsClosable="False" Severity="Warning"
-                       AutomationProperties.AutomationId="MaintenanceNotice"/>
-              <InfoBar x:Name="ExpiryNotice" IsOpen="False" Severity="Warning" CloseButtonClick="DismissExpiry"
-                       AutomationProperties.AutomationId="ExpiryNotice"/>
-              <InfoBar x:Name="Notice" IsOpen="False" IsClosable="True"/>
+          <Canvas SizeChanged="SizeTide" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw">
+            <Image x:Name="Tide" Source="{ThemeResource ChirpTide}" Stretch="Fill"/>
+          </Canvas>
+          <Grid Background="{ThemeResource ChirpTideShade}" Padding="40,34,30,42" RowSpacing="20">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="*"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Top" Spacing="12">
+              <Path Data="M2,12 v5 M8,7 v15 M14,2 v25 M20,9 v11 M26,5 v19 M32,12 v5" VerticalAlignment="Center"
+                    Stroke="{ThemeResource ChirpBrandInkBrush}" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+              <TextBlock Text="Chirp" FontSize="30" FontWeight="Bold" CharacterSpacing="-26" Foreground="{ThemeResource ChirpBrandInkBrush}"/>
             </StackPanel>
-          </ScrollViewer>
-          <InfoBar x:Name="RoomVerificationNotice" Grid.Row="2" Margin="16,8,16,0" MaxWidth="920"
-                   HorizontalAlignment="Stretch" CornerRadius="8" Severity="Warning" IsClosable="False"
-                   IsOpen="False" Visibility="Collapsed" AutomationProperties.AutomationId="RoomVerificationNotice"
-                   Background="{ThemeResource RoomVerificationSurfaceBrush}" BorderBrush="{ThemeResource RoomVerificationEdgeBrush}">
-            <InfoBar.Shadow><ThemeShadow/></InfoBar.Shadow>
-            <ScrollViewer x:Name="VerificationActions" MaxHeight="88" Margin="0,0,0,8" HorizontalScrollMode="Disabled"
-                          HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-              <local:ActionWrapPanel x:Name="VerificationTargets"/>
-            </ScrollViewer>
-          </InfoBar>
-          <Grid Grid.Row="3" x:Name="WorkspaceGrid" SizeChanged="WorkspaceResized">
-            <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-            <Grid.ColumnDefinitions><ColumnDefinition x:Name="StageWidth" Width="*"/><ColumnDefinition x:Name="ChatWidth" Width="0"/></Grid.ColumnDefinitions>
-            <ScrollViewer x:Name="StageScroll" Grid.Row="0" Grid.Column="0" SizeChanged="StageResized" HorizontalContentAlignment="Stretch"
-                          HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-              <StackPanel x:Name="Stage" MaxWidth="960" HorizontalAlignment="Stretch" Padding="24,20,24,24" Spacing="18"/>
-            </ScrollViewer>
-            <Border x:Name="RoomDock" Grid.Row="1" Grid.Column="0" Background="{ThemeResource PanelBrush}" CornerRadius="0,0,7,7"
-                    BorderBrush="{ThemeResource EdgeBrush}" BorderThickness="0,1,0,0" Padding="16,10" Visibility="Collapsed">
-              <local:RoomDockPanel>
-                <Grid x:Name="DockStatus" ColumnSpacing="10" VerticalAlignment="Center">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                  <Border x:Name="DockStatusTile" Style="{StaticResource ChirpInset}" Width="36" Height="36" VerticalAlignment="Center">
-                    <Grid>
-                      <FontIcon x:Name="DockStatusIcon" Style="{StaticResource ChirpBrandIcon}" FontSize="15"
-                                AutomationProperties.AccessibilityView="Raw"/>
-                      <ProgressRing x:Name="DockProgress" Width="18" Height="18" IsActive="False" Visibility="Collapsed"
-                                    AutomationProperties.AccessibilityView="Raw"/>
-                    </Grid>
-                  </Border>
-                  <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
-                    <TextBlock x:Name="DockTitle" Style="{StaticResource ChirpHeading}" FontSize="14"
-                               TextTrimming="CharacterEllipsis" MaxLines="1"/>
-                    <TextBlock x:Name="DockDetail" Style="{StaticResource ChirpSecondary}" FontSize="12"
-                               TextTrimming="CharacterEllipsis" MaxLines="1"/>
-                  </StackPanel>
-                </Grid>
-                <local:ActionWrapPanel x:Name="DockCommands" VerticalAlignment="Center">
-                  <Button x:Name="DockResume" Style="{StaticResource ChirpButton}" Click="DockActionClick"/>
-                  <Button x:Name="DockCancel" Style="{StaticResource ChirpButton}" Click="DockActionClick"/>
-                  <Button x:Name="DockJoin" Style="{StaticResource ChirpPrimary}" Click="DockActionClick">
-                    <Button.KeyboardAccelerators><KeyboardAccelerator Key="Enter" Modifiers="Control"/></Button.KeyboardAccelerators>
-                  </Button>
-                  <Button x:Name="DockMic" Padding="7,6" Style="{StaticResource ChirpButton}" Click="DockActionClick">
-                    <Button.KeyboardAccelerators><KeyboardAccelerator Key="M" Modifiers="Control,Shift"/></Button.KeyboardAccelerators>
-                    <!-- Measure both actions and center the visible one in the same space. -->
-                    <Grid AutomationProperties.AccessibilityView="Raw">
-                      <StackPanel x:Name="DockUnmuteAction" Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
-                        <FontIcon Glyph="&#xE720;" FontSize="16" VerticalAlignment="Center" AutomationProperties.AccessibilityView="Raw"/>
-                        <TextBlock x:Name="DockUnmuteText" FontWeight="Normal" AutomationProperties.AccessibilityView="Raw"/>
-                      </StackPanel>
-                      <StackPanel x:Name="DockMuteAction" Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
-                        <FontIcon Glyph="&#xEC54;" FontSize="16" VerticalAlignment="Center" AutomationProperties.AccessibilityView="Raw"/>
-                        <TextBlock x:Name="DockMuteText" FontWeight="SemiBold" AutomationProperties.AccessibilityView="Raw"/>
-                      </StackPanel>
-                    </Grid>
-                  </Button>
-                  <Button x:Name="DockListen" Width="38" Padding="0" Style="{StaticResource ChirpButton}" Click="DockActionClick">
-                    <FontIcon x:Name="DockListenIcon" Glyph="&#xE767;" FontSize="15" AutomationProperties.AccessibilityView="Raw"/>
-                  </Button>
-                  <Button x:Name="DockAudio" Width="38" Padding="0" Style="{StaticResource ChirpButton}" Click="DockActionClick">
-                    <FontIcon Glyph="&#xE713;" FontSize="15" AutomationProperties.AccessibilityView="Raw"/>
-                  </Button>
-                  <Button x:Name="DockLeave" Padding="7,6" Style="{StaticResource ChirpLeaveButton}" Click="DockActionClick">
-                    <Button.KeyboardAccelerators><KeyboardAccelerator Key="L" Modifiers="Control,Shift"/></Button.KeyboardAccelerators>
-                  </Button>
-                </local:ActionWrapPanel>
-              </local:RoomDockPanel>
+            <!-- The contrast theme keeps text on solid system colors. Its
+                 illustration has a separate row and cannot overlap the copy. -->
+            <Border Grid.Row="1" VerticalAlignment="Center" CornerRadius="18" IsHitTestVisible="False">
+              <Image Source="{ThemeResource ChirpContrastTide}" Stretch="Uniform" AutomationProperties.AccessibilityView="Raw"/>
             </Border>
-            <Border x:Name="ChatPanel" Grid.Row="0" Grid.RowSpan="2" Grid.Column="1" Background="{ThemeResource ChatCanvasBrush}"
-                    CornerRadius="0,0,7,0" BorderBrush="{ThemeResource EdgeBrush}" BorderThickness="1,0,0,0" Visibility="Collapsed">
-              <Grid>
-                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                <StackPanel x:Name="ChatHeader" Background="{ThemeResource PanelBrush}" Padding="16,12,16,10" Spacing="2"
-                            BorderBrush="{ThemeResource EdgeBrush}" BorderThickness="0,0,0,1">
-                  <TextBlock x:Name="ChatTitle" Style="{StaticResource ChirpHeading}" FontSize="16" AutomationProperties.HeadingLevel="Level2"/>
-                  <TextBlock x:Name="ChatLifetime" Style="{StaticResource ChirpSecondary}" FontSize="12"/>
-                </StackPanel>
-                <Grid Grid.Row="1">
-                  <ListView x:Name="Messages" SizeChanged="ChatViewportResized"
-                            SelectionMode="None" IsItemClickEnabled="False" Padding="12,8">
-                    <ListView.ItemsPanel>
-                      <ItemsPanelTemplate>
-                        <ItemsStackPanel ItemsUpdatingScrollMode="KeepLastItemInView"/>
-                      </ItemsPanelTemplate>
-                    </ListView.ItemsPanel>
-                    <ListView.ItemContainerTransitions>
-                      <TransitionCollection/>
-                    </ListView.ItemContainerTransitions>
-                    <ListView.ItemContainerStyle>
-                      <Style TargetType="ListViewItem">
-                        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-                        <Setter Property="Padding" Value="0"/>
-                        <Setter Property="MinHeight" Value="0"/>
-                      </Style>
-                    </ListView.ItemContainerStyle>
-                  </ListView>
-                  <StackPanel x:Name="ChatEmpty" Margin="20,8" Spacing="6" VerticalAlignment="Center" HorizontalAlignment="Center" IsHitTestVisible="False">
-                    <Border Style="{StaticResource ChirpInset}" Width="44" Height="44" CornerRadius="12" HorizontalAlignment="Center" Margin="0,0,0,2">
-                      <FontIcon x:Name="ChatEmptyIcon" Glyph="&#xE8BD;" FontSize="20"
-                                Style="{StaticResource ChirpBrandIcon}" AutomationProperties.AccessibilityView="Raw"/>
-                    </Border>
-                    <TextBlock x:Name="EmptyChatLabel" Style="{StaticResource ChirpHeading}" FontSize="15.5" TextAlignment="Center"/>
-                    <TextBlock x:Name="EmptyChatDetail" Style="{StaticResource ChirpSecondary}" MaxWidth="240" FontSize="12.5" TextAlignment="Center"/>
-                  </StackPanel>
-                </Grid>
-                <StackPanel x:Name="ChatComposer" Grid.Row="2" Background="{ThemeResource PanelBrush}" BorderBrush="{ThemeResource EdgeBrush}"
-                            BorderThickness="0,1,0,0" Padding="12,10" Spacing="6">
-                  <TextBlock x:Name="ChatInputHint" Style="{StaticResource ChirpSecondary}" FontSize="12" Visibility="Collapsed"/>
-                  <Grid ColumnSpacing="8">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <Button x:Name="Attach" Width="38" MinHeight="38" Padding="0" VerticalAlignment="Bottom"
-                            Style="{StaticResource ChirpButton}" Click="AttachClick">
-                      <FontIcon Glyph="&#xE723;" FontSize="15" AutomationProperties.AccessibilityView="Raw"/>
-                    </Button>
-                    <TextBox x:Name="Draft" Grid.Column="1" Background="{ThemeResource ChatInputBrush}" CornerRadius="6"
-                             TextWrapping="Wrap" AcceptsReturn="True" MinHeight="38" MaxHeight="104"
-                             PreviewKeyDown="DraftKey" BeforeTextChanging="BeforeDraftChange" TextChanged="DraftChanged"
-                             TextCompositionStarted="CompositionStarted" TextCompositionEnded="CompositionEnded"/>
-                    <Button x:Name="SendChat" Grid.Column="2" Width="38" MinHeight="38" Padding="0" VerticalAlignment="Bottom"
-                            Style="{StaticResource ChirpPrimary}" Click="SendClick">
-                      <FontIcon Glyph="&#xE724;" FontSize="15" AutomationProperties.AccessibilityView="Raw"/>
-                    </Button>
-                  </Grid>
-                </StackPanel>
+            <TextBlock Grid.Row="2" x:Name="BrandLine" FontSize="36" FontWeight="Bold" TextWrapping="Wrap" Foreground="{ThemeResource ChirpBrandInkBrush}"/>
+            <StackPanel Grid.Row="3" Spacing="12">
+              <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xE72E;" FontSize="16" Foreground="{ThemeResource ChirpBrandInkBrush}" AutomationProperties.AccessibilityView="Raw"/>
+                <TextBlock Grid.Column="1" x:Name="BrandPrivacy" FontSize="15" TextWrapping="Wrap" Foreground="{ThemeResource ChirpBrandInkBrush}"/>
               </Grid>
-            </Border>
+              <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <FontIcon Glyph="&#xEC54;" FontSize="16" Foreground="{ThemeResource ChirpBrandInkBrush}" AutomationProperties.AccessibilityView="Raw"/>
+                <TextBlock Grid.Column="1" x:Name="BrandMuted" FontSize="15" TextWrapping="Wrap" Foreground="{ThemeResource ChirpBrandInkBrush}"/>
+              </Grid>
+            </StackPanel>
           </Grid>
         </Grid>
       </Border>
+      <ScrollViewer Grid.Column="1" x:Name="WelcomeScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+        <Grid>
+        <StackPanel x:Name="WelcomeBody" VerticalAlignment="Center" MaxWidth="468" Spacing="26" Padding="24,26,24,32">
+          <ContentControl x:Name="SmallArt" HorizontalContentAlignment="Stretch" IsTabStop="False" Visibility="Collapsed"/>
+          <StackPanel x:Name="SmallBrand" Orientation="Horizontal" Spacing="10">
+            <Border Width="40" Height="40" Background="{ThemeResource ChirpSeaCloseBrush}" CornerRadius="10">
+              <Image Source="ms-appx:///Assets/Mark.png"/>
+            </Border>
+            <TextBlock Text="Chirp" FontSize="25" Style="{StaticResource ChirpHeading}" VerticalAlignment="Center"/>
+          </StackPanel>
+          <ContentControl x:Name="Access" HorizontalContentAlignment="Stretch" IsTabStop="False"/>
+          <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center">
+            <Button x:Name="WelcomeSettings" AutomationProperties.AutomationId="WelcomeSettings" Style="{StaticResource ChirpQuietButton}"/>
+            <Border Height="14" Width="1" Background="{ThemeResource ChirpRuleBrush}" VerticalAlignment="Center"/>
+            <Button x:Name="WelcomeExit" AutomationProperties.AutomationId="WelcomeExit" Style="{StaticResource ChirpQuietButton}"/>
+          </StackPanel>
+        </StackPanel>
+        </Grid>
+      </ScrollViewer>
+    </Grid>
+
+    <NavigationView x:Name="Nav" AutomationProperties.AutomationId="Nav" Grid.Row="1" Visibility="Collapsed" PaneDisplayMode="Auto"
+        IsBackButtonVisible="Collapsed" IsSettingsVisible="False" IsTitleBarAutoPaddingEnabled="False"
+        OpenPaneLength="216" CompactPaneLength="56" CompactModeThresholdWidth="650" ExpandedModeThresholdWidth="1040"
+        IsPaneOpen="True" AlwaysShowHeader="False">
+      <NavigationView.PaneHeader>
+        <Button x:Name="WorkspaceIdentity" AutomationProperties.AutomationId="WorkspaceIdentity" HorizontalAlignment="Stretch"
+                HorizontalContentAlignment="Stretch" Margin="8,12,8,16" Padding="10,12" CornerRadius="14"
+                Style="{StaticResource SubtleButtonStyle}" Visibility="Collapsed">
+        <Grid ColumnSpacing="12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <ContentControl x:Name="WorkspacePortrait" IsTabStop="False" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+            <TextBlock x:Name="WorkspaceName" TextTrimming="CharacterEllipsis" FontSize="16" FontWeight="SemiBold" Foreground="{ThemeResource ChirpInkBrush}"/>
+            <TextBlock x:Name="WorkspaceSite" TextTrimming="CharacterEllipsis" FontSize="12" Foreground="{ThemeResource ChirpQuietBrush}"/>
+          </StackPanel>
+        </Grid>
+        </Button>
+      </NavigationView.PaneHeader>
+      <NavigationView.MenuItems>
+        <NavigationViewItem x:Name="RoomsItem" AutomationProperties.AutomationId="RoomsItem" Tag="rooms">
+          <NavigationViewItem.Icon><FontIcon Glyph="&#xE80F;"/></NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem x:Name="StageItem" AutomationProperties.AutomationId="StageItem" Tag="stage">
+          <NavigationViewItem.Icon><FontIcon Glyph="&#xE717;"/></NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem x:Name="FriendsItem" AutomationProperties.AutomationId="FriendsItem" Tag="friends">
+          <NavigationViewItem.Icon><FontIcon Glyph="&#xE716;"/></NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem x:Name="AdminItem" AutomationProperties.AutomationId="AdminItem" Tag="admin">
+          <NavigationViewItem.Icon><FontIcon Glyph="&#xEA18;"/></NavigationViewItem.Icon>
+        </NavigationViewItem>
+      </NavigationView.MenuItems>
+      <NavigationView.FooterMenuItems>
+        <NavigationViewItem x:Name="ProfileItem" AutomationProperties.AutomationId="ProfileItem" Tag="profile">
+          <NavigationViewItem.Icon><FontIcon Glyph="&#xE77B;"/></NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem x:Name="SettingsItem" AutomationProperties.AutomationId="SettingsItem" Tag="settings">
+          <NavigationViewItem.Icon><FontIcon Glyph="&#xE713;"/></NavigationViewItem.Icon>
+        </NavigationViewItem>
+      </NavigationView.FooterMenuItems>
+      <Grid Background="{ThemeResource ChirpPaperBrush}">
+        <ContentControl x:Name="Surface" IsTabStop="False" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+      </Grid>
     </NavigationView>
+
+    <Border x:Name="Dock" Grid.Row="2" Visibility="Collapsed" BorderBrush="{ThemeResource ChirpRuleBrush}"
+            BorderThickness="0,1,0,0" Background="{ThemeResource ChirpSurfaceBrush}">
+      <Grid x:Name="DockLayout" Padding="16,9" MinHeight="68">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <Button x:Name="ReturnCall" AutomationProperties.AutomationId="ReturnCall" Style="{StaticResource SubtleButtonStyle}" HorizontalAlignment="Stretch"
+                HorizontalContentAlignment="Stretch" VerticalAlignment="Stretch">
+          <Grid>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions>
+            <Border x:Name="DockMark" Margin="0,0,12,0" Background="{ThemeResource ChirpTintBrush}" Width="40" Height="40" CornerRadius="14">
+              <FontIcon Glyph="&#xE717;" Foreground="{ThemeResource ChirpSeaBrush}" FontSize="18" AutomationProperties.AccessibilityView="Raw"/>
+            </Border>
+            <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
+              <TextBlock x:Name="DockTitle" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{ThemeResource ChirpInkBrush}"/>
+              <TextBlock x:Name="DockSubtitle" FontSize="12" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource ChirpSeaBrush}"/>
+            </StackPanel>
+          </Grid>
+        </Button>
+        <CommandBar x:Name="CallBar" Grid.Column="1" Background="Transparent" VerticalAlignment="Center" IsDynamicOverflowEnabled="True" DefaultLabelPosition="Right">
+          <AppBarButton x:Name="MicButton" Background="{ThemeResource ChirpSoftBrush}" Margin="0,0,4,0" AutomationProperties.AutomationId="MicButton"><AppBarButton.Icon><FontIcon Glyph="&#xEC54;"/></AppBarButton.Icon></AppBarButton>
+          <AppBarButton x:Name="ListenButton" Background="{ThemeResource ChirpSoftBrush}" Margin="0,0,4,0" AutomationProperties.AutomationId="ListenButton"><AppBarButton.Icon><FontIcon Glyph="&#xE767;"/></AppBarButton.Icon></AppBarButton>
+          <AppBarButton x:Name="ChatButton" Background="{ThemeResource ChirpSoftBrush}" Margin="0,0,4,0" AutomationProperties.AutomationId="ChatButton"><AppBarButton.Icon><FontIcon Glyph="&#xE8BD;"/></AppBarButton.Icon></AppBarButton>
+          <AppBarButton x:Name="LeaveButton" local:ActionPalette.IsDestructive="True" AutomationProperties.AutomationId="LeaveButton" Background="{ThemeResource ChirpCautionBrush}" Foreground="{ThemeResource ChirpDangerBrush}"><AppBarButton.Icon><FontIcon Glyph="&#xE778;"/></AppBarButton.Icon></AppBarButton>
+          <CommandBar.SecondaryCommands>
+            <AppBarButton x:Name="SoundButton" AutomationProperties.AutomationId="SoundButton"><AppBarButton.Icon><FontIcon Glyph="&#xE713;"/></AppBarButton.Icon></AppBarButton>
+            <AppBarButton x:Name="RoundButton" AutomationProperties.AutomationId="RoundButton"><AppBarButton.Icon><FontIcon Glyph="&#xE72E;"/></AppBarButton.Icon></AppBarButton>
+          </CommandBar.SecondaryCommands>
+        </CommandBar>
+      </Grid>
+    </Border>
+    <ProgressBar x:Name="Working" Height="3" IsIndeterminate="True" Visibility="Collapsed" VerticalAlignment="Top" Grid.RowSpan="3"/>
+    </Grid>
+    <Border x:Name="Shield" Background="{ThemeResource ChirpPaperBrush}" Visibility="Collapsed"
+            AutomationProperties.AutomationId="PrivacyShield">
+      <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="14" Padding="24">
+        <Border HorizontalAlignment="Center" Width="88" Height="88" Background="{ThemeResource ChirpSeaCloseBrush}" CornerRadius="22">
+          <Image Source="ms-appx:///Assets/Mark.png" AutomationProperties.AccessibilityView="Raw"/>
+        </Border>
+        <TextBlock Text="Chirp" HorizontalAlignment="Center" Style="{StaticResource ChirpHeading}" FontSize="30"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
+          <FontIcon Glyph="&#xE72E;" FontSize="15" Foreground="{ThemeResource ChirpSeaBrush}" AutomationProperties.AccessibilityView="Raw"/>
+          <TextBlock x:Name="ShieldText" Style="{StaticResource ChirpSecondary}" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+      </StackPanel>
+    </Border>
   </Grid>
 </Page>

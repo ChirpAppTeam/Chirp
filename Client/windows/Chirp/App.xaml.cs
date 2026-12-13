@@ -31,6 +31,12 @@ public partial class App : Application
         {
             AllowSetForegroundWindow(target.ProcessId);
             try { await target.RedirectActivationToAsync(activation); }
+            catch (Exception e) when (e is COMException or InvalidOperationException or OperationCanceledException)
+            {
+                // A closing primary can disappear while the redirect is in flight.
+                // A secondary must never start another identity writer.
+                Environment.ExitCode = 1;
+            }
             finally { Exit(); }
             return;
         }
@@ -48,8 +54,17 @@ public partial class App : Application
             return;
         }
         window.BringToFront();
-        if (args.Data is IProtocolActivatedEventArgs protocol)
-            window.Page.HandleCallback(protocol.Uri.AbsoluteUri);
+        if (args.Kind == ExtendedActivationKind.Protocol) window.Page.DisarmLaunch();
+        if (args.Data is not IProtocolActivatedEventArgs protocol) return;
+        try
+        {
+            if (DesktopText.ActivationLink(protocol.Uri?.OriginalString) is { } link)
+                window.Page.HandleCallback(link);
+        }
+        catch (Exception e) when (e is UriFormatException or ArgumentException or COMException)
+        {
+            // An invalid external URL should not terminate the active call.
+        }
     }
 
     internal static async Task Quit()
@@ -61,7 +76,7 @@ public partial class App : Application
         {
             main.Page.Detach();
             var routesStopped = main.Page.StopAudioRoutesAsync();
-            main.Page.Shutdown();
+            await main.Page.Shutdown();
             if (Protocol is not null) await Protocol.DisposeAsync();
             await routesStopped;
         }

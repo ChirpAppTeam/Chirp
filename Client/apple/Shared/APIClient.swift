@@ -1,210 +1,335 @@
-import Foundation
 import ChirpMLS
+import Foundation
 
-final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
+final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? { nil }
 }
 
-enum APIError: LocalizedError, ClientFailureProviding {
-    case unauthorized, disabled
-    case roomAccess(ClientFailure)
-    var needsRoomPassword: Bool {
-        if case let .roomAccess(failure) = self {
-            return ["ROOM_PASSWORD_REQUIRED", "ROOM_PASSWORD_INCORRECT", "ROOM_PASSWORD_CHANGED", "ROOM_PREFLIGHT_EXPIRED"].contains(failure.code)
+/// One WebSocket, one rustls context and one multiplexed HTTP/2 connection.
+/// No credentials, room IDs or application requests are sent to the outer HTTP server.
+@MainActor final class APIClient {
+    let site: ServerConnection
+    let native: MLSClient
+    let generation: UInt64
+    let networkClock: NetworkClock
+    // Only a guard against replacing a newer login. Never saved or used
+    // instead of a fresh, tunnel-bound challenge.
+    var loginContinuity: Data?
+    var onAuthorizationChange: ((Result<Void, Error>) -> Void)?
+    var onProfileChange: ((MemberChoice) -> Void)?
+    var onMemberRemoval: ((_ matches: (RoomMember) -> Bool) -> Void)?
+    private let session: URLSession
+    var outerDelegate: (any URLSessionDelegate)? { session.delegate }
+    private let socket: URLSessionWebSocketTask
+    private let h2: TunnelHTTP2
+    private var reader: Task<Void, Never>?
+    private var writer: Task<Void, Never>?
+    private var outgoing = [Data]()
+    private enum State { case open, interrupted, closed }
+    private var state = State.open
+    var isOpen: Bool { state == .open }
+    private var closed: Bool { !isOpen }
+    var interrupted: Bool { state == .interrupted }
+    private final class Response {
+        var status: Int?
+        var body = Data()
+        var events = HTTPEventStream()
+        let onEvent: ((CBOR) throws -> Void)?
+        let onStreamEnd: ((Error?) -> Void)?
+        let done: CheckedContinuation<(Int, CBOR), any Error>
+        var timeout: Task<Void, Never>?
+        init(_ onEvent: ((CBOR) throws -> Void)?, _ onStreamEnd: ((Error?) -> Void)?,
+             _ done: CheckedContinuation<(Int, CBOR), any Error>) {
+            self.onEvent = onEvent
+            self.onStreamEnd = onStreamEnd
+            self.done = done
         }
-        return false
-    }
-    var clientFailure: ClientFailure {
-        switch self {
-        case .unauthorized: ClientFailure(.unauthorized)
-        case .disabled: ClientFailure(.memberDisabled)
-        case let .roomAccess(failure): failure
-        }
-    }
-    var errorDescription: String? { clientFailure.errorDescription }
-}
-
-struct APIClient: Sendable {
-    let baseURL: URL
-    let credential: String
-    private let session: HTTPDataSession
-    private let uploadSession: HTTPDataSession
-
-    init(baseURL: URL, credential: String, configuration: URLSessionConfiguration? = nil) {
-        self.baseURL = baseURL
-        self.credential = credential
-        let configuration = configuration ?? URLSessionConfiguration.ephemeral
-        configuration.httpCookieStorage = nil
-        configuration.urlCache = nil
-        configuration.timeoutIntervalForRequest = 10
-        configuration.timeoutIntervalForResource = 15
-        self.session = HTTPDataSession(configuration: configuration)
-        // URLSession copies its configuration at creation. Give binary uploads
-        // their own deadlines while retaining the ordinary API time limits.
-        configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 60
-        self.uploadSession = HTTPDataSession(configuration: configuration)
-    }
-
-    func rename(_ name: String) async throws -> MemberProfile {
-        struct Rename: Encodable { let display_name: String }
-        let profile: MemberProfile = try await request("v1/me", method: "PATCH", body: JSONEncoder().encode(Rename(display_name: name)))
-        return try profile.validated()
-    }
-    func setAvatar(_ data: Data) async throws -> MemberProfile {
-        guard !data.isEmpty, data.count < AvatarImage.maxBytes else { throw ClientFailure(.avatarTooLarge) }
-        let profile: MemberProfile = try await request("v1/me/avatar", method: "PUT", body: data, contentType: "image/png")
-        return try profile.validated()
-    }
-    func deleteAvatar() async throws -> MemberProfile {
-        let profile: MemberProfile = try await request("v1/me/avatar", method: "DELETE")
-        return try profile.validated()
-    }
-    func avatar(memberID: String, revision: String) async throws -> Data {
-        let (data, response) = try await send("v1/members/\(memberID)/avatar/\(revision)", accept: "image/png")
-        guard response.value(forHTTPHeaderField: "Content-Type") == "image/png", data.count < AvatarImage.maxBytes else {
-            throw ClientFailure(.avatarInvalid)
-        }
-        return data
-    }
-    func identityBlacklist() async throws -> [BlacklistRecord] { try await request("v1/identity/blacklist") }
-    func identityDevices() async throws -> [RegisteredIdentityDevice] { try await request("v1/identity/devices") }
-    func renameIdentityDevice(_ key: String, name: String) async throws {
-        struct Body: Encodable { let name: String }
-        _ = try await send("v1/identity/devices/\(Self.routeKey(key))", method: "PATCH", body: JSONEncoder().encode(Body(name: name)), status: 204)
-    }
-    func revokeIdentityDevice(_ key: String) async throws { _ = try await send("v1/identity/devices/\(Self.routeKey(key))", method: "DELETE", status: 204) }
-    func identitySignals(after sequence: Int64) async throws -> [RoutedIdentitySignal] { try await request("v1/identity/signals/\(sequence)") }
-    func sendIdentitySignal(_ signal: IdentitySignal) async throws { _ = try await send("v1/identity/signals", method: "POST", body: JSONEncoder().encode(signal), status: 204) }
-    private static func routeKey(_ key: String) -> String { key.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") }
-    func state() async throws -> ClientStateSnapshot {
-        let (data, _) = try await send("v1/state")
-        guard data.count <= 2 * 1_024 * 1_024 else { throw ClientFailure(.invalidResponse) }
-        return try JSONDecoder().decode(ClientStateSnapshot.self, from: data)
-    }
-    func diagnostics() async throws -> DiagnosticReport {
-        let started = ContinuousClock.now
-        let (data, response) = try await send("v1/diagnostics", maxBytes: 16 * 1024)
-        let value = try JSONDecoder().decode(PersonalDiagnostics.self, from: data)
-        let requestID = response.value(forHTTPHeaderField: "X-Request-ID").flatMap { VoiceRooms.validID($0) ? $0 : nil }
-        return DiagnosticReport(diagnostics: value, clock: ServerTimeSample(seconds: value.serverTime, sampledAt: started),
-                                requestID: requestID)
-    }
-    func close() { session.close(); uploadSession.close() }
-    func joinSequence(for login: ClientSession) async throws -> Int64 {
-        struct State: Decodable { let member: MemberInfo; let participant_identity: String; let join_sequence: Int64 }
-        let state: State = try await request("v1/session")
-        guard state.member.id == login.member.id, state.participant_identity == login.participantIdentity else { throw APIError.unauthorized }
-        guard state.join_sequence >= 0, state.join_sequence < Int64.max else { throw ClientFailure(.invalidJoinSequence) }
-        return state.join_sequence
-    }
-    func preflight(roomID: String, sequence: Int64, password: String?) async throws -> RoomPreflight {
-        struct Check: Encodable { let join_sequence: Int64; let password: String? }
-        return try await request("v1/rooms/\(roomID)/preflight", body: JSONEncoder().encode(Check(join_sequence: sequence, password: password)))
-    }
-    func groupConfiguration(roomID: String, login: ClientSession) async throws -> GroupConfiguration {
-        var request = URLRequest(url: login.connection.endpoints.groupBaseURL.appendingPathComponent("rooms/\(roomID)/config"))
-        request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
-        let (data, response) = try await session.data(for: request, maxBytes: 256 * 1024)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw ClientFailure(.groupUnavailable) }
-        return try JSONDecoder().decode(GroupConfiguration.self, from: data)
-    }
-    func reserve(roomID: String, sequence: Int64, proof: String) async throws -> RoomReservation {
-        struct Body: Encodable { let join_sequence: Int64; let preflight_proof: String }
-        return try await request("v1/rooms/\(roomID)/reserve", body: JSONEncoder().encode(Body(join_sequence: sequence, preflight_proof: proof)))
-    }
-    func join(roomID: String, sequence: Int64, proof: String) async throws -> JoinResponse {
-        struct Join: Encodable { let join_sequence: Int64; let preflight_proof: String }
-        return try await request("v1/rooms/\(roomID)/join", body: JSONEncoder().encode(Join(join_sequence: sequence, preflight_proof: proof)))
-    }
-
-    // No call teardown happens here. Only a fully validated admission may be
-    // handed to CallController for a switch; preflight and admission errors throw.
-    func completeJoin(_ check: RoomPreflight, roomID: String, sequence: Int64, login: ClientSession) async throws -> JoinResponse {
-        try Task.checkCancellation()
-        try check.validate(roomID: roomID, sequence: sequence, login: login)
-        // Once dispatched, resolve this exact proof even if the UI cancels.
-        // A successful but late ordinary join also needs an entry-scoped leave.
-        let response = try await Task {
-            do { return try await join(roomID: roomID, sequence: sequence, proof: check.proof) }
-            catch let error as URLError {
-                guard try await joinSequence(for: login) == sequence else { throw error }
-                return try await join(roomID: roomID, sequence: sequence, proof: check.proof)
+        func finish(_ result: Result<(Int, CBOR), Error>) {
+            timeout?.cancel()
+            // Withdraw media before another queued response can run.
+            switch result {
+            case .success: onStreamEnd?(nil)
+            case .failure(let error): onStreamEnd?(error)
             }
-        }.value
-        do {
-            try response.validate(roomID: roomID, sequence: sequence, login: login)
-            _ = try ServerAddress.validate(response.livekitURL, websocket: true)
+            done.resume(with: result)
+        }
+    }
+    private var streams = [Int: Response]()
+    private var signals = [Int: RoomSignal]()
+
+    #if DEBUG
+    // Isolated room tests drive the ordered stream and individual HTTP
+    // responses independently. This socket is never connected. A live
+    // client's request path cannot be replaced.
+    typealias TestRequest = @MainActor (String, CBOR, ((CBOR) throws -> Void)?) async throws -> (Int, CBOR)
+    private var testRequest: TestRequest?
+    convenience init(testSite site: ServerConnection, clock: NetworkClock = NetworkClock(), request: @escaping TestRequest) throws {
+        let session = Self.outerSession()
+        let socket = session.webSocketTask(with: URL(string: "wss://fixture.invalid/")!)
+        try self.init(site, MLSClient(sid: site.sid, origin: site.origin), 0, clock, session, socket)
+        testRequest = request
+    }
+    #endif
+
+    static func outerSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil; config.httpCookieStorage = nil; config.urlCredentialStorage = nil
+        config.httpShouldSetCookies = false; config.timeoutIntervalForRequest = 15
+        return URLSession(configuration: config, delegate: TunnelURLDelegate(), delegateQueue: nil)
+    }
+    private init(_ site: ServerConnection, _ native: MLSClient, _ generation: UInt64, _ clock: NetworkClock, _ session: URLSession,
+                 _ socket: URLSessionWebSocketTask) throws {
+        self.site = site; self.native = native; self.generation = generation
+        networkClock = clock
+        self.session = session; self.socket = socket
+        h2 = try TunnelHTTP2()
+    }
+    static func connect(_ site: ServerConnection, floor: UInt64, clock: NetworkClock, session: URLSession = outerSession()) async throws -> APIClient {
+        let native = try MLSClient(sid: site.sid, origin: site.origin)
+        var owned = true
+        defer { if owned { session.invalidateAndCancel(); native.closeTLS() } }
+        let url = URL(string: site.origin + "/.well-known/chirp/v6")!
+        let (bytes, response) = try await session.bytes(from: url)
+        if let http = response as? HTTPURLResponse, (500...599).contains(http.statusCode) {
+            throw ClientFailure(.httpFailure, httpStatus: http.statusCode)
+        }
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == url, http.mimeType == "application/cbor",
+              http.expectedContentLength <= CBOR.limit else { throw ClientFailure(.invalidServerConfiguration) }
+        var discovery = Data()
+        for try await byte in bytes {
+            guard discovery.count < CBOR.limit else { throw MLSError.invalid }
+            discovery.append(byte)
+        }
+        let d = try CBOR.decode(discovery)
+        let g = try native.startTLS(pin: site.pin, root: d.field("root").blob, der: d.field("root_der").blob,
+                                    delegation: d.field("delegation").blob, manifest: d.field("manifest").blob, minimum: floor)
+        let ws = session.webSocketTask(with: URL(string: "wss://" + site.authority + "/v6/tunnel")!)
+        ws.maximumMessageSize = 256 * 1024
+        ws.resume()
+        let deadline = Task { try await Task.sleep(for: .seconds(15)); ws.cancel(with: .goingAway, reason: nil) }
+        defer { deadline.cancel() }
+        var firstPlain = Data()
+        try await withTaskCancellationHandler {
+            try await ws.send(.data(native.drainTLS()))
+            while (try? native.binding()) == nil {
+                guard case .data(let record) = try await ws.receive(), !record.isEmpty else { throw MLSError.invalid }
+                // The Go server can send its HTTP/2 preface immediately after TLS Finished.
+                let plain = try native.feedTLS(record)
+                let reply = try native.drainTLS()
+                if !reply.isEmpty { try await ws.send(.data(reply)) }
+                firstPlain.append(plain)
+            }
             try Task.checkCancellation()
-            return response
-        } catch {
-            // Cleanup is independent of the canceled caller, and never uses an
-            // untrusted response to revoke another room/identity's admission.
-            if response.matchesAdmission(roomID: roomID, sequence: sequence, login: login) {
-                await Task.detached { try? await leave(response.admission) }.value
+        } onCancel: { ws.cancel(with: .goingAway, reason: nil) }
+        let api = try APIClient(site, native, g, clock, session, ws)
+        try api.flush()
+        if !firstPlain.isEmpty { try api.accept(firstPlain) }
+        api.reader = Task { [weak api, ws] in
+            do {
+                while !Task.isCancelled {
+                    let message: URLSessionWebSocketTask.Message
+                    do { message = try await ws.receive() }
+                    catch { api?.close(ClientFailure(.networkFailure)); return }
+                    guard case .data(let data) = message, !data.isEmpty, let api else { throw MLSError.invalid }
+                    try api.receive(data)
+                }
+            } catch { api?.close(error) }
+        }
+        owned = false
+        return api
+    }
+    func close(_ error: any Error = CancellationError()) {
+        guard !closed else { return }
+        state = error is CancellationError ? .closed : .interrupted
+        reader?.cancel(); writer?.cancel()
+        socket.cancel(with: .goingAway, reason: nil); session.invalidateAndCancel()
+        native.cancelSAS(); native.closeTLS(); h2.close(); outgoing.removeAll()
+        let pending = streams.values
+        streams.removeAll()
+        for s in pending { s.finish(.failure(error)) }
+        for stream in signals.values { stream.finish(error) }
+        signals.removeAll()
+    }
+    private func flush() throws {
+        let plain = try h2.drain()
+        if !plain.isEmpty {
+            // Keep every TLS write within both the C ABI and WebSocket frame limits.
+            var rest = plain
+            while !rest.isEmpty {
+                let n = min(rest.count, 48 * 1024)
+                outgoing.append(try native.sendTLS(rest.prefix(n))); rest = rest.dropFirst(n)
             }
-            throw error
+        }
+        guard outgoing.count <= 256 else { throw MLSError.invalid }
+        if writer == nil && !outgoing.isEmpty {
+            writer = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    while !outgoing.isEmpty { let data = outgoing.removeFirst(); try await socket.send(.data(data)) }
+                    writer = nil
+                } catch { close(ClientFailure(.networkFailure)) }
+            }
         }
     }
-    func freshMediaToken(_ admission: RoomAdmission) async throws -> String {
-        struct Body: Encodable { let entry_id: String }
-        struct Token: Decodable { let room_id: String; let entry_id: String; let participant_identity: String; let token: String; let expires_at: String }
-        let value: Token = try await request("v1/rooms/\(admission.roomID)/media-token", body: JSONEncoder().encode(Body(entry_id: admission.entryID)))
-        guard value.room_id == admission.roomID, value.entry_id == admission.entryID, value.participant_identity == admission.identity,
-              let expires = try? Date.ISO8601FormatStyle().parse(value.expires_at), expires > Date(), !value.token.isEmpty else { throw ClientFailure(.invalidAdmission) }
-        return value.token
+    private func receive(_ data: Data) throws {
+        let plain = try native.feedTLS(data)
+        let tls = try native.drainTLS()
+        if !tls.isEmpty { outgoing.append(tls) }
+        try accept(plain)
     }
-    func leave(_ admission: RoomAdmission) async throws {
-        struct Leave: Encodable { let entry_id: String }
-        var request = URLRequest(url: baseURL.appendingPathComponent("v1/rooms/\(admission.roomID)/leave"))
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(Leave(entry_id: admission.entryID))
-        let (_, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw ClientFailure(.leaveFailed) }
-    }
-
-    func logout() async throws {
-        var request = URLRequest(url: baseURL.appendingPathComponent("v1/logout"))
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
-        let (_, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw APIError.unauthorized }
-    }
-
-    private func request<T: Decodable>(_ path: String, method: String? = nil, body: Data? = nil, contentType: String = "application/json", operation: StaticString = #function) async throws -> T {
-        let (data, _) = try await send(path, method: method, body: body, contentType: contentType, operation: operation)
-        return try JSONDecoder().decode(T.self, from: data)
-    }
-
-    private func send(_ path: String, method: String? = nil, body: Data? = nil,
-                      contentType: String = "application/json", accept: String = "application/json", status: Int = 200,
-                      maxBytes: Int = 2 * 1_024 * 1_024, operation: StaticString = #function) async throws -> (Data, HTTPURLResponse) {
-        var request = URLRequest(url: baseURL.appendingPathComponent(path))
-        request.httpMethod = method ?? (body == nil ? "GET" : "POST")
-        request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
-        request.setValue(accept, forHTTPHeaderField: "Accept")
-        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        let isUpload = path == "v1/me/avatar" && method == "PUT"
-        if isUpload { request.timeoutInterval = 60 }
-        request.httpBody = body
-        let limit = accept == "image/png" ? AvatarImage.maxBytes - 1 : maxBytes
-        let (data, response) = try await (isUpload ? uploadSession : session).data(for: request, maxBytes: limit, operation: operation)
-        guard let response = response as? HTTPURLResponse else { throw ClientFailure(.invalidResponse) }
-        if response.statusCode == 401 { throw APIError.unauthorized }
-        guard (200..<300).contains(response.statusCode) else {
-            let failure = ClientFailure.response(data: data, status: response.statusCode,
-                                                 retryAfter: response.value(forHTTPHeaderField: "Retry-After"))
-            if response.statusCode == 403 && failure.code == "MEMBER_DISABLED" { throw APIError.disabled }
-            if failure.code.hasPrefix("ROOM_") { throw APIError.roomAccess(failure) }
-            throw failure
+    private func accept(_ plain: Data) throws {
+        for event in try h2.receive(plain) {
+            switch event {
+            case let .headers(id, status, type, end):
+                if let signal = signals[id] {
+                    guard status == 200, type == TunnelHTTP2.signalType, !end, !signal.ready else {
+                        closeSignal(id, ClientFailure(.voiceConnectionFailed), reset: !end)
+                        continue
+                    }
+                    signal.ready = true
+                    continue
+                }
+                guard let s = streams[id] else { continue }
+                if s.onEvent != nil && status != 200 {
+                    abort(id, ClientFailure(.httpFailure, httpStatus: status), reset: !end)
+                    continue
+                }
+                guard s.status == nil, type == (s.onEvent != nil && status == 200 ? "application/cbor-seq" : "application/cbor")
+                    else { throw MLSError.invalid }
+                s.status = status
+                if end { try finish(id, s) }
+            case let .data(id, body, end):
+                if let signal = signals[id] {
+                    do {
+                        try signal.receive(body)
+                        if end { closeSignal(id, URLError(.networkConnectionLost), reset: false) }
+                    } catch { closeSignal(id, error, reset: !end) }
+                    continue
+                }
+                guard let s = streams[id] else { continue }
+                guard let status = s.status else { throw MLSError.invalid }
+                if let deliver = s.onEvent, status == 200 {
+                    do { try s.events.receive(body, ended: end, deliver: deliver) }
+                    catch { abort(id, error, reset: !end); continue }
+                } else {
+                    guard s.body.count + body.count <= CBOR.limit else { throw MLSError.invalid }
+                    s.body.append(body)
+                }
+                if end { try finish(id, s) }
+            case .reset(let id):
+                closeSignal(id, URLError(.networkConnectionLost), reset: false)
+                abort(id, URLError(.networkConnectionLost), reset: false)
+            }
         }
-        guard response.statusCode == status else { throw ClientFailure(.invalidResponse) }
-        return (data, response)
+        try flush()
+    }
+    private func finish(_ id: Int, _ s: Response) throws {
+        guard let status = s.status else { throw MLSError.invalid }
+        let v: CBOR = s.onEvent != nil && status == 200 ? .null : try CBOR.decode(s.body)
+        guard streams.removeValue(forKey: id) != nil else { return }
+        s.finish(.success((status, v)))
+    }
+    private func abort(_ id: Int, _ error: any Error, reset: Bool) {
+        guard let s = streams.removeValue(forKey: id) else { return }
+        s.finish(.failure(error))
+        if reset { h2.cancel(id); do { try flush() } catch { close(error) } }
+    }
+    func request(_ path: String, _ body: CBOR = .map([:]), intent: String? = nil,
+                 deadline: ContinuousClock.Instant? = nil,
+                 onStreamEnd: ((Error?) -> Void)? = nil,
+                 onEvent: ((CBOR) throws -> Void)? = nil) async throws -> (Int, CBOR) {
+        guard !closed, streams.count < 32 else { throw ClientFailure(closed ? .networkFailure : .tunnelBusy) }
+        try Task.checkCancellation()
+        if let deadline, deadline <= .now { throw URLError(.timedOut) }
+        #if DEBUG
+        if let testRequest { return try await testRequest(path, body, onEvent) }
+        #endif
+        let id = try h2.request(authority: site.authority, path: path, body: body.data, intent: intent)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let s = Response(onEvent, onStreamEnd, continuation); streams[id] = s
+                if onEvent == nil {
+                    let end = deadline ?? .now + .seconds(30)
+                    s.timeout = Task { [weak self] in
+                        do { try await Task.sleep(until: end, clock: .continuous) } catch { return }
+                        self?.abort(id, URLError(.timedOut), reset: true)
+                    }
+                }
+                do { try flush() } catch { close(error) }
+            }
+        } onCancel: { Task { @MainActor in self.abort(id, CancellationError(), reset: true) } }
+    }
+    @discardableResult func post(_ path: String, _ body: [String: CBOR] = [:], intent: String? = nil) async throws -> CBOR {
+        let (status, value) = try await request(path, .map(body), intent: intent)
+        guard status == 200 else { throw failure(status, value) }
+        return value
+    }
+    func failure(_ status: Int, _ value: CBOR) -> ClientFailure {
+        return ClientFailure(serverCode: (try? value.string) ?? "CLIENT_HTTP_FAILURE", httpStatus: status)
+    }
+
+    func acceptProfile(_ response: CBOR, account: Data) throws {
+        let profile = try MemberChoice(response)
+        guard profile.id == account else { throw ClientFailure(.invalidResponse) }
+        onProfileChange?(profile)
+    }
+}
+
+@MainActor final class RoomSignal {
+    let id: Int
+    var ready = false
+    private var onEnd: (() -> Void)?
+    private var pending = Data()
+    private let pipe = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(32))
+    var messages: AsyncThrowingStream<Data, Error> { pipe.stream }
+    init(id: Int, onEnd: @escaping () -> Void) {
+        self.id = id
+        self.onEnd = onEnd
+    }
+
+    func finish(_ error: Error) {
+        guard let onEnd else { return }
+        self.onEnd = nil
+        ready = false
+        // Stop media before buffered signals and asynchronous room delegates drain.
+        onEnd()
+        pipe.continuation.finish(throwing: error)
+    }
+
+    func receive(_ bytes: Data) throws {
+        guard ready else { throw MLSError.invalid }
+        pending.append(bytes)
+        while pending.count >= 4 {
+            let n = pending.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
+            guard (1...256 * 1024).contains(n) else { throw MLSError.invalid }
+            guard pending.count >= 4 + n else { return }
+            let packet = Data(pending.dropFirst(4).prefix(n))
+            pending.removeFirst(4 + n)
+            guard case .enqueued = pipe.continuation.yield(packet) else { throw MLSError.unavailable }
+        }
+    }
+}
+
+extension APIClient {
+    func openSignal(room: String, entry: String, offer: Data?, onEnd: @escaping () -> Void) throws -> RoomSignal {
+        guard !closed, signals.isEmpty else { throw ClientFailure(.voiceConnectionFailed) }
+        let id = try h2.openSignal(authority: site.authority, room: room, entry: entry, offer: offer)
+        let signal = RoomSignal(id: id, onEnd: onEnd)
+        signals[id] = signal
+        do { try flush() } catch { close(error); throw error }
+        return signal
+    }
+
+    func sendSignal(_ id: Int, data: Data) throws {
+        guard signals[id]?.ready == true else { throw ClientFailure(.voiceDisconnected) }
+        do { try h2.signal(id, bytes: data); try flush() }
+        catch { closeSignal(id, error); throw error }
+    }
+
+    func closeSignal(_ id: Int, _ error: Error = CancellationError(), reset: Bool = true) {
+        guard let signal = signals.removeValue(forKey: id) else { return }
+        signal.finish(error)
+        if reset { h2.cancel(id); do { try flush() } catch { close(error) } }
     }
 }

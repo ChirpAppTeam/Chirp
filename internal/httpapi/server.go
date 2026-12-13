@@ -1,315 +1,645 @@
+// Package httpapi serves the application protocol only on authenticated
+// server-side TLS transports. Device authentication belongs to one connection.
 package httpapi
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/adminhttp"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/authorization"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpresponse"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/room"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
+	"golang.org/x/time/rate"
 )
 
 type Server struct {
-	http.Handler
-	store            *store.Store
-	media            room.Backend
+	sas              sasRelay
+	groups           *group.Hub
 	issuer           room.Issuer
-	wsURL            string
-	logger           *slog.Logger
-	directory        *room.Directory
-	preflightProofs  preflightProofs
-	passwordAttempts passwordAttempts
-	avatarUploads    chan struct{}
+	signalURL        string
+	store            *store.Store
+	keys             *authorization.Server
 	avatarProcessing chan struct{}
 	attachments      *AttachmentStorage
-	deviceRevoked    store.DeviceRevocationCheck
-	passkeyOrigin    string
-	state            *stateFeed
-	joinLatency      telemetry.Latency
+	logger           *slog.Logger
 }
 
-// Services are shared with the admin, group and authorization handlers.
-type Services struct {
-	Issuer        room.Issuer
-	LiveKitURL    string
-	PublicOrigin  string
-	Directory     *room.Directory
-	Attachments   *AttachmentStorage
-	DeviceRevoked store.DeviceRevocationCheck
-}
-
-func New(db *store.Store, media room.Backend, services Services, logger *slog.Logger) *Server {
-	s := &Server{
-		store: db, media: media, issuer: services.Issuer, wsURL: services.LiveKitURL, logger: logger,
-		directory: services.Directory, attachments: services.Attachments, deviceRevoked: services.DeviceRevoked,
-		passkeyOrigin: services.PublicOrigin, preflightProofs: newPreflightProofs(), state: newStateFeed(),
-		avatarUploads: make(chan struct{}, 2), avatarProcessing: make(chan struct{}, 1),
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/client-config", s.clientConfig)
-	mux.HandleFunc("GET /v1/me", s.authorized(s.me))
-	mux.HandleFunc("PATCH /v1/me", s.authorized(s.updateProfile))
-	mux.HandleFunc("PUT /v1/me/avatar", s.authorized(s.putAvatar))
-	mux.HandleFunc("DELETE /v1/me/avatar", s.authorized(s.deleteAvatar))
-	mux.HandleFunc("GET /v1/members/{member}/avatar/{revision}", s.authorized(s.getAvatar))
-	mux.HandleFunc("GET /v1/session", s.authorized(s.session))
-	mux.HandleFunc("GET /v1/diagnostics", s.authorized(s.diagnostics))
-	mux.HandleFunc("POST /v1/logout", s.authorized(s.logout))
-	mux.HandleFunc("GET /v1/identity/devices", s.authorized(s.getDevices))
-	mux.HandleFunc("PATCH /v1/identity/devices/{device}", s.authorized(s.renameDevice))
-	mux.HandleFunc("DELETE /v1/identity/devices/{device}", s.authorized(s.revokeDevice))
-	mux.HandleFunc("GET /v1/identity/blacklist", s.authorized(s.getBlacklist))
-	mux.HandleFunc("GET /v1/identity/signals/{after}", s.authorized(s.getIdentitySignals))
-	mux.HandleFunc("POST /v1/identity/signals", s.authorized(s.sendIdentitySignal))
-	mux.HandleFunc("GET /v1/state", s.authorized(s.getState))
-	mux.HandleFunc("GET /v1/events", s.authorized(s.events))
-	mux.HandleFunc("POST /v1/rooms/{room}/preflight", s.authorized(s.preflight))
-	mux.HandleFunc("POST /v1/rooms/{room}/reserve", s.authorized(s.join))
-	mux.HandleFunc("POST /v1/rooms/{room}/join", s.authorized(s.join))
-	mux.HandleFunc("POST /v1/rooms/{room}/media-token", s.authorized(s.refreshMediaToken))
-	mux.HandleFunc("POST /v1/rooms/{room}/leave", s.authorized(s.leave))
-	if s.attachments != nil {
-		mux.HandleFunc("POST /v1/rooms/{room}/attachments", s.authorized(s.createAttachment))
-		mux.HandleFunc("GET /v1/rooms/{room}/attachments", s.authorized(s.attachmentList))
-		mux.HandleFunc("GET /v1/rooms/{room}/attachments/events", s.authorized(s.attachmentEvents))
-		mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/cancel", s.authorized(s.changeAttachment))
-		mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/pause", s.authorized(s.changeAttachment))
-		mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/complete", s.authorized(s.changeAttachment))
-		mux.HandleFunc("POST /v1/rooms/{room}/attachments/{attachment}/received", s.authorized(s.receiveAttachment))
-		mux.HandleFunc("GET /v1/rooms/{room}/attachments/{attachment}", s.authorized(s.attachment))
-		mux.HandleFunc("PUT /v1/rooms/{room}/attachments/{attachment}/chunks/{chunk}", s.authorized(s.attachmentChunk))
-		mux.HandleFunc("GET /v1/rooms/{room}/attachments/{attachment}/chunks/{chunk}", s.authorized(s.attachmentChunk))
-	}
-	s.Handler = mux
-	return s
-}
-
-func (s *Server) authorized(next func(http.ResponseWriter, *http.Request, store.Member)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		token := httprequest.Bearer(r)
-		if token == "" {
-			httpresponse.Error(w, 401, "UNAUTHORIZED", "请使用 Passkey 登录")
-			return
-		}
-		member, err := s.store.MemberByCredential(r.Context(), token)
-		if errors.Is(err, store.ErrNotFound) {
-			httpresponse.Error(w, 401, "UNAUTHORIZED", "登录已失效、到期或已在其他设备登录，请重新认证")
-			return
-		}
-		if err != nil {
-			s.internalError(w, r, err)
-			return
-		}
-		if !member.Enabled {
-			httpresponse.Error(w, 403, "MEMBER_DISABLED", "成员访问已停用，请联系维护者")
-			return
-		}
-		logging.Annotate(r.Context(), "member_id", member.ID)
-		next(w, r, member)
-	}
-}
-
-func (s *Server) me(w http.ResponseWriter, r *http.Request, member store.Member) {
-	p, err := s.store.MemberProfile(r.Context(), member.ID)
+func New(db *store.Store, keys *authorization.Server, logger *slog.Logger) (*Server, error) {
+	timeouts, err := config.RoomWaiting()
 	if err != nil {
-		s.profileError(w, r, err)
-		return
+		return nil, err
 	}
-	httpresponse.JSON(w, 200, p)
-}
-
-func readRoomJSON(w http.ResponseWriter, r *http.Request, target any) bool {
-	if !httprequest.Object(http.MaxBytesReader(w, r.Body, 1024), target) {
-		httpresponse.Error(w, http.StatusBadRequest, "BAD_REQUEST", "请提交有效的入房 JSON 对象")
-		return false
-	}
-	return true
-}
-
-func (s *Server) roomError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, store.ErrMaintenance) {
-		maintenanceError(w)
-		return
-	}
-	if passwordError(w, err) {
-		return
-	}
-	if errors.Is(err, store.ErrNotFound) {
-		httpresponse.Error(w, 404, "ROOM_NOT_FOUND", "房间不存在")
-		return
-	}
-	if errors.Is(err, store.ErrAdmissionChanged) {
-		httpresponse.Error(w, 409, "ADMISSION_CHANGED", "入房请求已过时或失效，请重新加入")
-		return
-	}
-	s.internalError(w, r, err)
-}
-func maintenanceError(w http.ResponseWriter) {
-	httpresponse.Error(w, http.StatusServiceUnavailable, "MAINTENANCE_ACTIVE", "服务正在维护，暂不接受新入房或新附件，请等待维护结束")
-}
-func (s *Server) join(w http.ResponseWriter, r *http.Request, m store.Member) {
-	if strings.HasSuffix(r.URL.Path, "/join") {
-		defer s.joinLatency.ObserveSince(time.Now())
-	}
-	var request struct {
-		Sequence int64  `json:"join_sequence"`
-		Proof    string `json:"preflight_proof"`
-	}
-	if !readRoomJSON(w, r, &request) {
-		return
-	}
-	if request.Sequence <= 0 {
-		s.roomError(w, r, store.ErrAdmissionChanged)
-		return
-	}
-	cfg, err := s.store.Room(r.Context(), r.PathValue("room"))
+	issuer, err := room.LoadIssuer(db)
 	if err != nil {
-		s.roomError(w, r, err)
-		return
+		return nil, err
 	}
-	logging.Annotate(r.Context(), "room_id", cfg.RoomID, "join_sequence", request.Sequence)
-	revision, valid := s.preflightProofs.verify(request.Proof, m, cfg.RoomID, request.Sequence, time.Now())
-	if !valid {
-		httpresponse.Error(w, 403, "ROOM_PREFLIGHT_EXPIRED", "入房预校验已失效，请重新验证")
-		return
+	dir := filepath.Dir(db.Path())
+	files, err := NewAttachmentStorage(db, logger, filepath.Join(dir, "attachments"), filepath.Join(dir, "keys"))
+	if err != nil {
+		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	return &Server{
+		store: db, keys: keys, avatarProcessing: make(chan struct{}, 2), logger: logger,
+		groups: group.New(db, timeouts), attachments: files, issuer: issuer, signalURL: "ws://livekit:7880/rtc/v1",
+	}, nil
+}
+func (s *Server) Close() error { return s.attachments.Close() }
+func (s *Server) Run(ctx context.Context) {
+	var workers sync.WaitGroup
+	workers.Go(func() { s.groups.Run(ctx) })
+	workers.Go(func() { s.attachments.Monitor(ctx) })
+	workers.Go(func() { s.store.MonitorMaintenance(ctx, s.logger) })
+	media := room.New("http://livekit:7880", s.issuer.APIKey, s.issuer.APISecret)
+	queue := s.store.MediaCleanup(media.RemoveParticipant)
+	cleanup := logging.FailureTracker{Logger: s.logger.With("module", "media"), Event: "media.cleanup"}
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for ctx.Err() == nil {
+		s.sas.prune(time.Now(), "")
+		wake := s.store.Changes().Admissions()
+		work, cancel := context.WithTimeout(ctx, 2*time.Second)
+		pending, age, err := queue.Drain(work)
+		cancel()
+		cleanup.Observe(ctx, err, "pending", pending, "oldest_failure_ms", age.Milliseconds())
+		select {
+		case <-ctx.Done():
+		case <-wake:
+		case <-t.C:
+		}
+	}
+	workers.Wait()
+}
+
+type Tunnel struct {
+	server   *Server
+	binding  []byte
+	lifetime context.Context
+	cancel   context.CancelFunc
+
+	// mu prevents registering new HTTP/2 handlers once Close starts draining.
+	active     sync.WaitGroup
+	authMu     sync.Mutex
+	mu         sync.Mutex
+	login      string
+	session    context.Context
+	endSession context.CancelFunc
+	proof      *store.LoginProof
+	intent     *adminhttp.Intent
+	closed     bool
+
+	queries, reports, invitations, heartbeats *rate.Limiter
+}
+
+func connectionID() string { var b [32]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
+
+func (s *Server) Open(binding []byte) *Tunnel {
+	lifetime, cancel := context.WithCancel(context.Background())
+	return &Tunnel{
+		server: s, binding: binding, login: connectionID(), intent: &adminhttp.Intent{}, lifetime: lifetime, cancel: cancel,
+		queries: rate.NewLimiter(32, 48), reports: rate.NewLimiter(8, 16),
+		invitations: rate.NewLimiter(2, 10), heartbeats: rate.NewLimiter(4, 8),
+	}
+}
+
+func (t *Tunnel) Close() error {
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+	t.cancel()
+	t.active.Wait()
+	t.authMu.Lock()
+	defer t.authMu.Unlock()
+	t.mu.Lock()
+	login, p, end := t.login, t.proof, t.endSession
+	t.proof, t.session, t.endSession = nil, nil, nil
+	t.server.sas.prune(time.Now(), login)
+	t.mu.Unlock()
+	if end != nil {
+		end()
+	}
+	if p != nil {
+		p.Clear()
+	}
+	clear(t.binding)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	if strings.HasSuffix(r.URL.Path, "/reserve") {
-		a, err := s.store.ReserveRoom(ctx, m, cfg.RoomID, request.Sequence, revision)
+	return t.server.store.Disconnect(ctx, login)
+}
+
+// Capture a distinct login ID per successful authentication. Work that was
+// already reading a request body must never inherit a later login's rights.
+func (t *Tunnel) authenticate(ctx context.Context, login, path string, wire []byte) (any, error) {
+	t.authMu.Lock()
+	defer t.authMu.Unlock()
+	t.mu.Lock()
+	if t.closed || t.login != login {
+		t.mu.Unlock()
+		return nil, store.ErrDenied
+	}
+	p := t.proof
+	t.proof = nil
+	t.mu.Unlock()
+	if p != nil {
+		defer p.Clear()
+	}
+	db := t.server.store
+	var session context.Context
+	var endSession context.CancelFunc
+	var result any
+	switch path {
+	case "/activate/challenge", "/login/challenge":
+		var a struct {
+			Account []byte `cbor:"account"`
+			Device  []byte `cbor:"device"`
+		}
+		if err := httprequest.Decode(wire, &a); err != nil {
+			return nil, err
+		}
+		ct, next, err := db.Challenge(ctx, t.server.keys.Instance, a.Account, a.Device, t.binding, path == "/activate/challenge")
 		if err != nil {
-			s.roomError(w, r, err)
+			return nil, err
+		}
+		t.mu.Lock()
+		t.proof = next
+		t.mu.Unlock()
+		return ct, nil
+	case "/logout":
+		if err := httprequest.Decode(wire, &struct{}{}); err != nil {
+			return nil, err
+		}
+		if _, err := db.Current(ctx, login); err != nil {
+			return nil, err
+		}
+		if err := db.Logout(ctx, login); err != nil {
+			return nil, err
+		}
+		login = connectionID()
+	case "/activate", "/login":
+		var a struct {
+			MAC       []byte `cbor:"mac"`
+			Confirmed bool   `cbor:"backup_confirmed,omitempty"`
+			store.LoginCondition
+		}
+		if err := httprequest.Decode(wire, &a); err != nil {
+			return nil, err
+		}
+		if (path == "/activate") != a.Confirmed || p == nil || (a.Confirmed && (a.Previous != nil || a.OnlyIfIdle)) {
+			return nil, store.ErrDenied
+		}
+		if _, err := db.Current(ctx, login); err == nil {
+			return nil, store.ErrDenied
+		} else if !errors.Is(err, store.ErrDenied) {
+			return nil, err
+		}
+		login = connectionID()
+		if a.Confirmed {
+			if err := db.Finish(ctx, login, p, a.MAC, true); err != nil {
+				return nil, err
+			}
+		} else {
+			marker, err := db.FinishLogin(ctx, login, p, a.MAC, a.LoginCondition)
+			if err != nil {
+				return nil, err
+			}
+			result = map[string]any{"continuity": marker}
+			m, err := db.Current(t.lifetime, login)
+			if err == nil {
+				session, endSession, err = db.WatchSession(t.lifetime, m, "", "")
+			}
+			if err != nil {
+				// Finish already committed. Keep the ID for Close to retry
+				// cleanup if the database is temporarily unavailable.
+				t.replaceLogin(login, nil, nil)
+				cleanup, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				defer cancel()
+				return nil, errors.Join(err, db.Disconnect(cleanup, login))
+			}
+		}
+	default:
+		return nil, store.ErrNotFound
+	}
+	t.replaceLogin(login, session, endSession)
+	return result, nil
+}
+
+func (t *Tunnel) replaceLogin(login string, session context.Context, endSession context.CancelFunc) {
+	t.mu.Lock()
+	t.server.sas.prune(time.Now(), t.login)
+	endPrevious := t.endSession
+	t.login = login
+	t.session, t.endSession = session, endSession
+	if session != nil {
+		// An account takeover or revocation also ends its in-memory SAS exchanges.
+		context.AfterFunc(session, func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.server.sas.prune(time.Now(), login)
+		})
+	}
+	t.intent = &adminhttp.Intent{}
+	t.mu.Unlock()
+	if endPrevious != nil {
+		endPrevious()
+	}
+}
+
+func (s *Server) logFailure(ctx context.Context, operation string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	kind := logging.ErrorKind(err)
+	if errors.Is(err, errCiphertextSize) {
+		kind = "ciphertext_size"
+	}
+	s.logger.ErrorContext(ctx, "Request failed", "event", "request.failed", "operation", operation, "error_kind", kind)
+}
+
+func (s *Server) internalError(w http.ResponseWriter, r *http.Request, operation string, err error) {
+	if r.Context().Err() != nil {
+		return
+	}
+	s.logFailure(r.Context(), operation, err)
+	http.Error(w, "INTERNAL", http.StatusInternalServerError)
+}
+
+func (t *Tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != "POST" || r.URL.RawQuery != "" || r.URL.RawPath != "" {
+		http.NotFound(w, r)
+		return
+	}
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	t.active.Add(1)
+	login, session := t.login, t.session
+	t.mu.Unlock()
+	defer t.active.Done()
+	ctx, cancel := context.WithCancel(r.Context())
+	stop := context.AfterFunc(t.lifetime, cancel)
+	defer stop()
+	defer cancel()
+	r = r.WithContext(ctx)
+	if r.URL.Path == "/room/signal" {
+		t.proxySignal(w, r)
+		return
+	}
+	if r.Header.Get("Content-Type") != "application/cbor" {
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
+	var detach func() bool
+	if session != nil && session.Err() == nil {
+		detach = context.AfterFunc(session, cancel)
+		defer detach()
+	}
+	defer interruptStream(ctx, w)()
+	limit := int64(256 << 10)
+	switch r.URL.Path {
+	case "/sas/open":
+		limit = 8 << 10
+	case "/sas/send":
+		limit = 5 << 10
+	case "/sas/next", "/sas/join", "/sas/cancel", "/sas/decline":
+		limit = 256
+	case "/room/group/chat":
+		limit = (16 << 10) + 1024
+	case "/room/group/report":
+		limit = 4 << 10
+	case "/room/group/pair":
+		limit = (4 << 10) + 1024
+	case "/room/group/offer":
+		limit = (32 << 10) + (4 << 10)
+	case "/room/group/publish":
+		limit += 1024
+	}
+	wire, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	defer clear(wire)
+	// Only detach after the body has arrived. These operations can end
+	// their own login and must still return the transaction result.
+	switch r.URL.Path {
+	case "/logout", "/admin/ban-account", "/admin/ban-device", "/activate", "/login":
+		if detach != nil {
+			detach()
+		}
+	}
+	switch r.URL.Path {
+	case "/events":
+		t.lobbyEvents(w, r, login, session, wire)
+		return
+	case "/room/events":
+		t.roomEvents(w, r, login, session, wire)
+		return
+	case "/files/events":
+		t.fileEvents(w, r, login, session, wire)
+		return
+	}
+	out, err := t.handle(r.Context(), login, r.URL.Path, r.Header.Get("Chirp-Intent"), wire)
+	code := http.StatusOK
+	var replaced *group.RoundReplaced
+	switch {
+	case err == nil:
+	case errors.As(err, &replaced):
+		code = http.StatusConflict
+		out = replaced
+	case errors.Is(err, adminhttp.ErrConfirm):
+		code = http.StatusPreconditionRequired
+	case errors.Is(err, store.ErrLoginExpired):
+		code = http.StatusConflict
+		out = "LOGIN_EXPIRED"
+	case errors.Is(err, store.ErrDenied), errors.Is(err, store.ErrProfileSessionChanged):
+		code = http.StatusForbidden
+		out = "DENIED"
+	case errors.Is(err, store.ErrRoomFull):
+		code = http.StatusConflict
+		out = "ROOM_FULL"
+	case errors.Is(err, errSASPeerBusy):
+		code = http.StatusConflict
+		out = "SAS_PEER_BUSY"
+	case errors.Is(err, group.ErrBusy):
+		code = http.StatusTooManyRequests
+		out = "BUSY"
+	case errors.Is(err, store.ErrMaintenance):
+		code = http.StatusServiceUnavailable
+		out = "MAINTENANCE"
+	case errors.Is(err, store.ErrAdmissionChanged), errors.Is(err, store.ErrRoomPasswordWrong), errors.Is(err, store.ErrRoomPasswordRequired):
+		code = http.StatusForbidden
+		out = "DENIED"
+	case errors.Is(err, store.ErrAttachmentQuota):
+		code = http.StatusRequestEntityTooLarge
+		out = "ATTACHMENT_QUOTA"
+	case errors.Is(err, store.ErrNotFound):
+		code = http.StatusNotFound
+		out = "NOT_FOUND"
+	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrWindowChanged), errors.Is(err, store.ErrRoomPasswordChanged), errors.Is(err, store.ErrAttachmentConflict):
+		code = http.StatusConflict
+		out = "CONFLICT"
+	case errors.Is(err, store.ErrPasswordBusy), errors.Is(err, errAvatarBusy):
+		code = http.StatusServiceUnavailable
+		out = "BUSY"
+	case errors.Is(err, store.ErrReservedNickname):
+		code = http.StatusBadRequest
+		out = "RESERVED_NICKNAME"
+	case errors.Is(err, store.ErrAttachmentInvalid), errors.Is(err, httprequest.ErrCBOR), errors.Is(err, identity.ErrInvalid), errors.Is(err, store.ErrInvalid),
+		errors.Is(err, store.ErrInvalidName), errors.Is(err, store.ErrInvalidRoomDescription), errors.Is(err, store.ErrInvalidRoomPassword),
+		errors.Is(err, store.ErrDefaultRoom), errors.Is(err, store.ErrWindowInvalid), errors.Is(err, errInvalidAvatar):
+		code = http.StatusBadRequest
+		out = "INVALID"
+	default:
+		if ctx.Err() != nil {
 			return
 		}
-		httpresponse.JSON(w, 200, struct {
-			store.RoomAdmission
-			Identity string `json:"participant_identity"`
-			Name     string `json:"display_name"`
-			URL      string `json:"livekit_url"`
-		}{a, a.Identity(), cfg.DisplayName, s.wsURL})
-		return
+		t.server.logFailure(ctx, "tunnel.handle", err)
+		code = http.StatusInternalServerError
+		out = "INTERNAL"
 	}
-	if err = s.store.CheckJoinStart(ctx, m, cfg.RoomID, request.Sequence); err != nil {
-		s.roomError(w, r, err)
-		return
+	if out == nil {
+		out = struct{}{}
 	}
-	if err = s.media.EnsureRoom(ctx, cfg.RoomID); err != nil {
-		logging.Annotate(r.Context(), "stage", "media.ensure_room")
-		s.mediaError(w, r, err)
-		return
-	}
-	admission, err := s.store.JoinRoom(ctx, m, cfg.RoomID, request.Sequence, revision)
-	if err != nil {
-		s.roomError(w, r, err)
-		return
-	}
-	token, expires, err := s.issuer.Issue(m, admission)
-	if err != nil {
-		if rollbackErr := s.store.LeaveRoom(ctx, m, cfg.RoomID, admission.EntryID); rollbackErr != nil {
-			logging.Request(r, s.logger).Error("Room admission rollback failed", "event", "room.join_rollback_failed", "error", rollbackErr)
+	data, err := httprequest.Encode(out)
+	if err != nil || len(data) > (256<<10)+1024 {
+		if err != nil {
+			t.server.logFailure(ctx, "tunnel.encode", err)
+		} else {
+			t.server.logger.ErrorContext(ctx, "Response too large", "event", "response.too_large", "bytes", len(data))
 		}
-		s.internalError(w, r, err)
-		return
+		code = http.StatusInternalServerError
+		data, _ = httprequest.Encode("INTERNAL")
 	}
-	logging.Request(r, s.logger).Info("Room admission issued", "event", "room.joined", "entry_id", admission.EntryID)
-	httpresponse.JSON(w, 200, struct {
-		DisplayName string `json:"display_name"`
-		store.RoomAdmission
-		LiveKitURL string `json:"livekit_url"`
-		Identity   string `json:"participant_identity"`
-		Token      string `json:"token"`
-		ExpiresAt  string `json:"expires_at"`
-		Protocol   string `json:"key_protocol"`
-		Transport  string `json:"media_transport"`
-		E2EE       bool   `json:"e2ee_required"`
-	}{cfg.DisplayName, admission, s.wsURL, admission.Identity(), token, expires.Format(time.RFC3339), group.Protocol, "udp", true})
-}
-func (s *Server) leave(w http.ResponseWriter, r *http.Request, m store.Member) {
-	var request struct {
-		EntryID string `json:"entry_id"`
-	}
-	if !readRoomJSON(w, r, &request) {
-		return
-	}
-	if err := s.store.CancelReservation(r.Context(), m, r.PathValue("room"), request.EntryID); err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	if err := s.store.LeaveRoom(r.Context(), m, r.PathValue("room"), request.EntryID); err != nil {
-		s.roomError(w, r, err)
-		return
-	}
-	logging.Request(r, s.logger).Info("Room admission released", "event", "room.left", "room_id", r.PathValue("room"), "entry_id", request.EntryID)
-	w.WriteHeader(http.StatusNoContent)
+	w.Header().Set("Content-Type", "application/cbor")
+	w.WriteHeader(code)
+	_, _ = w.Write(data)
 }
 
-// A fresh SFU connection for a new MLS generation keeps the same admission.
-// Only the group protocol can renew that admission.
-func (s *Server) refreshMediaToken(w http.ResponseWriter, r *http.Request, m store.Member) {
-	var request struct {
-		EntryID string `json:"entry_id"`
+func (t *Tunnel) handle(ctx context.Context, login, path, confirm string, wire []byte) (any, error) {
+	t.mu.Lock()
+	stale, session, intent := t.closed || login != t.login, t.session, t.intent
+	t.mu.Unlock()
+	s := t.server
+	db := s.store
+	keys := s.keys
+	site := keys.Instance.Site
+	if stale || !time.Now().Before(keys.Certificate.Leaf.NotAfter) {
+		return nil, store.ErrDenied
 	}
-	if !readRoomJSON(w, r, &request) {
-		return
+	// Bound refreshes before they contend for SQL or the coordinator lock.
+	// No waiting activity spends the stream's build, chat or permit tokens.
+	switch path {
+	case "/room/preflight", "/room/reserve", "/room/group/state":
+		if !t.queries.Allow() {
+			return nil, group.ErrBusy
+		}
+	case "/room/group/report":
+		if !t.reports.Allow() {
+			return nil, group.ErrBusy
+		}
+	case "/room/heartbeat":
+		if !t.heartbeats.Allow() {
+			return nil, group.ErrBusy
+		}
+	case "/sas/open":
+		if session != nil && !t.invitations.Allow() {
+			return nil, group.ErrBusy
+		}
 	}
-	admission := store.RoomAdmission{MemberID: m.ID, LoginID: m.LoginID, RoomID: r.PathValue("room"), EntryID: request.EntryID}
-	identity := admission.Identity()
-	allowed, err := s.store.AdmissionAllowed(r.Context(), admission.RoomID, identity)
+	if err := db.CurrentGeneration(ctx, keys.Instance.Generation); err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(path, "/sas/") {
+		return t.sasAction(ctx, login, path, session, wire)
+	}
+	decode := func(v any) error { return httprequest.Decode(wire, v) }
+	switch path {
+	case "/register", "/recover":
+		var a store.Application
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		return db.Apply(ctx, site, path[1:], a)
+	case "/request":
+		var a struct {
+			Request string `cbor:"request"`
+		}
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		return db.Request(ctx, a.Request)
+	case "/activate/challenge", "/login/challenge", "/activate", "/login", "/logout":
+		return t.authenticate(ctx, login, path, wire)
+	case "/pair/pickup":
+		var a struct {
+			Claim []byte `cbor:"claim"`
+		}
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		return db.Pickup(ctx, a.Claim)
+	}
+	if session == nil || session.Err() != nil {
+		return nil, store.ErrDenied
+	}
+	m, err := db.Current(ctx, login)
 	if err != nil {
-		s.internalError(w, r, err)
-		return
+		return nil, err
 	}
-	if !allowed {
-		s.roomError(w, r, store.ErrAdmissionChanged)
-		return
+	if op, ok := strings.CutPrefix(path, "/room/group/"); ok {
+		switch op {
+		case "report":
+			var q group.Report
+			if err := decode(&q); err != nil {
+				return nil, err
+			}
+			return nil, s.groups.Report(ctx, m, q)
+		case "state", "pair", "abort", "offer", "offers", "consent", "consents",
+			"packages", "publish", "welcome", "ready", "readies", "accept", "chat", "permit":
+		default:
+			return nil, store.ErrNotFound
+		}
+		var q group.Request
+		if err := decode(&q); err != nil {
+			return nil, err
+		}
+		return s.groups.Handle(ctx, m, op, q)
 	}
-	token, expires, err := s.issuer.Issue(m, admission)
-	if err != nil {
-		s.internalError(w, r, err)
-		return
+	if op, ok := strings.CutPrefix(path, "/files/"); ok {
+		return s.transfer(ctx, m, op, wire)
 	}
-	httpresponse.JSON(w, 200, struct {
-		RoomID   string `json:"room_id"`
-		EntryID  string `json:"entry_id"`
-		Identity string `json:"participant_identity"`
-		Token    string `json:"token"`
-		Expires  string `json:"expires_at"`
-	}{admission.RoomID, admission.EntryID, identity, token, expires.Format(time.RFC3339)})
-}
-
-func (s *Server) internalError(w http.ResponseWriter, r *http.Request, err error) {
-	logging.Request(r, s.logger).Error("API operation failed", "event", "api.operation_failed", "error", err)
-	httpresponse.Error(w, 500, "INTERNAL_ERROR", "服务暂时出现错误")
-}
-
-func (s *Server) mediaError(w http.ResponseWriter, r *http.Request, err error) {
-	logging.Request(r, s.logger).Warn("LiveKit management request failed", "event", "media.operation_failed", "error", err)
-	httpresponse.Error(w, 503, "MEDIA_SERVICE_UNAVAILABLE", "语音服务暂时不可用")
-}
-
-func (s *Server) session(w http.ResponseWriter, r *http.Request, member store.Member) {
-	httpresponse.JSON(w, 200, struct {
-		Member              store.Member `json:"member"`
-		ExpiresAt           int64        `json:"expires_at"`
-		ParticipantIdentity string       `json:"participant_identity"`
-		JoinSequence        int64        `json:"join_sequence"`
-	}{member, member.CredentialExpiresAt, member.ParticipantIdentity(), member.JoinSequence})
-}
-
-func (s *Server) logout(w http.ResponseWriter, r *http.Request, member store.Member) {
-	if err := s.store.RevokeClientCredential(r.Context(), httprequest.Bearer(r)); err != nil {
-		s.internalError(w, r, err)
-		return
+	if strings.HasPrefix(path, "/room/") {
+		return s.roomAction(ctx, m, path, wire)
 	}
-	logging.Request(r, s.logger).Info("Client session revoked", "event", "auth.client_logout")
-	w.WriteHeader(http.StatusNoContent)
+	if strings.HasPrefix(path, "/admin/") {
+		return intent.Handle(ctx, db, site, login, path, confirm, wire)
+	}
+	switch path {
+	case "/state":
+		if err = decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		return s.lobbyState(ctx, m)
+	case "/me":
+		if err = decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		account, err := hex.DecodeString(m.ID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"account": account, "device": m.Device, "name": m.DisplayName, "is_admin": m.IsAdmin}, nil
+	case "/devices":
+		if err = decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		return db.Devices(ctx, login, false)
+	case "/pair":
+		var a struct {
+			Cert []byte `cbor:"cert"`
+			Box  []byte `cbor:"box"`
+		}
+		if err = decode(&a); err != nil {
+			return nil, err
+		}
+		return db.Pair(ctx, site, login, a.Cert, a.Box)
+	case "/revoke":
+		var a struct {
+			Device    []byte `cbor:"device"`
+			Statement []byte `cbor:"statement"`
+		}
+		if err = decode(&a); err != nil {
+			return nil, err
+		}
+		return nil, db.Revoke(ctx, site, login, a.Device, a.Statement)
+	case "/status/targets":
+		if err = decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		return db.StatusTargets(ctx, login)
+	case "/status":
+		var a struct {
+			Account []byte `cbor:"account"`
+			Device  []byte `cbor:"device"`
+			Nonce   []byte `cbor:"nonce"`
+		}
+		if err = decode(&a); err != nil {
+			return nil, err
+		}
+		issued := time.Now()
+		d, err := db.Status(ctx, login, hex.EncodeToString(a.Account), a.Device)
+		if err != nil {
+			return nil, err
+		}
+		return keys.Snapshot(a.Nonce, issued, d)
+	case "/sync/get":
+		if err = decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		return db.Sync(ctx, login, nil)
+	case "/sync/put":
+		var a store.Sync
+		if err = decode(&a); err != nil {
+			return nil, err
+		}
+		return db.Sync(ctx, login, &a)
+	case "/profiles":
+		if err = decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		return db.MemberProfiles(ctx)
+	case "/profile/name":
+		var a struct {
+			Name string `cbor:"name"`
+		}
+		if err = decode(&a); err != nil {
+			return nil, err
+		}
+		return db.UpdateOwnDisplayName(ctx, m, a.Name)
+	case "/profile/avatar":
+		var a struct {
+			Account  []byte `cbor:"account"`
+			Revision string `cbor:"revision"`
+		}
+		if err = decode(&a); err != nil {
+			return nil, err
+		}
+		return db.MemberAvatar(ctx, hex.EncodeToString(a.Account), a.Revision)
+	case "/profile/avatar/set":
+		var a struct {
+			Image []byte `cbor:"image"`
+		}
+		if err = decode(&a); err != nil {
+			return nil, err
+		}
+		data, err := s.processAvatar(ctx, a.Image)
+		if err != nil {
+			return nil, err
+		}
+		return db.SetOwnAvatar(ctx, m, data)
+	case "/profile/avatar/delete":
+		if err = decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		return db.DeleteOwnAvatar(ctx, m)
+	}
+	return nil, store.ErrNotFound
 }

@@ -100,7 +100,7 @@ func (s *Store) CheckRoomPassword(ctx context.Context, roomID, password string) 
 	return revision, nil
 }
 
-func (s *Store) SetRoomPassword(ctx context.Context, roomID, password string) (RoomConfig, error) {
+func (s *Store) SetRoomPassword(ctx context.Context, login string, roomID, password string) (RoomConfig, error) {
 	if !ValidRoomID(roomID) {
 		return RoomConfig{}, ErrNotFound
 	}
@@ -114,22 +114,22 @@ func (s *Store) SetRoomPassword(ctx context.Context, roomID, password string) (R
 		return RoomConfig{}, err
 	}
 	defer clear(hash)
-	result, err := s.write(ctx, "UPDATE room_settings SET password_salt=?, password_hash=?, password_revision=password_revision+1 WHERE room_id=? AND deleted=0", salt[:], hash, roomID)
+	result, err := s.adminWrite(ctx, login, "UPDATE room_settings SET password_salt=?, password_hash=?, password_revision=password_revision+1 WHERE room_id=? AND deleted=0", salt[:], hash, roomID)
 	if err = changed(result, err); err != nil {
 		return RoomConfig{}, err
 	}
-	s.changes.StateChanged()
+	s.changes.accessChanged("room/" + roomID)
 	return s.Room(ctx, roomID)
 }
 
-func (s *Store) ClearRoomPassword(ctx context.Context, roomID string) (RoomConfig, error) {
+func (s *Store) ClearRoomPassword(ctx context.Context, login string, roomID string) (RoomConfig, error) {
 	if !ValidRoomID(roomID) {
 		return RoomConfig{}, ErrNotFound
 	}
-	result, err := s.write(ctx, "UPDATE room_settings SET password_salt=NULL, password_hash=NULL, password_revision=password_revision+1 WHERE room_id=? AND deleted=0", roomID)
+	result, err := s.adminWrite(ctx, login, "UPDATE room_settings SET password_salt=NULL, password_hash=NULL, password_revision=password_revision+1 WHERE room_id=? AND deleted=0", roomID)
 	if err = changed(result, err); err != nil {
 		return RoomConfig{}, err
 	}
-	s.changes.StateChanged()
+	s.changes.accessChanged("room/" + roomID)
 	return s.Room(ctx, roomID)
 }

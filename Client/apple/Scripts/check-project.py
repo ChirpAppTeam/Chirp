@@ -28,6 +28,7 @@ def visit(identifier, directory):
     path = directory / item.get("path", "")
     if item["isa"] == "PBXFileReference":
         paths[identifier] = path.resolve()
+        require(path.exists(), f"Missing project file: {path}")
     for child in item.get("children", []):
         visit(child, path)
 
@@ -51,21 +52,63 @@ def phase_files(target, phase_type):
     return set(result)
 
 
+def check_images(folder):
+    entries = json.loads((folder / "Contents.json").read_text())["images"]
+    require(bool(entries), f"Empty image set: {folder.name}")
+    for image in entries:
+        require((folder / image.get("filename", "")).is_file(), f"{folder.name}: missing image {image}")
+    return entries
+
+
 shared = set((APPLE / "Shared").rglob("*.swift"))
-# Test-only helpers may be symlinked to the MLS package's shared fixtures.
 tests = {path.resolve() for path in (APPLE / "Tests").glob("*.swift")}
 manifest = APPLE / "Shared/Resources/PrivacyInfo.xcprivacy"
+brand = APPLE / "Shared/Brand.xcassets"
+check_images(brand / "ChirpBrandMark.imageset")
+for name in ("ChirpTide", "ChirpTidePanorama"):
+    images = check_images(brand / f"{name}.imageset")
+    require(any(not image.get("appearances") for image in images), f"{name}: missing daylight artwork")
+    dark = {"appearance": "luminosity", "value": "dark"}
+    require(any(dark in image.get("appearances", []) for image in images), f"{name}: missing night artwork")
+
+documents = {
+    "cn.youzifeile.chirp.chirpkey": ("chirpkey", "ChirpKey"),
+    "cn.youzifeile.chirp.log": ("chirplog", "ChirpLog"),
+}
+thumbnail_id, thumbnails = targets["ChirpThumbnails"]
+thumbnail_resources = phase_files(thumbnails, "PBXResourcesBuildPhase")
+extension = plistlib.loads((APPLE / "iOS/Thumbnails/Info.plist").read_bytes())["NSExtension"]
+require(extension["NSExtensionPointIdentifier"] == "com.apple.quicklook.thumbnail" and
+        set(extension["NSExtensionAttributes"]["QLSupportedContentTypes"]) == set(documents),
+        "ChirpThumbnails must provide thumbnails for both Chirp file types")
+ios = targets["Chirp-iOS"][1]
+ios_phases = [objects[identifier] for identifier in ios["buildPhases"]]
+plugins = {objects[entry].get("fileRef") for phase in ios_phases
+           if phase["isa"] == "PBXCopyFilesBuildPhase" and str(phase["dstSubfolderSpec"]) == "13"
+           for entry in phase["files"]}
+require(any(objects[dep].get("target") == thumbnail_id for dep in ios["dependencies"]) and
+        thumbnails["productReference"] in plugins, "Chirp-iOS must build and embed the thumbnail extension")
+for _, stem in documents.values():
+    require(APPLE / f"iOS/{stem}Badge.png" in thumbnail_resources, f"Missing {stem} badge in the thumbnail extension")
+
 for platform in ("macOS", "iOS"):
     app_id, app = targets[f"Chirp-{platform}"]
     test_id, test = targets[f"Chirp-{platform}-Tests"]
-    expected = shared - ({APPLE / "Shared/Views/MacRoomChatLayout.swift"} if platform == "iOS" else set())
     actual = phase_files(app, "PBXSourcesBuildPhase")
-    require(actual == expected, f'{app["name"]}: source membership differs: {sorted(map(str, actual ^ expected))}')
+    require(actual == shared, f'{app["name"]}: source membership differs: {sorted(map(str, actual ^ shared))}')
     actual_tests = phase_files(test, "PBXSourcesBuildPhase")
     require(actual_tests == tests, f'{test["name"]}: test membership differs: {sorted(map(str, actual_tests ^ tests))}')
-    require(manifest in phase_files(app, "PBXResourcesBuildPhase"), f'{app["name"]}: missing application privacy manifest')
-    require(APPLE / "Shared/Resources/AuthorizationTrust.json" in phase_files(app, "PBXResourcesBuildPhase"),
-            f'{app["name"]}: missing bundled authorization trust configuration')
+    resources = phase_files(app, "PBXResourcesBuildPhase")
+    assets = APPLE / platform / "Assets.xcassets"
+    for catalog in (brand, assets):
+        require(catalog in resources, f'{app["name"]}: missing asset catalog {catalog.name}')
+    check_images(assets / "AppIcon.appiconset")
+    for sound in ("JoinTheRoom.mp3", "LeftTheRoom.mp3", "VerificationNeeded.m4a"):
+        path = APPLE / f"Shared/Resources/Sounds/{sound}"
+        require(path.is_file() and path in resources, f'{app["name"]}: missing room sound {sound}')
+    require(manifest in resources, f'{app["name"]}: missing application privacy manifest')
+    require(APPLE / "Shared/Resources/AuthorizationTrust.json" not in resources,
+            f'{app["name"]}: obsolete bundled authorization trust configuration')
     require(app["productType"] == "com.apple.product-type.application", f'{app["name"]}: must produce an app bundle')
     for configuration_id in objects[app["buildConfigurationList"]]["buildConfigurations"]:
         configuration = objects[configuration_id]
@@ -77,7 +120,35 @@ for platform in ("macOS", "iOS"):
         require(not settings.get("DEVELOPMENT_TEAM"), f"{label}: do not commit a personal signing team")
         if platform == "macOS":
             require(settings.get("ENABLE_HARDENED_RUNTIME") == "YES", f"{label}: enable hardened runtime")
-        info = plistlib.loads((APPLE / settings["INFOPLIST_FILE"]).read_bytes())
+        info_path = APPLE / settings["INFOPLIST_FILE"]
+        info = plistlib.loads(info_path.read_bytes())
+        keys = [key.text for key in ET.parse(info_path).findall("./dict/key")]
+        require(len(keys) == len(set(keys)), f"{label}: duplicate top-level Info.plist key")
+        schemes = [scheme for entry in info.get("CFBundleURLTypes", []) for scheme in entry.get("CFBundleURLSchemes", [])]
+        require(schemes == ["chirp"], f"{label}: expected only the server invitation URL scheme")
+        declarations = info.get("UTExportedTypeDeclarations", [])
+        types = {item["UTTypeIdentifier"]: item for item in declarations}
+        require(len(types) == len(declarations), f"{label}: duplicate exported file type")
+        for identifier, (suffix, stem) in documents.items():
+            require(identifier in types, f"{label}: missing exported file type {identifier}")
+            declaration = types.get(identifier, {})
+            tags = declaration.get("UTTypeTagSpecification", {})
+            require(tags.get("public.filename-extension") == [suffix], f"{label}: wrong extension for {identifier}")
+            icons = declaration.get("UTTypeIconFiles", []) if platform == "iOS" else [declaration.get("UTTypeIconFile", "")]
+            expected = [f"{stem}Badge.png"] if platform == "iOS" else [f"{stem}.icns"]
+            require(icons == expected and all((APPLE / platform / icon) in resources for icon in icons),
+                    f"{label}: wrong or missing document icon for .{suffix}")
+            handlers = [item for item in info.get("CFBundleDocumentTypes", [])
+                        if identifier in item.get("LSItemContentTypes", [])]
+            if platform == "macOS" or suffix == "chirpkey":
+                require(len(handlers) == 1, f"{label}: expected one document declaration for .{suffix}")
+            for handler in handlers:
+                handler_icons = (handler.get("CFBundleTypeIconFiles", []) if platform == "iOS"
+                                 else [handler.get("CFBundleTypeIconFile")])
+                require(handler_icons == expected, f"{label}: wrong handler icon for .{suffix}")
+                if suffix == "chirplog":
+                    require(handler.get("CFBundleTypeRole") == "None" and handler.get("LSHandlerRank") == "None",
+                            f"{label}: keep .chirplog export-only")
         for key in ("NSMicrophoneUsageDescription", "NSCameraUsageDescription", "NSLocalNetworkUsageDescription"):
             require(bool(info.get(key)), f"{label}: missing {key}")
         require(not info.get("NSAppTransportSecurity", {}).get("NSAllowsArbitraryLoads"), f"{label}: unrestricted ATS exception")
@@ -86,27 +157,26 @@ for platform in ("macOS", "iOS"):
     require(any(ref.get("BlueprintIdentifier") == test_id for ref in references), f'{app["name"]}: scheme does not run its tests')
     require(any(objects[dependency].get("target") == app_id for dependency in test["dependencies"]), f'{test["name"]}: missing app dependency')
 
-ui_id, ui = targets["Chirp-iOS-AudioUITests"]
-require(ui["productType"] == "com.apple.product-type.bundle.ui-testing", "iOS audio UI checks need a UI test runner")
+ui_id, ui = targets["Chirp-iOS-UITests"]
+require(ui["productType"] == "com.apple.product-type.bundle.ui-testing", "iOS UI checks need a UI test runner")
 require(phase_files(ui, "PBXSourcesBuildPhase") == set((APPLE / "iOS/UITests").glob("*.swift")),
-        "iOS audio UI test source membership differs")
+        "iOS UI test source membership differs")
 require(any(objects[dependency].get("target") == targets["Chirp-iOS"][0] for dependency in ui["dependencies"]),
-        "iOS audio UI tests must target the actual iOS app")
-ui_scheme = ET.parse(PROJECT / "xcshareddata/xcschemes/Chirp-iOS-AudioUI.xcscheme")
+        "iOS UI tests must target the actual iOS app")
+ui_scheme = ET.parse(PROJECT / "xcshareddata/xcschemes/Chirp-iOS-UI.xcscheme")
 require(any(ref.get("BlueprintIdentifier") == ui_id for ref in ui_scheme.findall("TestAction/Testables/TestableReference/BuildableReference")),
-        "iOS audio UI scheme does not run its tests")
+        "iOS UI scheme does not run its tests")
 
 # Cross-client fixture consistency belongs to full-repository checks. Backend
 # Docker builds intentionally contain only go.mod, go.sum, cmd/ and internal/.
-go_vectors = APPLE.parents[1] / "internal/identity/testdata/v5.json"
-swift_vectors = APPLE / "MLS/Tests/ChirpMLSTests/Fixtures/v5.json"
+go_vectors = APPLE.parents[1] / "internal/identity/testdata/v6.cbor"
+swift_vectors = APPLE / "MLS/Tests/ChirpMLSTests/Fixtures/v6.cbor"
 try:
-    require(go_vectors.read_bytes() == swift_vectors.read_bytes(), "Go and Swift V5 vector resources differ")
+    require(go_vectors.read_bytes() == swift_vectors.read_bytes(), "Go and Swift V6 vector resources differ")
 except OSError as error:
-    failures.append(f"Cannot check V5 vector resources: {error}")
+    failures.append(f"Cannot check V6 vector resources: {error}")
 
-require((APPLE.parents[1] / "internal/identity/testdata/recovery-v1.json").read_bytes() == (APPLE / "MLS/Tests/ChirpMLSTests/Fixtures/recovery-v1.json").read_bytes(), "Go and Swift recovery v1 vectors differ")
 
 if failures:
     raise SystemExit("\n".join(failures))
-print(f"Project checks passed: 2 app targets, 2 hosted test targets, 1 iOS UI test target, {len(shared)} shared Swift files, {len(tests)} test files; V5 vector resources agree.")
+print(f"Project checks passed: 2 app targets, 1 thumbnail extension, 2 hosted test targets, 1 iOS UI test target, {len(shared)} shared Swift files, {len(tests)} test files; V6 vector resources agree.")

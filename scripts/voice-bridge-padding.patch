@@ -1,0 +1,55 @@
+--- a/Client/apple/Voice/ChirpVoiceReceiver.mm
++++ b/Client/apple/Voice/ChirpVoiceReceiver.mm
+@@ -3,6 +3,8 @@
+
+ #import <LiveKitWebRTC/RTCRtpSender.h>
+ #include <algorithm>
++#include <array>
++#include <atomic>
+ #include <mutex>
+ #include <CommonCrypto/CommonDigest.h>
+ #include <cstring>
+@@ -105,19 +107,33 @@
+   explicit VoiceSender(OpenFrame seal) : seal_([seal copy]) {}
+
+   size_t GetMaxCiphertextByteSize(webrtc::MediaType type, size_t size) override {
+-    return type == webrtc::MediaType::AUDIO && size && size <= kMaxOpus ? size + kOverhead : 0;
++    return type == webrtc::MediaType::AUDIO && size && size <= kMaxOpus ? std::max(size, size_t{1071}) + kOverhead : 0;
+   }
+
+   int Encrypt(webrtc::MediaType type, uint32_t, std::span<const uint8_t>,
+               std::span<const uint8_t> input, std::span<uint8_t> output, size_t *written) override {
+     uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+-    *written = Process(seal_, input, output, GetMaxCiphertextByteSize(type, input.size()));
++    *written = 0;
++    if (type != webrtc::MediaType::AUDIO || input.empty() || input.size() > 1068 || (input[0] & 3)) return -1;
++    const size_t serial = ++calls_;
++    const size_t target = serial % 200 == 0 ? 1071 : 1070;
++    std::array<uint8_t, 1071> padded{};
++    padded[0] = input[0] | 3;
++    padded[1] = 0x41;
++    size_t space = target - input.size() - 1, offset = 2;
++    while (space > 255) { padded[offset++] = 255; space -= 255; }
++    padded[offset++] = uint8_t(space - 1);
++    memcpy(padded.data() + offset, input.data() + 1, input.size() - 1);
++    *written = Process(seal_, {padded.data(), target}, output, target + kOverhead);
++    if (target == 1071 && *written != 0) abort();
++    if (target == 1071 && serial % 2000 == 0) fprintf(stderr, "Boundary group ten over-limit attempts, all rejected\n");
+     if (*written) measurement_.record(true, output.first(*written), start, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
+     return *written ? 0 : -1;
+   }
+
+  private:
+   Measurement measurement_;
++  std::atomic<size_t> calls_{0};
+   OpenFrame const seal_;
+ };
+
+@@ -135,6 +151,7 @@
+   Result Decrypt(webrtc::MediaType type, const std::vector<uint32_t>&,
+                  std::span<const uint8_t>, std::span<const uint8_t> input,
+                  std::span<uint8_t> output) override {
++    if (input.size() != 1100) return {Status::kFailedToDecrypt, 0};
+     if (type != webrtc::MediaType::AUDIO || input.size() <= kOverhead ||
+         input.size() > kMaxOpus + kOverhead) return {Status::kFailedToDecrypt, 0};
+     uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);

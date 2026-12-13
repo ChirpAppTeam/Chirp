@@ -14,6 +14,8 @@ public final class RNNoiseDenoiser {
 
     deinit { chirp_rnnoise_destroy(processor) }
 
+    func reset() -> Bool { chirp_rnnoise_reset(processor) }
+
     /// Accepts one 10 ms channel in WebRTC's Float-S16 amplitude range.
     /// Returns false and silences the frame on failure. There is no bypass mode.
     public func process(_ samples: UnsafeMutableBufferPointer<Float>, channel: Int) -> Bool {

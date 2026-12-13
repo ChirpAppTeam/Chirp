@@ -1,24 +1,21 @@
-diff --git a/Package.swift b/Package.swift
-index 1d12d69..7cf683d 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -42,6 +42,15 @@ let package = Package(
-             name: "LiveKitNanopb",
+@@ -43,6 +43,14 @@
              dependencies: ["CLiveKitProto"],
          ),
-+        .target(
+         .target(
 +            name: "ChirpVoiceReceiver",
 +            dependencies: [.product(name: "LiveKitWebRTC", package: "webrtc-xcframework")],
 +            exclude: ["webrtc-headers"],
 +            publicHeadersPath: "include",
-+            // Chromium libc++ ABI v2 passes unique_ptr frames by value at the virtual callback boundary.
 +            cxxSettings: [.headerSearchPath("webrtc-headers"), .define("WEBRTC_MAC"), .define("WEBRTC_POSIX"),
-+                          .define("NDEBUG"), .define("_LIBCPP_ABI_ENABLE_UNIQUE_PTR_TRIVIAL_ABI")],
++                          .define("_LIBCPP_ABI_ENABLE_UNIQUE_PTR_TRIVIAL_ABI"), .define("NDEBUG")],
 +        ),
-         .target(
++        .target(
              name: "LKObjCHelpers",
              publicHeadersPath: "include",
-@@ -54,6 +63,7 @@ let package = Package(
+         ),
+@@ -54,6 +63,7 @@
                  "LiveKitNanopb",
                  "CLiveKitProto",
                  "LKObjCHelpers",
@@ -26,222 +23,341 @@ index 1d12d69..7cf683d 100644
              ],
              exclude: [
                  "Broadcast/NOTICE",
-@@ -104,4 +114,5 @@ let package = Package(
+@@ -104,4 +114,5 @@
          ),
      ],
      swiftLanguageModes: [.v5, .v6],
 +    cxxLanguageStandard: .cxx20,
  )
-diff --git a/Sources/LiveKit/E2EE/E2EEManager.swift b/Sources/LiveKit/E2EE/E2EEManager.swift
-index 2de6227..336e9ea 100644
+--- a/Sources/LiveKit/Core/RoomDependencies.swift
++++ b/Sources/LiveKit/Core/RoomDependencies.swift
+@@ -140,6 +140,7 @@
+                                             target: .publisher,
+                                             primary: true,
+                                             singlePCMode: true,
++                                            holdIncomingTracks: room.requiresAdmission,
+                                             delegate: room)
+ 
+         // Created before the offer so its `m=application` section is negotiated by the JOIN
+@@ -265,6 +266,7 @@
+                                             target: .publisher,
+                                             primary: isSinglePC || !isSubscriberPrimary,
+                                             singlePCMode: isSinglePC,
++                                            holdIncomingTracks: room.requiresAdmission,
+                                             delegate: room)
+             dataChannels = await PublisherDataChannels.make(on: publisher)
+         }
+@@ -284,6 +286,7 @@
+             try await Transport(config: rtcConfiguration,
+                                 target: .subscriber,
+                                 primary: isSubscriberPrimary,
++                                holdIncomingTracks: room.requiresAdmission,
+                                 delegate: room)
+         }
+ 
+--- a/Sources/LiveKit/Core/RTCReceiver.swift
++++ b/Sources/LiveKit/Core/RTCReceiver.swift
+@@ -26,7 +26,10 @@
+ struct RTCReceiver: Sendable {
+     private let box: RTCBox<LKRTCRtpReceiver>
+ 
+-    init(_ raw: LKRTCRtpReceiver) {
++    let incomingAudio: IncomingAudio?
++
++    init(_ raw: LKRTCRtpReceiver, incomingAudio: IncomingAudio? = nil) {
++        self.incomingAudio = incomingAudio
+         box = RTCBox(raw)
+     }
+ 
+--- a/Sources/LiveKit/Core/Transport.swift
++++ b/Sources/LiveKit/Core/Transport.swift
+@@ -30,6 +30,7 @@
+     nonisolated let target: Livekit_SignalTarget
+     nonisolated let isPrimary: Bool
+     nonisolated let singlePCMode: Bool
++    private nonisolated let holdIncomingTracks: Bool
+ 
+     var connectionState: LKRTCPeerConnectionState {
+         _pc.connectionState
+@@ -114,6 +115,10 @@
+          target: Livekit_SignalTarget,
+          primary: Bool,
+          singlePCMode: Bool = false,
++         holdIncomingTracks: Bool = false,
+          delegate: TransportDelegate) throws
+     {
++        guard !holdIncomingTracks || config.cryptoOptions?.sframeRequireFrameEncryption == true else {
++            throw LiveKitError(.encryptionFailed)
++        }
+         // try create peerConnection
+@@ -125,6 +127,7 @@
+         self.target = target
+         isPrimary = primary
+         self.singlePCMode = singlePCMode
++        self.holdIncomingTracks = holdIncomingTracks
+         _pcBox = RTCBox(pc)
+ 
+         super.init()
+@@ -288,6 +294,9 @@
+     }
+ 
+     func set(configuration: LKRTCConfiguration) throws {
++        guard !holdIncomingTracks || configuration.cryptoOptions?.sframeRequireFrameEncryption == true else {
++            throw LiveKitError(.encryptionFailed)
++        }
+         if !_pc.setConfiguration(configuration) {
+             throw LiveKitError(.webRTC, message: "Failed to set configuration")
+         }
+@@ -779,9 +788,18 @@
+             log("Track is empty for \(target)", .warning)
+             return
+         }
++        // Close the encoded path on the signaling thread, before the
++        // asynchronous publication lookup. A disabled track alone is not
++        // a decoder authentication boundary.
++        var incoming: IncomingAudio?
++        if holdIncomingTracks {
++            track.isEnabled = false
++            guard let installed = IncomingAudio(rtpReceiver) else { return }
++            incoming = installed
++        }
+ 
+         log("type: \(type(of: track)), track.id: \(track.trackId), streams: \(streams.map { "Stream(hash: \($0.hash), id: \($0.streamId), videoTracks: \($0.videoTracks.count), audioTracks: \($0.audioTracks.count))" })")
+-        let receiver = RTCReceiver(rtpReceiver)
++        let receiver = RTCReceiver(rtpReceiver, incomingAudio: incoming)
+         let mediaTrack = RTCMediaTrack(track)
+         // Only the ids travel on: the streams' blocking proxy destructors run here, on the
+         // signaling thread, instead of wherever the delegate pipeline drops them.
+--- a/Sources/LiveKit/E2EE/Options.swift
++++ b/Sources/LiveKit/E2EE/Options.swift
+@@ -111,6 +111,7 @@
+ /// ```
+ @objcMembers
+ public final class EncryptionOptions: NSObject, Sendable {
++    @nonobjc public let encodedAudio: (any EncodedAudioTransform)?
+     public let keyProvider: BaseKeyProvider
+ 
+     public let encryptionType: EncryptionType
+@@ -118,8 +119,19 @@
+     public init(keyProvider: BaseKeyProvider,
+                 encryptionType: EncryptionType = .gcm)
+     {
++        encodedAudio = nil
+         self.keyProvider = keyProvider
+         self.encryptionType = encryptionType
++    }
++
++    /// The SDK provider is empty and exists only for API compatibility.
++    /// The frame transform owns all key material and handles both directions.
++    @nonobjc public init(encodedAudio: any EncodedAudioTransform) {
++        self.encodedAudio = encodedAudio
++        encryptionType = .gcm
++        keyProvider = BaseKeyProvider(options: KeyProviderOptions(
++            sharedKey: false, uncryptedMagicBytes: Data(), keyRingSize: 2,
++            discardFrameWhenCryptorNotReady: true, keyDerivationAlgorithm: .hkdf, keySize: .bits256))
+     }
+ 
+     /// Creates `EncryptionOptions` configured with a shared-key
+@@ -139,12 +151,13 @@
+ 
+     override public func isEqual(_ object: Any?) -> Bool {
+         guard let other = object as? Self else { return false }
+-        return keyProvider == other.keyProvider &&
++        return encodedAudio === other.encodedAudio && keyProvider == other.keyProvider &&
+             encryptionType == other.encryptionType
+     }
+ 
+     override public var hash: Int {
+         var hasher = Hasher()
++        hasher.combine(encodedAudio.map(ObjectIdentifier.init))
+         hasher.combine(keyProvider)
+         hasher.combine(encryptionType)
+         return hasher.finalize()
 --- a/Sources/LiveKit/E2EE/E2EEManager.swift
 +++ b/Sources/LiveKit/E2EE/E2EEManager.swift
-@@ -14,6 +14,7 @@
-  * limitations under the License.
-  */
- 
-+internal import ChirpVoiceReceiver
- internal import LiveKitWebRTC
- import Combine
- import Foundation
-@@ -93,6 +94,7 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
-     typealias CryptorKey = [Participant.Identity: Track.Sid]
- 
-     private struct ChirpBinding: Equatable, Sendable {
-+        let publication: TrackPublication
-         let id: ObjectIdentifier
-         let sender: RTCSender?
-         let receiver: RTCReceiver?
-@@ -197,8 +199,7 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
-             guard publication.track?.trackState == .started else { return }
-             await addRtpReceiver(publication: publication, participantIdentity: participantIdentity)
-         case let .detach(key, publication):
--            guard let cryptor = _state.frameCryptors[key],
--                  _state.trackPublications[cryptor] === publication,
-+            guard _state.chirpBindings[key]?.publication === publication,
-                   let track = _state.chirpTracks[key] else { return }
-             // A delayed unsubscribe/unpublish callback cannot remove an
-             // already-active binding and cause its frame counter to reset.
-@@ -271,9 +272,10 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
- 
-     private func detachCryptor(_ key: CryptorKey) {
-         _state.mutate {
--            guard let frameCryptor = $0.frameCryptors.removeValue(forKey: key) else { return }
--            frameCryptor.delegate = nil
--            $0.trackPublications.removeValue(forKey: frameCryptor)
-+            if let frameCryptor = $0.frameCryptors.removeValue(forKey: key) {
-+                frameCryptor.delegate = nil
-+                $0.trackPublications.removeValue(forKey: frameCryptor)
-+            }
-             $0.chirpTracks.removeValue(forKey: key)
-             $0.chirpBindings.removeValue(forKey: key)
-         }
-@@ -380,7 +382,7 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
-         let key: CryptorKey = [participantIdentity: publication.sid]
-         guard let sender = track._state.rtpSender else { return false }
-         return await RTC.run {
--            let binding = ChirpBinding(id: ObjectIdentifier(sender.raw), sender: sender, receiver: nil)
-+            let binding = ChirpBinding(publication: publication, id: ObjectIdentifier(sender.raw), sender: sender, receiver: nil)
-             if _state.frameCryptors[key] != nil {
-                 return _state.read { $0.chirpTracks[key] === track && $0.chirpBindings[key] == binding }
-             }
-@@ -402,9 +404,38 @@ public class E2EEManager: NSObject, @unchecked Sendable, ObservableObject, Logga
-               let receiver = track._state.rtpReceiver else { return false }
-         let key: CryptorKey = [participantIdentity: publication.sid]
-         return await RTC.run {
--            let binding = ChirpBinding(id: ObjectIdentifier(receiver.raw), sender: nil, receiver: receiver)
--            if _state.read({ $0.frameCryptors[key] != nil && $0.chirpTracks[key] === track && $0.chirpBindings[key] == binding }) { return true }
-+            let voice = keyProvider.chirpVoice
-+            if voice != nil {
-+                guard track is RemoteAudioTrack, publication.kind == .audio, publication.source == .microphone else { return false }
-+            }
-+            let binding = ChirpBinding(publication: publication, id: ObjectIdentifier(receiver.raw), sender: nil, receiver: receiver)
-+            if _state.read({ $0.chirpTracks[key] === track && $0.chirpBindings[key] == binding }) { return true }
-             detachCryptor(key)
-+            if let voice {
-+                let identity = participantIdentity.stringValue
-+                track._state.mutate { $0.chirpPlayoutAllowed = { voice.permitsPlayout(for: identity) } }
-+                let last = StateSync<E2EEState?>(nil)
-+                guard ChirpInstallVoiceReceiver(receiver.raw, { @Sendable [weak self, weak publication] frame in
-+                    let result = voice.open(frame, from: identity)
-+                    let state: E2EEState
-+                    let plaintext: Data?
-+                    switch result {
-+                    case let .audio(data): state = .ok; plaintext = data
-+                    case .invalid: state = .decryption_failed; plaintext = nil
-+                    case .duplicate, .inactive: return nil
-+                    }
-+                    let changed = last.mutate { previous in
-+                        defer { previous = state }
-+                        return previous != state
-+                    }
-+                    if changed, let room = self?._room, let publication {
-+                        room.delegates.notify { $0.room?(room, trackPublication: publication, didUpdateE2EEState: state) }
-+                    }
-+                    return plaintext
-+                }) else { return false }
-+                _state.mutate { $0.chirpTracks[key] = track; $0.chirpBindings[key] = binding }
-+                return true
-+            }
-             guard let frameCryptor = LKRTCFrameCryptor(factory: RTC.peerConnectionFactory,
-                                                        rtpReceiver: receiver.raw,
-                                                        participantId: participantIdentity.stringValue,
-diff --git a/Sources/LiveKit/E2EE/KeyProvider.swift b/Sources/LiveKit/E2EE/KeyProvider.swift
-index fc63a00..ecec761 100644
---- a/Sources/LiveKit/E2EE/KeyProvider.swift
-+++ b/Sources/LiveKit/E2EE/KeyProvider.swift
-@@ -150,6 +150,7 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
-     // MARK: - Internal
- 
-     let rtcKeyProvider: LKRTCFrameCryptorKeyProvider
-+    let chirpVoice: ChirpVoiceKeys?
- 
-     // MARK: - State
- 
-@@ -167,6 +168,7 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
-     // MARK: Init
- 
-     public init(isSharedKey: Bool, sharedKey: String? = nil) {
-+        chirpVoice = nil
-         options = KeyProviderOptions(sharedKey: isSharedKey)
-         rtcKeyProvider = LKRTCFrameCryptorKeyProvider(ratchetSalt: options.ratchetSalt,
-                                                       ratchetWindowSize: options.ratchetWindowSize,
-@@ -183,7 +185,19 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
-         }
+@@ -47,14 +47,14 @@
      }
  
--    public init(options: KeyProviderOptions = KeyProviderOptions()) {
-+    public convenience init(options: KeyProviderOptions = KeyProviderOptions()) {
-+        self.init(options: options, voice: nil)
-+    }
-+
-+    /// Per-sender MLS input, two alternating slots, HKDF-SHA256 and encrypted Opus only.
-+    @nonobjc public convenience init(chirpAudioAuthorization: @escaping @Sendable () -> Bool) {
-+        let options = KeyProviderOptions(sharedKey: false, ratchetWindowSize: 0, uncryptedMagicBytes: Data(),
-+                                        keyRingSize: 2, discardFrameWhenCryptorNotReady: true, keyDerivationAlgorithm: .hkdf)
-+        self.init(options: options, voice: ChirpVoiceKeys(salt: options.ratchetSalt, authorized: chirpAudioAuthorization))
-+    }
-+
-+    private init(options: KeyProviderOptions, voice: ChirpVoiceKeys?) {
-+        chirpVoice = voice
-         self.options = options
-         rtcKeyProvider = LKRTCFrameCryptorKeyProvider(ratchetSalt: options.ratchetSalt,
-                                                       ratchetWindowSize: options.ratchetWindowSize,
-@@ -221,6 +235,7 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
-             } else {
-                 guard let participantId else { return false }
-                 rtcKeyProvider.setKey(keyData, with: targetIndex, forParticipant: participantId)
-+                chirpVoice?.install(keyData, for: participantId, index: targetIndex)
-                 state.chirpKeySlots[participantId, default: []].insert(targetIndex)
-                 state.chirpSlotGenerations[targetIndex, default: 0] &+= 1
-             }
-@@ -241,6 +256,7 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
-             state.chirpSlotGenerations[index, default: 0] &+= 1
-             for (identity, key) in keys {
-                 rtcKeyProvider.setKey(key, with: index, forParticipant: identity)
-+                chirpVoice?.install(key, for: identity, index: index, staged: true)
-                 state.chirpKeySlots[identity, default: []].insert(index)
-             }
-             return true
-@@ -257,10 +273,20 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
-         }
+     public var isDataChannelEncryptionEnabled: Bool {
+-        _state.enabled && options != nil
++        _state.enabled && options != nil && options?.encodedAudio == nil
      }
  
-+    /// Grant playout only for a lease matching the selected sending epoch.
-+    /// A late response for the previous epoch cannot unlock a staged slot.
-+    public func chirpAuthorizeVoiceKeyIndex(_ index: Int32) {
-+        _state.read { state in
-+            guard !state.chirpRetired, index == state.currentKeyIndex else { return }
-+            chirpVoice?.activate(index)
+     /// Whether data-track frames should be encrypted: the runtime flag plus a configured
+     /// encryption type, honoring either options style (unlike the data-channel gate, which
+     /// requires the newer ``EncryptionOptions``).
+     var isDataTrackEncryptionEnabled: Bool {
+-        _state.enabled && frameEncryptionType != .none
++        _state.enabled && frameEncryptionType != .none && options?.encodedAudio == nil
+     }
+ 
+     public var dataChannelEncryptionType: EncryptionType {
+@@ -182,6 +182,13 @@
+     }
+ 
+     public func setup(room: Room) {
++        if let voice = options?.encodedAudio {
++            // Install the application transform synchronously at publication
++            // and subscription. Never also attach a stock frame or data cryptor.
++            if _room != nil, _room !== room { voice.retire() }
++            _room = room
++            return
 +        }
-+    }
+         if _room != room { cleanUp() }
+         _room = room
+ 
+@@ -209,6 +216,10 @@
+     }
+ 
+     public func enableE2EE(enabled: Bool) {
++        if let voice = options?.encodedAudio {
++            if !enabled { voice.retire() }
++            return
++        }
+         _state.mutate {
+             $0.enabled = enabled
+             for (_, frameCryptor) in $0.frameCryptors {
+@@ -284,6 +295,7 @@
+     }
+ 
+     func cleanUp(isFullReconnect: Bool) {
++        options?.encodedAudio?.retire()
+         _state.mutate {
+             for (_, frameCryptor) in $0.frameCryptors {
+                 frameCryptor.delegate = nil
+--- a/Sources/LiveKit/Participant/LocalParticipant.swift
++++ b/Sources/LiveKit/Participant/LocalParticipant.swift
+@@ -755,6 +755,12 @@
+             throw LiveKitError(.invalidState, message: "Unknown LocalTrack type")
+         }
+ 
++        if room.requiresAdmission {
++            guard let audio = track as? LocalAudioTrack, room.e2eeManager?.options?.encodedAudio?.isRetired == false
++            else { throw LiveKitError(.encryptionFailed) }
++            try await audio.mute()
++        }
 +
-     @nonobjc public func chirpRetireKeyIndex(_ index: Int32, generation: UInt64? = nil) -> Bool {
-         _state.mutate { state in
-             guard !state.chirpRetired, !options.sharedKey, index >= 0, index < options.keyRingSize,
-                   index != state.currentKeyIndex, generation.map({ $0 == state.chirpSlotGenerations[index] }) ?? true else { return false }
-+            chirpVoice?.retire(index)
-             for identity in Array(state.chirpKeySlots.keys) where state.chirpKeySlots[identity]?.contains(index) == true {
-                 var tombstone = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-                 rtcKeyProvider.setKey(tombstone, with: index, forParticipant: identity)
-@@ -275,7 +301,11 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
-     /// A slot reused for a newer candidate has a different material generation.
-     @available(macOS 13.0, iOS 16.0, tvOS 16.0, watchOS 9.0, *)
-     @nonobjc public func chirpExpireKeyIndex(_ index: Int32, at deadline: ContinuousClock.Instant) {
--        guard let generation = _state.read({ $0.chirpSlotGenerations[index] }) else { return }
-+        guard let generation = _state.read({ state -> UInt64? in
-+            guard index != state.currentKeyIndex, let generation = state.chirpSlotGenerations[index] else { return nil }
-+            chirpVoice?.expire(index) { ContinuousClock.now < deadline }
-+            return generation
-+        }) else { return }
-         Task.detached { [self] in
-             while ContinuousClock.now < deadline {
-                 try? await Task.sleep(for: .milliseconds(20))
-@@ -290,6 +320,7 @@ public final class BaseKeyProvider: NSObject, Loggable, Sendable {
-         _state.mutate { state in
-             guard !state.chirpRetired, !options.sharedKey else { return }
-             state.chirpRetired = true
-+            chirpVoice?.retire()
-             for (identity, indices) in state.chirpKeySlots {
-                 for index in indices {
-                     var tombstone = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-diff --git a/Sources/LiveKit/Track/Track.swift b/Sources/LiveKit/Track/Track.swift
-index bd5c860..898a43c 100644
+         // Try to start the Track
+         try await track.start()
+         // Starting the Track could be time consuming especially for camera etc.
+@@ -836,6 +842,7 @@
+             } else if let track = track as? LocalAudioTrack {
+                 // additional params for Audio
+                 let audioPublishOptions = (options as? AudioPublishOptions) ?? room._state.roomOptions.defaultAudioPublishOptions
++                if room.requiresAdmission && audioPublishOptions.red { throw LiveKitError(.encryptionFailed) }
+                 resolvedOptions = audioPublishOptions
+                 let audioFeatures = Array(track.features(publishOptions: audioPublishOptions))
+                 publishName = audioPublishOptions.name
+@@ -882,6 +889,23 @@
+ 
+             let negotiateFunc: @Sendable () async throws -> Void = {
+                 let sender = try await RTC.run {
++                    if room.requiresAdmission {
++                        // Install on an empty sender. Even generated silence must
++                        // pass the transform before negotiation can send a packet.
++                        guard let audio = track as? LocalAudioTrack else { throw LiveKitError(.encryptionFailed) }
++                        let transceiver = try publisher.addTransceiver(ofType: .audio, transceiverInit: transInit)
++                        let sender = RTCSender(transceiver.sender)
++                        guard audio.installVoiceSender(sender) else {
++                            try? publisher.remove(track: sender)
++                            throw LiveKitError(.encryptionFailed)
++                        }
++                        sender.raw.track = audio.mediaTrack.raw
++                        guard sender.raw.track?.trackId == audio.mediaTrack.trackId else {
++                            try? publisher.remove(track: sender)
++                            throw LiveKitError(.encryptionFailed)
++                        }
++                        return sender
++                    }
+                     let startBitrateKbps = (track is LocalVideoTrack)
+                         ? Transport.startBitrateKbps(for: transInit.sendEncodings, isScreenShare: track.source == .screenShareVideo,
+                                                      connectionSetupTime: publisher.connectionSetupTime)
+@@ -955,6 +979,12 @@
+ 
+             add(publication: publication)
+ 
++            if room.requiresAdmission {
++                guard publication.isMuted, let manager = room.e2eeManager, let identity,
++                      await manager.chirpPrepareLocalTrack(publication, identity: identity)
++                else { throw LiveKitError(.encryptionFailed) }
++            }
++
+             // Notify didPublish
+             delegates.notify(label: { "localParticipant.didPublish \(publication)" }) {
+                 $0.participant?(self, didPublishTrack: publication)
+--- a/Sources/LiveKit/Participant/RemoteParticipant.swift
++++ b/Sources/LiveKit/Participant/RemoteParticipant.swift
+@@ -135,13 +135,22 @@
+         // signaling-thread BlockingCall, and this runs on a cooperative-pool task.
+         let reportStatistics = room._state.roomOptions.reportRemoteTrackStatistics
+ 
++        if room.requiresAdmission {
++            guard rtpReceiver.incomingAudio != nil, mediaTrack.kind == "audio", publication.kind == .audio, publication.source == .microphone,
++                  publication.encryptionType == .gcm, publication._state.isSubscribePreferred == true,
++                  room.e2eeManager?.options?.encodedAudio?.isRetired == false
++            else { throw LiveKitError(.decryptionFailed) }
++        }
++
+         switch mediaTrack.kind {
+         case "audio":
+             track = await RTC.run { () -> Track in
+-                RemoteAudioTrack(name: publication.name,
++                let audio = RemoteAudioTrack(name: publication.name,
+                                  source: publication.source,
+                                  track: mediaTrack,
+                                  reportStatistics: reportStatistics)
++                if room.requiresAdmission { audio.volume = 0 }
++                return audio
+             }
+         case "video":
+             track = await RTC.run { () -> Track in
+@@ -165,6 +174,12 @@
+         }
+ 
+         add(publication: publication)
++
++        if room.requiresAdmission {
++            guard let manager = room.e2eeManager, let identity,
++                  await manager.prepareIncomingAudio(publication, identity: identity)
++            else { throw LiveKitError(.decryptionFailed) }
++        }
+ 
+         try await track.start()
+ 
 --- a/Sources/LiveKit/Track/Track.swift
 +++ b/Sources/LiveKit/Track/Track.swift
-@@ -100,6 +100,7 @@ public class Track: NSObject, @unchecked Sendable, Loggable {
+@@ -100,6 +100,9 @@
          var dimensions: Dimensions?
          var videoFrame: VideoFrame?
          var trackState: TrackState = .stopped
-+        var chirpPlayoutAllowed: (@Sendable () -> Bool)?
++        var audioBinding: AudioBinding?
++        var protectedSender: RTCSender?
++        var bindingEnded = false
          var isMuted: Bool = false
          var statistics: TrackStatistics?
          var simulcastStatistics: [VideoCodec: TrackStatistics] = [:]
-@@ -259,6 +260,7 @@ public class Track: NSObject, @unchecked Sendable, Loggable {
+@@ -174,6 +177,8 @@
+     func set(transport: Transport?, rtpSender: RTCSender?) async {
+         _state.mutate {
+             $0.transport = transport
++            if $0.audioBinding != nil { $0.bindingEnded = true }
++            if rtpSender == nil { $0.protectedSender = nil }
+             $0.rtpSender = rtpSender
+             // Both caches can describe this sender: the per-codec one holds the main sender's
+             // entry when the track publishes its primary codec.
+@@ -188,6 +193,7 @@
+     func set(transport: Transport?, rtpReceiver: RTCReceiver?) async {
+         _state.mutate {
+             $0.transport = transport
++            if $0.audioBinding != nil { $0.bindingEnded = true }
+             $0.rtpReceiver = rtpReceiver
+         }
+         await _resumeOrSuspendStatisticsTimer()
+@@ -259,6 +265,7 @@
      @discardableResult
      @RTC
      func enable() async throws -> Bool {
-+        guard _state.chirpPlayoutAllowed?() ?? true else { return false }
++        if let binding = _state.audioBinding, !binding.permitsEnable(self) { return false }
          guard !mediaTrack.raw.isEnabled else { return false }
          mediaTrack.raw.isEnabled = true
          return true

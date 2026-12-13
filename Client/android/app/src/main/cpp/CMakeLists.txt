@@ -2,17 +2,17 @@ cmake_minimum_required(VERSION 3.31)
 project(chirp_mls LANGUAGES C CXX)
 
 # Public frame encryptor/decryptor headers from webrtc-sdk/webrtc bcc1cac333 (M150).
-add_library(chirp_voice SHARED voice_receiver.cpp)
-target_include_directories(chirp_voice PRIVATE webrtc)
-target_compile_features(chirp_voice PRIVATE cxx_std_20)
-target_compile_options(chirp_voice PRIVATE -fno-rtti -fvisibility=hidden)
+add_library(chirp_mls SHARED mls_jni.c voice_receiver.cpp)
+target_include_directories(chirp_mls PRIVATE webrtc)
+target_compile_features(chirp_mls PRIVATE cxx_std_20)
+target_compile_options(chirp_mls PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti> -fvisibility=hidden)
 
 set(CHIRP_MLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../apple/MLS/native")
 get_filename_component(CHIRP_ROOT "${CHIRP_MLS_DIR}/../../../.." ABSOLUTE)
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     # WebRTC 150.7871.09 calls the frame crypto interfaces through relative vtables on arm64.
-    target_compile_options(chirp_voice PRIVATE -fexperimental-relative-c++-abi-vtables)
-    target_link_options(chirp_voice PRIVATE -fexperimental-relative-c++-abi-vtables)
+    target_compile_options(chirp_mls PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fexperimental-relative-c++-abi-vtables>)
+    target_link_options(chirp_mls PRIVATE -fexperimental-relative-c++-abi-vtables)
     set(RUST_TARGET aarch64-linux-android)
     set(CLANG_TARGET aarch64-linux-android)
 elseif(ANDROID_ABI STREQUAL "x86_64")
@@ -43,7 +43,6 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(chirp_openmls DEPENDS "${RUST_LIB}")
-add_library(chirp_mls SHARED mls_jni.c)
 add_dependencies(chirp_mls chirp_openmls)
 target_include_directories(chirp_mls PRIVATE "${CHIRP_MLS_DIR}/include")
 target_link_libraries(chirp_mls PRIVATE "${RUST_LIB}" log dl m)

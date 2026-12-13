@@ -12,8 +12,6 @@ enum AppLanguage: String, CaseIterable, Sendable {
         defaults.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? defaultLanguage
     }
 
-    func save(to defaults: UserDefaults = .standard) { defaults.set(rawValue, forKey: Self.preferenceKey) }
-
     func resolved(preferredLanguages: [String] = Locale.preferredLanguages) -> AppLanguage {
         guard self == .system else { return self }
         for identifier in preferredLanguages {

@@ -1,11 +1,12 @@
 import Foundation
+import ChirpVoiceAdapter
 import LiveKitWebRTC
 import Testing
 @testable import LiveKit
 @testable import LiveKitNanopb
 
 @Test func serverCannotUnmuteAUserMutedMicrophoneWithoutLocalAuthorization() async throws {
-    let room = Room()
+    let room = Room(roomOptions: RoomOptions(encryptionOptions: EncryptionOptions(encodedAudio: VoiceAdapter { true })))
     let track = await LocalAudioTrack.createTrack()
     try await track.mute()
     let publication = LocalTrackPublication(info: .with {
@@ -21,6 +22,5 @@ import Testing
     await room.signalClient(room.signalClient, didUpdateRemoteMute: publication.sid, muted: false)
     #expect(track.isMuted)
     #expect(await RTC.run { !track.mediaTrack.raw.isEnabled })
-    #expect(Room.chirpLocalMicrophoneIntent)
     #expect(track.trackState == .stopped)
 }

@@ -1,75 +1,121 @@
 import Foundation
+import Observation
 
-enum CallTrackEncryption: String, Codable, Sendable { case waiting, verified, missingKey, decryptionFailed, failed }
-enum CallNetworkQuality: String, Codable, Sendable { case unknown, excellent, good, poor, lost }
+enum CallNetworkQuality: Sendable {
+    case unknown, excellent, good, poor, lost
 
-struct CallTrackDiagnostic: Equatable, Sendable, Identifiable {
-    let id: String
-    let identity: String
-    var muted: Bool
-    var subscribed: Bool
-    var encryption: CallTrackEncryption
-    var quality: CallNetworkQuality
-    // Time of the SDK's last E2EE .ok event, not a timestamp for every audio frame.
-    var lastDecryption: ContinuousClock.Instant?
-    var lastAuthenticatedVoiceNS: UInt64?
-    var packetsReceived: UInt64?
-    var packetsLost: Int64?
-    var jitterMS: Double?
-    var roundTripMS: Double?
-    var subscriptionFailed = false
-
-    func sameState(as other: Self) -> Bool {
-        id == other.id && muted == other.muted && subscribed == other.subscribed && subscriptionFailed == other.subscriptionFailed
-            && encryption == other.encryption && quality == other.quality
-    }
-}
-
-enum CallMemberAudioStatus: Equatable {
-    case noTransport, noTrack, muted, notSubscribed, subscriptionProblem, networkProblem, waiting, verified, decryptionProblem
     var title: LocalizedMessage {
         switch self {
-        case .noTransport: "语音连接尚未建立"
-        case .noTrack: "尚未发布音轨"
-        case .muted: "对方已静音"
-        case .notSubscribed: "音轨尚未订阅"
-        case .subscriptionProblem: "音轨订阅失败"
-        case .networkProblem: "网络连接丢失"
-        case .waiting: "等待有效的加密音频"
-        case .verified: "已验证音频解密"
-        case .decryptionProblem: "音频解密暂时异常"
+        case .unknown: "暂无观测"
+        case .excellent: "很好"
+        case .good: "良好"
+        case .poor: "较差"
+        case .lost: "连接丢失"
         }
     }
 }
 
-/// Explicit allowlist: never encode SDK statistics, identities, device names or URLs.
-struct CallDiagnosticSample: Encodable, Sendable {
-    struct Track: Encodable, Sendable {
-        let number: Int
-        let muted: Bool
-        let subscribed: Bool
-        let subscriptionFailed: Bool
-        let encryption: CallTrackEncryption
-        let quality: CallNetworkQuality
-        let lastDecryptionEventAgeMS: Int?
-        let packetsReceived: UInt64?
-        let packetsLost: Int64?
-        let jitterMS: Double?
-        let roundTripMS: Double?
-    }
-    let schema = 1
-    let phase: CallPhase
-    let microphoneMuted: Bool
-    let listening: Bool
-    let audioInterrupted: Bool
-    let route: CallAudioRoute
-    let preset: AudioPreset
-    let mediaLeaseValid: Bool
-    let mediaLeaseRemainingMS: Int?
-    let tracks: [Track]
+struct CallTrackDiagnostic: Sendable, Identifiable, Equatable {
+    let id: String
+    let entryID: String
+    var muted: Bool
+    var subscribed: Bool
+    var playable: Bool
+    var quality: CallNetworkQuality
+    var jitterMS: Double?
+    var packetsReceived: UInt64?
+    var packetsLost: Int64?
+    var lastAuthenticatedNS: UInt64?
 
-    static func boundedMetric(_ value: Double?) -> Double? {
-        guard let value, value.isFinite, value >= 0 else { return nil }
-        return min(value, 600_000)
+    static func milliseconds(_ seconds: Double?) -> Double? {
+        guard let seconds, seconds >= 0 else { return nil }
+        let result = seconds * 1_000
+        return result.isFinite ? result : nil
+    }
+
+    func voiceAge(nowNS: UInt64) -> Duration? {
+        guard let lastAuthenticatedNS, lastAuthenticatedNS <= nowNS else { return nil }
+        return .seconds((nowNS - lastAuthenticatedNS) / 1_000_000_000)
+    }
+}
+
+// One monitor tick. Membership, the round and the receive permit must still
+// match at display time, even if a sheet stays open during a switch.
+struct CallReceptionSample: Sendable, Equatable {
+    let round: String?
+    let tracks: [CallTrackDiagnostic]
+    var sampledAt = ContinuousClock.now
+
+    var expiresAt: ContinuousClock.Instant { sampledAt + .seconds(3) }
+
+    func isCurrent(at now: ContinuousClock.Instant) -> Bool {
+        sampledAt <= now && now < expiresAt
+    }
+
+    func tracks(for entryID: String, round current: String, at now: ContinuousClock.Instant) -> [CallTrackDiagnostic] {
+        guard round == current, isCurrent(at: now) else { return [] }
+        return tracks.filter { $0.entryID == entryID }.sorted { $0.id < $1.id }
+    }
+}
+
+// Observe the one-second measurements only in the details panel. Member
+// tiles depend on the much less frequent changes to the set of delayed peers.
+@MainActor @Observable final class CallReception {
+    private(set) var sample: CallReceptionSample?
+    private(set) var delayed = Set<String>()
+    @ObservationIgnored private var waitingSince = [String: ContinuousClock.Instant]()
+    @ObservationIgnored private var expiry: Task<Void, Never>?
+
+    func reset() {
+        guard sample != nil else { return }
+        sample = nil
+        waitingSince.removeAll()
+        updateDelayed([])
+    }
+
+    func record(_ next: CallReceptionSample) {
+        guard next != sample else { return }
+        if let sample, sample.round == next.round {
+            guard next.sampledAt >= sample.sampledAt else { return }
+            if !sample.isCurrent(at: next.sampledAt) { waitingSince.removeAll() }
+        } else { waitingSince.removeAll() }
+        sample = next
+        var pending = [String: ContinuousClock.Instant]()
+        for track in next.tracks where !track.muted && (!track.subscribed || !track.playable) {
+            pending[track.entryID] = waitingSince[track.entryID] ?? next.sampledAt
+        }
+        waitingSince = pending
+        let affected = Set(pending.compactMap { id, start in
+            next.sampledAt >= start + .seconds(3) ? id : nil
+        })
+        updateDelayed(affected)
+    }
+
+    func retrying(_ entries: Set<String>) {
+        for id in entries { waitingSince[id] = nil }
+        updateDelayed(delayed.subtracting(entries))
+    }
+
+    private func updateDelayed(_ affected: Set<String>) {
+        guard affected != delayed else { return }
+        delayed = affected
+        guard !affected.isEmpty else {
+            expiry?.cancel()
+            expiry = nil
+            return
+        }
+        // If the media monitor goes quiet, expire the warning along with
+        // the sample. Healthy calls never schedule this task.
+        guard expiry == nil else { return }
+        expiry = Task { [weak self] in
+            while let deadline = self?.sample?.expiresAt {
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                guard !Task.isCancelled else { return }
+                if self?.sample?.expiresAt == deadline {
+                    self?.reset()
+                    return
+                }
+            }
+        }
     }
 }

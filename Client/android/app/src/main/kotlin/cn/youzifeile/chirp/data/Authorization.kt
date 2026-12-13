@@ -1,234 +1,196 @@
 package cn.youzifeile.chirp.data
 
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
-internal fun bundledAuthorizationKey(bytes: ByteArray): String {
-    try {
-        val trust = parseObject(bytes)
-        verify(trust.keys == setOf("public_key"))
-        return trust.text("public_key").also { it.base64Bytes(32) }
-    } catch (_: ChirpException) {
-        throw ChirpException("AUTHORIZATION_TRUST_INVALID")
-    }
+/** Stores only local metadata. Device signing, login, peer and sync secrets use a separate user-presence key. */
+internal interface Records {
+    suspend fun get(key: String): ByteArray?
+    suspend fun set(key: String, value: ByteArray?)
 }
 
-@Serializable internal data class Checkpoint(val version: Long, val hash: String, val receipt: String) {
-    init {
-        verify(version in 0..8192, "IDENTITY_HISTORY_CHANGED")
-        if (version == 0L) verify(hash.isEmpty() && receipt.isEmpty(), "IDENTITY_HISTORY_CHANGED")
-        else {
-            hash.base64Bytes(32)
-            receipt.base64Bytes(32)
-        }
-    }
-
-    fun next(eventHash: String, acceptedAt: Long) = Checkpoint(version + 1, eventHash,
-        digest(message("Chirp authorization receipt v5", receipt, eventHash, acceptedAt.toString())))
-
-    fun merge(other: Checkpoint): Checkpoint {
-        if (version != other.version) return if (version > other.version) this else other
-        verify(this == other, "IDENTITY_HISTORY_CHANGED")
-        return this
-    }
-}
-internal data class Friend(val id: String, val root: String, val name: String, val devices: Set<String> = emptySet())
-@Serializable internal data class SocialChange(val operation: String, val id: String, val root: String, val key: String, val name: String) {
-    fun applyTo(list: MutableList<Friend>) {
-        val index = list.indexOfFirst { it.id == id && it.root == root }
-        val current = list.getOrNull(index) ?: Friend(id, root, name)
-        val next = when (operation) {
-            "friend" -> current.copy(name = name)
-            "trust" -> current.copy(devices = current.devices + key)
-            "untrust" -> if (index >= 0) current.copy(devices = current.devices - key) else return
-            "remove_friend" -> { if (index >= 0) list.removeAt(index); return }
-            else -> throw ChirpException("IDENTITY_INVALID")
-        }
-        if (index < 0) list.add(next) else list[index] = next
-    }
+/** A complete server reply can revoke access. Finish the local check and commit
+ * before honoring cancellation. No network request belongs inside this block. */
+internal suspend fun <T> commitAuthorization(block: suspend () -> T): T {
+    val result = withContext(NonCancellable) { block() }
+    currentCoroutineContext().ensureActive()
+    return result
 }
 
-internal fun socialMessage(e: JsonObject, signer: DeviceIdentity) = message("Chirp account social event v5",
-    e.text("origin"), e.text("account_id"), e.long("version").toString(), e.text("previous_hash"), e.text("operation"),
-    e.text("friend_id"), e.text("friend_key"), e.text("device_key"), e.text("name"), signer.hash())
-private fun socialDigest(e: JsonObject, signer: DeviceIdentity) =
-    signedDigest("Chirp account social event digest v5", socialMessage(e, signer), e.text("signature"))
-
-internal fun authorizationMessage(e: JsonObject, signer: DeviceIdentity): ByteArray {
-    val body = (e["social"] as? JsonObject)?.let { socialDigest(it, signer) } ?: e["social_hash"]?.jsonPrimitive?.content.orEmpty()
-    return message("Chirp authorization event v5", e.text("origin"), e.long("version").toString(),
-        e.text("previous_hash"), e.text("operation"), signer.hash(), e.text("target_key"), body)
-}
-
-internal data class AuthorizationReader(val origin: String, val publicKey: String, val device: DeviceIdentity, val accountId: String)
-
-@Serializable internal data class AuthorizationCursor(val version: Long, val receipt: String, @SerialName("private") val privateView: Boolean) {
+internal data class History(val revision: Long = 0, val banned: Boolean = false, val revoked: Set<String> = emptySet()) {
+    fun denies(id: String) = banned || id in revoked
+    fun encode() = Cbor.encode(listOf(revision, banned, revoked.sorted().map { it.unhex() }))
     companion object {
-        fun parse(obj: JsonObject): AuthorizationCursor {
-            verify(obj.keys == setOf("version", "receipt", "private"))
-            val cursor = AuthorizationCursor(obj.long("version"), obj.text("receipt"), obj.bool("private"))
-            verify(cursor.version in 0..8192)
-            if (cursor.version == 0L) verify(cursor.receipt.isEmpty()) else cursor.receipt.base64Bytes(32)
-            return cursor
+        fun read(raw: ByteArray?): History {
+            if (raw == null) return History()
+            val row = Cbor.decode(raw).array(3)
+            val ids = row[2].array().map { it.bytes(32).hex() }
+            verify(ids == ids.distinct().sorted())
+            return History(row[0].number(), row[1].bool(), ids.toSet())
         }
     }
 }
 
-internal class VerifiedAccount private constructor(val reader: AuthorizationReader, val root: String, private val issued: Long,
-    prefix: VerifiedAccount?) {
-    var checkpoint: Checkpoint = prefix?.checkpoint ?: Checkpoint(0, "", "")
-        private set
-    private var lastAcceptedAt: Long = prefix?.lastAcceptedAt ?: 0L
-    val devices: MutableMap<String, DeviceIdentity> = prefix?.devices.orEmpty().toMutableMap()
-    val revoked: MutableSet<String> = prefix?.revoked.orEmpty().toMutableSet()
-    val friends: MutableList<Friend> = prefix?.friends.orEmpty().toMutableList()
-    val socialHashes: MutableList<String> = prefix?.socialHashes.orEmpty().toMutableList()
-    val privateView get() = reader.device.accountKey == root && activeAt(reader.device, issued)
-    val cursor get() = AuthorizationCursor(checkpoint.version, checkpoint.receipt, privateView)
+/** Recheck every floor after network I/O. Never roll back a denial on a late successful response. */
+internal class Pins(private val storage: Records) {
+    private val writer = Mutex()
+    private fun siteKey(site: Site) = "pin/" + sha384(site.pinAuthority.utf8()).hex()
+    private fun revisionKey(site: Site, account: String) = "revision/${site.key}/$account"
 
-    fun active(device: DeviceIdentity, now: Long = nowSeconds()) = activeAt(device, maxOf(issued, now))
-    private fun activeAt(device: DeviceIdentity, now: Long) =
-        devices[device.leaf] == device && device.leaf !in revoked && now < device.deadline &&
-            device.certificates.all { it.notBefore <= now + 60 }
-
-    private fun applySocial(event: JsonObject, signer: DeviceIdentity) {
-        if ("social" !in event) {
-            val hash = event.text("social_hash")
-            hash.base64Bytes(32)
-            socialHashes.add(hash)
-            return
-        }
-        val social = event.obj("social")
-        verify("social_hash" !in event && social.obj("signer").decode<DeviceIdentity>() == signer &&
-            social.text("origin") == reader.origin && social.long("version") == socialHashes.size + 1L &&
-            social.text("previous_hash") == socialHashes.lastOrNull().orEmpty())
-        val accountId = social.text("account_id")
-        val change = SocialChange(social.text("operation"), social.text("friend_id"), social.text("friend_key"),
-            social.text("device_key"), social.text("name"))
-        verify(reader.device.accountKey == root && reader.accountId == accountId && accountId.encodeToByteArray().size in 1..128 &&
-            change.id.encodeToByteArray().size in 1..128 && change.name.encodeToByteArray().size <= 320)
-        change.root.base64Bytes(32)
-        if (change.operation in setOf("trust", "untrust")) change.key.base64Bytes(32) else verify(change.key.isEmpty())
-        verifySignature(signer.leaf, social.text("signature"), socialMessage(social, signer))
-        change.applyTo(friends)
-        socialHashes.add(socialDigest(social, signer))
+    private suspend fun current(site: Site): Long {
+        val data = storage.get(siteKey(site)) ?: return 0
+        val row = Cbor.decode(data).array(3)
+        verify(row[0].bytes(32).hex() == site.sid && row[1].bytes(48).hex() == site.pin, "SERVER_CONFIGURATION_CHANGED")
+        return row[2].number().also { verify(it > 0) }
     }
-
-    private fun apply(event: JsonObject, at: Long) {
-        val version = event.long("version")
-        val signer = event.obj("signer").decode<DeviceIdentity>()
-        verify(at > 0 && at in lastAcceptedAt..issued && event.text("origin") == reader.origin && signer.accountKey == root &&
-            version == checkpoint.version + 1 && event.text("previous_hash") == checkpoint.hash, "IDENTITY_HISTORY_CHANGED")
-        signer.validate(at)
-        val msg = authorizationMessage(event, signer)
-        val signature = event.text("signature")
-        verifySignature(signer.leaf, signature, msg)
-        val target = event.text("target_key")
-        val operation = event.text("operation")
-        verify(operation == "revoke" || version <= 4096)
-        if (operation != "social") verify("social" !in event && "social_hash" !in event)
-        when (operation) {
-            "enroll" -> {
-                verify(target.isEmpty() && devices.size < 128 && signer.leaf !in devices && signer.leaf !in revoked)
-                if (signer.certificates.size > 1) {
-                    val parent = signer.copy(certificates = signer.certificates.dropLast(1))
-                    verify(activeAt(parent, at) && parent.certificates.last().canEnroll)
-                }
-                devices[signer.leaf] = signer
-            }
-            "revoke" -> verify(activeAt(signer, at) && signer.certificates.last().canEnroll &&
-                target in devices && revoked.add(target))
-            "social" -> {
-                verify(target.isEmpty() && activeAt(signer, at))
-                applySocial(event, signer)
-            }
-            else -> throw ChirpException("IDENTITY_INVALID")
-        }
-        checkpoint = checkpoint.next(signedDigest("Chirp authorization event digest v5", msg, signature), at)
-        lastAcceptedAt = at
+    suspend fun floor(site: Site) = writer.withLock { current(site) }
+    suspend fun remember(site: Site, generation: Long) = writer.withLock {
+        val old = current(site)
+        verify(generation > 0 && generation >= old, "AUTHORIZATION_STALE")
+        if (generation > old) storage.set(siteKey(site), Cbor.encode(listOf(site.sid.unhex(), site.pin.unhex(48), generation)))
     }
-
-    companion object {
-        fun replay(account: JsonObject, reader: AuthorizationReader, issued: Long, known: Checkpoint?,
-            previous: VerifiedAccount?, changes: Boolean): VerifiedAccount {
-            val root = account.text("root")
-            val records = account.getValue("records").jsonArray
-            verify(records.size <= 8192 && issued >= (previous?.issued ?: 0), "IDENTITY_HISTORY_CHANGED")
-            val prefix = if (changes) requireNotNull(previous) else null
-            val head = prefix?.let {
-                val base = AuthorizationCursor.parse(account.obj("base"))
-                val head = AuthorizationCursor.parse(account.obj("head"))
-                verify(base == it.cursor && head.privateView == base.privateView && head.version >= base.version &&
-                    head.version - base.version == records.size.toLong(), "IDENTITY_HISTORY_CHANGED")
-                head
-            }
-            val state = VerifiedAccount(reader, root, issued, prefix)
-            val pins = if (changes) emptyList() else listOfNotNull(known, previous?.checkpoint).distinct()
-            for (pin in pins) {
-                verify(pin.version in 0..records.size.toLong(), "IDENTITY_HISTORY_CHANGED")
-                if (pin.version == 0L) state.checkpoint.merge(pin)
-            }
-            // A full response can contain redactions before the event that revokes this reader.
-            var socialView = prefix?.privateView
-            for (record in records) {
-                val event = record.jsonObject.obj("event")
-                if (event.text("operation") == "social") {
-                    val hasBody = "social" in event
-                    verify(socialView == null || hasBody == socialView, "IDENTITY_HISTORY_CHANGED")
-                    socialView = hasBody
-                }
-                state.apply(event, record.jsonObject.long("accepted_at"))
-                for (pin in pins) if (pin.version == state.checkpoint.version) state.checkpoint.merge(pin)
-            }
-            verify(socialView == null || state.privateView == socialView, "IDENTITY_HISTORY_CHANGED")
-            verify(head == null || head == state.cursor, "IDENTITY_HISTORY_CHANGED")
-            return state
+    suspend fun history(site: Site, account: String) = History.read(storage.get(revisionKey(site, account)))
+    suspend fun record(api: Gateway, account: String, device: String?, revision: Long?, banned: Boolean, revoked: Boolean) =
+        writer.withLock {
+            verify(api.generation == current(api.site) && (device != null || (banned && !revoked)), "AUTHORIZATION_STALE")
+            val old = history(api.site, account)
+            val next = History(maxOf(revision ?: 0, old.revision), old.banned || banned,
+                if (revoked && device != null) old.revoked + device else old.revoked)
+            if (next != old) storage.set(revisionKey(api.site, account), next.encode())
+            verify(revision == null || revision >= old.revision, "AUTHORIZATION_STALE")
+            verify(banned || revoked || (device != null && !next.denies(device)), "IDENTITY_BLACKLISTED")
         }
+
+    suspend fun friends(site: Site, owner: LocalDevice, body: Fields): FriendList = writer.withLock {
+        val key = "friends/${site.key}/${owner.account}"
+        val record = storage.get(key)?.let { Cbor.decode(it).array(2) }
+        val floor = record?.get(0)?.number() ?: 0L
+        val priorDigest = record?.let {
+            verify(floor > 0, "AUTHORIZATION_STALE")
+            it[1].bytes(48)
+        }
+        val version = body.long("version")
+        verify(version >= floor && "sealed" in body, "AUTHORIZATION_STALE")
+        if (version == 0L) {
+            verify(body["sealed"] == null)
+            return@withLock FriendList()
+        }
+        val cipher = body.bin("sealed")
+        val digest = sha384(cipher)
+        if (priorDigest != null && version == floor) verify(priorDigest.contentEquals(digest), "AUTHORIZATION_STALE")
+        val list = FriendList.open(owner, version, cipher)
+        if (version > floor) storage.set(key, Cbor.encode(listOf(version, digest)))
+        list
     }
 }
 
-internal class AuthorizationBatch(private val roots: List<String>, private val reader: AuthorizationReader,
-    private val known: Map<String, Checkpoint>, prior: Map<String, VerifiedAccount>) {
-    init {
-        verify(roots.size in 1..2 && roots.toSet().size == roots.size)
-        roots.forEach { it.base64Bytes(32) }
-    }
-    private val previous = buildMap {
-        for (root in roots) {
-            val state = prior[root]
-            if (state != null && state.root == root && state.reader == reader) put(root, state)
-        }
-    }
-    val cursorHeader: String? = if (roots.all { it in previous && previous.getValue(it).checkpoint == known[it] }) {
-        base64(wireJson.encodeToString(previous.mapValues { it.value.cursor }).encodeToByteArray()).also { verify(it.length <= 2048) }
-    } else null
+internal class Authorized(val ref: DeviceRef, val bundle: DeviceBundle)
+internal data class Directory(val allowed: Map<String, Authorized>, val until: Long, val wallUntil: Long = Long.MAX_VALUE) {
+    fun match(ref: DeviceRef): Authorized? = allowed[ref.id]?.takeIf { it.ref == ref }
+}
 
-    fun verifySnapshot(envelope: JsonObject, nonce: String): Map<String, VerifiedAccount> = try {
-        val changes = when (if ("kind" in envelope) envelope.text("kind") else null) {
-            null -> false
-            "changes" -> true
-            else -> throw ChirpException("INVALID_RESPONSE")
+internal class Authority(
+    private val api: Gateway,
+    private val pins: Pins,
+    private val elapsed: () -> Long,
+    private val onFailure: (Exception) -> Unit = {},
+    private val onDeny: (account: String, device: String?) -> Unit = { _, _ -> },
+) {
+    private class Target(val account: String, val root: String, val devices: List<String>)
+    private class Status(val device: Authorized?, val expiry: Long)
+    private class Verified(val device: Authorized, val revision: Long, val expiry: Long, val banned: Boolean, val revoked: Boolean)
+    private suspend fun <T> tracking(block: suspend () -> T): T = try {
+        block()
+    } catch (e: Exception) {
+        if (e !is CancellationException) onFailure(e)
+        throw e
+    }
+
+    private suspend fun record(account: String, device: String?, revision: Long?, banned: Boolean, revoked: Boolean) {
+        tracking {
+            if (banned || revoked) withContext(NonCancellable) {
+                // Cut off the affected tracks immediately. A screen closing or a session
+                // expiring inside the callback must not discard an acknowledged denial.
+                try { onDeny(account, if (banned) null else device) }
+                finally { pins.record(api, account, device, revision, banned, revoked) }
+            } else pins.record(api, account, device, revision, false, false)
         }
-        val bytes = envelope.text("payload").base64Bytes(1, 6 * 1024 * 1024)
-        val domain = if (changes) "Chirp authorization changes v5" else "Chirp authorization snapshot v5"
-        verifySignature(reader.publicKey, envelope.text("signature"), message(domain, reader.origin, nonce, digest(bytes)))
-        verify(!changes || cursorHeader != null, "IDENTITY_HISTORY_CHANGED")
-        val snapshot = parseObject(bytes)
-        val accounts = snapshot.getValue("accounts").jsonArray
-        val issued = snapshot.long("issued_at")
-        verify(snapshot.int("protocol") == 5 && snapshot.text("origin") == reader.origin && snapshot.text("nonce") == nonce &&
-            issued > 0 && accounts.size == roots.size && accounts.map { it.jsonObject.text("root") }.toSet() == roots.toSet())
-        val result = accounts.associate {
-            val root = it.jsonObject.text("root")
-            root to VerifiedAccount.replay(it.jsonObject, reader, issued, known[root], previous[root], changes)
+    }
+
+    private suspend fun status(account: String, id: String, root: String): Status {
+        val nonce = randomBytes()
+        val floor = tracking { pins.history(api.site, account).revision }
+        val challenge = fields("account" to account.unhex(), "device" to id.unhex(), "nonce" to nonce)
+        val wire = api.post("/status", challenge).bytes()
+        val status = commitAuthorization {
+            val verified = withContext(Dispatchers.Default) {
+                val a = Cbor.decode(api.core.call(Op.VERIFY_STATUS, wire, account.unhex(), id.unhex(),
+                    root.unhex(2592), nonce, floor.be())).array(9)
+                verify(a[0].number() == api.generation)
+                val bundle = DeviceBundle.read(a[7])
+                val ref = bundle.verifyWith(api.core)
+                verify(ref.account == account && ref.root == root && ref.id == id, "IDENTITY_CHANGED")
+                Verified(Authorized(ref, bundle), a[1].number(), a[4].number(), a[5].bool(), a[6].bool())
+            }
+            record(account, id, verified.revision, verified.banned, verified.revoked)
+            verified
         }
-        // The authority returns a full batch with cursors only when a reader gains or loses private access.
-        verify(changes || cursorHeader == null || result.any { (root, state) ->
-            state.privateView != previous.getValue(root).privateView
-        })
-        result
-    } catch (_: RuntimeException) {
-        throw ChirpException("INVALID_RESPONSE")
+        verify(status.expiry > nowSeconds() && status.expiry <= 253402300799, "AUTHORIZATION_STALE")
+        return Status(status.device.takeUnless { status.banned || status.revoked }, status.expiry)
+    }
+
+    suspend fun requireCurrent(ref: DeviceRef): Authorized {
+        val current = status(ref.account, ref.id, ref.root).device ?: invalid("IDENTITY_BLACKLISTED")
+        verify(current.ref == ref, "IDENTITY_CHANGED")
+        return current
+    }
+    suspend fun denied(account: String, device: String?) {
+        record(account, device, null, banned = device == null, revoked = device != null)
+    }
+
+    suspend fun refresh(own: DeviceRef): Directory {
+        val start = elapsed()
+        val seen = mutableSetOf<String>()
+        val accounts = mutableSetOf<String>()
+        val result = mutableMapOf<String, Authorized>()
+        var expires = Long.MAX_VALUE
+        val targets = api.post("/status/targets").array().map { row ->
+            val target = row.obj()
+            val account = target.bin("account", 32).hex()
+            verify(accounts.add(account))
+            Target(account, target.bin("root", 2592).hex(), target.items("devices").map {
+                it.bytes(32).hex().also { id -> verify(seen.add(id)) }
+            })
+        }
+        // Revisions are per account. Keep devices of the same account ordered and bound the
+        // number of simultaneous streams so room traffic can continue during a refresh.
+        for (batch in targets.chunked(6)) {
+            val replies = coroutineScope {
+                batch.map { target ->
+                    async { target.devices.map { id -> status(target.account, id, target.root) } }
+                }.awaitAll()
+            }
+            for (s in replies.flatten()) {
+                expires = minOf(expires, s.expiry)
+                s.device?.let { result[it.ref.id] = it }
+            }
+        }
+        for (target in targets) {
+            val history = pins.history(api.site, target.account)
+            target.devices.filter(history::denies).forEach(result::remove)
+        }
+        verify(result[own.id]?.ref == own, "IDENTITY_BLACKLISTED")
+        val deadline = minOf(start + 60_000, elapsed() + expires * 1000 - System.currentTimeMillis())
+        verify(deadline > elapsed(), "AUTHORIZATION_STALE")
+        return Directory(result.toMap(), deadline, expires)
     }
 }

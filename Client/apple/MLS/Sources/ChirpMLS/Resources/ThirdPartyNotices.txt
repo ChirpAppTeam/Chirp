@@ -1,12 +1,6 @@
 ChirpMLS — third-party notices
 
-These upstream dependencies are unmodified. Exact sources are available from the versioned crates.io download links below; Cargo.lock records registry checksums.
-
-aead 0.5.2 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/traits
-Source: https://crates.io/api/v1/crates/aead/0.5.2/download
-License texts: e8541ea93f027a6c, b38f573d5bc805e3
+These upstream dependencies are unmodified. Exact sources are listed below and pinned in Cargo.lock.
 
 aead 0.6.1 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
@@ -14,23 +8,11 @@ Repository: https://github.com/RustCrypto/traits
 Source: https://crates.io/api/v1/crates/aead/0.6.1/download
 License texts: e8541ea93f027a6c, 1aed52f3af3d324c
 
-aes 0.8.4 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/block-ciphers
-Source: https://crates.io/api/v1/crates/aes/0.8.4/download
-License texts: e8541ea93f027a6c, 33e996382660b2ba
-
 aes 0.9.4 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/block-ciphers
 Source: https://crates.io/api/v1/crates/aes/0.9.4/download
 License texts: e8541ea93f027a6c, fc794e17e5ea939c
-
-aes-gcm 0.10.3 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/AEADs
-Source: https://crates.io/api/v1/crates/aes-gcm/0.10.3/download
-License texts: e8541ea93f027a6c, e90ad0f8f6fea705
 
 aes-gcm 0.11.1 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
@@ -38,23 +20,11 @@ Repository: https://github.com/RustCrypto/AEADs
 Source: https://crates.io/api/v1/crates/aes-gcm/0.11.1/download
 License texts: e8541ea93f027a6c, 1038b7737a0a04bd
 
-anyhow 1.0.105 — MIT OR Apache-2.0
-Authors: David Tolnay <dtolnay@gmail.com>
-Repository: https://github.com/dtolnay/anyhow
-Source: https://crates.io/api/v1/crates/anyhow/1.0.105/download
-License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
-
 argon2 0.6.0 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/password-hashes
 Source: https://crates.io/api/v1/crates/argon2/0.6.0/download
 License texts: e8541ea93f027a6c, d9479c49b689a40d
-
-arrayvec 0.7.9 — MIT OR Apache-2.0
-Authors: bluss
-Repository: https://github.com/bluss/arrayvec
-Source: https://crates.io/api/v1/crates/arrayvec/0.7.9/download
-License texts: 954f335b8baf5e1a, 92c666480f818e05
 
 autocfg 1.5.1 — Apache-2.0 OR MIT
 Authors: Josh Stone <cuviper@gmail.com>
@@ -62,23 +32,11 @@ Repository: https://github.com/cuviper/autocfg
 Source: https://crates.io/api/v1/crates/autocfg/1.5.1/download
 License texts: 954f335b8baf5e1a, 99afaa30c1780120
 
-base16ct 0.2.0 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/formats/tree/master/base16ct
-Source: https://crates.io/api/v1/crates/base16ct/0.2.0/download
-License texts: e8541ea93f027a6c, 0fa917c28568f1dc
-
 base16ct 1.0.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/formats
 Source: https://crates.io/api/v1/crates/base16ct/1.0.0/download
 License texts: e8541ea93f027a6c, 37ddaab5dc3170f9
-
-base64 0.23.1 — MIT OR Apache-2.0
-Authors: Marshall Pierce <marshall@mpierce.org>
-Repository: https://github.com/marshallpierce/rust-base64
-Source: https://crates.io/api/v1/crates/base64/0.23.1/download
-License texts: 954f335b8baf5e1a, 2ff8d973431258f8
 
 base64ct 1.8.3 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
@@ -92,35 +50,11 @@ Repository: https://github.com/RustCrypto/hashes
 Source: https://crates.io/api/v1/crates/blake2/0.11.0/download
 License texts: e8541ea93f027a6c, ed4bb482ffa46e2d
 
-block-buffer 0.10.4 — MIT OR Apache-2.0
+block-buffer 0.12.2 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/utils
-Source: https://crates.io/api/v1/crates/block-buffer/0.10.4/download
-License texts: e8541ea93f027a6c, 5ff5253f2cb9347c
-
-block-buffer 0.12.1 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/utils
-Source: https://crates.io/api/v1/crates/block-buffer/0.12.1/download
+Source: https://crates.io/api/v1/crates/block-buffer/0.12.2/download
 License texts: e8541ea93f027a6c, 775a3e20a9af7160
-
-block-padding 0.4.2 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/utils
-Source: https://crates.io/api/v1/crates/block-padding/0.4.2/download
-License texts: e8541ea93f027a6c, 775a3e20a9af7160
-
-bytes 1.12.2 — MIT
-Authors: Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
-Repository: https://github.com/tokio-rs/bytes
-Source: https://crates.io/api/v1/crates/bytes/1.12.2/download
-License texts: 51f778ffff2c0705
-
-cbc 0.2.1 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/block-modes
-Source: https://crates.io/api/v1/crates/cbc/0.2.1/download
-License texts: e8541ea93f027a6c, f3bd9e2e7745e49d
 
 cfg-if 1.0.5 — MIT OR Apache-2.0
 Authors: Alex Crichton <alex@alexcrichton.com>
@@ -134,29 +68,29 @@ Repository: https://github.com/RustCrypto/stream-ciphers
 Source: https://crates.io/api/v1/crates/chacha20/0.10.2/download
 License texts: e8541ea93f027a6c, 1038b7737a0a04bd
 
-chacha20 0.9.1 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/stream-ciphers
-Source: https://crates.io/api/v1/crates/chacha20/0.9.1/download
-License texts: e8541ea93f027a6c, 282b5e566e851a7c
-
-chacha20poly1305 0.10.1 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305
-Source: https://crates.io/api/v1/crates/chacha20poly1305/0.10.1/download
-License texts: e8541ea93f027a6c, e90ad0f8f6fea705
-
 chacha20poly1305 0.11.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/AEADs
 Source: https://crates.io/api/v1/crates/chacha20poly1305/0.11.0/download
 License texts: e8541ea93f027a6c, 1038b7737a0a04bd
 
-cipher 0.4.4 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/traits
-Source: https://crates.io/api/v1/crates/cipher/0.4.4/download
-License texts: e8541ea93f027a6c, 92f01fc7ca904e16
+ciborium 0.2.2 — Apache-2.0
+Authors: Nathaniel McCallum <npmccallum@profian.com>
+Repository: https://github.com/enarx/ciborium
+Source: https://crates.io/api/v1/crates/ciborium/0.2.2/download
+License texts: 283ea6cc2997a1a7
+
+ciborium-io 0.2.2 — Apache-2.0
+Authors: Nathaniel McCallum <npmccallum@profian.com>
+Repository: https://github.com/enarx/ciborium
+Source: https://crates.io/api/v1/crates/ciborium-io/0.2.2/download
+License texts: 283ea6cc2997a1a7
+
+ciborium-ll 0.2.2 — Apache-2.0
+Authors: Nathaniel McCallum <npmccallum@profian.com>
+Repository: https://github.com/enarx/ciborium
+Source: https://crates.io/api/v1/crates/ciborium-ll/0.2.2/download
+License texts: 283ea6cc2997a1a7
 
 cipher 0.5.2 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
@@ -176,23 +110,17 @@ Repository: https://github.com/RustCrypto/formats
 Source: https://crates.io/api/v1/crates/const-oid/0.10.3/download
 License texts: e8541ea93f027a6c, ea753cf1e3ec3e02
 
-const-oid 0.9.6 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/formats/tree/master/const-oid
-Source: https://crates.io/api/v1/crates/const-oid/0.9.6/download
-License texts: e8541ea93f027a6c, 045a1c4f9aa0a307
+coset 0.4.2 — Apache-2.0
+Authors: David Drysdale <drysdale@google.com>, Paul Crowley <paulcrowley@google.com>
+Repository: https://github.com/google/coset
+Source: https://crates.io/api/v1/crates/coset/0.4.2/download
+License texts: 283ea6cc2997a1a7
 
 cpubits 0.1.1 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/utils
 Source: https://crates.io/api/v1/crates/cpubits/0.1.1/download
 License texts: e8541ea93f027a6c, 34a493355890ad70
-
-cpufeatures 0.2.17 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/utils
-Source: https://crates.io/api/v1/crates/cpufeatures/0.2.17/download
-License texts: e8541ea93f027a6c, 6334e52844d698f5
 
 cpufeatures 0.3.1 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
@@ -218,17 +146,11 @@ Repository: https://github.com/crossbeam-rs/crossbeam
 Source: https://crates.io/api/v1/crates/crossbeam-utils/0.8.23/download
 License texts: 954f335b8baf5e1a, 5a7d13c6710cdec2
 
-crypto-bigint 0.5.5 — Apache-2.0 OR MIT
+crypto-bigint 0.7.12 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/crypto-bigint
-Source: https://crates.io/api/v1/crates/crypto-bigint/0.5.5/download
-License texts: e8541ea93f027a6c, 053bd85296345c1a
-
-crypto-common 0.1.7 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/traits
-Source: https://crates.io/api/v1/crates/crypto-common/0.1.7/download
-License texts: e8541ea93f027a6c, 692b1604961dd580
+Source: https://crates.io/api/v1/crates/crypto-bigint/0.7.12/download
+License texts: e8541ea93f027a6c, d9479c49b689a40d
 
 crypto-common 0.2.2 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
@@ -242,23 +164,11 @@ Repository: https://github.com/RustCrypto/block-modes
 Source: https://crates.io/api/v1/crates/ctr/0.10.1/download
 License texts: e8541ea93f027a6c, f3bd9e2e7745e49d
 
-ctr 0.9.2 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/block-modes
-Source: https://crates.io/api/v1/crates/ctr/0.9.2/download
-License texts: e8541ea93f027a6c, f3bd9e2e7745e49d
-
-ctutils 0.4.8 — Apache-2.0 OR MIT
+ctutils 0.4.9 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/utils
-Source: https://crates.io/api/v1/crates/ctutils/0.4.8/download
+Source: https://crates.io/api/v1/crates/ctutils/0.4.9/download
 License texts: 283ea6cc2997a1a7, 44924708b16974ac
-
-curve25519-dalek 4.1.3 — BSD-3-Clause
-Authors: Isis Lovecruft <isis@patternsinthevoid.net>, Henry de Valence <hdevalence@hdevalence.ca>
-Repository: https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek
-Source: https://crates.io/api/v1/crates/curve25519-dalek/4.1.3/download
-License texts: 82771e440a2341f4
 
 curve25519-dalek 5.1.0 — BSD-3-Clause
 Authors: Isis Lovecruft <isis@patternsinthevoid.net>, Henry de Valence <hdevalence@hdevalence.ca>
@@ -266,23 +176,11 @@ Repository: https://github.com/dalek-cryptography/curve25519-dalek/tree/main/cur
 Source: https://crates.io/api/v1/crates/curve25519-dalek/5.1.0/download
 License texts: 75681f7a0b762fa3
 
-der 0.7.10 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/formats/tree/master/der
-Source: https://crates.io/api/v1/crates/der/0.7.10/download
-License texts: e8541ea93f027a6c, 6b118915d98a1411
-
 der 0.8.3 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/formats
 Source: https://crates.io/api/v1/crates/der/0.8.3/download
 License texts: e8541ea93f027a6c, ea753cf1e3ec3e02
-
-digest 0.10.7 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/traits
-Source: https://crates.io/api/v1/crates/digest/0.10.7/download
-License texts: e8541ea93f027a6c, 9c5127ab88e8f55b
 
 digest 0.11.3 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
@@ -290,29 +188,17 @@ Repository: https://github.com/RustCrypto/traits
 Source: https://crates.io/api/v1/crates/digest/0.11.3/download
 License texts: e8541ea93f027a6c, c8d7f4fd612a2da8
 
-ecdsa 0.16.9 — Apache-2.0 OR MIT
+ecdsa 0.17.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/signatures/tree/master/ecdsa
-Source: https://crates.io/api/v1/crates/ecdsa/0.16.9/download
-License texts: f330b45715b8c05a, d640976912a163b1
-
-ed25519 2.2.3 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/signatures/tree/master/ed25519
-Source: https://crates.io/api/v1/crates/ed25519/2.2.3/download
-License texts: f330b45715b8c05a, 7d9f551458e84cf8
+Repository: https://github.com/RustCrypto/signatures
+Source: https://crates.io/api/v1/crates/ecdsa/0.17.0/download
+License texts: f330b45715b8c05a, 44280199f723689a
 
 ed25519 3.0.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/signatures
 Source: https://crates.io/api/v1/crates/ed25519/3.0.0/download
 License texts: f330b45715b8c05a, 44280199f723689a
-
-ed25519-dalek 2.2.0 — BSD-3-Clause
-Authors: isis lovecruft <isis@patternsinthevoid.net>, Tony Arcieri <bascule@gmail.com>, Michael Rosenberg <michael@mrosenberg.pub>
-Repository: https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek
-Source: https://crates.io/api/v1/crates/ed25519-dalek/2.2.0/download
-License texts: d2778eb7f5d0322f
 
 ed25519-dalek 3.0.0 — BSD-3-Clause
 Authors: isis lovecruft <isis@patternsinthevoid.net>, Tony Arcieri <bascule@gmail.com>, Michael Rosenberg <michael@mrosenberg.pub>
@@ -326,47 +212,23 @@ Repository: https://github.com/rayon-rs/either
 Source: https://crates.io/api/v1/crates/either/1.19.0/download
 License texts: 954f335b8baf5e1a, fdd1c2117bcf8157
 
-elliptic-curve 0.13.8 — Apache-2.0 OR MIT
+elliptic-curve 0.14.3 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/traits/tree/master/elliptic-curve
-Source: https://crates.io/api/v1/crates/elliptic-curve/0.13.8/download
-License texts: e8541ea93f027a6c, ea3358adfd416b24
+Repository: https://github.com/RustCrypto/traits
+Source: https://crates.io/api/v1/crates/elliptic-curve/0.14.3/download
+License texts: e8541ea93f027a6c, 167a0e9bab100a32
 
-equivalent 1.0.3 — Apache-2.0 OR MIT
-Authors:
-Repository: https://github.com/indexmap-rs/equivalent
-Source: https://crates.io/api/v1/crates/equivalent/1.0.3/download
-License texts: 954f335b8baf5e1a, 4428cd87371acbd4
-
-ff 0.13.1 — MIT/Apache-2.0
+ff 0.14.0 — MIT/Apache-2.0
 Authors: Sean Bowe <ewillbefull@gmail.com>, Jack Grigg <thestr4d@gmail.com>
 Repository: https://github.com/zkcrypto/ff
-Source: https://crates.io/api/v1/crates/ff/0.13.1/download
+Source: https://crates.io/api/v1/crates/ff/0.14.0/download
 License texts: 954f335b8baf5e1a, a241ea2c0d6391f0
 
-generic-array 0.14.7 — MIT
-Authors: Bartłomiej Kamiński <fizyk20@gmail.com>, Aaron Trent <novacrazy@gmail.com>
-Repository: https://github.com/fizyk20/generic-array.git
-Source: https://crates.io/api/v1/crates/generic-array/0.14.7/download
-License texts: ad4fcfaf8d5b12b9
-
-getrandom 0.2.17 — MIT OR Apache-2.0
+getrandom 0.4.4 — MIT OR Apache-2.0
 Authors: The Rand Project Developers
 Repository: https://github.com/rust-random/getrandom
-Source: https://crates.io/api/v1/crates/getrandom/0.2.17/download
-License texts: e7330bf53074b4a9, 478d530cbce79fc1
-
-getrandom 0.4.3 — MIT OR Apache-2.0
-Authors: The Rand Project Developers
-Repository: https://github.com/rust-random/getrandom
-Source: https://crates.io/api/v1/crates/getrandom/0.4.3/download
+Source: https://crates.io/api/v1/crates/getrandom/0.4.4/download
 License texts: e7330bf53074b4a9, 94b1870d380ccf53
-
-ghash 0.5.1 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/universal-hashes
-Source: https://crates.io/api/v1/crates/ghash/0.5.1/download
-License texts: e8541ea93f027a6c, fc15b628f1c4fccf
 
 ghash 0.6.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
@@ -374,35 +236,17 @@ Repository: https://github.com/RustCrypto/universal-hashes
 Source: https://crates.io/api/v1/crates/ghash/0.6.0/download
 License texts: e8541ea93f027a6c, 1038b7737a0a04bd
 
-group 0.13.0 — MIT/Apache-2.0
+group 0.14.0 — MIT/Apache-2.0
 Authors: Sean Bowe <ewillbefull@gmail.com>, Jack Grigg <jack@z.cash>
 Repository: https://github.com/zkcrypto/group
-Source: https://crates.io/api/v1/crates/group/0.13.0/download
+Source: https://crates.io/api/v1/crates/group/0.14.0/download
 License texts: 954f335b8baf5e1a, 30fefc3a7d6a0041
 
-hashbrown 0.17.2 — MIT OR Apache-2.0
-Authors:
-Repository: https://github.com/rust-lang/hashbrown
-Source: https://crates.io/api/v1/crates/hashbrown/0.17.2/download
-License texts: 954f335b8baf5e1a, ae9791f02f2bbe0c
-
-hax-lib 0.3.7 — Apache-2.0
-Authors: hax Authors
-Repository: https://github.com/hacspec/hax
-Source: https://crates.io/api/v1/crates/hax-lib/0.3.7/download
-License texts: c274f80372d90c01
-
-hax-lib-macros 0.3.7 — Apache-2.0
-Authors: hax Authors
-Repository: https://github.com/hacspec/hax
-Source: https://crates.io/api/v1/crates/hax-lib-macros/0.3.7/download
-License texts: c274f80372d90c01
-
-hkdf 0.12.4 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/KDFs/
-Source: https://crates.io/api/v1/crates/hkdf/0.12.4/download
-License texts: e8541ea93f027a6c, 2ab57d98da8310e8
+half 2.7.1 — MIT OR Apache-2.0
+Authors: Kathryn Long <squeeself@gmail.com>
+Repository: https://github.com/VoidStarKat/half-rs
+Source: https://crates.io/api/v1/crates/half/2.7.1/download
+License texts: 4bf96504d6e83ce5, 1847e0e0698142ed
 
 hkdf 0.13.0 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
@@ -410,46 +254,28 @@ Repository: https://github.com/RustCrypto/KDFs/
 Source: https://crates.io/api/v1/crates/hkdf/0.13.0/download
 License texts: e8541ea93f027a6c, 2ab57d98da8310e8
 
-hmac 0.12.1 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/MACs
-Source: https://crates.io/api/v1/crates/hmac/0.12.1/download
-License texts: e8541ea93f027a6c, 9c5127ab88e8f55b
-
 hmac 0.13.0 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/MACs
 Source: https://crates.io/api/v1/crates/hmac/0.13.0/download
 License texts: e8541ea93f027a6c, 9c5127ab88e8f55b
 
-hpke 0.14.1 — MIT/Apache-2.0
-Authors: Michael Rosenberg <michael@mrosenberg.pub>
-Repository: https://github.com/rozbb/rust-hpke
-Source: https://crates.io/api/v1/crates/hpke/0.14.1/download
-License texts: b9a1bbfd068e8b8a, b39f6e5c489fe228
-
-hpke-rs 0.7.0 — MPL-2.0
+hpke-rs 0.8.2 — MPL-2.0
 Authors: Franziskus Kiefer <franziskuskiefer@gmail.com>
 Repository: https://github.com/celabshq/libcrux
-Source: https://crates.io/api/v1/crates/hpke-rs/0.7.0/download
+Source: https://crates.io/api/v1/crates/hpke-rs/0.8.2/download
 License texts: fb72181dd02473b6
 
-hpke-rs-crypto 0.7.0 — MPL-2.0
+hpke-rs-crypto 0.8.1 — MPL-2.0
 Authors: Franziskus Kiefer <franziskuskiefer@gmail.com>
 Repository: https://github.com/celabshq/libcrux
-Source: https://crates.io/api/v1/crates/hpke-rs-crypto/0.7.0/download
+Source: https://crates.io/api/v1/crates/hpke-rs-crypto/0.8.1/download
 License texts: fb72181dd02473b6
 
-hpke-rs-libcrux 0.7.0 — MPL-2.0
+hpke-rs-rust-crypto 0.8.1 — MPL-2.0
 Authors: Franziskus Kiefer <franziskuskiefer@gmail.com>
 Repository: https://github.com/celabshq/libcrux
-Source: https://crates.io/api/v1/crates/hpke-rs-libcrux/0.7.0/download
-License texts: fb72181dd02473b6
-
-hpke-rs-rust-crypto 0.7.0 — MPL-2.0
-Authors: Franziskus Kiefer <franziskuskiefer@gmail.com>
-Repository: https://github.com/celabshq/libcrux
-Source: https://crates.io/api/v1/crates/hpke-rs-rust-crypto/0.7.0/download
+Source: https://crates.io/api/v1/crates/hpke-rs-rust-crypto/0.8.1/download
 License texts: fb72181dd02473b6
 
 hybrid-array 0.4.15 — MIT OR Apache-2.0
@@ -458,29 +284,11 @@ Repository: https://github.com/RustCrypto/hybrid-array
 Source: https://crates.io/api/v1/crates/hybrid-array/0.4.15/download
 License texts: e8541ea93f027a6c, a1aa15c3898d79b7
 
-indexmap 2.14.2 — Apache-2.0 OR MIT
-Authors:
-Repository: https://github.com/indexmap-rs/indexmap
-Source: https://crates.io/api/v1/crates/indexmap/2.14.2/download
-License texts: 954f335b8baf5e1a, 4f2ac128e429d964
-
-inout 0.1.4 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/utils
-Source: https://crates.io/api/v1/crates/inout/0.1.4/download
-License texts: e8541ea93f027a6c, 71366a4092ad07b6
-
 inout 0.2.6 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/utils
 Source: https://crates.io/api/v1/crates/inout/0.2.6/download
 License texts: e8541ea93f027a6c, 13ec53eb1d4da14c
-
-itertools 0.15.0 — MIT OR Apache-2.0
-Authors: bluss
-Repository: https://github.com/rust-itertools/itertools
-Source: https://crates.io/api/v1/crates/itertools/0.15.0/download
-License texts: 954f335b8baf5e1a, fdd1c2117bcf8157
 
 itoa 1.0.19 — MIT OR Apache-2.0
 Authors: David Tolnay <dtolnay@gmail.com>
@@ -488,10 +296,10 @@ Repository: https://github.com/dtolnay/itoa
 Source: https://crates.io/api/v1/crates/itoa/1.0.19/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
-k256 0.13.4 — Apache-2.0 OR MIT
+k256 0.14.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/elliptic-curves/tree/master/k256
-Source: https://crates.io/api/v1/crates/k256/0.13.4/download
+Repository: https://github.com/RustCrypto/elliptic-curves
+Source: https://crates.io/api/v1/crates/k256/0.14.0/download
 License texts: e8541ea93f027a6c, b447a5a29f72f5cc
 
 keccak 0.2.2 — Apache-2.0 OR MIT
@@ -512,118 +320,28 @@ Repository: https://github.com/rust-lang/libc
 Source: https://crates.io/api/v1/crates/libc/0.2.191/download
 License texts: 85ad950cce8752f7, c96302294382bf16
 
-libcrux-aead 0.0.9 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-aead/0.0.9/download
+libcrux-intrinsics 0.0.11 — Apache-2.0
+Authors: CE Labs
+Repository: https://github.com/celabshq/libcrux
+Source: https://crates.io/api/v1/crates/libcrux-intrinsics/0.0.11/download
 License texts: c274f80372d90c01
 
-libcrux-aes 0.0.9 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-aes/0.0.9/download
+libcrux-secrets 0.0.9 — Apache-2.0
+Authors: CE Labs
+Repository: https://github.com/celabshq/libcrux
+Source: https://crates.io/api/v1/crates/libcrux-secrets/0.0.9/download
 License texts: c274f80372d90c01
 
-libcrux-chacha20poly1305 0.0.9 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-chacha20poly1305/0.0.9/download
+libcrux-sha3 0.0.13 — Apache-2.0
+Authors: CE Labs
+Repository: https://github.com/celabshq/libcrux
+Source: https://crates.io/api/v1/crates/libcrux-sha3/0.0.13/download
 License texts: c274f80372d90c01
 
-libcrux-curve25519 0.0.8 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-curve25519/0.0.8/download
-License texts: c274f80372d90c01
-
-libcrux-ecdh 0.0.8 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-ecdh/0.0.8/download
-License texts: c274f80372d90c01
-
-libcrux-hacl-rs 0.0.5 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-hacl-rs/0.0.5/download
-License texts: c274f80372d90c01
-
-libcrux-hkdf 0.0.8 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-hkdf/0.0.8/download
-License texts: c274f80372d90c01
-
-libcrux-hmac 0.0.8 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-hmac/0.0.8/download
-License texts: c274f80372d90c01
-
-libcrux-intrinsics 0.0.8 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-intrinsics/0.0.8/download
-License texts: c274f80372d90c01
-
-libcrux-kem 0.0.9 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-kem/0.0.9/download
-License texts: c274f80372d90c01
-
-libcrux-macros 0.0.3 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-macros/0.0.3/download
-License texts: c274f80372d90c01
-
-libcrux-ml-kem 0.0.10 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-ml-kem/0.0.10/download
-License texts: c274f80372d90c01
-
-libcrux-p256 0.0.8 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-p256/0.0.8/download
-License texts: c274f80372d90c01
-
-libcrux-platform 0.0.3 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-platform/0.0.3/download
-License texts: c274f80372d90c01
-
-libcrux-poly1305 0.0.6 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-poly1305/0.0.6/download
-License texts: c274f80372d90c01
-
-libcrux-secrets 0.0.6 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-secrets/0.0.6/download
-License texts: c274f80372d90c01
-
-libcrux-sha2 0.0.8 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-sha2/0.0.8/download
-License texts: c274f80372d90c01
-
-libcrux-sha3 0.0.10 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-sha3/0.0.10/download
-License texts: c274f80372d90c01
-
-libcrux-traits 0.0.8 — Apache-2.0
-Authors: Cryspen
-Repository: https://github.com/cryspen/libcrux
-Source: https://crates.io/api/v1/crates/libcrux-traits/0.0.8/download
+libcrux-traits 0.0.11 — Apache-2.0
+Authors: CE Labs
+Repository: https://github.com/celabshq/libcrux
+Source: https://crates.io/api/v1/crates/libcrux-traits/0.0.11/download
 License texts: c274f80372d90c01
 
 log 0.4.35 — MIT OR Apache-2.0
@@ -632,22 +350,16 @@ Repository: https://github.com/rust-lang/log
 Source: https://crates.io/api/v1/crates/log/0.4.35/download
 License texts: 954f335b8baf5e1a, 14435fbcd271e278
 
-matrix-pickle 0.2.3 — Apache-2.0
-Authors:
-Repository: https://github.com/matrix-org/matrix-pickle
-Source: https://crates.io/api/v1/crates/matrix-pickle/0.2.3/download
-License texts: c274f80372d90c01
+maybe-async 0.2.11 — MIT
+Authors: Guoli Lyu <guoli-lv@hotmail.com>
+Repository: https://github.com/fMeow/maybe-async-rs
+Source: https://crates.io/api/v1/crates/maybe-async/0.2.11/download
+License texts: 89acba75aeaa8c66
 
-matrix-pickle-derive 0.2.3 — Apache-2.0
-Authors:
-Repository: https://github.com/matrix-org/matrix-pickle
-Source: https://crates.io/api/v1/crates/matrix-pickle-derive/0.2.3/download
-License texts: c274f80372d90c01
-
-memchr 2.8.3 — Unlicense OR MIT
+memchr 2.8.4 — Unlicense OR MIT
 Authors: Andrew Gallant <jamslam@gmail.com>, bluss
 Repository: https://github.com/BurntSushi/memchr
-Source: https://crates.io/api/v1/crates/memchr/2.8.3/download
+Source: https://crates.io/api/v1/crates/memchr/2.8.4/download
 License texts: 65314a6c96683f76, 154c1af2b38e25e5
 
 ml-dsa 0.1.2 — Apache-2.0 OR MIT
@@ -656,16 +368,16 @@ Repository: https://github.com/RustCrypto/signatures
 Source: https://crates.io/api/v1/crates/ml-dsa/0.1.2/download
 License texts: 570e505cb148758c, d61ccc9068807539
 
-ml-kem 0.3.4 — Apache-2.0 OR MIT
+ml-kem 0.3.7 — Apache-2.0 OR MIT
 Authors:
 Repository: https://github.com/RustCrypto/KEMs
-Source: https://crates.io/api/v1/crates/ml-kem/0.3.4/download
+Source: https://crates.io/api/v1/crates/ml-kem/0.3.7/download
 License texts: e8541ea93f027a6c, 18a3f513c0150f57
 
-module-lattice 0.2.4 — Apache-2.0 OR MIT
+module-lattice 0.2.6 — Apache-2.0 OR MIT
 Authors:
 Repository: https://github.com/RustCrypto/KEMs
-Source: https://crates.io/api/v1/crates/module-lattice/0.2.4/download
+Source: https://crates.io/api/v1/crates/module-lattice/0.2.6/download
 License texts: e8541ea93f027a6c, 18a3f513c0150f57
 
 num-traits 0.2.19 — MIT OR Apache-2.0
@@ -674,83 +386,59 @@ Repository: https://github.com/rust-num/num-traits
 Source: https://crates.io/api/v1/crates/num-traits/0.2.19/download
 License texts: 954f335b8baf5e1a, 14435fbcd271e278
 
-opaque-debug 0.3.1 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/utils
-Source: https://crates.io/api/v1/crates/opaque-debug/0.3.1/download
-License texts: e8541ea93f027a6c, 7873dbb4b8660923
+once_cell 1.21.4 — MIT OR Apache-2.0
+Authors: Aleksey Kladov <aleksey.kladov@gmail.com>
+Repository: https://github.com/matklad/once_cell
+Source: https://crates.io/api/v1/crates/once_cell/1.21.4/download
+License texts: 954f335b8baf5e1a, 30fefc3a7d6a0041
 
-openmls 0.9.2 — MIT
+openmls 0.10.0-rc.1 — MIT
 Authors: OpenMLS Authors
 Repository: https://github.com/openmls/openmls/
-Source: https://crates.io/api/v1/crates/openmls/0.9.2/download
+Source: https://github.com/openmls/openmls/tree/10d7942e0a03f3e014274f0bba79b047b152941f
 License texts: 43e5e3c4b5cca67f
 
-openmls_basic_credential 0.6.0 — MIT
-Authors: OpenMLS Authors
-Repository: https://github.com/openmls/openmls/tree/main/basic_credential
-Source: https://crates.io/api/v1/crates/openmls_basic_credential/0.6.0/download
-License texts: 43e5e3c4b5cca67f
-
-openmls_memory_storage 0.6.0 — MIT
+openmls_memory_storage 0.7.0-rc.1 — MIT
 Authors: OpenMLS Authors
 Repository: https://github.com/openmls/openmls/tree/main/memory_storage
-Source: https://crates.io/api/v1/crates/openmls_memory_storage/0.6.0/download
+Source: https://github.com/openmls/openmls/tree/10d7942e0a03f3e014274f0bba79b047b152941f
 License texts: 43e5e3c4b5cca67f
 
-openmls_rust_crypto 0.6.0 — MIT
+openmls_rust_crypto 0.7.0-rc.1 — MIT
 Authors: OpenMLS Authors
 Repository: https://github.com/openmls/openmls/tree/main/openmls_rust_crypto
-Source: https://crates.io/api/v1/crates/openmls_rust_crypto/0.6.0/download
+Source: https://github.com/openmls/openmls/tree/10d7942e0a03f3e014274f0bba79b047b152941f
 License texts: 43e5e3c4b5cca67f
 
-openmls_serialization_helpers 0.1.0 — MIT
+openmls_serialization_helpers 0.1.1-rc.1 — MIT
 Authors: OpenMLS Authors
 Repository: https://github.com/openmls/openmls/tree/main/serialization_helpers
-Source: https://crates.io/api/v1/crates/openmls_serialization_helpers/0.1.0/download
+Source: https://github.com/openmls/openmls/tree/10d7942e0a03f3e014274f0bba79b047b152941f
 License texts: 43e5e3c4b5cca67f
 
-openmls_traits 0.6.0 — MIT
+openmls_traits 0.7.0-rc.1 — MIT
 Authors: OpenMLS Authors
 Repository: https://github.com/openmls/openmls/tree/main/traits
-Source: https://crates.io/api/v1/crates/openmls_traits/0.6.0/download
+Source: https://github.com/openmls/openmls/tree/10d7942e0a03f3e014274f0bba79b047b152941f
 License texts: 43e5e3c4b5cca67f
 
-p256 0.13.2 — Apache-2.0 OR MIT
+p256 0.14.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/elliptic-curves/tree/master/p256
-Source: https://crates.io/api/v1/crates/p256/0.13.2/download
-License texts: e8541ea93f027a6c, 8a87674755cec4fe
-
-p384 0.13.1 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers, Frank Denis <github@pureftpd.org>
-Repository: https://github.com/RustCrypto/elliptic-curves/tree/master/p384
-Source: https://crates.io/api/v1/crates/p384/0.13.1/download
-License texts: e8541ea93f027a6c, ee25a6da6cea276f
-
-password-hash 0.6.1 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/traits
-Source: https://crates.io/api/v1/crates/password-hash/0.6.1/download
+Repository: https://github.com/RustCrypto/elliptic-curves
+Source: https://crates.io/api/v1/crates/p256/0.14.0/download
 License texts: e8541ea93f027a6c, 167a0e9bab100a32
 
-pem-rfc7468 0.7.0 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/formats/tree/master/pem-rfc7468
-Source: https://crates.io/api/v1/crates/pem-rfc7468/0.7.0/download
-License texts: e8541ea93f027a6c, 053bd85296345c1a
+p384 0.14.0 — Apache-2.0 OR MIT
+Authors: RustCrypto Developers, Frank Denis <github@pureftpd.org>
+Repository: https://github.com/RustCrypto/elliptic-curves
+Source: https://crates.io/api/v1/crates/p384/0.14.0/download
+License texts: e8541ea93f027a6c, ee25a6da6cea276f
 
-phc 0.6.1 — Apache-2.0 OR MIT
+pem-rfc7468 1.0.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/formats
-Source: https://crates.io/api/v1/crates/phc/0.6.1/download
-License texts: e8541ea93f027a6c, d9479c49b689a40d
-
-pkcs8 0.10.2 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/formats/tree/master/pkcs8
-Source: https://crates.io/api/v1/crates/pkcs8/0.10.2/download
-License texts: e8541ea93f027a6c, 6b118915d98a1411
+Source: https://crates.io/api/v1/crates/pem-rfc7468/1.0.0/download
+License texts: e8541ea93f027a6c, 52e2ebc2e3f50856
 
 pkcs8 0.11.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
@@ -758,23 +446,11 @@ Repository: https://github.com/RustCrypto/formats
 Source: https://crates.io/api/v1/crates/pkcs8/0.11.0/download
 License texts: e8541ea93f027a6c, ea753cf1e3ec3e02
 
-poly1305 0.8.0 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/universal-hashes
-Source: https://crates.io/api/v1/crates/poly1305/0.8.0/download
-License texts: e8541ea93f027a6c, e827371937a118a4
-
 poly1305 0.9.1 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/universal-hashes
 Source: https://crates.io/api/v1/crates/poly1305/0.9.1/download
 License texts: e8541ea93f027a6c, e08992607b738490
-
-polyval 0.6.2 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/universal-hashes
-Source: https://crates.io/api/v1/crates/polyval/0.6.2/download
-License texts: e8541ea93f027a6c, 3dad7b7974471e2c
 
 polyval 0.7.3 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
@@ -788,17 +464,17 @@ Repository: https://github.com/cryptocorrosion/cryptocorrosion
 Source: https://crates.io/api/v1/crates/ppv-lite86/0.2.21/download
 License texts: f0a559a114200228, b2a541f10560a218
 
-primeorder 0.13.6 — Apache-2.0 OR MIT
+primefield 0.14.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/elliptic-curves/tree/master/primeorder
-Source: https://crates.io/api/v1/crates/primeorder/0.13.6/download
-License texts: e8541ea93f027a6c, 8a87674755cec4fe
+Repository: https://github.com/RustCrypto/elliptic-curves
+Source: https://crates.io/api/v1/crates/primefield/0.14.0/download
+License texts: e8541ea93f027a6c, d61ccc9068807539
 
-proc-macro-crate 3.5.0 — MIT OR Apache-2.0
-Authors: Bastian Köcher <git@kchr.de>
-Repository: https://github.com/bkchr/proc-macro-crate
-Source: https://crates.io/api/v1/crates/proc-macro-crate/3.5.0/download
-License texts: 1bc86297d0320153, 30fefc3a7d6a0041
+primeorder 0.14.0 — Apache-2.0 OR MIT
+Authors: RustCrypto Developers
+Repository: https://github.com/RustCrypto/elliptic-curves
+Source: https://crates.io/api/v1/crates/primeorder/0.14.0/download
+License texts: e8541ea93f027a6c, 8a87674755cec4fe
 
 proc-macro2 1.0.107 — MIT OR Apache-2.0
 Authors: David Tolnay <dtolnay@gmail.com>, Alex Crichton <alex@alexcrichton.com>
@@ -806,28 +482,16 @@ Repository: https://github.com/dtolnay/proc-macro2
 Source: https://crates.io/api/v1/crates/proc-macro2/1.0.107/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
-prost 0.14.6 — Apache-2.0
-Authors: Dan Burkert <dan@danburkert.com>, Lucio Franco <luciofranco14@gmail.com>, Casper Meijn <casper@meijn.net>, Tokio Contributors <team@tokio.rs>
-Repository: https://github.com/tokio-rs/prost
-Source: https://crates.io/api/v1/crates/prost/0.14.6/download
-License texts: 954f335b8baf5e1a
-
-prost-derive 0.14.6 — Apache-2.0
-Authors: Dan Burkert <dan@danburkert.com>, Lucio Franco <luciofranco14@gmail.com>, Casper Meijn <casper@meijn.net>, Tokio Contributors <team@tokio.rs>
-Repository: https://github.com/tokio-rs/prost
-Source: https://crates.io/api/v1/crates/prost-derive/0.14.6/download
-License texts: 954f335b8baf5e1a
-
 quote 1.0.47 — MIT OR Apache-2.0
 Authors: David Tolnay <dtolnay@gmail.com>
 Repository: https://github.com/dtolnay/quote
 Source: https://crates.io/api/v1/crates/quote/1.0.47/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
-rand 0.10.4 — MIT OR Apache-2.0
+rand 0.10.5 — MIT OR Apache-2.0
 Authors: The Rand Project Developers, The Rust Project Developers
 Repository: https://github.com/rust-random/rand
-Source: https://crates.io/api/v1/crates/rand/0.10.4/download
+Source: https://crates.io/api/v1/crates/rand/0.10.5/download
 License texts: fee4d7ce394c9161, cc367a7134c2b07d
 
 rand_chacha 0.10.0 — MIT OR Apache-2.0
@@ -836,23 +500,11 @@ Repository: https://github.com/rust-random/rand
 Source: https://crates.io/api/v1/crates/rand_chacha/0.10.0/download
 License texts: fee4d7ce394c9161, cc367a7134c2b07d
 
-rand_chacha 0.3.1 — MIT OR Apache-2.0
-Authors: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
-Repository: https://github.com/rust-random/rand
-Source: https://crates.io/api/v1/crates/rand_chacha/0.3.1/download
-License texts: e7330bf53074b4a9, cc367a7134c2b07d
-
 rand_core 0.10.1 — MIT OR Apache-2.0
 Authors: The Rand Project Developers
 Repository: https://github.com/rust-random/rand_core
 Source: https://crates.io/api/v1/crates/rand_core/0.10.1/download
 License texts: 179c83ef07a51414, 704f0e5f1c848609
-
-rand_core 0.6.4 — MIT OR Apache-2.0
-Authors: The Rand Project Developers, The Rust Project Developers
-Repository: https://github.com/rust-random/rand
-Source: https://crates.io/api/v1/crates/rand_core/0.6.4/download
-License texts: 179c83ef07a51414, cc367a7134c2b07d
 
 rayon 1.12.0 — MIT OR Apache-2.0
 Authors:
@@ -866,11 +518,11 @@ Repository: https://github.com/rayon-rs/rayon
 Source: https://crates.io/api/v1/crates/rayon-core/1.13.0/download
 License texts: 954f335b8baf5e1a, 9e0027807b0c548a
 
-rfc6979 0.4.0 — Apache-2.0 OR MIT
+rfc6979 0.6.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/signatures/tree/master/rfc6979
-Source: https://crates.io/api/v1/crates/rfc6979/0.4.0/download
-License texts: f330b45715b8c05a, d640976912a163b1
+Repository: https://github.com/RustCrypto/signatures
+Source: https://crates.io/api/v1/crates/rfc6979/0.6.0/download
+License texts: f330b45715b8c05a, 44280199f723689a
 
 rustc_version 0.4.1 — MIT OR Apache-2.0
 Authors:
@@ -878,11 +530,29 @@ Repository: https://github.com/djc/rustc-version-rs
 Source: https://crates.io/api/v1/crates/rustc_version/0.4.1/download
 License texts: 954f335b8baf5e1a, 8d1f81ea4e87111d
 
-sec1 0.7.3 — Apache-2.0 OR MIT
+rustls 0.23.48 — Apache-2.0 OR ISC OR MIT
+Authors:
+Repository: https://github.com/rustls/rustls
+Source: https://crates.io/api/v1/crates/rustls/0.23.48/download
+License texts: 954f335b8baf5e1a, af6da3f3f6b4929e, a3320aa8d192a02c
+
+rustls-pki-types 1.16.0 — MIT OR Apache-2.0
+Authors:
+Repository: https://github.com/rustls/pki-types
+Source: https://crates.io/api/v1/crates/rustls-pki-types/1.16.0/download
+License texts: 430e912c26cec30c, c5e7f780f961f850
+
+rustls-webpki 0.103.17 — ISC
+Authors:
+Repository: https://github.com/rustls/webpki
+Source: https://crates.io/api/v1/crates/rustls-webpki/0.103.17/download
+License texts: 3ac27594ed56fd07
+
+sec1 0.8.1 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/formats/tree/master/sec1
-Source: https://crates.io/api/v1/crates/sec1/0.7.3/download
-License texts: e8541ea93f027a6c, aaf07745e8e4cbe1
+Repository: https://github.com/RustCrypto/formats
+Source: https://crates.io/api/v1/crates/sec1/0.8.1/download
+License texts: e8541ea93f027a6c, d9479c49b689a40d
 
 semver 1.0.28 — MIT OR Apache-2.0
 Authors: David Tolnay <dtolnay@gmail.com>
@@ -890,10 +560,10 @@ Repository: https://github.com/dtolnay/semver
 Source: https://crates.io/api/v1/crates/semver/1.0.28/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
-serde 1.0.229 — MIT OR Apache-2.0
+serde 1.0.230 — MIT OR Apache-2.0
 Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 Repository: https://github.com/serde-rs/serde
-Source: https://crates.io/api/v1/crates/serde/1.0.229/download
+Source: https://crates.io/api/v1/crates/serde/1.0.230/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
 serde_bytes 0.11.19 — MIT OR Apache-2.0
@@ -902,35 +572,23 @@ Repository: https://github.com/serde-rs/bytes
 Source: https://crates.io/api/v1/crates/serde_bytes/0.11.19/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
-serde_core 1.0.229 — MIT OR Apache-2.0
+serde_core 1.0.230 — MIT OR Apache-2.0
 Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 Repository: https://github.com/serde-rs/serde
-Source: https://crates.io/api/v1/crates/serde_core/1.0.229/download
+Source: https://crates.io/api/v1/crates/serde_core/1.0.230/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
-serde_derive 1.0.229 — MIT OR Apache-2.0
+serde_derive 1.0.230 — MIT OR Apache-2.0
 Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 Repository: https://github.com/serde-rs/serde
-Source: https://crates.io/api/v1/crates/serde_derive/1.0.229/download
+Source: https://crates.io/api/v1/crates/serde_derive/1.0.230/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
 
-serde_json 1.0.154 — MIT OR Apache-2.0
+serde_json 1.0.157 — MIT OR Apache-2.0
 Authors:
 Repository: https://github.com/serde-rs/json
-Source: https://crates.io/api/v1/crates/serde_json/1.0.154/download
+Source: https://crates.io/api/v1/crates/serde_json/1.0.157/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041
-
-serdect 0.4.3 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/formats
-Source: https://crates.io/api/v1/crates/serdect/0.4.3/download
-License texts: 283ea6cc2997a1a7, 8b910b043113138b
-
-sha2 0.10.9 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/hashes
-Source: https://crates.io/api/v1/crates/sha2/0.10.9/download
-License texts: e8541ea93f027a6c, 4031faf6212ee744
 
 sha2 0.11.3 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
@@ -950,23 +608,11 @@ Repository: https://github.com/RustCrypto/XOFs
 Source: https://crates.io/api/v1/crates/shake/0.1.0/download
 License texts: e8541ea93f027a6c, fab426eeec7afa5f
 
-signature 2.2.0 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/traits/tree/master/signature
-Source: https://crates.io/api/v1/crates/signature/2.2.0/download
-License texts: e8541ea93f027a6c, 7d9f551458e84cf8
-
 signature 3.0.0 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/traits
 Source: https://crates.io/api/v1/crates/signature/3.0.0/download
 License texts: e8541ea93f027a6c, 44280199f723689a
-
-spki 0.7.3 — Apache-2.0 OR MIT
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/formats/tree/master/spki
-Source: https://crates.io/api/v1/crates/spki/0.7.3/download
-License texts: e8541ea93f027a6c, 07ce2f16212bdab8
 
 spki 0.8.1 — Apache-2.0 OR MIT
 Authors: RustCrypto Developers
@@ -1022,24 +668,6 @@ Repository: https://github.com/RustCrypto/formats
 Source: https://crates.io/api/v1/crates/tls_codec_derive/0.5.0/download
 License texts: e8541ea93f027a6c, 6334e52844d698f5
 
-toml_datetime 1.1.3+spec-1.1.0 — MIT OR Apache-2.0
-Authors:
-Repository: https://github.com/toml-rs/toml
-Source: https://crates.io/api/v1/crates/toml_datetime/1.1.3+spec-1.1.0/download
-License texts: 9b689eac99cd7407, 4498464c2864825d
-
-toml_edit 0.25.21+spec-1.1.0 — MIT OR Apache-2.0
-Authors:
-Repository: https://github.com/toml-rs/toml
-Source: https://crates.io/api/v1/crates/toml_edit/0.25.21+spec-1.1.0/download
-License texts: 9b689eac99cd7407, 4498464c2864825d
-
-toml_parser 1.1.7+spec-1.1.0 — MIT OR Apache-2.0
-Authors:
-Repository: https://github.com/toml-rs/toml
-Source: https://crates.io/api/v1/crates/toml_parser/1.1.7+spec-1.1.0/download
-License texts: 9b689eac99cd7407, 4498464c2864825d
-
 typenum 1.20.1 — MIT OR Apache-2.0
 Authors:
 Repository: https://github.com/paholg/typenum
@@ -1052,47 +680,29 @@ Repository: https://github.com/dtolnay/unicode-ident
 Source: https://crates.io/api/v1/crates/unicode-ident/1.0.27/download
 License texts: 85ad950cce8752f7, 30fefc3a7d6a0041, 361d7912957842f2
 
-universal-hash 0.5.1 — MIT OR Apache-2.0
-Authors: RustCrypto Developers
-Repository: https://github.com/RustCrypto/traits
-Source: https://crates.io/api/v1/crates/universal-hash/0.5.1/download
-License texts: e8541ea93f027a6c, 7cfd98aeed13ac52
-
 universal-hash 0.6.1 — MIT OR Apache-2.0
 Authors: RustCrypto Developers
 Repository: https://github.com/RustCrypto/traits
 Source: https://crates.io/api/v1/crates/universal-hash/0.6.1/download
 License texts: e8541ea93f027a6c, 5f934370168b8ded
 
-version_check 0.9.5 — MIT/Apache-2.0
-Authors: Sergio Benitez <sb@sergio.bz>
-Repository: https://github.com/SergioBenitez/version_check
-Source: https://crates.io/api/v1/crates/version_check/0.9.5/download
-License texts: 954f335b8baf5e1a, ed2fda479dacddad
+untrusted 0.9.0 — ISC
+Authors: Brian Smith <brian@briansmith.org>
+Repository: https://github.com/briansmith/untrusted
+Source: https://crates.io/api/v1/crates/untrusted/0.9.0/download
+License texts: a1fff344297822d3
 
-vodozemac 0.11.2 — Apache-2.0
-Authors: Damir Jelić <poljar@termina.org.uk>, Denis Kasak <dkasak@termina.org.uk>
-Repository: https://github.com/matrix-org/vodozemac
-Source: https://crates.io/api/v1/crates/vodozemac/0.11.2/download
-License texts: 4bf96504d6e83ce5
-
-winnow 1.0.5 — MIT
-Authors:
-Repository: https://github.com/winnow-rs/winnow
-Source: https://crates.io/api/v1/crates/winnow/1.0.5/download
-License texts: 8793aa4141de4b16
+wnaf 0.14.1 — Apache-2.0 OR MIT
+Authors: RustCrypto Developers
+Repository: https://github.com/RustCrypto/elliptic-curves
+Source: https://crates.io/api/v1/crates/wnaf/0.14.1/download
+License texts: e8541ea93f027a6c, 076425e3ad4d136f
 
 x-wing 0.1.1 — Apache-2.0 OR MIT
 Authors:
 Repository: https://github.com/RustCrypto/KEMs/tree/master/x-wing
 Source: https://crates.io/api/v1/crates/x-wing/0.1.1/download
 License texts: e8541ea93f027a6c, 18a3f513c0150f57
-
-x25519-dalek 2.0.1 — BSD-3-Clause
-Authors: Isis Lovecruft <isis@patternsinthevoid.net>, DebugSteven <debugsteven@gmail.com>, Henry de Valence <hdevalence@hdevalence.ca>
-Repository: https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek
-Source: https://crates.io/api/v1/crates/x25519-dalek/2.0.1/download
-License texts: f7183775eea50f97
 
 x25519-dalek 3.0.0 — BSD-3-Clause
 Authors: Isis Lovecruft <isis@patternsinthevoid.net>, DebugSteven <debugsteven@gmail.com>, Henry de Valence <hdevalence@hdevalence.ca>
@@ -1104,6 +714,12 @@ zerocopy 0.8.66 — BSD-2-Clause OR Apache-2.0 OR MIT
 Authors:
 Repository: https://github.com/google/zerocopy
 Source: https://crates.io/api/v1/crates/zerocopy/0.8.66/download
+License texts: 98ed0ad9db8a7295, 47248d1ec833e077, a03d4daa4f46496a
+
+zerocopy-derive 0.8.66 — BSD-2-Clause OR Apache-2.0 OR MIT
+Authors:
+Repository: https://github.com/google/zerocopy
+Source: https://crates.io/api/v1/crates/zerocopy-derive/0.8.66/download
 License texts: 98ed0ad9db8a7295, 47248d1ec833e077, a03d4daa4f46496a
 
 zeroize 1.9.2 — Apache-2.0 OR MIT
@@ -1125,97 +741,10 @@ Source: https://crates.io/api/v1/crates/zmij/1.0.23/download
 License texts: 30fefc3a7d6a0041
 
 ========================================================================
-License text 045a1c4f9aa0a307
+License text 076425e3ad4d136f
 
-Copyright (c) 2020-2022 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 053bd85296345c1a
-
-Copyright (c) 2021 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 07ce2f16212bdab8
-
-Copyright (c) 2021-2023 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 0fa917c28568f1dc
-
-Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com)
-Copyright (c) 2022 The RustCrypto Project Developers
+Copyright (c) 2026 RustCrypto Developers
+Copyright (c) 2018-2025 `group` crate developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -1575,6 +1104,29 @@ APPENDIX: How to apply the Apache License to your work.
    identification within third-party archives.
 
 ========================================================================
+License text 1847e0e0698142ed
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+========================================================================
 License text 18a3f513c0150f57
 
 Copyright (c) 2024-2026 RustCrypto Developers
@@ -1628,211 +1180,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-License text 1bc86297d0320153
-
-Apache License
-                        Version 2.0, January 2004
-                     https://www.apache.org/licenses/LICENSE-2.0
-
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-1. Definitions.
-
-   "License" shall mean the terms and conditions for use, reproduction,
-   and distribution as defined by Sections 1 through 9 of this document.
-
-   "Licensor" shall mean the copyright owner or entity authorized by
-   the copyright owner that is granting the License.
-
-   "Legal Entity" shall mean the union of the acting entity and all
-   other entities that control, are controlled by, or are under common
-   control with that entity. For the purposes of this definition,
-   "control" means (i) the power, direct or indirect, to cause the
-   direction or management of such entity, whether by contract or
-   otherwise, or (ii) ownership of fifty percent (50%) or more of the
-   outstanding shares, or (iii) beneficial ownership of such entity.
-
-   "You" (or "Your") shall mean an individual or Legal Entity
-   exercising permissions granted by this License.
-
-   "Source" form shall mean the preferred form for making modifications,
-   including but not limited to software source code, documentation
-   source, and configuration files.
-
-   "Object" form shall mean any form resulting from mechanical
-   transformation or translation of a Source form, including but
-   not limited to compiled object code, generated documentation,
-   and conversions to other media types.
-
-   "Work" shall mean the work of authorship, whether in Source or
-   Object form, made available under the License, as indicated by a
-   copyright notice that is included in or attached to the work
-   (an example is provided in the Appendix below).
-
-   "Derivative Works" shall mean any work, whether in Source or Object
-   form, that is based on (or derived from) the Work and for which the
-   editorial revisions, annotations, elaborations, or other modifications
-   represent, as a whole, an original work of authorship. For the purposes
-   of this License, Derivative Works shall not include works that remain
-   separable from, or merely link (or bind by name) to the interfaces of,
-   the Work and Derivative Works thereof.
-
-   "Contribution" shall mean any work of authorship, including
-   the original version of the Work and any modifications or additions
-   to that Work or Derivative Works thereof, that is intentionally
-   submitted to Licensor for inclusion in the Work by the copyright owner
-   or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, "submitted"
-   means any form of electronic, verbal, or written communication sent
-   to the Licensor or its representatives, including but not limited to
-   communication on electronic mailing lists, source code control systems,
-   and issue tracking systems that are managed by, or on behalf of, the
-   Licensor for the purpose of discussing and improving the Work, but
-   excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as "Not a Contribution."
-
-   "Contributor" shall mean Licensor and any individual or Legal Entity
-   on behalf of whom a Contribution has been received by Licensor and
-   subsequently incorporated within the Work.
-
-2. Grant of Copyright License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   copyright license to reproduce, prepare Derivative Works of,
-   publicly display, publicly perform, sublicense, and distribute the
-   Work and such Derivative Works in Source or Object form.
-
-3. Grant of Patent License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   (except as stated in this section) patent license to make, have made,
-   use, offer to sell, sell, import, and otherwise transfer the Work,
-   where such license applies only to those patent claims licensable
-   by such Contributor that are necessarily infringed by their
-   Contribution(s) alone or by combination of their Contribution(s)
-   with the Work to which such Contribution(s) was submitted. If You
-   institute patent litigation against any entity (including a
-   cross-claim or counterclaim in a lawsuit) alleging that the Work
-   or a Contribution incorporated within the Work constitutes direct
-   or contributory patent infringement, then any patent licenses
-   granted to You under this License for that Work shall terminate
-   as of the date such litigation is filed.
-
-4. Redistribution. You may reproduce and distribute copies of the
-   Work or Derivative Works thereof in any medium, with or without
-   modifications, and in Source or Object form, provided that You
-   meet the following conditions:
-
-   (a) You must give any other recipients of the Work or
-       Derivative Works a copy of this License; and
-
-   (b) You must cause any modified files to carry prominent notices
-       stating that You changed the files; and
-
-   (c) You must retain, in the Source form of any Derivative Works
-       that You distribute, all copyright, patent, trademark, and
-       attribution notices from the Source form of the Work,
-       excluding those notices that do not pertain to any part of
-       the Derivative Works; and
-
-   (d) If the Work includes a "NOTICE" text file as part of its
-       distribution, then any Derivative Works that You distribute must
-       include a readable copy of the attribution notices contained
-       within such NOTICE file, excluding those notices that do not
-       pertain to any part of the Derivative Works, in at least one
-       of the following places: within a NOTICE text file distributed
-       as part of the Derivative Works; within the Source form or
-       documentation, if provided along with the Derivative Works; or,
-       within a display generated by the Derivative Works, if and
-       wherever such third-party notices normally appear. The contents
-       of the NOTICE file are for informational purposes only and
-       do not modify the License. You may add Your own attribution
-       notices within Derivative Works that You distribute, alongside
-       or as an addendum to the NOTICE text from the Work, provided
-       that such additional attribution notices cannot be construed
-       as modifying the License.
-
-   You may add Your own copyright statement to Your modifications and
-   may provide additional or different license terms and conditions
-   for use, reproduction, or distribution of Your modifications, or
-   for any such Derivative Works as a whole, provided Your use,
-   reproduction, and distribution of the Work otherwise complies with
-   the conditions stated in this License.
-
-5. Submission of Contributions. Unless You explicitly state otherwise,
-   any Contribution intentionally submitted for inclusion in the Work
-   by You to the Licensor shall be under the terms and conditions of
-   this License, without any additional terms or conditions.
-   Notwithstanding the above, nothing herein shall supersede or modify
-   the terms of any separate license agreement you may have executed
-   with Licensor regarding such Contributions.
-
-6. Trademarks. This License does not grant permission to use the trade
-   names, trademarks, service marks, or product names of the Licensor,
-   except as required for reasonable and customary use in describing the
-   origin of the Work and reproducing the content of the NOTICE file.
-
-7. Disclaimer of Warranty. Unless required by applicable law or
-   agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-   implied, including, without limitation, any warranties or conditions
-   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-   PARTICULAR PURPOSE. You are solely responsible for determining the
-   appropriateness of using or redistributing the Work and assume any
-   risks associated with Your exercise of permissions under this License.
-
-8. Limitation of Liability. In no event and under no legal theory,
-   whether in tort (including negligence), contract, or otherwise,
-   unless required by applicable law (such as deliberate and grossly
-   negligent acts) or agreed to in writing, shall any Contributor be
-   liable to You for damages, including any direct, indirect, special,
-   incidental, or consequential damages of any character arising as a
-   result of this License or out of the use or inability to use the
-   Work (including but not limited to damages for loss of goodwill,
-   work stoppage, computer failure or malfunction, or any and all
-   other commercial damages or losses), even if such Contributor
-   has been advised of the possibility of such damages.
-
-9. Accepting Warranty or Additional Liability. While redistributing
-   the Work or Derivative Works thereof, You may choose to offer,
-   and charge a fee for, acceptance of support, warranty, indemnity,
-   or other liability obligations and/or rights consistent with this
-   License. However, in accepting such obligations, You may act only
-   on Your own behalf and on Your sole responsibility, not on behalf
-   of any other Contributor, and only if You agree to indemnify,
-   defend, and hold each Contributor harmless for any liability
-   incurred by, or claims asserted against, such Contributor by reason
-   of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-APPENDIX: How to apply the Apache License to your work.
-
-   To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets "[]"
-   replaced with your own identifying information. (Don't include
-   the brackets!)  The text should be enclosed in the appropriate
-   comment syntax for the file format. We also recommend that a
-   file or class name and description of purpose be included on the
-   same "printed page" as the copyright notice for easier
-   identification within third-party archives.
-
-Copyright [yyyy] [name of copyright owner]
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-	https://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-
-========================================================================
 License text 24fa06d8eae3c3ba
 
 Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
@@ -1864,35 +1211,6 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-========================================================================
-License text 282b5e566e851a7c
-
-Copyright (c) 2019-2023 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 ========================================================================
 License text 283ea6cc2997a1a7
@@ -2159,61 +1477,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-License text 2ff8d973431258f8
-
-The MIT License (MIT)
-
-Copyright (c) 2025 Alice Maz, Marshall Pierce
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-========================================================================
 License text 30fefc3a7d6a0041
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 33e996382660b2ba
-
-Copyright (c) 2018 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2342,64 +1606,232 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-License text 3dad7b7974471e2c
+License text 3ac27594ed56fd07
 
-Copyright (c) 2019-2023 RustCrypto Developers
+Except as otherwise noted, this project is licensed under the following
+(ISC-style) terms:
 
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
+Copyright 2015 Brian Smith.
 
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+The files under third-party/chromium are licensed as described in
+third-party/chromium/LICENSE.
 
 ========================================================================
-License text 4031faf6212ee744
+License text 430e912c26cec30c
 
-Copyright (c) 2006-2009 Graydon Hoare
-Copyright (c) 2009-2013 Mozilla Foundation
-Copyright (c) 2016 Artyom Pavlov
+Apache License
+                        Version 2.0, January 2004
+                     http://www.apache.org/licenses/
 
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
+TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
+1. Definitions.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
+   "License" shall mean the terms and conditions for use, reproduction,
+   and distribution as defined by Sections 1 through 9 of this document.
+
+   "Licensor" shall mean the copyright owner or entity authorized by
+   the copyright owner that is granting the License.
+
+   "Legal Entity" shall mean the union of the acting entity and all
+   other entities that control, are controlled by, or are under common
+   control with that entity. For the purposes of this definition,
+   "control" means (i) the power, direct or indirect, to cause the
+   direction or management of such entity, whether by contract or
+   otherwise, or (ii) ownership of fifty percent (50%) or more of the
+   outstanding shares, or (iii) beneficial ownership of such entity.
+
+   "You" (or "Your") shall mean an individual or Legal Entity
+   exercising permissions granted by this License.
+
+   "Source" form shall mean the preferred form for making modifications,
+   including but not limited to software source code, documentation
+   source, and configuration files.
+
+   "Object" form shall mean any form resulting from mechanical
+   transformation or translation of a Source form, including but
+   not limited to compiled object code, generated documentation,
+   and conversions to other media types.
+
+   "Work" shall mean the work of authorship, whether in Source or
+   Object form, made available under the License, as indicated by a
+   copyright notice that is included in or attached to the work
+   (an example is provided in the Appendix below).
+
+   "Derivative Works" shall mean any work, whether in Source or Object
+   form, that is based on (or derived from) the Work and for which the
+   editorial revisions, annotations, elaborations, or other modifications
+   represent, as a whole, an original work of authorship. For the purposes
+   of this License, Derivative Works shall not include works that remain
+   separable from, or merely link (or bind by name) to the interfaces of,
+   the Work and Derivative Works thereof.
+
+   "Contribution" shall mean any work of authorship, including
+   the original version of the Work and any modifications or additions
+   to that Work or Derivative Works thereof, that is intentionally
+   submitted to Licensor for inclusion in the Work by the copyright owner
+   or by an individual or Legal Entity authorized to submit on behalf of
+   the copyright owner. For the purposes of this definition, "submitted"
+   means any form of electronic, verbal, or written communication sent
+   to the Licensor or its representatives, including but not limited to
+   communication on electronic mailing lists, source code control systems,
+   and issue tracking systems that are managed by, or on behalf of, the
+   Licensor for the purpose of discussing and improving the Work, but
+   excluding communication that is conspicuously marked or otherwise
+   designated in writing by the copyright owner as "Not a Contribution."
+
+   "Contributor" shall mean Licensor and any individual or Legal Entity
+   on behalf of whom a Contribution has been received by Licensor and
+   subsequently incorporated within the Work.
+
+2. Grant of Copyright License. Subject to the terms and conditions of
+   this License, each Contributor hereby grants to You a perpetual,
+   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+   copyright license to reproduce, prepare Derivative Works of,
+   publicly display, publicly perform, sublicense, and distribute the
+   Work and such Derivative Works in Source or Object form.
+
+3. Grant of Patent License. Subject to the terms and conditions of
+   this License, each Contributor hereby grants to You a perpetual,
+   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+   (except as stated in this section) patent license to make, have made,
+   use, offer to sell, sell, import, and otherwise transfer the Work,
+   where such license applies only to those patent claims licensable
+   by such Contributor that are necessarily infringed by their
+   Contribution(s) alone or by combination of their Contribution(s)
+   with the Work to which such Contribution(s) was submitted. If You
+   institute patent litigation against any entity (including a
+   cross-claim or counterclaim in a lawsuit) alleging that the Work
+   or a Contribution incorporated within the Work constitutes direct
+   or contributory patent infringement, then any patent licenses
+   granted to You under this License for that Work shall terminate
+   as of the date such litigation is filed.
+
+4. Redistribution. You may reproduce and distribute copies of the
+   Work or Derivative Works thereof in any medium, with or without
+   modifications, and in Source or Object form, provided that You
+   meet the following conditions:
+
+   (a) You must give any other recipients of the Work or
+       Derivative Works a copy of this License; and
+
+   (b) You must cause any modified files to carry prominent notices
+       stating that You changed the files; and
+
+   (c) You must retain, in the Source form of any Derivative Works
+       that You distribute, all copyright, patent, trademark, and
+       attribution notices from the Source form of the Work,
+       excluding those notices that do not pertain to any part of
+       the Derivative Works; and
+
+   (d) If the Work includes a "NOTICE" text file as part of its
+       distribution, then any Derivative Works that You distribute must
+       include a readable copy of the attribution notices contained
+       within such NOTICE file, excluding those notices that do not
+       pertain to any part of the Derivative Works, in at least one
+       of the following places: within a NOTICE text file distributed
+       as part of the Derivative Works; within the Source form or
+       documentation, if provided along with the Derivative Works; or,
+       within a display generated by the Derivative Works, if and
+       wherever such third-party notices normally appear. The contents
+       of the NOTICE file are for informational purposes only and
+       do not modify the License. You may add Your own attribution
+       notices within Derivative Works that You distribute, alongside
+       or as an addendum to the NOTICE text from the Work, provided
+       that such additional attribution notices cannot be construed
+       as modifying the License.
+
+   You may add Your own copyright statement to Your modifications and
+   may provide additional or different license terms and conditions
+   for use, reproduction, or distribution of Your modifications, or
+   for any such Derivative Works as a whole, provided Your use,
+   reproduction, and distribution of the Work otherwise complies with
+   the conditions stated in this License.
+
+5. Submission of Contributions. Unless You explicitly state otherwise,
+   any Contribution intentionally submitted for inclusion in the Work
+   by You to the Licensor shall be under the terms and conditions of
+   this License, without any additional terms or conditions.
+   Notwithstanding the above, nothing herein shall supersede or modify
+   the terms of any separate license agreement you may have executed
+   with Licensor regarding such Contributions.
+
+6. Trademarks. This License does not grant permission to use the trade
+   names, trademarks, service marks, or product names of the Licensor,
+   except as required for reasonable and customary use in describing the
+   origin of the Work and reproducing the content of the NOTICE file.
+
+7. Disclaimer of Warranty. Unless required by applicable law or
+   agreed to in writing, Licensor provides the Work (and each
+   Contributor provides its Contributions) on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+   implied, including, without limitation, any warranties or conditions
+   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+   PARTICULAR PURPOSE. You are solely responsible for determining the
+   appropriateness of using or redistributing the Work and assume any
+   risks associated with Your exercise of permissions under this License.
+
+8. Limitation of Liability. In no event and under no legal theory,
+   whether in tort (including negligence), contract, or otherwise,
+   unless required by applicable law (such as deliberate and grossly
+   negligent acts) or agreed to in writing, shall any Contributor be
+   liable to You for damages, including any direct, indirect, special,
+   incidental, or consequential damages of any character arising as a
+   result of this License or out of the use or inability to use the
+   Work (including but not limited to damages for loss of goodwill,
+   work stoppage, computer failure or malfunction, or any and all
+   other commercial damages or losses), even if such Contributor
+   has been advised of the possibility of such damages.
+
+9. Accepting Warranty or Additional Liability. While redistributing
+   the Work or Derivative Works thereof, You may choose to offer,
+   and charge a fee for, acceptance of support, warranty, indemnity,
+   or other liability obligations and/or rights consistent with this
+   License. However, in accepting such obligations, You may act only
+   on Your own behalf and on Your sole responsibility, not on behalf
+   of any other Contributor, and only if You agree to indemnify,
+   defend, and hold each Contributor harmless for any liability
+   incurred by, or claims asserted against, such Contributor by reason
+   of your accepting any such warranty or additional liability.
+
+END OF TERMS AND CONDITIONS
+
+APPENDIX: How to apply the Apache License to your work.
+
+   To apply the Apache License to your work, attach the following
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
+   the brackets!)  The text should be enclosed in the appropriate
+   comment syntax for the file format. We also recommend that a
+   file or class name and description of purpose be included on the
+   same "printed page" as the copyright notice for easier
+   identification within third-party archives.
+
+Copyright 2023 Dirkjan Ochtman
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
 
 ========================================================================
 License text 43e5e3c4b5cca67f
@@ -2428,35 +1860,6 @@ SOFTWARE.
 License text 44280199f723689a
 
 Copyright (c) 2018-2026 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 4428cd87371acbd4
-
-Copyright (c) 2016--2023
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2512,29 +1915,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-License text 4498464c2864825d
-
-Copyright (c) Individual contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-========================================================================
 License text 47248d1ec833e077
 
 Copyright 2019 The Fuchsia Authors.
@@ -2561,36 +1941,6 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-========================================================================
-License text 478d530cbce79fc1
-
-Copyright (c) 2018-2024 The rust-random Project Developers
-Copyright (c) 2014 The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 ========================================================================
 License text 4bf96504d6e83ce5
@@ -2773,38 +2123,9 @@ Apache License
    END OF TERMS AND CONDITIONS
 
 ========================================================================
-License text 4f2ac128e429d964
+License text 52e2ebc2e3f50856
 
-Copyright (c) 2016--2017
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 51f778ffff2c0705
-
-Copyright (c) 2018 Carl Lerche
+Copyright (c) 2021-2025 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -3128,35 +2449,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-License text 5ff5253f2cb9347c
-
-Copyright (c) 2018-2019 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
 License text 6334e52844d698f5
 
 Copyright (c) 2020-2025 The RustCrypto Project Developers
@@ -3398,97 +2690,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ========================================================================
-License text 692b1604961dd580
-
-Copyright (c) 2021 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 6b118915d98a1411
-
-Copyright (c) 2020-2023 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
 License text 704f0e5f1c848609
 
 Copyright (c) 2018-2026 The Rand Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 71366a4092ad07b6
-
-Copyright (c) 2022 The RustCrypto Project Developers
-Copyright (c) 2022 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -3578,35 +2782,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-License text 7873dbb4b8660923
-
-Copyright (c) 2018-2024 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
 License text 79697635de7275c5
 
 Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com)
@@ -3635,133 +2810,6 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 7cfd98aeed13ac52
-
-Copyright (c) 2019-2020 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 7d9f551458e84cf8
-
-Copyright (c) 2018-2023 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 82771e440a2341f4
-
-Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
-Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-1. Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright
-notice, this list of conditions and the following disclaimer in the
-documentation and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its
-contributors may be used to endorse or promote products derived from
-this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
-IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
-TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
-PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
-TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
-PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
-LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
-
-========================================================================
-
-Portions of curve25519-dalek were originally derived from Adam Langley's
-Go ed25519 implementation, found at <https://github.com/agl/ed25519/>,
-under the following licence:
-
-========================================================================
-
-Copyright (c) 2012 The Go Authors. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-   * Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-   * Redistributions in binary form must reproduce the above
-copyright notice, this list of conditions and the following disclaimer
-in the documentation and/or other materials provided with the
-distribution.
-   * Neither the name of Google Inc. nor the names of its
-contributors may be used to endorse or promote products derived from
-this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
-IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
-TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
-PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
-OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
-EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
-PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
-PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
-LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ========================================================================
 License text 836ed921bbad486c
@@ -4002,28 +3050,6 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 END OF TERMS AND CONDITIONS
 
 ========================================================================
-License text 8793aa4141de4b16
-
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-========================================================================
 License text 87ebb37988efc328
 
 The MIT License (MIT)
@@ -4047,6 +3073,29 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+========================================================================
+License text 89acba75aeaa8c66
+
+Copyright (c) 2020 Guoli Lyu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 ========================================================================
 License text 8a87674755cec4fe
@@ -4078,92 +3127,9 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-License text 8b910b043113138b
-
-MIT License
-
-Copyright (c) 2022-2025 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-========================================================================
 License text 8d1f81ea4e87111d
 
 Copyright (c) 2016 The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 92c666480f818e05
-
-Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text 92f01fc7ca904e16
-
-Copyright (c) 2016-2020 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -4659,211 +3625,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-License text 9b689eac99cd7407
-
-Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      "License" shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      "Licensor" shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      "Legal Entity" shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      "control" means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      "You" (or "Your") shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      "Source" form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      "Object" form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      "Work" shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      "Derivative Works" shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      "Contribution" shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, "submitted"
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as "Not a Contribution."
-
-      "Contributor" shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a "NOTICE" text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an "AS IS" BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "{}"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright Individual contributors
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-========================================================================
 License text 9c5127ab88e8f55b
 
 Copyright (c) 2017 Artyom Pavlov
@@ -5013,6 +3774,23 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
+License text a1fff344297822d3
+
+// Copyright 2015-2016 Brian Smith.
+//
+// Permission to use, copy, modify, and/or distribute this software for any
+// purpose with or without fee is hereby granted, provided that the above
+// copyright notice and this permission notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
+// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
+// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+========================================================================
 License text a241ea2c0d6391f0
 
 The MIT License (MIT)
@@ -5038,9 +3816,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ========================================================================
-License text aaf07745e8e4cbe1
+License text a3320aa8d192a02c
 
-Copyright (c) 2021-2022 The RustCrypto Project Developers
+Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -5067,58 +3845,23 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-License text ad4fcfaf8d5b12b9
+License text af6da3f3f6b4929e
 
-The MIT License (MIT)
+ISC License (ISC)
+Copyright (c) 2016, Joseph Birr-Pixton <jpixton@gmail.com>
 
-Copyright (c) 2015 Bartłomiej Kamiński
+Permission to use, copy, modify, and/or distribute this software for
+any purpose with or without fee is hereby granted, provided that the
+above copyright notice and this permission notice appear in all copies.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-========================================================================
-License text ae9791f02f2bbe0c
-
-Copyright (c) 2016 Amanieu d'Antras
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL
+WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS
+ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
 
 ========================================================================
 License text b2a541f10560a218
@@ -5150,58 +3893,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ========================================================================
-License text b38f573d5bc805e3
-
-Copyright (c) 2019 The RustCrypto Project Developers
-Copyright (c) 2019 MobileCoin, LLC
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text b39f6e5c489fe228
-
-The MIT License (MIT)
-
-Copyright (c) 2020 Michael Rosenberg
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
-associated documentation files (the "Software"), to deal in the Software without restriction,
-including without limitation the rights to use, copy, modify, merge, publish, distribute,
-sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial
-portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
-NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES
-OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
-CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-========================================================================
 License text b447a5a29f72f5cc
 
 Copyright (c) 2020-2024 RustCrypto Developers
@@ -5229,21 +3920,6 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text b9a1bbfd068e8b8a
-
-Copyright 2020 Michael Rosenberg
-
-Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in
-compliance with the License. You may obtain a copy of the License at
-
-    https://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software distributed under the License is
-distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-implied. See the License for the specific language governing permissions and limitations under the
-License.
 
 ========================================================================
 License text c274f80372d90c01
@@ -5321,6 +3997,35 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+========================================================================
+License text c5e7f780f961f850
+
+Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ========================================================================
 License text c8d7f4fd612a2da8
@@ -5447,35 +4152,6 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 License text d61ccc9068807539
 
 Copyright (c) 2024-2026 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text d640976912a163b1
-
-Copyright (c) 2018-2022 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -5799,35 +4475,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ========================================================================
-License text e827371937a118a4
-
-Copyright (c) 2015-2019 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
 License text e8541ea93f027a6c
 
 Apache License
@@ -6033,64 +4680,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ========================================================================
-License text e90ad0f8f6fea705
-
-Copyright (c) 2019 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text ea3358adfd416b24
-
-Copyright (c) 2020-2022 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-========================================================================
 License text ea753cf1e3ec3e02
 
 Copyright (c) 2020-2026 The RustCrypto Project Developers
@@ -6118,29 +4707,6 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-========================================================================
-License text ed2fda479dacddad
-
-The MIT License (MIT)
-Copyright (c) 2017-2018 Sergio Benitez
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of
-this software and associated documentation files (the "Software"), to deal in
-the Software without restriction, including without limitation the rights to
-use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software is furnished to do so,
-subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
-FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
-COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
-IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
-CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ========================================================================
 License text ed4bb482ffa46e2d
@@ -7097,35 +5663,6 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
   This Source Code Form is "Incompatible With Secondary Licenses", as
   defined by the Mozilla Public License, v. 2.0.
-
-========================================================================
-License text fc15b628f1c4fccf
-
-Copyright (c) 2019 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 ========================================================================
 License text fc794e17e5ea939c

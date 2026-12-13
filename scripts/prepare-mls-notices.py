@@ -29,13 +29,20 @@ def main():
     for path in manifests:
         result = subprocess.run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1",
             "--filter-platform", target, "--manifest-path", str(path)],
-            env=env, check=True, encoding="utf-8", capture_output=True)
+            env=env, check=True, encoding="utf-8", stdout=subprocess.PIPE)
         metadata = json.loads(result.stdout)
         resolved = {item["id"] for item in metadata["resolve"]["nodes"]}
+        # Metadata also includes optional and test-only packages. Both the
+        # Windows DLLs and Apple archive ship the normal and build graph.
+        tree = subprocess.check_output(["cargo", "tree", "--locked", "--offline",
+            "--manifest-path", str(path), "--target", target, "--edges", "normal,build",
+            "--prefix", "none", "--format", "{p}"], env=env, encoding="utf-8")
+        shipped = {tuple(line.split()[:2]) for line in tree.splitlines()}
+        resolved &= {p["id"] for p in metadata["packages"] if (p["name"], "v" + p["version"]) in shipped}
         resolved_packages.update({p["id"]: p for p in metadata["packages"] if p["source"] and p["id"] in resolved})
     packages = sorted(resolved_packages.values(), key=lambda p: (p["name"], p["version"]))
     heading = "Chirp for Windows" if args.windows else "ChirpMLS"
-    output = [heading + " — third-party notices", "", "These upstream dependencies are unmodified. Exact sources are available from the versioned crates.io download links below; Cargo.lock records registry checksums.", ""]
+    output = [heading + " — third-party notices", "", "These upstream dependencies are unmodified. Exact sources are listed below and pinned in Cargo.lock.", ""]
     texts = {}
     for package in packages:
         source = Path(package["manifest_path"]).parent
@@ -57,9 +64,13 @@ def main():
             texts[key] = content
             references.append(key)
         name, version = package["name"], package["version"]
+        url = f"https://crates.io/api/v1/crates/{name}/{version}/download"
+        if package["source"].startswith("git+"):
+            repo, commit = package["source"][4:].rsplit("#", 1)
+            url = repo.split("?")[0].removesuffix(".git") + "/tree/" + commit
         output += [f"{name} {version} — {package['license']}", f"Authors: {', '.join(package['authors'])}",
             f"Repository: {package['repository'] or package['homepage'] or 'see source'}",
-            f"Source: https://crates.io/api/v1/crates/{name}/{version}/download", "License texts: " + ", ".join(references), ""]
+            f"Source: {url}", "License texts: " + ", ".join(references), ""]
     for key, content in sorted(texts.items()): output += ["=" * 72, "License text " + key, "", content, ""]
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text("\n".join(line.rstrip() for line in output), encoding="utf-8")

@@ -21,40 +21,31 @@ struct ClientLogEntry: Sendable {
 }
 
 enum LogDetails: Sendable {
-    case lifecycle(CallDiagnostic)
-    case sample(CallDiagnosticSample)
     case decryption(frames: UInt64, totalNS: UInt64, maxNS: UInt64)
     case capture(rate: Int, channels: Int, denoising: Bool)
-    case launch
-    case screen(visible: Bool)
+    case version
+    case voiceDrops(count: UInt64)
     case omitted(count: Int)
 
     func json() throws -> String {
         let data: Data
         switch self {
-        case .lifecycle(let event): data = try JSONEncoder().encode(event)
-        case .sample(let sample): data = try JSONEncoder().encode(sample)
         case let .decryption(frames, totalNS, maxNS):
             data = try JSONEncoder().encode(["frames": frames, "total_ns": totalNS, "max_ns": maxNS])
         case let .capture(rate, channels, denoising):
             data = try JSONEncoder().encode(["sample_rate_hz": rate, "channels": channels, "rnnoise": denoising ? 1 : 0])
-        case let .screen(visible): data = try JSONEncoder().encode(["visible": visible])
+        case let .voiceDrops(count): data = try JSONEncoder().encode(["count": count])
         case let .omitted(count): data = try JSONEncoder().encode(["count": count])
-        case .launch:
-            #if os(macOS)
-            let platform = "macos"
-            #else
-            let platform = "ios"
-            #endif
+        case .version:
             let os = ProcessInfo.processInfo.operatingSystemVersion
-            let client = try? ClientIdentity.current()
+            let client = ClientVersion()
             struct Version: Encodable {
                 let platform: String
                 let app_version: String?
                 let app_build: Int?
                 let os_version: String
             }
-            data = try JSONEncoder().encode(Version(platform: platform, app_version: client?.version, app_build: client?.build,
+            data = try JSONEncoder().encode(Version(platform: ClientVersion.platform.lowercased(), app_version: client?.version, app_build: client?.build,
                 os_version: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"))
         }
         return String(decoding: data, as: UTF8.self)
@@ -65,6 +56,13 @@ final class ClientLog: @unchecked Sendable {
     static let preference = "clientLogRecordingEnabled"
     static let shared = ClientLog(directory: URL.applicationSupportDirectory.appending(path: "Chirp/ClientLogs"),
                                   defaults: .standard)
+
+    static func exportFilename(at date: Date = .now) -> String {
+        let utc = Date.ISO8601FormatStyle(timeSeparator: .omitted, timeZone: .gmt)
+        let timestamp = date.formatted(utc).replacingOccurrences(of: "T", with: "_")
+        return "\(ClientVersion.platform)_\(timestamp).chirplog"
+    }
+
     private let defaults: UserDefaults
     private let clock: @Sendable () -> Date
     private let lock = NSLock()
@@ -91,7 +89,7 @@ final class ClientLog: @unchecked Sendable {
     private var nowMS: Int64 { Int64(clock().timeIntervalSince1970 * 1_000) }
     var recordingGeneration: UInt64 { lock.withLock { generation.isMultiple(of: 2) ? 0 : generation } }
 
-    func start() {
+    func startRetention() {
         queue.async { [self] in
             try? self.prune()
             guard self.maintenanceTimer == nil else { return }
@@ -101,7 +99,6 @@ final class ClientLog: @unchecked Sendable {
             self.maintenanceTimer = timer
             timer.resume()
         }
-        record(.application, "launch", details: .launch)
     }
 
     func maintain() {
@@ -123,7 +120,7 @@ final class ClientLog: @unchecked Sendable {
             defaults.set(enabled, forKey: Self.preference)
             sequence += 1
             let entry = ClientLogEntry(timeMS: nowMS, segment: segment, sequence: sequence, category: .settings, event: enabled ? "recordingEnabled" : "recordingDisabled",
-                                       details: enabled ? .launch : nil)
+                                       details: enabled ? .version : nil)
             queue.async { self.append(entry); self.tryFlush() }
         }
     }
@@ -139,6 +136,12 @@ final class ClientLog: @unchecked Sendable {
     func begin() -> Span? {
         let epoch = recordingGeneration
         return epoch == 0 ? nil : Span(generation: epoch)
+    }
+
+    func begin(_ category: LogCategory, _ name: StaticString) -> Span? {
+        guard let span = begin() else { return nil }
+        record(category, name, outcome: .started, generation: span.generation)
+        return span
     }
 
     func finish(_ span: Span?, _ category: LogCategory, _ name: StaticString = #function,
@@ -171,19 +174,6 @@ final class ClientLog: @unchecked Sendable {
         let span = begin()
         do {
             let result = try operation()
-            finish(span, category, name)
-            return result
-        } catch {
-            finish(span, category, name, error: error)
-            throw error
-        }
-    }
-
-    func measure<T: Sendable>(_ category: LogCategory, _ name: StaticString,
-                              isolation: isolated (any Actor)? = #isolation, _ operation: () async throws -> T) async rethrows -> T {
-        let span = begin()
-        do {
-            let result = try await operation()
             finish(span, category, name)
             return result
         } catch {
@@ -239,10 +229,13 @@ final class ClientLog: @unchecked Sendable {
         }
     }
 
-    func flushSoon() { queue.async { try? self.flush() } }
-
     // macOS gives applications a synchronous last opportunity to persist a small pending batch.
-    func flushAtExit() { queue.sync { try? flush() } }
+    func flushAtExit() {
+        queue.sync {
+            try? flush()
+            store.close()
+        }
+    }
 
     func export() async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in

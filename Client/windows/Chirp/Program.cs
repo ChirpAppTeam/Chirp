@@ -1,4 +1,3 @@
-#if CHIRP_UNPACKAGED
 namespace Chirp;
 
 internal static class Program
@@ -6,14 +5,31 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args is [var action, var storage] && action is "--clear-windows-hello" or "--clear-windows-hello-interactive")
+        if (args is [var action, var storage] && action is "--uninstall-data" or "--uninstall-data-interactive")
         {
             // The uninstaller passes the same per-user data path as the UI.
-            // Only its hash is used to address the Chirp key in Passport.
-            if (!Path.IsPathFullyQualified(storage)) return 1;
+            // Resolve the location independently and keep the store locked
+            // until both the Passport key and all private data are gone.
             try
             {
-                new WindowsHelloLoginKey(storage).Delete(action == "--clear-windows-hello-interactive" ? (nint)0 : null);
+                if (!Path.IsPathFullyQualified(storage) ||
+                    !string.Equals(Path.GetFullPath(storage), DesktopStorage.Root, StringComparison.OrdinalIgnoreCase) ||
+                    !Mutex.TryOpenExisting(@"Local\cn.youzifeile.Chirp.Desktop.Uninstalling", out var cleanup)) return 1;
+                using var guard = cleanup;
+                DesktopStorage.CheckPath(starting: false);
+                var root = DesktopStorage.Root;
+                var lockPath = Path.Combine(root, "identity.lock");
+                using (var identity = Directory.Exists(root)
+                    ? new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+                    : null)
+                {
+                    new WindowsHelloLoginKey(root).Delete(action == "--uninstall-data-interactive" ? (nint)0 : null);
+                    if (identity == null) return 0;
+                    DesktopStorage.CheckPath(starting: false);
+                    UninstallData.RemoveContents(root, lockPath);
+                }
+                File.Delete(lockPath);
+                Directory.Delete(root);
                 return 0;
             }
             catch (Exception e) { return e.HResult != 0 ? e.HResult : 1; }
@@ -25,8 +41,13 @@ internal static class Program
             uninstalling.Dispose();
             return 1;
         }
-        XamlGeneratedProgram.XamlGeneratedMain();
+        WinRT.ComWrappersSupport.InitializeComWrappers();
+        Microsoft.UI.Xaml.Application.Start(_ =>
+        {
+            var queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+            SynchronizationContext.SetSynchronizationContext(new Microsoft.UI.Dispatching.DispatcherQueueSynchronizationContext(queue));
+            new App();
+        });
         return 0;
     }
 }
-#endif

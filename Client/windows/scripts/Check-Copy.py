@@ -55,31 +55,29 @@ def check_markup(app):
 
 
 def main():
-    zh, en = bilingual("Localizable")
     errors, _ = bilingual("Errors")
     app = WINDOWS / "Chirp"
     check_markup(app)
     source = "\n".join(p.read_text(encoding="utf-8-sig") for p in app.glob("*.cs"))
-    shared = {json.loads(s) for s in re.findall(rf"\bL\(\s*({QUOTED})\s*\)", source)}
-    invalid = {s for s in shared if s not in zh or re.search(r"%(?:\d+\$)?(?:lld|ld|d|@)", zh[s] + en[s])}
-    if invalid:
-        raise ValueError(f"Missing or unformatted WinUI translation: {sorted(invalid)}")
-
-    # Only switch labels count as handlers. A code at its throw site is not a translation.
+    copy = (app / "WindowsErrors.cs").read_text(encoding="utf-8")
     handlers = set(re.findall(CODE, "\n".join(re.findall(
-        r'^\s*((?:"[A-Z0-9_]+"(?: or )?)+)(?: when [^\n]+?)? =>', source, re.MULTILINE))))
-    managed = set(re.findall(r'(?:IOException|ShowError)\(' + CODE, source))
-    engine = set(re.findall(r'errors\.New\(' + CODE, production_go(WINDOWS / "engine")))
-    server = set()
-    for package in ("clienthttp", "httpapi", "group", "authorization", "passkeyhttp"):
-        routes = production_go(ROOT / "internal" / package)
-        server.update(re.findall(r'httpresponse\.Error\(\s*\w+,\s*[\w.]+,\s*' + CODE, routes))
-        server.update(re.findall(r'\bcode\s*:?=\s*' + CODE, routes))
-    required = managed | engine | server
+        r'^\s*((?:"[A-Z0-9_]+"(?: or )?)+) => T\(', copy, re.MULTILINE))))
+    managed = set(re.findall(r'(?:IOException|CryptographicException|Error)\(\s*' + CODE, source))
+    go = production_go(WINDOWS / "engine")
+    engine = set(re.findall(r'\bfailure(?:\s*=\s*|\()' + CODE, go))
+    engine.update(re.findall(r'"error":\s*' + CODE, go))
+    api = production_go(ROOT / "internal" / "httpapi")
+    server = set(re.findall(r'\bout\s*=\s*' + CODE, api))
+    server.update(re.findall(r'httpresponse\.Error\(\s*\w+,\s*[\w.]+,\s*' + CODE, api))
+    tunnel = (WINDOWS / "engine" / "tunnel.go").read_text(encoding="utf-8")
+    accepted = set(re.findall(CODE, tunnel.split("func serviceFailure(")[1].split("func (t *tunnel) request(")[0]))
+    if server - accepted:
+        raise ValueError(f"Unhandled V6 codes: {sorted(server - accepted)}")
+    required = managed | engine | server | accepted
     missing = [k for k in sorted(required) if k not in handlers and k not in errors and "CLIENT_" + k not in errors]
     if missing:
         raise ValueError(f"Untranslated desktop error codes: {', '.join(missing)}")
-    print(f"PASS {len(shared)} WinUI shared strings, {len(errors)} bilingual error entries, "
+    print(f"PASS {len(errors)} shared + {len(handlers)} Windows bilingual errors, "
           f"{len(required)} distinct emitted error codes")
 
 

@@ -1,222 +1,154 @@
-import CryptoKit
+import ChirpMLSNative
 import Foundation
+import Security
 
-public enum V5IdentityError: Error, LocalizedError {
-    case invalid, untrusted, changed, expired, notEnrolled, wrongDevice
-    public var errorDescription: String? {
-        switch self {
-        case .invalid: "身份签名或授权证明无效"
-        case .untrusted: "请先核验房间成员的设备身份"
-        case .changed: "已验证的身份或房间授权发生冲突，通话已暂停"
-        case .expired: "身份凭证已过期，请重新登录并核验设备"
-        case .notEnrolled: "请先创建首次身份或由可信旧设备授权本设备"
-        case .wrongDevice: "此授权不属于当前设备"
-        }
+public struct AccountMaterial: Sendable {
+    private let core: MLSClient
+    private let raw: Data
+    private let rootSeed: Data
+    public let root: Data
+    public let syncKey: Data
+    public let account: Data
+
+    fileprivate init(_ raw: Data, core: MLSClient) throws {
+        guard raw.count == 96 else { throw MLSError.invalid }
+        self.core = core
+        self.raw = raw
+        rootSeed = raw.prefix(32)
+        root = try core.rootPublic(rootSeed)
+        // Persist independent copies so the native buffer can wipe the root seed after enrollment.
+        syncKey = raw.subdata(in: 32..<64)
+        account = raw.subdata(in: 64..<96)
+    }
+
+    public func issueDevice() throws -> (keys: DeviceKeys, bundle: DeviceBundle) {
+        let keys = try core.newDevice()
+        let parent = try DeviceBundle(account: account, root: root, chain: [])
+        let bundle = try core.issue(parent: parent, issuer: rootSeed, device: MLSClient.randomID(), publicKeys: core.publicKeys(keys))
+        return (keys, bundle)
+    }
+
+    public func backup(password: Data) throws -> Data {
+        try core.call(CHIRP_BACKUP, [Data("chirpkey".utf8), password, raw])
     }
 }
 
-public enum V5Crypto {
-    public static let protocolName = "chirp-mls-authenticated-v5"
-    public static let maxChain = 8
-    public static let deviceLifetime: Int64 = 5 * 365 * 24 * 3600
-    public static let entryLifetime: Int64 = 20 * 3600
+public struct DeviceBundle: Equatable, Sendable {
+    public let account: Data
+    public let root: Data
+    public let chain: [Data]
 
-    public static func record(_ domain: String, _ fields: [Data]) -> Data {
-        var result = Data()
-        for field in [Data(domain.utf8)] + fields {
-            var size = UInt32(field.count).bigEndian
-            withUnsafeBytes(of: &size) { result.append(contentsOf: $0) }
-            result.append(field)
-        }
+    public init(account: Data, root: Data, chain: [Data]) throws {
+        guard account.count == 32, root.count == 2592, chain.count <= 8,
+              chain.allSatisfy({ !$0.isEmpty && $0.count <= 32 * 1024 }) else { throw MLSError.invalid }
+        self.account = account
+        self.root = root
+        self.chain = chain
+    }
+    public init(_ value: CBOR) throws {
+        let fields = try value.items
+        guard fields.count == 3 else { throw MLSError.invalid }
+        try self.init(account: fields[0].blob, root: fields[1].blob, chain: fields[2].items.map { try $0.blob })
+    }
+    public var cbor: CBOR { .array([.bytes(account), .bytes(root), .array(chain.map(CBOR.bytes))]) }
+}
+
+public struct DeviceKeys: Sendable {
+    public let raw: Data
+    public init(raw: Data) throws {
+        guard raw.count == 160 else { throw MLSError.invalid }
+        self.raw = raw
+    }
+    var signing: Data { raw.prefix(32) }
+    var login: Data { raw.dropFirst(32).prefix(64) }
+    var peer: Data { raw.suffix(64) }
+}
+public struct DeviceCertificate: Sendable {
+    public let id: Data
+    public let signing: Data
+    public let login: Data
+    public let peer: Data
+    public let fingerprint: Data
+}
+public struct DeviceStatus: Sendable {
+    public let generation: UInt64
+    public let revision: UInt64
+    public let expires: UInt64
+    public let banned: Bool
+    public let revoked: Bool
+    public let bundle: DeviceBundle
+}
+
+extension MLSClient {
+    public static func randomID() throws -> Data {
+        var result = Data(count: 32)
+        guard result.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }) == errSecSuccess
+        else { throw MLSError.unavailable }
         return result
     }
-    public static func message(_ domain: String, _ fields: [String]) -> Data { record(domain, fields.map { Data($0.utf8) }) }
-    public static func hash(_ data: Data) -> String { Data(SHA256.hash(data: data)).base64EncodedString() }
-    public static func bytes(_ value: String, count: Int) throws -> Data {
-        guard let result = Data(base64Encoded: value), result.count == count, result.base64EncodedString() == value else { throw V5IdentityError.invalid }
-        return result
+    public func newAccount() throws -> AccountMaterial { try AccountMaterial(call(CHIRP_ACCOUNT_NEW), core: self) }
+    public func newDevice() throws -> DeviceKeys { try DeviceKeys(raw: call(CHIRP_DEVICE_NEW)) }
+    public func rootPublic(_ seed: Data) throws -> Data { try call(CHIRP_SIGN_PUBLIC, [seed]) }
+    public func publicKeys(_ keys: DeviceKeys) throws -> [Data] {
+        try [call(CHIRP_SIGN_PUBLIC, [keys.signing]), call(CHIRP_KEM_PUBLIC, [keys.login]), call(CHIRP_KEM_PUBLIC, [keys.peer])]
     }
-    public static func verify(key: String, signature: String, message: Data) throws {
-        let key = try Curve25519.Signing.PublicKey(rawRepresentation: bytes(key, count: 32))
-        guard try key.isValidSignature(bytes(signature, count: 64), for: message) else { throw V5IdentityError.invalid }
+    fileprivate func issue(parent: DeviceBundle, issuer: Data, device: Data, publicKeys: [Data]) throws -> DeviceBundle {
+        guard publicKeys.count == 3 else { throw MLSError.invalid }
+        let leaf = try call(CHIRP_ISSUE, [parent.cbor.data, issuer, device] + publicKeys)
+        let bundle = try DeviceBundle(account: parent.account, root: parent.root, chain: parent.chain + [leaf])
+        _ = try verify(bundle)
+        return bundle
     }
-    public static func sign(_ key: Data, _ message: Data) throws -> String {
-        try Curve25519.Signing.PrivateKey(rawRepresentation: key).signature(for: message).base64EncodedString()
+    public func issueChild(parent: DeviceBundle, keys: DeviceKeys, device: Data, publicKeys: [Data]) throws -> DeviceBundle {
+        try issue(parent: parent, issuer: keys.signing, device: device, publicKeys: publicKeys)
     }
-    public static func random(_ count: Int = 32) -> Data {
-        // SystemRandomNumberGenerator uses the operating system CSPRNG.
-        var generator = SystemRandomNumberGenerator()
-        return Data((0..<count).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
+    public func verify(_ bundle: DeviceBundle) throws -> DeviceCertificate {
+        let d = try CBOR.decode(call(CHIRP_VERIFY_DEVICE, [bundle.cbor.data])).items.map { try $0.blob }
+        guard d.count == 6, d[0] == bundle.account, d[1].count == 32, d[5].count == 48 else { throw MLSError.invalid }
+        return DeviceCertificate(id: d[1], signing: d[2], login: d[3], peer: d[4], fingerprint: d[5])
     }
-    public static func checkTime(_ start: Int64, _ end: Int64, limit: Int64, now: Int64) throws {
-        guard start > 0, end > start, end - start <= limit, start <= now + 60 else { throw V5IdentityError.invalid }
-        guard end > now else { throw V5IdentityError.expired }
+    public func restore(file: Data, password: Data) throws -> AccountMaterial {
+        try AccountMaterial(call(CHIRP_RESTORE, [Data("chirpkey".utf8), password, file]), core: self)
     }
-    public static func rosterHash(_ bindings: [V5EntryBinding]) -> String {
-        hash(message("Chirp roster digest v5", [String(bindings.count)] + bindings.map(\.digest).sorted()))
+    public func loginMAC(bundle: DeviceBundle, keys: DeviceKeys, challenge: Data) throws -> Data {
+        try call(CHIRP_LOGIN, [bundle.cbor.data, keys.login, challenge])
     }
-    public static func fingerprint(_ key: String) throws -> String {
-        SHA256.hash(data: try bytes(key, count: 32)).map { String(format: "%02x", $0) }.joined()
+    public func revoke(signer: DeviceBundle, keys: DeviceKeys, target: DeviceBundle) throws -> Data {
+        try call(CHIRP_REVOKE, [signer.cbor.data, keys.signing, target.cbor.data])
     }
-    public static func validateRoster(_ peers: [MLSPeer], policy: V5RoomPolicy, groupID: String, epoch: UInt64, confirmation: String? = nil) throws -> Int64 {
-        try policy.validate()
-        let bindings = try peers.map { peer -> V5EntryBinding in
-            guard let binding = peer.binding, binding.identity == peer.identity, binding.mlsKey == peer.publicKey else { throw V5IdentityError.invalid }
-            try binding.validate(policy: policy)
-            return binding
-        }
-        guard !peers.isEmpty, Set(peers.map(\.identity)).count == peers.count, Set(bindings.map { $0.device.leafKey }).count == peers.count else { throw V5IdentityError.invalid }
-        let roster = rosterHash(bindings)
-        for peer in peers {
-            if !peer.keyPackage.isEmpty {
-                guard let offer = peer.offer, let package = Data(base64Encoded: peer.keyPackage),
-                      offer.groupID == groupID, offer.keyEpoch == epoch, offer.policyHash == policy.digest,
-                      offer.rosterHash == roster, offer.keyPackageHash == hash(package) else { throw V5IdentityError.invalid }
-                try verify(key: peer.publicKey, signature: offer.signature, message: offer.message)
-            }
-            if let confirmation {
-                guard let ready = peer.ready, ready.groupID == groupID, ready.keyEpoch == epoch,
-                      ready.policyHash == policy.digest, ready.rosterHash == roster, ready.confirmation == confirmation else { throw V5IdentityError.invalid }
-                try verify(key: peer.publicKey, signature: ready.signature, message: ready.message)
-            }
-        }
-        return min(policy.notAfter, bindings.map { min($0.notAfter, $0.device.notAfter) }.min() ?? 0)
+    public func status(_ signed: Data, account: Data, device: Data, root: Data, nonce: Data, floor: UInt64) throws -> DeviceStatus {
+        let v = try CBOR.decode(call(CHIRP_VERIFY_STATUS, [signed, account, device, root, nonce, floor.bigEndianBytes])).items
+        guard v.count == 9 else { throw MLSError.invalid }
+        return try DeviceStatus(generation: v[0].number, revision: v[1].number, expires: v[4].number,
+                                banned: v[5].flag, revoked: v[6].flag, bundle: DeviceBundle(v[7]))
     }
+
+    public func startSAS(own: DeviceBundle, peer: DeviceBundle, keys: DeviceKeys) throws -> Data {
+        try call(CHIRP_SAS_START, [own.cbor.data, peer.cbor.data, keys.peer])
+    }
+    public func replySAS(own: DeviceBundle, peer: DeviceBundle, keys: DeviceKeys, first: Data) throws -> Data {
+        try call(CHIRP_SAS_REPLY, [own.cbor.data, peer.cbor.data, keys.peer, first])
+    }
+    public func receiveSAS(_ message: Data) throws -> Data { try call(CHIRP_SAS_RECEIVE, [message]) }
+    public func sasCode() throws -> String {
+        let raw = try call(CHIRP_SAS_CODE)
+        guard let s = String(data: raw, encoding: .ascii), s.count == 14 else { throw MLSError.invalid }
+        return s
+    }
+    public func confirmSAS(_ compared: String) throws -> Data { try call(CHIRP_SAS_CONFIRM, [Data(compared.utf8)]) }
+    public func finishSAS(_ tag: Data) throws -> Data { try call(CHIRP_SAS_FINISH, [tag]) }
+    public func cancelSAS() { _ = try? call(CHIRP_SAS_CANCEL) }
 }
 
-public struct V5Certificate: Codable, Equatable, Sendable {
-    public var accountKey: String
-    public var deviceKey: String
-    public var issuerKey: String
-    public var parentHash: String
-    public var serial: String
-    public var canEnroll: Bool
-    public var notBefore: Int64
-    public var notAfter: Int64
-    public var signature: String
-    public init(accountKey: String, deviceKey: String, issuerKey: String, parentHash: String, serial: String, canEnroll: Bool, notBefore: Int64, notAfter: Int64, signature: String = "") {
-        self.accountKey = accountKey; self.deviceKey = deviceKey; self.issuerKey = issuerKey; self.parentHash = parentHash
-        self.serial = serial; self.canEnroll = canEnroll; self.notBefore = notBefore; self.notAfter = notAfter; self.signature = signature
+extension MLSClient {
+    public func candidate(id: Data, keys: DeviceKeys) throws -> Data {
+        guard id.count == 32 else { throw MLSError.invalid }
+        return try CBOR.array([.uint(6), .text("pair-candidate"), .bytes(sid), .text(origin), .bytes(id)] + publicKeys(keys).map(CBOR.bytes)).data
     }
-    public var message: Data { V5Crypto.message("Chirp device certificate v5", [accountKey, deviceKey, issuerKey, parentHash, serial, canEnroll ? "1" : "0", String(notBefore), String(notAfter)]) }
-    public var digest: String { V5Crypto.hash(V5Crypto.record("Chirp device certificate digest v5", [message, Data(signature.utf8)])) }
-    enum CodingKeys: String, CodingKey {
-        case accountKey = "account_key", deviceKey = "device_key", issuerKey = "issuer_key", parentHash = "parent_hash", serial, canEnroll = "can_enroll", notBefore = "not_before", notAfter = "not_after", signature
+    public func startPairing(candidate: Data, issuer: DeviceBundle, keys: DeviceKeys, session: Data) throws -> Data {
+        try call(CHIRP_CANDIDATE_START, [candidate, issuer.cbor.data, keys.peer, session])
     }
-}
-
-public struct V5Device: Codable, Equatable, Sendable {
-    public var accountKey: String
-    public var certificates: [V5Certificate]
-    public init(accountKey: String, certificates: [V5Certificate]) { self.accountKey = accountKey; self.certificates = certificates }
-    public var leafKey: String { certificates.last?.deviceKey ?? "" }
-    public var digest: String { V5Crypto.hash(V5Crypto.message("Chirp device identity digest v5", [accountKey, String(certificates.count)] + certificates.map(\.digest))) }
-    public var notAfter: Int64 { certificates.map(\.notAfter).min() ?? 0 }
-    public func validate(now: Int64 = Int64(Date().timeIntervalSince1970)) throws {
-        _ = try V5Crypto.bytes(accountKey, count: 32)
-        guard !certificates.isEmpty, certificates.count <= V5Crypto.maxChain else { throw V5IdentityError.invalid }
-        var issuer = accountKey, parent = "", deadline = Int64.max, seen: Set<String> = [accountKey]
-        for (index, certificate) in certificates.enumerated() {
-            _ = try V5Crypto.bytes(certificate.deviceKey, count: 32); _ = try V5Crypto.bytes(certificate.serial, count: 16)
-            guard certificate.accountKey == accountKey, certificate.issuerKey == issuer, certificate.parentHash == parent,
-                  !seen.contains(certificate.deviceKey), certificate.notAfter <= deadline,
-                  index == certificates.count - 1 || certificate.canEnroll else { throw V5IdentityError.invalid }
-            try V5Crypto.checkTime(certificate.notBefore, certificate.notAfter, limit: V5Crypto.deviceLifetime, now: now)
-            try V5Crypto.verify(key: issuer, signature: certificate.signature, message: certificate.message)
-            seen.insert(certificate.deviceKey); issuer = certificate.deviceKey; parent = certificate.digest; deadline = certificate.notAfter
-        }
+    public func replyPairing(issuer: DeviceBundle, candidate: Data, keys: DeviceKeys, first: Data, session: Data) throws -> Data {
+        try call(CHIRP_CANDIDATE_REPLY, [issuer.cbor.data, candidate, keys.peer, first, session])
     }
-    enum CodingKeys: String, CodingKey { case accountKey = "account_key", certificates }
-}
-
-public struct V5RoomPolicy: Codable, Equatable, Sendable {
-    public var origin: String
-    public var roomID: String
-    public var trustID: String
-    public var ownerKey: String
-    public var version: Int64
-    public var previousHash: String
-    public var members: [String]
-    public var revokedDevices: [String]
-    public var notBefore: Int64
-    public var notAfter: Int64
-    public var signer: V5Device
-    public var signature: String
-    public static func mutual(origin: String, roomID: String) -> Self {
-        Self(origin: origin, roomID: roomID, trustID: V5Crypto.hash(V5Crypto.message("Chirp mutual room v5", [origin, roomID])), ownerKey: "", version: 1, previousHash: "", members: [], revokedDevices: [], notBefore: 1, notAfter: 253402300799, signer: V5Device(accountKey: "", certificates: []), signature: "")
-    }
-    public var message: Data {
-        V5Crypto.message("Chirp room policy v5", [origin, roomID, trustID, ownerKey, String(version), previousHash, String(members.count)] + members + [String(revokedDevices.count)] + revokedDevices + [String(notBefore), String(notAfter), signer.digest])
-    }
-    public var digest: String { V5Crypto.hash(V5Crypto.record("Chirp room policy digest v5", [message, Data(signature.utf8)])) }
-    public func validate() throws {
-        guard !origin.isEmpty, !roomID.isEmpty, self == .mutual(origin: origin, roomID: roomID) else {
-            throw V5IdentityError.invalid
-        }
-    }
-    enum CodingKeys: String, CodingKey {
-        case origin, roomID = "room_id", trustID = "trust_id", ownerKey = "owner_key", version, previousHash = "previous_hash", members,
-             revokedDevices = "revoked_devices", notBefore = "not_before", notAfter = "not_after", signer, signature
-    }
-}
-
-public struct V5EntryBinding: Codable, Equatable, Sendable {
-    public var device: V5Device
-    public var origin: String
-    public var roomID: String
-    public var trustID: String
-    public var policyHash: String
-    public var identity: String
-    public var mlsKey: String
-    public var nonce: String
-    public var notBefore: Int64
-    public var notAfter: Int64
-    public var signature: String
-    public init(device: V5Device, origin: String, roomID: String, trustID: String, policyHash: String, identity: String, mlsKey: String, nonce: String, notBefore: Int64, notAfter: Int64, signature: String = "") {
-        self.device = device; self.origin = origin; self.roomID = roomID; self.trustID = trustID; self.policyHash = policyHash
-        self.identity = identity; self.mlsKey = mlsKey; self.nonce = nonce; self.notBefore = notBefore; self.notAfter = notAfter; self.signature = signature
-    }
-    public var message: Data { V5Crypto.message("Chirp admission binding v5", [device.digest, origin, roomID, trustID, policyHash, identity, mlsKey, nonce, String(notBefore), String(notAfter)]) }
-    public var digest: String { V5Crypto.hash(V5Crypto.record("Chirp admission binding digest v5", [message, Data(signature.utf8)])) }
-    public func validate(policy: V5RoomPolicy, now: Int64 = Int64(Date().timeIntervalSince1970)) throws {
-        _ = try V5Crypto.bytes(mlsKey, count: 32); _ = try V5Crypto.bytes(nonce, count: 32)
-        guard origin == policy.origin, roomID == policy.roomID, trustID == policy.trustID, policyHash == policy.digest,
-              !identity.isEmpty, identity.utf8.count <= 192, !identity.contains(where: { $0 == "\0" || $0 == "\n" || $0 == "\r" }) else { throw V5IdentityError.invalid }
-        try policy.validate()
-        try device.validate(now: now)
-        try V5Crypto.checkTime(notBefore, notAfter, limit: V5Crypto.entryLifetime, now: now)
-        try V5Crypto.verify(key: device.leafKey, signature: signature, message: message)
-    }
-    enum CodingKeys: String, CodingKey {
-        case device, origin, roomID = "room_id", trustID = "trust_id", policyHash = "policy_hash", identity,
-             mlsKey = "mls_key", nonce, notBefore = "not_before", notAfter = "not_after", signature
-    }
-}
-
-public struct V5RoundProof: Codable, Equatable, Sendable {
-    public var groupID: String
-    public var keyEpoch: UInt64
-    public var policyHash: String
-    public var rosterHash: String
-    public var keyPackageHash: String
-    public var signature: String
-    public init(groupID: String, keyEpoch: UInt64, policyHash: String, rosterHash: String, keyPackageHash: String, signature: String = "") {
-        self.groupID = groupID; self.keyEpoch = keyEpoch; self.policyHash = policyHash; self.rosterHash = rosterHash; self.keyPackageHash = keyPackageHash; self.signature = signature
-    }
-    public var message: Data { V5Crypto.message("Chirp round offer v5", [groupID, String(keyEpoch), policyHash, rosterHash, keyPackageHash]) }
-    enum CodingKeys: String, CodingKey { case groupID = "group_id", keyEpoch = "key_epoch", policyHash = "policy_hash", rosterHash = "roster_hash", keyPackageHash = "key_package_hash", signature }
-}
-
-public struct V5ReadyProof: Codable, Equatable, Sendable {
-    public var groupID: String
-    public var keyEpoch: UInt64
-    public var policyHash: String
-    public var rosterHash: String
-    public var confirmation: String
-    public var signature: String
-    public init(groupID: String, keyEpoch: UInt64, policyHash: String, rosterHash: String, confirmation: String, signature: String = "") {
-        self.groupID = groupID; self.keyEpoch = keyEpoch; self.policyHash = policyHash; self.rosterHash = rosterHash; self.confirmation = confirmation; self.signature = signature
-    }
-    public var message: Data { V5Crypto.message("Chirp epoch ready v5", [groupID, String(keyEpoch), policyHash, rosterHash, confirmation]) }
-    enum CodingKeys: String, CodingKey { case groupID = "group_id", keyEpoch = "key_epoch", policyHash = "policy_hash", rosterHash = "roster_hash", confirmation, signature }
 }

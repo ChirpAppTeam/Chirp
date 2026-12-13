@@ -53,22 +53,24 @@ import Testing
 }
 
 @Test func attachmentPolicyUsesActiveAudibleTrackQualityAndRecoversWithVoice() {
-    var track=CallTrackDiagnostic(id:"track",identity:"peer.login.entry",muted:false,subscribed:true,
-        encryption:.verified,quality:.good)
-    #expect(AttachmentNetworkPolicy.forCall(phase:.recovering,tracks:[]) == .paused)
-    #expect(AttachmentNetworkPolicy.forCall(phase:.active,tracks:[track]) == .normal)
+    var track = CallTrackDiagnostic(id: "track", entryID: "entry", muted: false, subscribed: true, playable: true, quality: .good)
+    #expect(AttachmentNetworkPolicy.forCall(phase: .securing, tracks: []) == .paused)
+    #expect(AttachmentNetworkPolicy.forCall(phase: .active, tracks: [track]) == .normal)
     track.quality = .poor
-    #expect(AttachmentNetworkPolicy.forCall(phase:.active,tracks:[track]) == .constrained)
+    #expect(AttachmentNetworkPolicy.forCall(phase: .active, tracks: [track]) == .constrained)
     track.quality = .lost
-    #expect(AttachmentNetworkPolicy.forCall(phase:.active,tracks:[track]) == .paused)
-    track.muted=true
-    #expect(AttachmentNetworkPolicy.forCall(phase:.active,tracks:[track]) == .normal)
-    track.muted=false; track.quality = .good; track.jitterMS=60
-    #expect(AttachmentNetworkPolicy.forCall(phase:.active,tracks:[track]) == .constrained)
-    track.jitterMS=4; track.roundTripMS=10
-    #expect(AttachmentNetworkPolicy.forCall(phase:.active,tracks:[track]) == .normal)
-    track.roundTripMS=400
-    #expect(AttachmentNetworkPolicy.forCall(phase:.active,tracks:[track]) == .normal)
+    #expect(AttachmentNetworkPolicy.forCall(phase: .active, tracks: [track]) == .paused)
+    track.muted = true
+    #expect(AttachmentNetworkPolicy.forCall(phase: .active, tracks: [track]) == .normal)
+    track.muted = false
+    track.quality = .good
+    track.jitterMS = 60
+    #expect(AttachmentNetworkPolicy.forCall(phase: .active, tracks: [track]) == .constrained)
+    track.jitterMS = 4
+    #expect(AttachmentNetworkPolicy.forCall(phase: .active, tracks: [track]) == .normal)
+    track.subscribed = false
+    track.quality = .lost
+    #expect(AttachmentNetworkPolicy.forCall(phase: .active, tracks: [track]) == .normal)
 }
 
 @Test func pausedDownloadRechecksPermissionWhileWaitingForBandwidth() async throws {

@@ -65,8 +65,14 @@ func (s *Store) ReceiveAttachment(ctx context.Context, member Member, roomID, en
 
 func finishAttachmentDelivery(ctx context.Context, tx *sql.Tx, id string) (Attachment, error) {
 	now := time.Now().Unix()
-	_, err := tx.ExecContext(ctx, `UPDATE room_attachments SET state='delivered',revision=revision+1,updated_at=?,terminal_at=?
-        WHERE id=? AND state='completed' AND NOT EXISTS(SELECT 1 FROM attachment_recipients WHERE attachment_id=? AND state='pending')`, now, now, id, id)
+	// The catalog already projects expiry at the deadline. A last departure
+	// in the same sweep must never turn that terminal result into delivery.
+	_, err := tx.ExecContext(ctx, `UPDATE room_attachments SET
+        state=CASE WHEN expires_at<=?1 THEN 'expired' ELSE 'delivered' END,
+        revision=revision+1,updated_at=?1,terminal_at=?1
+        WHERE id=?2 AND state NOT IN ('cancelled','expired','delivered') AND
+        (expires_at<=?1 OR (state='completed' AND NOT EXISTS(
+            SELECT 1 FROM attachment_recipients WHERE attachment_id=?2 AND state='pending')))`, now, id)
 	if err != nil {
 		return Attachment{}, err
 	}
@@ -76,7 +82,7 @@ func finishAttachmentDelivery(ctx context.Context, tx *sql.Tx, id string) (Attac
 const attachmentRecipientAllowed = `EXISTS(SELECT 1 FROM room_admissions a JOIN members m ON m.id=a.member_id
     JOIN room_attachments f ON f.id=p.attachment_id JOIN room_settings r ON r.room_id=f.room_id
     WHERE p.identity=a.member_id||'.'||a.login_id||'.'||a.entry_id AND a.room_id=f.room_id
-    AND a.expires_at>? AND m.login_id=a.login_id AND m.enabled=1 AND m.credential_expires_at>? AND r.deleted=0)`
+    AND a.expires_at>? AND ` + liveMember + ` AND r.deleted=0)`
 
 func (s *Store) SkipAttachmentRecipients(ctx context.Context, identities []string) ([]Attachment, error) {
 	if len(identities) == 0 {
@@ -91,7 +97,7 @@ func (s *Store) SkipAttachmentRecipients(ctx context.Context, identities []strin
 
 func (s *Store) skipInactiveAttachmentRecipients(ctx context.Context) ([]Attachment, error) {
 	now := time.Now().Unix()
-	return s.skipAttachmentRecipients(ctx, "NOT "+attachmentRecipientAllowed, now, now)
+	return s.skipAttachmentRecipients(ctx, "NOT "+attachmentRecipientAllowed, now)
 }
 
 func (s *Store) skipAttachmentRecipients(ctx context.Context, condition string, args ...any) ([]Attachment, error) {
@@ -124,7 +130,10 @@ func (s *Store) skipAttachmentRecipients(ctx context.Context, condition string, 
 	var changed []Attachment
 	for _, id := range ids {
 		params := append([]any{id}, args...)
-		result, err := tx.ExecContext(ctx, "UPDATE attachment_recipients AS p SET state='skipped' WHERE p.attachment_id=? AND p.state='pending' AND "+condition, params...)
+		result, err := tx.ExecContext(ctx, `UPDATE attachment_recipients AS p SET state='skipped'
+            WHERE p.attachment_id=? AND p.state='pending' AND EXISTS(
+                SELECT 1 FROM room_attachments f WHERE f.id=p.attachment_id AND f.state NOT IN ('cancelled','expired','delivered'))
+            AND `+condition, params...)
 		if err != nil {
 			return nil, err
 		}
@@ -150,19 +159,12 @@ func (s *Store) skipAttachmentRecipients(ctx context.Context, condition string, 
 
 // All attachment connections ended with the old API process. A restart cannot
 // re-enrol those entries, even if their room admission hasn't expired yet.
-func (s *Store) ResetAttachmentTransfers(ctx context.Context) error {
-	tx, err := s.beginWrite(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "UPDATE attachment_recipients SET state='skipped' WHERE state='pending'"); err != nil {
+func resetAttachmentTransfers(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, "UPDATE attachment_recipients SET state='skipped' WHERE state='pending'"); err != nil {
 		return err
 	}
 	now := time.Now().Unix()
-	if _, err = tx.ExecContext(ctx, `UPDATE room_attachments SET state=CASE WHEN completed_at>0 THEN 'delivered' ELSE 'cancelled' END,
-        revision=revision+1,updated_at=?,terminal_at=? WHERE state NOT IN ('cancelled','expired','delivered')`, now, now); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := tx.ExecContext(ctx, `UPDATE room_attachments SET state=CASE WHEN expires_at<=? THEN 'expired' WHEN completed_at>0 THEN 'delivered' ELSE 'cancelled' END,
+        revision=revision+1,updated_at=?,terminal_at=? WHERE state NOT IN ('cancelled','expired','delivered')`, now, now, now)
+	return err
 }

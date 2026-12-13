@@ -1,56 +1,97 @@
 #include <jni.h>
 #include <stdint.h>
-#include <string.h>
 #include <stdlib.h>
 #include "ChirpMLSNative.h"
 
-JNIEXPORT jlong JNICALL Java_cn_youzifeile_chirp_media_MlsNative_open(
-    JNIEnv *env, jobject self, jstring identity
-) {
-    const char *text = (*env)->GetStringUTFChars(env, identity, NULL);
-    if (!text) return 0;
-    ChirpMLSContext *context = chirp_mls_new(text);
-    (*env)->ReleaseStringUTFChars(env, identity, text);
-    return (jlong)(intptr_t)context;
+#define MAX_ARG (256u * 1024u)
+#define JNI_METHOD(name) Java_cn_youzifeile_chirp_data_NativeCore_##name
+
+static void fail(JNIEnv *env, const char *type) {
+    if ((*env)->ExceptionCheck(env)) return;
+    jclass cls = (*env)->FindClass(env, type);
+    if (cls) {
+        (*env)->ThrowNew(env, cls, "Chirp V6");
+        (*env)->DeleteLocalRef(env, cls);
+    }
 }
 
-JNIEXPORT void JNICALL Java_cn_youzifeile_chirp_media_MlsNative_close(
-    JNIEnv *env, jobject self, jlong handle
-) {
-    chirp_mls_free((ChirpMLSContext *)(intptr_t)handle);
+static void wipe(ChirpBytes bytes) {
+    volatile uint8_t *p = (volatile uint8_t *)bytes.ptr;
+    for (size_t i = 0; i < bytes.len; ++i) p[i] = 0;
+    free((void *)bytes.ptr);
 }
 
-JNIEXPORT jbyteArray JNICALL Java_cn_youzifeile_chirp_media_MlsNative_request(
-    JNIEnv *env, jobject self, jlong handle, jbyteArray request
-) {
-    jsize length = (*env)->GetArrayLength(env, request);
-    if (length <= 0 || length > 262144) return NULL;
-    char *text = calloc((size_t)length + 1, 1);
-    if (!text) return NULL;
-    (*env)->GetByteArrayRegion(env, request, 0, length, (jbyte *)text);
-    char *response = (*env)->ExceptionCheck(env) || memchr(text, 0, length) ? NULL :
-        chirp_mls_call((ChirpMLSContext *)(intptr_t)handle, text);
-    for (jsize i = 0; i < length; i++) ((volatile char *)text)[i] = 0;
-    free(text);
-    if (!response) return NULL;
-    jsize size = (jsize)strlen(response);
-    jbyteArray result = (*env)->NewByteArray(env, size);
-    if (result) (*env)->SetByteArrayRegion(env, result, 0, size, (const jbyte *)response);
-    chirp_mls_string_free(response);
+static int borrow_copy(JNIEnv *env, jbyteArray input, ChirpBytes *out) {
+    if (!input) return 0;
+    jsize size = (*env)->GetArrayLength(env, input);
+    if ((*env)->ExceptionCheck(env) || size < 0 || (size_t)size > MAX_ARG) return 0;
+    if (!size) return 1; // Empty consent/ready rows and singleton Welcome are valid.
+    uint8_t *bytes = malloc((size_t)size);
+    if (!bytes) {
+        fail(env, "java/lang/OutOfMemoryError");
+        return 0;
+    }
+    *out = (ChirpBytes){bytes, (size_t)size};
+    (*env)->GetByteArrayRegion(env, input, 0, size, (jbyte *)bytes);
+    return !(*env)->ExceptionCheck(env);
+}
+
+JNIEXPORT jlong JNICALL JNI_METHOD(create)(JNIEnv *env, jobject self, jbyteArray sid, jbyteArray origin) {
+    (void)self;
+    ChirpBytes site = {0}, name = {0};
+    ChirpMLSContext *ctx = NULL;
+    if (borrow_copy(env, sid, &site) && site.len == 32 &&
+        borrow_copy(env, origin, &name) && name.len > 0 && name.len <= 4096)
+        ctx = chirp_mls_new(site, name);
+    wipe(site);
+    wipe(name);
+    if (!ctx) fail(env, "java/lang/IllegalArgumentException");
+    return (jlong)(intptr_t)ctx;
+}
+
+JNIEXPORT jbyteArray JNICALL JNI_METHOD(invokeNative)(JNIEnv *env, jobject self, jlong ctx, jint op, jobjectArray items) {
+    (void)self;
+    ChirpBytes args[6] = {0};
+    ChirpBuffer out = {0};
+    jbyteArray result = NULL;
+    jsize count = items ? (*env)->GetArrayLength(env, items) : -1;
+    if ((*env)->ExceptionCheck(env) || !ctx || count < 0 || count > 6) {
+        fail(env, "java/lang/IllegalArgumentException");
+        return NULL;
+    }
+    for (jsize i = 0; i < count; ++i) {
+        jbyteArray input = (jbyteArray)(*env)->GetObjectArrayElement(env, items, i);
+        int ok = !(*env)->ExceptionCheck(env) && borrow_copy(env, input, &args[i]);
+        if (input) (*env)->DeleteLocalRef(env, input);
+        if (!ok) {
+            fail(env, "java/lang/IllegalArgumentException");
+            goto cleanup;
+        }
+    }
+    int32_t code = chirp_mls_call((ChirpMLSContext *)(intptr_t)ctx, (uint32_t)op, args, (size_t)count, &out);
+    if (code == -2) fail(env, "java/lang/IllegalStateException");
+    if (code != 0) goto cleanup;
+    if (out.len > MAX_ARG * 2 || out.len > out.capacity || (out.len && !out.ptr)) {
+        fail(env, "java/lang/IllegalStateException");
+        goto cleanup;
+    }
+    result = (*env)->NewByteArray(env, (jsize)out.len);
+    if (result && out.len) {
+        (*env)->SetByteArrayRegion(env, result, 0, (jsize)out.len, (const jbyte *)out.ptr);
+        if ((*env)->ExceptionCheck(env)) result = NULL;
+    }
+cleanup:
+    chirp_mls_buffer_free(out);
+    for (jsize i = 0; i < count; ++i) wipe(args[i]);
     return result;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_cn_youzifeile_chirp_media_MlsNative_senderKey(
-    JNIEnv *env, jobject self, jlong handle, jstring identity, jboolean staged
-) {
-    const char *text = (*env)->GetStringUTFChars(env, identity, NULL);
-    if (!text) return NULL;
-    uint8_t key[32] = {0};
-    int status = staged ? chirp_mls_staged_media_key((ChirpMLSContext *)(intptr_t)handle, text, key)
-                        : chirp_mls_media_key((ChirpMLSContext *)(intptr_t)handle, text, key);
-    (*env)->ReleaseStringUTFChars(env, identity, text);
-    jbyteArray output = status == 0 ? (*env)->NewByteArray(env, sizeof key) : NULL;
-    if (output) (*env)->SetByteArrayRegion(env, output, 0, sizeof key, (jbyte *)key);
-    for (size_t index = 0; index < sizeof key; index++) ((volatile uint8_t *)key)[index] = 0;
-    return output;
+JNIEXPORT jlong JNICALL JNI_METHOD(acquireVoice)(JNIEnv *env, jobject self, jlong ctx) {
+    (void)env; (void)self;
+    return ctx ? (jlong)(intptr_t)chirp_voice_acquire((ChirpMLSContext *)(intptr_t)ctx) : 0;
+}
+
+JNIEXPORT void JNICALL JNI_METHOD(destroy)(JNIEnv *env, jobject self, jlong ctx) {
+    (void)env; (void)self;
+    chirp_mls_free((ChirpMLSContext *)(intptr_t)ctx);
 }

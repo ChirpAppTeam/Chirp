@@ -21,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.colorspace.ColorSpaces
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.colorResource
@@ -33,9 +34,9 @@ import cn.youzifeile.chirp.R
 internal data class AvatarSwatch(val fill: Color, val ink: Color)
 
 private val defaultLightAvatarPalette = listOf(
-    AvatarSwatch(Color(0xFFE4EBDE), Color(0xFF47603E)),
-    AvatarSwatch(Color(0xFFEBE5DD), Color(0xFF77604A)),
-    AvatarSwatch(Color(0xFFE5E7ED), Color(0xFF56617B)),
+    AvatarSwatch(Color(0xFFFDE7BC), Color(0xFF76520A)),
+    AvatarSwatch(Color(0xFFD5EAF3), Color(0xFF27566D)),
+    AvatarSwatch(Color(0xFFD9ECE5), Color(0xFF2E5B54)),
     AvatarSwatch(Color(0xFFECE3E2), Color(0xFF815A55)),
 )
 
@@ -50,15 +51,14 @@ private fun chirpAvatarPalette(dark: Boolean, contrast: Float): List<AvatarSwatc
         return AvatarSwatch(fill, lerp(baseInk, strongestInk, emphasis * .65f))
     }
     return listOf(
-        swatch(0xFFE4EBDE, 0xFF47603E, 0xFF334530, 0xFFBDD0B2),
-        swatch(0xFFEBE5DD, 0xFF77604A, 0xFF463C31, 0xFFD6C2AA),
-        swatch(0xFFE5E7ED, 0xFF56617B, 0xFF363B4B, 0xFFBDC6DE),
+        swatch(0xFFFDE7BC, 0xFF76520A, 0xFF513E1C, 0xFFFBD282),
+        swatch(0xFFD5EAF3, 0xFF27566D, 0xFF233F51, 0xFFC1DCEB),
+        swatch(0xFFD9ECE5, 0xFF2E5B54, 0xFF263F3D, 0xFFB6E3D4),
         swatch(0xFFECE3E2, 0xFF815A55, 0xFF4A3534, 0xFFDCBDB7),
     )
 }
 
-// Material roles for the Chirp Together palette in Client/Branding/design-system/design-tokens.json,
-// with optional Material You wallpaper harmonization toward Chirp forest green.
+// Carry the icon’s salt blue, slate and amber through the system contrast and wallpaper schemes.
 private fun chirpColors(
     dark: Boolean,
     canvas: Color,
@@ -69,14 +69,14 @@ private fun chirpColors(
     fun tone(light: Long, night: Long) = Color(if (dark) night else light)
     val emphasis = contrast.coerceIn(0f, 1f)
     val strongestInk = if (dark) Color.White else Color.Black
-    val baseInk = tone(0xFF1C3028, 0xFFEDF4EB)
-    val baseMuted = tone(0xFF5C6D62, 0xFFAEC2B4)
-    val card = tone(0xFFFFFFFF, 0xFF192A23)
-    val subtle = tone(0xFFE8F0E7, 0xFF223A2E)
-    val hero = tone(0xFFE2EEE2, 0xFF213C2D)
-    val leaf = tone(0xFF47603E, 0xFFBDD0B2)
-    val olive = tone(0xFFE4EBDE, 0xFF334530)
-    val border = tone(0xFFD5DED3, 0xFF365044)
+    val baseInk = tone(0xFF182B34, 0xFFE4EFF3)
+    val baseMuted = tone(0xFF4B5F69, 0xFFB7C9D1)
+    val card = tone(0xFFFFFFFF, 0xFF152B38)
+    val subtle = tone(0xFFE4EFF3, 0xFF213845)
+    val hero = tone(0xFFCFE7EF, 0xFF1A4558)
+    val gold = tone(0xFF76520A, 0xFFFBD282)
+    val sand = tone(0xFFFDE7BC, 0xFF513E1C)
+    val border = tone(0xFFC5D5DC, 0xFF3D5561)
 
     fun blendAccent(chirpColor: Color, dynamicColor: Color?) =
         if (dynamicColor == null) chirpColor else lerp(dynamicColor, chirpColor, .34f)
@@ -84,25 +84,34 @@ private fun chirpColors(
     fun blendSurface(chirpColor: Color, dynamicColor: Color?) =
         if (dynamicColor == null) chirpColor else lerp(dynamicColor, chirpColor, .28f)
 
+    // A wallpaper container can be a midtone. These cards also carry secondary
+    // labels and action icons, so retain the lightness of our day/night surface.
+    // Compose exposes the three Oklab channels (L, a, b) as red, green, blue.
+    fun container(surface: Color, wallpaper: Color?): Color {
+        if (wallpaper == null) return surface
+        val tint = blendAccent(surface, wallpaper).convert(ColorSpaces.Oklab)
+        return tint.copy(red = surface.convert(ColorSpaces.Oklab).red).convert(ColorSpaces.Srgb)
+    }
+
     val ink = lerp(blendSurface(baseInk, dynamic?.onSurface), strongestInk, emphasis)
     val muted = lerp(blendSurface(baseMuted, dynamic?.onSurfaceVariant), ink, emphasis)
     val accent = lerp(blendAccent(brand, dynamic?.primary), strongestInk, emphasis * .5f)
-    val onAccent = dynamic?.onPrimary?.let { lerp(it, tone(0xFFFFFFFF, 0xFF123721), .25f) }
-        ?: tone(0xFFFFFFFF, 0xFF123721)
+    val onAccent = dynamic?.onPrimary?.let { lerp(it, tone(0xFFFFFFFF, 0xFF072F42), .25f) }
+        ?: tone(0xFFFFFFFF, 0xFF072F42)
     val resolvedCanvas = blendSurface(canvas, dynamic?.surface)
 
     return (dynamic ?: if (dark) darkColorScheme() else lightColorScheme()).copy(
         primary = accent,
         onPrimary = onAccent,
-        primaryContainer = blendAccent(hero, dynamic?.primaryContainer),
+        primaryContainer = container(hero, dynamic?.primaryContainer),
         onPrimaryContainer = ink,
         secondary = muted,
         onSecondary = onAccent,
-        secondaryContainer = blendSurface(subtle, dynamic?.secondaryContainer),
+        secondaryContainer = container(subtle, dynamic?.secondaryContainer),
         onSecondaryContainer = ink,
-        tertiary = blendAccent(leaf, dynamic?.tertiary),
+        tertiary = blendAccent(gold, dynamic?.tertiary),
         onTertiary = onAccent,
-        tertiaryContainer = blendAccent(olive, dynamic?.tertiaryContainer),
+        tertiaryContainer = container(sand, dynamic?.tertiaryContainer),
         onTertiaryContainer = ink,
         background = resolvedCanvas,
         onBackground = ink,
@@ -111,34 +120,34 @@ private fun chirpColors(
         surfaceVariant = blendSurface(subtle, dynamic?.surfaceVariant),
         onSurfaceVariant = muted,
         surfaceTint = accent,
-        surfaceContainerLowest = blendSurface(tone(0xFFFFFFFF, 0xFF0B1510), dynamic?.surfaceContainerLowest),
+        surfaceContainerLowest = blendSurface(tone(0xFFFFFFFF, 0xFF0B171D), dynamic?.surfaceContainerLowest),
         surfaceContainerLow = blendSurface(card, dynamic?.surfaceContainerLow),
         surfaceContainer = blendSurface(subtle, dynamic?.surfaceContainer),
-        surfaceContainerHigh = blendSurface(tone(0xFFE2EBE0, 0xFF294234), dynamic?.surfaceContainerHigh),
-        surfaceContainerHighest = blendSurface(tone(0xFFDCE6DA, 0xFF324D3D), dynamic?.surfaceContainerHighest),
-        surfaceDim = blendSurface(tone(0xFFD5DED3, 0xFF101B17), dynamic?.surfaceDim),
-        surfaceBright = blendSurface(tone(0xFFFFFFFF, 0xFF354B3F), dynamic?.surfaceBright),
-        outline = lerp(blendSurface(tone(0xFF728376, 0xFF8CA292), dynamic?.outline), ink, emphasis),
+        surfaceContainerHigh = blendSurface(tone(0xFFDCEAF1, 0xFF27404C), dynamic?.surfaceContainerHigh),
+        surfaceContainerHighest = blendSurface(tone(0xFFD1E2EA, 0xFF304A56), dynamic?.surfaceContainerHighest),
+        surfaceDim = blendSurface(tone(0xFFC5D5DC, 0xFF0F1B22), dynamic?.surfaceDim),
+        surfaceBright = blendSurface(tone(0xFFFFFFFF, 0xFF354B56), dynamic?.surfaceBright),
+        outline = lerp(blendSurface(tone(0xFF6A7F8B, 0xFF8CABB8), dynamic?.outline), ink, emphasis),
         outlineVariant = lerp(blendSurface(border, dynamic?.outlineVariant), muted, emphasis),
-        inverseSurface = blendSurface(tone(0xFF192A23, 0xFFEDF4EB), dynamic?.inverseSurface),
-        inverseOnSurface = blendSurface(tone(0xFFEDF4EB, 0xFF1C3028), dynamic?.inverseOnSurface),
-        inversePrimary = blendAccent(tone(0xFFA9DAB5, 0xFF246448), dynamic?.inversePrimary),
+        inverseSurface = blendSurface(tone(0xFF152B38, 0xFFE4EFF3), dynamic?.inverseSurface),
+        inverseOnSurface = blendSurface(tone(0xFFE4EFF3, 0xFF182B34), dynamic?.inverseOnSurface),
+        inversePrimary = blendAccent(tone(0xFF94D2ED, 0xFF165F7A), dynamic?.inversePrimary),
         error = tone(0xFFAF403D, 0xFFFFB4A8),
         onError = tone(0xFFFFFFFF, 0xFF44211D),
         errorContainer = tone(0xFFFBE1DD, 0xFF42282B),
         onErrorContainer = tone(0xFF802B28, 0xFFFFD0C7),
-        primaryFixed = Color(0xFFD2EBD6),
-        primaryFixedDim = Color(0xFFA9DAB5),
-        onPrimaryFixed = Color(0xFF123721),
-        onPrimaryFixedVariant = Color(0xFF246448),
-        secondaryFixed = Color(0xFFE2EBE0),
-        secondaryFixedDim = Color(0xFFAEC2B4),
-        onSecondaryFixed = Color(0xFF192A23),
-        onSecondaryFixedVariant = Color(0xFF405549),
-        tertiaryFixed = Color(0xFFE4EBDE),
-        tertiaryFixedDim = Color(0xFFBDD0B2),
-        onTertiaryFixed = Color(0xFF22321E),
-        onTertiaryFixedVariant = Color(0xFF47603E),
+        primaryFixed = Color(0xFFCFE7EF),
+        primaryFixedDim = Color(0xFF94D2ED),
+        onPrimaryFixed = Color(0xFF072F42),
+        onPrimaryFixedVariant = Color(0xFF165F7A),
+        secondaryFixed = Color(0xFFDCEAF1),
+        secondaryFixedDim = Color(0xFFB7C9D1),
+        onSecondaryFixed = Color(0xFF152B38),
+        onSecondaryFixedVariant = Color(0xFF394E59),
+        tertiaryFixed = Color(0xFFFDE7BC),
+        tertiaryFixedDim = Color(0xFFFBD282),
+        onTertiaryFixed = Color(0xFF322206),
+        onTertiaryFixedVariant = Color(0xFF76520A),
     )
 }
 
@@ -202,7 +211,8 @@ internal fun ChirpTheme(
         chirpColors(darkTheme, canvas, brand, contrast, dynamicScheme)
     }
     val avatars = remember(darkTheme, contrast) { chirpAvatarPalette(darkTheme, contrast) }
-    CompositionLocalProvider(LocalChirpAvatarPalette provides avatars) {
+    val painting = remember(darkTheme) { TidePainting(darkTheme) }
+    CompositionLocalProvider(LocalChirpAvatarPalette provides avatars, LocalTidePainting provides painting) {
         MaterialTheme(
             colorScheme = colorScheme,
             shapes = chirpShapes,

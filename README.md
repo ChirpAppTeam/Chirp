@@ -6,7 +6,9 @@
 
 # Chirp
 
-**自托管 · 全平台四端原生 · 端到端加密（E2EE）语音房间**
+**自托管 · 端到端加密语音房间**
+
+
 
 <p>
   <strong>简体中文</strong>
@@ -33,7 +35,7 @@
 </p>
 
 <p>
-  <a href="https://chirp.youzifeile.com/hosting/"><strong>🚀 从零部署服务端</strong></a>
+  <a href="deploy/README.md"><strong>🚀 从零部署服务端</strong></a>
   &nbsp;·&nbsp;
   <a href="https://chirp.youzifeile.com/guide/first-call"><strong>🎙️ 第一次通话</strong></a>
   &nbsp;·&nbsp;
@@ -79,77 +81,15 @@
 
 ---
 
-## 📱 四大原生客户端已全部就绪
+## V6 客户端与部署
 
-Chirp **全平台 4 个原生客户端均已完成开发并实现协议与体验统一**，共享同一套 **Rust OpenMLS + vodozemac SAS** 密码学内核与统一的「Chirp — Together」设计语言：
+[Apple 工程](Client/apple/Chirp.xcodeproj)支持 iOS 27 和 Apple Silicon 上的 macOS 27 及以上版本。通过已核验的服务器邀请加入。语音使用 UDP 7882，HTTPS 入口提供发现清单、V6 隧道和附件密文块传输。
 
-| 平台客户端 | 最低系统要求 | 技术实现与加密隔离 | 安装包与兼容性说明 | 源码入口 |
-| :--- | :--- | :--- | :--- | :--- |
-| **macOS** | **macOS 27+**<br>Apple Silicon (`arm64`) | Swift 6 严格并发 · SwiftUI · Data Protection Keychain · RNNoise | 开源发布版 `.dmg` 已签名并通过 **Apple 公证（Notarization）**，拖入应用即可运行；关闭窗口保留后台通话 | [`Client/apple`](Client/apple/) |
-| **iOS** | **iOS 27+**<br>`arm64` | 与 macOS 共用 90%+ 核心业务 · CallKit · Data Protection Keychain | 提供 `.ipa` 安装包，暂未上架 App Store，需使用你的 Apple 开发者/自签工具签名安装 | [`Client/apple`](Client/apple/) |
-| **Android** | **Android 15 (API 35)+**<br>`arm64-v8a` / `x86_64` | Kotlin · Jetpack Compose · Material 3 · Core-Telecom · Android Keystore AES-GCM · C++ JNI | 单包内置双 ABI；部分深度魔改的 OEM 类安卓系统可能存在前台保活或 Passkey 兼容差异 | [`Client/android`](Client/android/) |
-| **Windows** | **Windows 11 24H2+**<br>`x64` (`Build ≥ 26100`) | **C# / WinUI 3** 界面 + **Go 协议子进程**（`stdin/stdout` 管道，零本地端口）+ **DPAPI** + Rust Sonora AEC3 | 提供 `Setup.exe` / `MSIX`；暂未测试 Arm64 Windows 兼容性 | [`Client/windows`](Client/windows/) |
+使用匹配的 V6 镜像和[根目录配置](compose.yaml)，也可以[从源码构建](deploy/compose.yaml)。配好域名和媒体地址后，成品镜像在仓库根目录运行 `sh deploy/start.sh`，源码部署在 `deploy/` 运行 `sh start.sh`。脚本自动初始化空站并启动服务。请立即取回 `root-backup/` 中的根备份和随机口令，分开保管并删除服务器副本。详见 [V6 部署指南](deploy/README.md)。
 
-> [!TIP]
-> **全端核心能力一致**：Passkey 无密码认证 + 跨设备二维码登录 · 房间内 3 组安全码（SAS）设备互认 · OpenMLS 60 秒双槽平滑不停麦换钥 · 基于 WebRTC 临时密文文字聊天（服务器零存库） · 分块端到端加密附件传输。
+上文作者关于四端互通的介绍和下方 V5 资料对应之前的版本。仓库保留 Android 与 Windows 源码供参考。
 
----
-
-## 🧭 整体技术架构
-
-```mermaid
-flowchart LR
-    subgraph Clients["四大原生客户端（全权持有本地设备私钥与内容密钥）"]
-        Mac[" macOS 27+<br/>Swift 6 + Keychain"]
-        iOS["📱 iOS 27+<br/>Swift 6 + CallKit"]
-        And["🤖 Android 15+<br/>Kotlin + Keystore"]
-        Win["🪟 Windows 11 x64<br/>WinUI 3 + Go + DPAPI"]
-        Core["🦀 共享 Rust 密码与音频核心<br/>OpenMLS · vodozemac SAS · .chirpkey · RNNoise"]
-        Mac & iOS & And & Win --> Core
-    end
-
-    subgraph Server["自托管服务端（零明文接触，仅负责准入、协调与密文转发）"]
-        Proxy["🔒 反向代理（443/TCP HTTPS & WSS）<br/>内置 SWAG Nginx 或已有 Nginx"]
-        GoApp["🐹 Chirp Go 主服务（18115/TCP）<br/>Passkey · 管理台 · V5 授权日志 · OpenMLS 协调 · 密文暂存"]
-        SFU["📡 自托管 LiveKit SFU（7882/UDP）<br/>仅转发已 AES-256-GCM 加密的 Opus 帧与数据通道"]
-        Proxy --> GoApp
-        Proxy -. "/rtc WSS" .-> SFU
-    end
-
-    Clients -- "443/TCP 控制面 · SSE · 分块附件" --> Proxy
-    Clients <-- "7882/UDP 端到端加密语音" --> SFU
-```
-
----
-
-## ⚡ 快速自托管部署
-
-仅需一台 Linux 主机与 **Docker Compose 2.26+**，按[从零部署文档](https://chirp.youzifeile.com/hosting/)即可一条命令拉起整套服务（含自动 HTTPS 证书签发）：
-
-<details>
-<summary>展开查看快速启动步骤与仓库目录速览</summary>
-
-```sh
-mkdir -p ~/chirp && cd ~/chirp
-curl -fL https://raw.githubusercontent.com/YouZiFeiLe/Chirp/main/compose.yaml -o compose.yaml
-# 按文档配置 .env（内置 HTTP-01 / DNS-01 自动 HTTPS 或接入已有 Nginx）
-sudo docker compose up -d --wait --wait-timeout 600
-```
-
-| 目录 | 说明 |
-| :--- | :--- |
-| [`cmd/`](cmd/) & [`internal/`](internal/) | Go 服务端入口、Passkey/WebAuthn 认证、管理台、V5 授权服务、房间与 OpenMLS 群组协调器 |
-| [`Client/apple/`](Client/apple/) | macOS & iOS SwiftUI 客户端工程，以及 [`MLS/native/`](Client/apple/MLS/native/) 四端共用 Rust 核心库 |
-| [`Client/android/`](Client/android/) | Android Kotlin / Jetpack Compose / C++ JNI 客户端工程与开源发布签名配置 |
-| [`Client/windows/`](Client/windows/) | Windows C# WinUI 3 桌面壳、Go 协议子进程与 Rust Sonora 音频处理模块 |
-| [`deploy/`](deploy/) & [`compose.yaml`](compose.yaml) | 公开生产成品镜像 Compose、Nginx 反代模板与 `FROM scratch` 容器构建文件 |
-| [`scripts/`](scripts/) | 依赖准备、自动化回归测试与端到端联调脚本 |
-
-</details>
-
----
-
-## 📚 完整知识库文档
+## 📚 知识库与 V5 参考资料
 
 项目的部署运维、多端架构详解、V5 端到端加密协议规范、`.chirpkey` / `.chirplog` 文件格式、安全扫描报告以及编译测试指南均已整理在独立知识库站点中：
 

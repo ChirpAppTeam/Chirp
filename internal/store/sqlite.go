@@ -12,7 +12,7 @@ func checkSettings(ctx context.Context, tx *sql.Tx) error {
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM registration_settings WHERE id=1)
 		AND EXISTS(SELECT 1 FROM maintenance_window WHERE id=1)
 		AND EXISTS(SELECT 1 FROM room_settings WHERE room_id=? AND deleted=0)
-		AND (SELECT count(*) FROM client_version_policies)=4`, DefaultRoomID).Scan(&complete)
+		AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)`, DefaultRoomID).Scan(&complete)
 	if err != nil {
 		return err
 	}

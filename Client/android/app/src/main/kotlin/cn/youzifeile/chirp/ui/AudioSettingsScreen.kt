@@ -1,6 +1,5 @@
 package cn.youzifeile.chirp.ui
 
-import cn.youzifeile.chirp.data.LogEvent
 import androidx.activity.ComponentActivity
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -9,13 +8,12 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -25,12 +23,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -39,28 +35,41 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.youzifeile.chirp.R
-import cn.youzifeile.chirp.data.Profile
+import cn.youzifeile.chirp.data.LogEvent
 import cn.youzifeile.chirp.media.*
-import kotlinx.coroutines.launch
 import java.util.UUID
+import kotlin.math.roundToLong
 
 @Composable
 internal fun AudioSettings(activity: ComponentActivity, call: CallState, model: MainViewModel, back: () -> Unit) {
     LogScreen(LogEvent.audioSettings)
     val control = model.calls.audio
     val audio by control.state.collectAsStateWithLifecycle()
-    val owner = rememberSaveable { UUID.randomUUID().toString() }
-    val requestMic = rememberPermission(activity, ChirpPermission.Microphone) {
+    // The selected preset can be restored. A recording owner belongs to one visible page.
+    val owner = remember(activity, control) { UUID.randomUUID().toString() }
+    val requestMic = rememberPermission(activity, ChirpPermission.Microphone, onRetryableDenial = {
+        control.reportError("MICROPHONE_PERMISSION")
+    }) {
         control.startTest(owner)
     }
-    DisposableEffect(control, owner) {
-        control.openSettings(owner)
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) control.stopTest(owner = owner) }
+    // Telecom owns the in-call route. Only the standalone microphone test
+    // may request an idle communication route or resume it after an interruption.
+    if (call.room == null) DisposableEffect(activity, control, owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> control.openSettings(owner)
+                Lifecycle.Event.ON_PAUSE -> control.stopTest(owner = owner)
+                Lifecycle.Event.ON_STOP -> control.closeSettings(owner)
+                else -> Unit
+            }
+        }
         activity.lifecycle.addObserver(observer)
         onDispose { activity.lifecycle.removeObserver(observer); control.closeSettings(owner) }
     }
     AudioSettingsForm(audio, call, back, model::configureAudio, control::chooseInput, control::chooseIdleOutput,
-        { model.calls.chooseEndpoint(it, call.entryID) }, requestMic, { control.stopTest(play = it, owner = owner) }, model.calls::resumeAudio)
+        { if (model.calls.admission?.entry == call.entryID) model.calls.route(it) }, requestMic,
+        { control.stopTest(play = it, owner = owner) }, model.calls::resume, control::retryPreset,
+        { if (call.entryID != null && model.calls.admission?.entry == call.entryID) model.calls.listen(it) })
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
@@ -70,18 +79,24 @@ internal fun AudioSettingsForm(
     change: (AudioPreset, Boolean, Float) -> Unit = { _, _, _ -> }, chooseInput: (Int) -> Unit = {},
     chooseOutput: (Int) -> Unit = {}, chooseEndpoint: (CallEndpointCompat) -> Unit = {},
     startTest: () -> Unit = {}, stopTest: (Boolean) -> Unit = {}, resumeAudio: () -> Unit = {},
+    retryPreset: () -> Unit = {}, listen: (Boolean) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val view = LocalView.current
+    var selection by rememberSaveable(audio.preset) { mutableStateOf(audio.preset) }
+    val idle = audio.test == MicrophoneTestPhase.Idle
+    val canSelect = idle && !call.micChanging && !call.routeChanging && !call.held && !audio.changingPreset
+    val canApplyPreset = idle && call.canChangePreset && !audio.changingPreset
+    val presetError = audio.error == "AUDIO_PRESET_FAILED" || audio.error == "CLIENT_AUDIO_PRESET_RECOVERY_FAILED"
+    var choosingAgain by remember(audio.error, audio.changingPreset) { mutableStateOf(false) }
     fun configure(preset: AudioPreset = audio.preset, enabled: Boolean = audio.activation, threshold: Float = audio.threshold) =
         change(preset, enabled, threshold)
-    SettingsPage(stringResource(R.string.audio_settings), back) {
-        SettingsGroup(stringResource(R.string.audio_presets), inset = true) {
+    SettingsPage(stringResource(R.string.audio_settings), back, backEnabled = !audio.changingPreset) {
+        SettingsCard(title = stringResource(R.string.audio_presets)) {
             Note(R.drawable.ic_lock, stringResource(R.string.audio_process_locally))
             Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 AudioPreset.entries.forEach { preset ->
-                    val selected = audio.preset == preset
-                    val canSelect = audio.test != MicrophoneTestPhase.Playing
+                    val selected = selection == preset
                     val fill by animateColorAsState(
                         if (selected) colors.secondaryContainer else colors.surface,
                         animationSpec = tween(160),
@@ -97,15 +112,19 @@ internal fun AudioSettingsForm(
                                 .fillMaxWidth()
                                 .selectable(
                                     selected = selected,
-                                    enabled = canSelect,
+                                    enabled = idle && !audio.changingPreset,
                                     role = Role.RadioButton,
-                                    onClick = { view.chirpHaptic(); configure(preset = preset) },
+                                    onClick = {
+                                        view.chirpHaptic()
+                                        if (selection != preset && audio.error == "AUDIO_PRESET_FAILED") choosingAgain = true
+                                        selection = preset
+                                    },
                                 )
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.Top,
                         ) {
-                            RadioButton(selected, onClick = null, enabled = canSelect, modifier = Modifier.padding(top = 2.dp))
+                            RadioButton(selected, onClick = null, enabled = idle && !audio.changingPreset, modifier = Modifier.padding(top = 2.dp))
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text(
                                     stringResource(preset.label()),
@@ -122,10 +141,27 @@ internal fun AudioSettingsForm(
                     }
                 }
             }
-            if (audio.reading.processing && !audio.applied && audio.reading.preset != audio.preset) {
+            if (audio.changingPreset) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text(stringResource(R.string.preset_changing), color = colors.primary, style = MaterialTheme.typography.labelLarge)
+            } else if (selection != audio.preset) {
+                if (!canApplyPreset) SettingsDescription(stringResource(R.string.preset_wait))
+                Actions {
+                    TextButton({ selection = audio.preset }) { Text(stringResource(R.string.cancel)) }
+                    Button({ configure(preset = selection) }, enabled = canApplyPreset) {
+                        Text(stringResource(R.string.apply_preset))
+                    }
+                }
+            } else if (audio.reading.processing && !audio.applied && audio.reading.preset != audio.preset) {
                 Text(stringResource(R.string.preset_changing), color = colors.primary, style = MaterialTheme.typography.labelLarge)
             }
-            Surface(shape = RoundedCornerShape(12.dp), color = colors.primaryContainer.copy(alpha = .65f)) {
+            if (presetError && !choosingAgain) {
+                ErrorNote(requireNotNull(audio.error))
+                if (audio.error == "AUDIO_PRESET_FAILED") {
+                    SettingsDescription(stringResource(R.string.audio_kept, stringResource(audio.preset.label())))
+                }
+            }
+            if (!audio.changingPreset) Surface(shape = RoundedCornerShape(12.dp), color = colors.primaryContainer.copy(alpha = .65f)) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -136,9 +172,11 @@ internal fun AudioSettingsForm(
                         Text(
                             stringResource(when {
                                 audio.applied -> R.string.preset_in_use
-                                call.micOn || audio.test == MicrophoneTestPhase.Starting -> R.string.preset_applying
+                                audio.unconfirmed -> R.string.preset_unconfirmed
+                                call.wantsMic && !call.live -> R.string.preset_pending_audio
+                                call.wantsMic || audio.test == MicrophoneTestPhase.Starting -> R.string.preset_applying
                                 call.room != null -> R.string.preset_selected_muted
-                                else -> R.string.preset_saved
+                                else -> R.string.preset_selected
                             }, stringResource(audio.preset.label())),
                             style = MaterialTheme.typography.labelLarge,
                             color = colors.onPrimaryContainer,
@@ -151,15 +189,22 @@ internal fun AudioSettingsForm(
                     }
                 }
             }
+            if (audio.unconfirmed) {
+                SettingsDescription(stringResource(R.string.preset_unconfirmed_help))
+                if (selection == audio.preset && idle) OutlinedButton(retryPreset, enabled = canApplyPreset) {
+                    Text(stringResource(R.string.retry_preset))
+                }
+            }
             SettingsDescription(stringResource(R.string.audio_switch_help))
         }
-        SettingsGroup(stringResource(R.string.voice_activation), inset = true) {
-            AudioToggle(stringResource(R.string.voice_activation_enable), audio.activation) {
+        SettingsCard(title = stringResource(R.string.voice_activation)) {
+            SettingsToggle(stringResource(R.string.voice_activation_enable), audio.activation, enabled = !audio.changingPreset) {
                 view.chirpHaptic(confirm = true)
                 configure(enabled = it)
             }
             VoiceActivationMeter(
                 audio = audio,
+                muted = call.room != null && (!call.wantsMic || call.held || call.systemMuted),
                 onThresholdChange = { configure(threshold = it) },
             )
             SettingsDescription(stringResource(R.string.audio_threshold_help))
@@ -167,34 +212,65 @@ internal fun AudioSettingsForm(
         }
         val defaultRoute = stringResource(R.string.audio_default)
         val inputName = audio.inputs.find { it.id == audio.input }?.name ?: defaultRoute
-        val outputName = if (call.room != null) call.endpoint?.outputLabel() else audio.outputs.find { it.id == audio.output }?.outputLabel()
+        val outputName = if (call.room == null) audio.actualOutput?.outputLabel() ?: defaultRoute
+            else call.outputName(audio.actualOutput) ?: stringResource(
+                if (call.chatVisible) R.string.audio_managed else R.string.output_pending)
         SettingsGroup {
             SettingsDisclosure(R.drawable.ic_mic, stringResource(R.string.audio_input), inputName) {
                 Column(Modifier.selectableGroup()) {
-                    RadioSetting(defaultRoute, audio.input == 0, { chooseInput(0) })
+                    RadioSetting(defaultRoute, audio.input == 0, { chooseInput(0) }, canSelect)
                     audio.inputs.forEach { device ->
-                        RadioSetting(device.name, audio.input == device.id, { chooseInput(device.id) })
+                        RadioSetting(device.name, audio.input == device.id, { chooseInput(device.id) }, canSelect)
                     }
                 }
             }
             SettingsDivider()
-            SettingsDisclosure(R.drawable.ic_speaker, stringResource(R.string.audio_output), outputName ?: defaultRoute) {
-                if (call.room != null) CallOutputOptions(call, chooseEndpoint)
+            SettingsDisclosure(R.drawable.ic_speaker, stringResource(R.string.audio_output), outputName) {
+                if (call.room != null) CallOutputOptions(call, audio.changingPreset, audio.actualOutput, chooseEndpoint)
                 else Column(Modifier.selectableGroup()) {
-                    RadioSetting(defaultRoute, audio.output == 0, { chooseOutput(0) })
+                    RadioSetting(defaultRoute, audio.preferredOutput == 0, { chooseOutput(0) }, canSelect)
                     audio.outputs.forEach { device ->
-                        RadioSetting(device.outputLabel(), audio.output == device.id, { chooseOutput(device.id) })
+                        RadioSetting(device.outputLabel(), audio.preferredOutput == device.id, { chooseOutput(device.id) }, canSelect)
                     }
                 }
             }
         }
+        audio.actualInput?.let { actual ->
+            Note(R.drawable.ic_mic, stringResource(R.string.audio_actual_input, actual.name))
+        }
         if (audio.fellBack) Notice(stringResource(R.string.audio_device_fallback))
-        if (call.room != null && !call.listening) Note(R.drawable.ic_speaker, stringResource(R.string.listening_paused))
+        if (call.entryID != null) SettingsCard {
+            SettingsToggle(stringResource(R.string.receiving_audio), call.listening,
+                enabled = call.canChooseListening, change = listen)
+            SettingsDescription(stringResource(R.string.receiving_audio_help))
+            if (!call.listening) call.microphoneNotice?.let { Note(R.drawable.ic_mic, stringResource(it)) }
+            if (call.held) {
+                if (!call.resumingAudio) Notice(stringResource(
+                    if (call.listening) R.string.manual_resume_hint else R.string.resume_keeps_paused))
+                Button(resumeAudio, enabled = !call.resumingAudio, shape = CircleShape) {
+                    Text(stringResource(if (call.resumingAudio) R.string.resuming_audio else R.string.audio_resume_call))
+                }
+            }
+        }
         if (call.routeChanging) Text(stringResource(R.string.audio_route_changing))
-        SettingsGroup(stringResource(R.string.microphone_test), inset = true) {
-            SettingsDescription(stringResource(R.string.microphone_test_detail))
+        // Starting expands the card below the original button. Keep the timed
+        // controls visible without following every meter reading or timer tick.
+        val sampleCard = remember { BringIntoViewRequester() }
+        LaunchedEffect(audio.test) {
+            if (audio.test != MicrophoneTestPhase.Idle && audio.test != MicrophoneTestPhase.Stopping) {
+                withFrameNanos { }
+                sampleCard.bringIntoView()
+            }
+        }
+        SettingsCard(Modifier.bringIntoViewRequester(sampleCard), title = stringResource(R.string.microphone_test)) {
+            val guidance = when (audio.test) {
+                MicrophoneTestPhase.Idle, MicrophoneTestPhase.Starting,
+                MicrophoneTestPhase.Measuring -> R.string.microphone_test_detail
+                else -> R.string.microphone_test_discard
+            }
+            SettingsDescription(stringResource(guidance))
             if (audio.test == MicrophoneTestPhase.Idle) {
-                Button(startTest, enabled = call.room == null, shape = CircleShape) {
+                Button(startTest, enabled = call.room == null && selection == audio.preset && !audio.cleanupFailed && canSelect, shape = CircleShape) {
                     Glyph(R.drawable.ic_mic, Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.microphone_test_start))
@@ -205,6 +281,7 @@ internal fun AudioSettingsForm(
                         stringResource(when (audio.test) {
                             MicrophoneTestPhase.Starting -> R.string.microphone_test_starting
                             MicrophoneTestPhase.Measuring -> R.string.microphone_test_measuring
+                            MicrophoneTestPhase.PreparingPlayback -> R.string.microphone_test_preparing_playback
                             MicrophoneTestPhase.Playing -> R.string.microphone_test_playing
                             else -> R.string.microphone_test_stopping
                         }),
@@ -212,33 +289,50 @@ internal fun AudioSettingsForm(
                         style = MaterialTheme.typography.labelLarge,
                     )
                 }
-                if (audio.test == MicrophoneTestPhase.Playing) {
+                if (audio.test == MicrophoneTestPhase.Measuring) {
+                    val remaining = ((1f - audio.progress.coerceIn(0f, 1f)) * MIC_TEST_DURATION_MS).roundToLong()
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (audio.reading.processing) stringResource(R.string.voice_input_level, audio.reading.db.toInt())
+                            else stringResource(R.string.audio_wait_input), Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
+                        Text(stringResource(R.string.test_remaining, clockDuration((remaining + 999) / 1000)),
+                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), color = colors.primary)
+                    }
+                    LinearProgressIndicator(progress = { audio.reading.level }, modifier = Modifier.fillMaxWidth()
+                        .height(12.dp).clip(CircleShape), gapSize = 0.dp, drawStopIndicator = {})
+                } else if (audio.test == MicrophoneTestPhase.Playing) {
                     LinearProgressIndicator(
                         progress = { audio.progress },
                         modifier = Modifier.fillMaxWidth().clip(CircleShape),
                     )
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton({ stopTest(false) }, shape = CircleShape) {
-                        Text(stringResource(R.string.microphone_test_stop))
+                    OutlinedButton({ stopTest(false) }, enabled = audio.test != MicrophoneTestPhase.Stopping, shape = CircleShape) {
+                        Text(stringResource(when (audio.test) {
+                            MicrophoneTestPhase.PreparingPlayback -> R.string.microphone_cancel_playback
+                            MicrophoneTestPhase.Playing -> R.string.microphone_stop_playback
+                            else -> R.string.microphone_test_stop
+                        }))
                     }
-                    Button({ stopTest(true) }, enabled = audio.test == MicrophoneTestPhase.Measuring, shape = CircleShape) {
+                    if (audio.test == MicrophoneTestPhase.Measuring) Button({ stopTest(true) }, enabled = audio.progress < 1f, shape = CircleShape) {
+                        Glyph(R.drawable.ic_headphones, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.microphone_test_listen))
                     }
                 }
             }
-            SettingsDescription(stringResource(R.string.permission_mic_purpose))
-            if (call.room != null) SettingsDescription(stringResource(R.string.microphone_test_leave))
+            if (audio.test == MicrophoneTestPhase.Idle) {
+                SettingsDescription(stringResource(when {
+                    call.room != null -> R.string.microphone_test_leave
+                    selection != audio.preset -> R.string.test_apply_first
+                    else -> R.string.permission_mic_purpose
+                }))
+            }
         }
-        if (call.held) {
-            Notice(stringResource(R.string.manual_resume_hint))
-            Button(resumeAudio, shape = CircleShape) { Text(stringResource(R.string.audio_resume_call)) }
-        }
-        if (audio.error == "AUDIO_PRESET_FAILED") {
-            Text(stringResource(R.string.audio_kept, stringResource(audio.preset.label())))
-            Text(stringResource(R.string.preset_unconfirmed_help))
-        }
-        if (audio.error != null) ErrorNote(audio.error) else call.failure?.let { ErrorNote(it) }
+        if (audio.cleanupFailed) ErrorNote("AUDIO_TEST_CLEANUP_FAILED")
+        else if (audio.error != null && !presetError) ErrorNote(audio.error)
+        else call.failure?.let { ErrorNote(it) }
     }
 }
 
@@ -246,16 +340,17 @@ internal fun AudioSettingsForm(
 @Composable
 private fun VoiceActivationMeter(
     audio: AudioState,
+    muted: Boolean,
     onThresholdChange: (Float) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val animatedLevel by animateFloatAsState(
-        targetValue = audio.reading.level.coerceIn(0f, 1f),
+        targetValue = if (muted) 0f else audio.reading.level.coerceIn(0f, 1f),
         animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
         label = "Voice level",
     )
-    val thresholdFraction = ((audio.threshold - (-80f)) / 70f).coerceIn(0f, 1f)
-    val gateOpen = audio.activation && audio.reading.processing && audio.reading.open
+    val thresholdFraction = voiceLevelFraction(audio.threshold)
+    val gateOpen = !muted && audio.activation && audio.reading.processing && audio.reading.open
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = colors.surface,
@@ -277,6 +372,7 @@ private fun VoiceActivationMeter(
                 ) {
                     Text(
                         stringResource(when {
+                            muted -> R.string.microphone_off
                             !audio.activation -> R.string.audio_activation_off
                             !audio.reading.processing -> R.string.audio_wait_input
                             audio.reading.open -> R.string.audio_activation_open
@@ -290,7 +386,7 @@ private fun VoiceActivationMeter(
             }
             val trackFill = colors.surfaceContainerHighest
             val activeFill = if (gateOpen || !audio.activation && audio.reading.processing) colors.primary else colors.onSurfaceVariant
-            val markerColor = if (audio.activation) colors.primary else colors.outline
+            val markerColor = colors.onSurface
             Canvas(Modifier.fillMaxWidth().height(22.dp).clip(CircleShape)) {
                 val radius = CornerRadius(size.height * .5f)
                 drawRoundRect(trackFill, cornerRadius = radius)
@@ -303,6 +399,7 @@ private fun VoiceActivationMeter(
                 }
                 if (audio.activation) {
                     val x = (size.width * thresholdFraction).coerceIn(3.dp.toPx(), size.width - 3.dp.toPx())
+                    drawLine(colors.surface, Offset(x, 0f), Offset(x, size.height), strokeWidth = 6.dp.toPx())
                     drawLine(
                         color = markerColor,
                         start = Offset(x, 2.dp.toPx()),
@@ -312,14 +409,17 @@ private fun VoiceActivationMeter(
                 }
             }
             Text(
-                if (audio.reading.processing) stringResource(R.string.voice_input_level, audio.reading.db.toInt())
+                if (muted) stringResource(R.string.mic_muted_hint)
+                else if (audio.reading.processing) stringResource(R.string.voice_input_level, audio.reading.db.toInt())
                 else stringResource(R.string.voice_no_input),
                 style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                 color = colors.onSurfaceVariant,
             )
             val threshold = rememberSliderState(value = audio.threshold, steps = 69, trackRange = -80f..-10f)
             threshold.value = audio.threshold
-            Slider(threshold, onThresholdChange, enabled = audio.activation)
+            val label = stringResource(R.string.voice_threshold, audio.threshold.toInt())
+            Slider(threshold, onThresholdChange, enabled = audio.activation && !audio.changingPreset, colors = audioSliderColors(),
+                modifier = Modifier.semantics { contentDescription = label })
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 SettingsDescription(stringResource(R.string.more_sensitive))
                 SettingsDescription(stringResource(R.string.more_quiet))
@@ -329,20 +429,10 @@ private fun VoiceActivationMeter(
 }
 
 @Composable
-internal fun AudioToggle(title: String, checked: Boolean, change: (Boolean) -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .toggleable(checked, role = Role.Switch, onValueChange = change)
-            .heightIn(min = 48.dp)
-            .padding(vertical = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-        Switch(checked, null)
-    }
+internal fun audioSliderColors(): SliderColors {
+    val clear = androidx.compose.ui.graphics.Color.Transparent
+    return SliderDefaults.colors(activeTickColor = clear, inactiveTickColor = clear,
+        disabledActiveTickColor = clear, disabledInactiveTickColor = clear)
 }
 
 internal fun AudioPreset.label() = when (this) {
@@ -358,262 +448,25 @@ private fun AudioPreset.description() = when (this) {
 }
 
 @Composable
-private fun AudioDevice.outputLabel() = when (type) {
+internal fun AudioDevice.outputLabel() = when (type) {
     android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> stringResource(R.string.audio_earpiece)
     android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> stringResource(R.string.audio_speaker)
-    else -> name
+    android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, android.media.AudioDeviceInfo.TYPE_BLE_HEADSET ->
+        name.ifBlank { stringResource(R.string.audio_bluetooth) }
+    android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET, android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES ->
+        name.ifBlank { stringResource(R.string.audio_wired) }
+    else -> name.ifBlank { stringResource(R.string.audio_external) }
 }
+
+@Composable
+internal fun CallState.outputName(observed: AudioDevice?): String? =
+    reportedEndpoint(observed)?.outputLabel() ?: observed?.takeIf { chatVisible && !held }?.outputLabel()
 
 @Composable
 internal fun CallEndpointCompat.outputLabel() = when (type) {
     CallEndpointCompat.TYPE_EARPIECE -> stringResource(R.string.audio_earpiece)
     CallEndpointCompat.TYPE_SPEAKER -> stringResource(R.string.audio_speaker)
-    else -> name.toString()
-}
-
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
-@Composable
-internal fun MemberAudioDialog(
-    member: RoomMember,
-    call: CallState,
-    model: CallController,
-    dismiss: () -> Unit,
-    profile: Profile? = null,
-    loadAvatar: (suspend (Profile) -> android.graphics.Bitmap?)? = null,
-) {
-    val volume = call.volumes[member.identity] ?: 1f
-    val colors = MaterialTheme.colorScheme
-    val view = LocalView.current
-    val sheet = rememberBottomSheetState(
-        initialValue = SheetValue.Hidden,
-        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
-    )
-    ModalBottomSheet(
-        onDismissRequest = dismiss,
-        sheetState = sheet,
-        sheetMaxWidth = 560.dp,
-        containerColor = colors.surfaceContainerLow,
-        contentColor = colors.onSurface,
-    ) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 20.dp, end = 14.dp, bottom = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Avatar(
-                member.identity,
-                member.name,
-                profile,
-                loadAvatar,
-                size = 46.dp,
-                speaking = member.speaking && member.microphoneEnabled == true && member.present,
-            )
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    stringResource(R.string.member_audio_title),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.primary,
-                )
-                Text(
-                    member.name,
-                    Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.headlineSmall,
-                )
-            }
-            TextButton(onClick = dismiss) { Text(stringResource(R.string.close)) }
-        }
-        HorizontalDivider(color = colors.outlineVariant.copy(alpha = .55f))
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            val tracks = call.diagnostics.filter { it.identity == member.identity }
-            val status = memberAudioStatus(member.present, tracks)
-            val statusText = if (status == MemberAudioStatus.DecryptionFailed && tracks.any { it.decryptionFailure == VoiceFailure.MissingKey })
-                R.string.track_key_missing else status.label()
-
-            Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = colors.surfaceContainerLowest) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        stringResource(R.string.member_status_heading),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = colors.primary,
-                    )
-                    MemberAudioIndicators(member, showLabels = true)
-                    Text(
-                        stringResource(statusText),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (status == MemberAudioStatus.DecryptionFailed) colors.error else colors.onSurfaceVariant,
-                    )
-                }
-            }
-
-            Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = colors.surfaceContainerLowest) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            stringResource(R.string.member_volume, (volume * 100).toInt()),
-                            style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        SettingsDescription(stringResource(R.string.volume_local_help))
-                    }
-                    val level = rememberSliderState(value = volume, steps = 39, trackRange = 0f..2f)
-                    level.value = volume
-                    Slider(level, { model.setMemberVolume(member.identity, it) })
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        FilledTonalButton(
-                            onClick = { view.chirpHaptic(); model.toggleMemberMute(member.identity) },
-                            shape = CircleShape,
-                        ) {
-                            Text(stringResource(if (volume == 0f) R.string.member_restore_volume else R.string.member_local_mute))
-                        }
-                        OutlinedButton(
-                            onClick = { view.chirpHaptic(); model.setMemberVolume(member.identity, 1f) },
-                            enabled = volume != 1f,
-                            shape = CircleShape,
-                        ) {
-                            Text(stringResource(R.string.member_reset_volume))
-                        }
-                    }
-                }
-            }
-
-            call.trust.peers.find { it.identity == member.identity }?.let { peer ->
-                RoomPeerActions(peer, call.trust, model, dismiss, containerColor = colors.surfaceContainerLowest)
-            }
-            if (tracks.isNotEmpty()) SettingsGroup(containerColor = colors.surfaceContainerLowest) {
-                SettingsDisclosure(
-                    R.drawable.ic_waveform,
-                    stringResource(R.string.connections_heading),
-                    stringResource(R.string.track_local_observations),
-                ) {
-                    if (member.microphoneEnabled == false) SettingsDescription(stringResource(R.string.muted_stats_note))
-                    tracks.forEachIndexed { index, track ->
-                        Text(stringResource(R.string.track_index, index + 1), style = MaterialTheme.typography.titleSmall)
-                        Text(stringResource(if (track.subscribed) R.string.track_subscribed else R.string.track_unsubscribed))
-                        Text(qualityLabel(track.quality))
-                        track.jitterMS?.let { Text(stringResource(R.string.track_jitter, it.toInt())) }
-                        track.averageJitterBufferMS?.let { Text(stringResource(R.string.track_average_jitter_buffer, it.toInt())) }
-                        track.roundTripMS?.let { Text(stringResource(R.string.track_rtt, it.toInt())) }
-                        track.lost?.let { Text(stringResource(R.string.track_lost, it)) }
-                        track.received?.let { Text(stringResource(R.string.track_received, it)) }
-                        track.decryptionFailure?.let {
-                            Text(stringResource(R.string.encryption_track_label), style = MaterialTheme.typography.labelSmall)
-                            Text(stringResource(if (it == VoiceFailure.MissingKey) R.string.track_key_missing else R.string.track_decrypt_failed))
-                        }
-                        track.lastDecryptionMS?.let {
-                            val seconds = (it / 1000).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
-                            Text(pluralStringResource(R.plurals.track_decrypted, seconds, seconds))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-internal fun MemberAudioStatus.label(): Int = when (this) {
-    MemberAudioStatus.NoTransport -> R.string.track_no_transport
-    MemberAudioStatus.NoTrack -> R.string.track_not_published
-    MemberAudioStatus.Muted -> R.string.microphone_off
-    MemberAudioStatus.NetworkLost -> R.string.track_network_lost
-    MemberAudioStatus.SubscriptionFailed -> R.string.track_subscription_failed
-    MemberAudioStatus.Unsubscribed -> R.string.track_unsubscribed
-    MemberAudioStatus.DecryptionFailed -> R.string.track_decrypt_failed
-    MemberAudioStatus.Verified -> R.string.track_verified
-    MemberAudioStatus.Waiting -> R.string.track_waiting
-}
-
-@Composable
-private fun qualityLabel(quality: String): String = stringResource(when (quality) {
-    "EXCELLENT" -> R.string.quality_excellent
-    "GOOD" -> R.string.quality_good
-    "POOR" -> R.string.quality_poor
-    "LOST" -> R.string.quality_lost
-    else -> R.string.quality_unknown
-})
-
-@Composable
-internal fun StorageSettings(model: MainViewModel, back: () -> Unit) {
-    LogScreen(LogEvent.storageSettings)
-    var bytes by remember { mutableLongStateOf(0L) }
-    var busy by remember { mutableStateOf(false) }
-    var cleared by remember { mutableStateOf(false) }
-    var confirmClear by rememberSaveable { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-    val colors = MaterialTheme.colorScheme
-    LaunchedEffect(model) { while (true) { bytes = model.calls.attachmentCacheSize(); kotlinx.coroutines.delay(1000) } }
-    SettingsPage(stringResource(R.string.storage_cache), back) {
-        Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = colors.surfaceContainerLow) {
-            Row(
-                Modifier.padding(22.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Surface(shape = RoundedCornerShape(16.dp), color = colors.primaryContainer, contentColor = colors.primary) {
-                    Glyph(R.drawable.ic_attach, Modifier.padding(14.dp).size(24.dp))
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        stringResource(R.string.cache_size),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = colors.onSurfaceVariant,
-                    )
-                    Text(
-                        android.text.format.Formatter.formatFileSize(context, bytes),
-                        style = MaterialTheme.typography.displaySmall,
-                        color = colors.onSurface,
-                    )
-                }
-            }
-        }
-        SettingsGroup {
-            SettingRow(
-                R.drawable.ic_attach,
-                stringResource(R.string.cache_clear),
-                stringResource(R.string.cache_auto_clear),
-                onClick = { confirmClear = true },
-                enabled = !busy,
-                destructive = true,
-            )
-        }
-        if (busy) {
-            LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
-            Text(stringResource(R.string.cache_clearing))
-        }
-        if (cleared) Notice(stringResource(R.string.cache_cleared), icon = R.drawable.ic_check)
-        error?.let { ErrorNote(it) }
-    }
-    if (confirmClear) {
-        ConfirmDestructiveAction(
-            R.string.cache_clear_question, stringResource(R.string.cache_clear_effects), R.string.cache_clear,
-            close = { confirmClear = false },
-            action = {
-                busy = true
-                error = null
-                cleared = false
-                scope.launch {
-                    try {
-                        model.calls.clearAttachmentCache()
-                        bytes = model.calls.attachmentCacheSize()
-                        cleared = true
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        error = "ATTACHMENT_CACHE_CLEAR_FAILED"
-                    } finally {
-                        busy = false
-                    }
-                }
-            },
-            icon = R.drawable.ic_attach,
-        )
-    }
+    CallEndpointCompat.TYPE_BLUETOOTH -> name.toString().ifBlank { stringResource(R.string.audio_bluetooth) }
+    CallEndpointCompat.TYPE_WIRED_HEADSET -> name.toString().ifBlank { stringResource(R.string.audio_wired) }
+    else -> name.toString().ifBlank { stringResource(R.string.audio_external) }
 }

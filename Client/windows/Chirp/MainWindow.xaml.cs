@@ -7,6 +7,10 @@ namespace Chirp;
 
 public sealed partial class MainWindow : Window
 {
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern nint GetThreadDesktop(uint thread);
+    [DllImport("user32.dll", ExactSpelling = true)] private static extern bool GetUserObjectInformationW(
+        nint obj, int index, out int value, int length, out uint required);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
     private delegate nint WindowProcedure(nint hwnd, uint message, nuint wParam, nint lParam, nuint id, nuint data);
@@ -29,8 +33,12 @@ public sealed partial class MainWindow : Window
     private static readonly string AppIconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
     private readonly WindowProcedure windowProcedure;
     private readonly nint hwnd;
+    private readonly DispatcherTimer desktopWatch = new() { Interval = TimeSpan.FromSeconds(1) };
+    private bool subclassed, sessionNotifications, inactiveDesktop;
     internal MainPage Page { get; }
     internal bool IsForeground { get; private set; }
+
+    internal bool CustomCaption { get; private set; }
 
     internal void SetWorkspaceChrome(bool inWorkspace) => AppTitleBar.IsPaneToggleButtonVisible = inWorkspace;
 
@@ -44,38 +52,101 @@ public sealed partial class MainWindow : Window
             IsForeground = args.WindowActivationState != WindowActivationState.Deactivated;
             DispatcherQueue.TryEnqueue(() => Page?.WindowActivity());
         };
-        ExtendsContentIntoTitleBar = true;
-        SetTitleBar(AppTitleBar);
+        if (Microsoft.UI.Composition.SystemBackdrops.MicaController.IsSupported())
+        {
+            SystemBackdrop = new Microsoft.UI.Xaml.Media.MicaBackdrop();
+        }
+        CustomCaption = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) && AppWindowTitleBar.IsCustomizationSupported();
+        if (CustomCaption)
+        {
+            ExtendsContentIntoTitleBar = true;
+            SetTitleBar(AppTitleBar);
+            ChromeRoot.ActualThemeChanged += (_, _) => MatchCaptionTheme();
+            MatchCaptionTheme();
+        }
+        else AppTitleBar.Visibility = Visibility.Collapsed;
         AppWindow.SetIcon(AppIconPath);
         hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        var scale = GetDpiForWindow(hwnd) / 96.0;
-        var workArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
-        AppWindow.Resize(new SizeInt32(Math.Min((int)(1184 * scale), workArea.Width), Math.Min((int)(780 * scale), workArea.Height)));
-        if (AppWindow.Presenter is OverlappedPresenter presenter)
-        {
-            presenter.PreferredMinimumWidth = (int)(420 * scale);
-            presenter.PreferredMinimumHeight = (int)(420 * scale);
-        }
+        FitWindow(GetDpiForWindow(hwnd), initial: true);
         Page = new MainPage { Owner = this };
         RootFrame.Content = Page;
         windowProcedure = HandleWindowMessage;
-        if (SetWindowSubclass(hwnd, windowProcedure, WindowSubclass, 0))
+        subclassed = SetWindowSubclass(hwnd, windowProcedure, WindowSubclass, 0);
+        if (subclassed)
         {
-            WTSRegisterSessionNotification(hwnd, 0);
+            sessionNotifications = WTSRegisterSessionNotification(hwnd, 0);
             const int enabled = 1;
             DwmSetWindowAttribute(hwnd, 7, enabled, sizeof(int));  // DWMWA_FORCE_ICONIC_REPRESENTATION
             DwmSetWindowAttribute(hwnd, 10, enabled, sizeof(int)); // DWMWA_HAS_ICONIC_BITMAP
             DwmSetWindowAttribute(hwnd, 11, enabled, sizeof(int)); // DWMWA_DISALLOW_PEEK
             ShowTrayIcon();
         }
+        if (!sessionNotifications)
+        {
+            // At boot Remote Desktop Services may not have finished starting.
+            desktopWatch.Tick += CheckDesktop;
+            desktopWatch.Start();
+        }
         AppWindow.Closing += OnClosing;
         Closed += (_, _) =>
         {
             RemoveTrayIcon();
-            WTSUnRegisterSessionNotification(hwnd);
-            RemoveWindowSubclass(hwnd, windowProcedure, WindowSubclass);
+            desktopWatch.Stop();
+            desktopWatch.Tick -= CheckDesktop;
+            if (sessionNotifications) WTSUnRegisterSessionNotification(hwnd);
+            if (subclassed) RemoveWindowSubclass(hwnd, windowProcedure, WindowSubclass);
             Page.Detach();
         };
+    }
+
+    private void MatchCaptionTheme()
+    {
+        // Caption buttons are rendered by the window manager, outside the
+        // XAML theme subtree. Keep them legible with a per-app theme override.
+        var title = AppWindow.TitleBar;
+        var dark = ChromeRoot.ActualTheme == ElementTheme.Dark;
+        var contrast = new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast;
+        var ink = dark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
+        title.ButtonForegroundColor = contrast ? null : ink;
+        title.ButtonInactiveForegroundColor = contrast ? null : Windows.UI.Color.FromArgb(165, ink.R, ink.G, ink.B);
+        title.ButtonHoverForegroundColor = contrast ? null : ink;
+        title.ButtonHoverBackgroundColor = contrast ? null : Windows.UI.Color.FromArgb(28, ink.R, ink.G, ink.B);
+    }
+
+    private void FitWindow(uint dpi, bool initial = false)
+    {
+        var display = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest);
+        if (display is null) return;
+        var work = display.WorkArea;
+        if (work.Width <= 0 || work.Height <= 0) return;
+        var screen = display.OuterBounds;
+        var frame = WindowPlacement.Fit(screen.X + work.X, screen.Y + work.Y, work.Width, work.Height, dpi);
+        if (AppWindow.Presenter is OverlappedPresenter presenter)
+        {
+            presenter.PreferredMinimumWidth = frame.MinWidth;
+            presenter.PreferredMinimumHeight = frame.MinHeight;
+        }
+        if (initial) AppWindow.MoveAndResize(new RectInt32(frame.X, frame.Y, frame.Width, frame.Height));
+    }
+
+    private void CheckDesktop(object? sender, object args)
+    {
+        if (App.Exiting || Page.HelloPrompt) return;
+        var desktop = GetThreadDesktop(GetCurrentThreadId());
+        if (desktop != 0 && GetUserObjectInformationW(desktop, 6 /* UOI_IO */, out var input, sizeof(int), out _))
+        {
+            if (inactiveDesktop != (input == 0))
+            {
+                inactiveDesktop = input == 0;
+                MainPage.SessionLockChanged(inactiveDesktop);
+            }
+            if (inactiveDesktop) return;
+        }
+        if (subclassed && !inactiveDesktop && WTSRegisterSessionNotification(hwnd, 0))
+        {
+            sessionNotifications = true;
+            desktopWatch.Stop();
+        }
     }
 
     internal void BringToFront()
@@ -109,7 +180,13 @@ public sealed partial class MainWindow : Window
     {
         // Keep the window alive until the session finishes shutting down.
         args.Cancel = true;
-        RequestQuit();
+        if (App.Exiting) return;
+        if (trayAvailable && Page.KeepInTray)
+        {
+            Page.HideToTray();
+            AppWindow.Hide();
+        }
+        else RequestQuit();
     }
 
     private void RequestQuit() => DispatcherQueue.TryEnqueue(async () => await App.Quit());
@@ -134,8 +211,15 @@ public sealed partial class MainWindow : Window
         const nuint caption = 2, systemIcon = 3, minimize = 8, maximize = 9, close = 20;
         if (message is wmNcRButtonDown or wmNcRButtonUp or wmNcRButtonDoubleClick &&
             wParam is caption or systemIcon or minimize or maximize or close) return 0;
-        if (message == 0x02B1 /* WM_WTSSESSION_CHANGE */ && wParam is 7 or 8)
-            MainPage.SessionLockChanged(wParam == 7);
+        if (message == 0x02B1 /* WM_WTSSESSION_CHANGE */)
+        {
+            if (wParam is 7 or 8) MainPage.SessionLockChanged(wParam == 7);
+            else if (wParam is 2 or 4 or 6) Page.InterruptSession(); // Console or RDP disconnected, logoff.
+        }
+        if (message == 0x0218 /* WM_POWERBROADCAST */ && wParam == 4 /* PBT_APMSUSPEND */)
+            Page.InterruptSession();
+        if (message == 0x02E0 /* WM_DPICHANGED */ && (ushort)wParam != 0)
+            FitWindow((ushort)wParam);
         if (message == 0x001C /* WM_ACTIVATEAPP */ && wParam == 0)
             MainPage.LeftForeground();
         if (message == 0x0005 /* WM_SIZE */ && wParam == 1 /* SIZE_MINIMIZED */)

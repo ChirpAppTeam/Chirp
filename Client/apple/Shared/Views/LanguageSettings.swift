@@ -49,58 +49,20 @@ private struct MessageModifier: ViewModifier {
 struct LanguagePicker: View {
     @AppStorage(AppLanguage.preferenceKey) private var language = AppLanguage.defaultLanguage
     @Environment(\.locale) private var locale
-    var title: LocalizedMessage = "界面语言 / Language"
-    var settingsRow = false
-
     var body: some View {
-        if settingsRow {
-            #if os(macOS)
-            HStack(spacing: 14) {
-                settingsLabel.accessibilityHidden(true)
-                Spacer(minLength: 0)
-                picker.labelsHidden().fixedSize()
-                    .accessibilityIdentifier("app-language-picker")
-            }
-            .padding(.vertical, 6).frame(minHeight: 48)
-            #else
-            Menu {
-                picker.pickerStyle(.inline)
-            } label: {
-                HStack(spacing: 14) {
-                    settingsLabel
-                    Spacer(minLength: 0)
-                    HStack(spacing: 6) {
-                        name(language)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2.weight(.semibold)).accessibilityHidden(true)
-                    }
-                    .foregroundStyle(ChirpTheme.secondary)
-                }
-                .padding(.vertical, 6).frame(minHeight: 48).contentShape(.rect)
-            }
-            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-            .messageAccessibilityLabel(title).accessibilityValue(name(language))
-            .accessibilityIdentifier("app-language-picker")
-            #endif
-        } else {
-            picker.pickerStyle(.menu).accessibilityIdentifier("app-language-picker")
-        }
-    }
-
-    @ViewBuilder private var settingsLabel: some View {
-        SettingsIcon(systemImage: "globe")
-        MessageText(title).font(.body.weight(.medium)).foregroundStyle(ChirpTheme.ink)
-    }
-
-    private var picker: some View {
-        Picker(selection: Binding(get: { language }, set: { value in
-            language = value
-            ClientLog.shared.record(.settings, "changeLanguage")
-        })) {
+        Picker(selection: $language) {
             ForEach(AppLanguage.allCases, id: \.self) { option in name(option).tag(option) }
         } label: {
-            MessageLabel(title, systemImage: "globe")
+            MessageLabel("语言 / Language", systemImage: "globe")
+                #if os(iOS)
+                .labelStyle(PhoneSectionIcon(colors: ChirpTheme.violet))
+                #endif
         }
+        .pickerStyle(.menu)
+        #if os(iOS)
+        .frame(minHeight: 44)
+        #endif
+        .accessibilityIdentifier("app-language-picker")
     }
 
     private func name(_ option: AppLanguage) -> Text {

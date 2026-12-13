@@ -56,7 +56,8 @@ internal static class PairingImages
         var reader = new BarcodeReaderGeneric { AutoRotate = true, Options = new DecodingOptions { TryHarder = true, PossibleFormats = [BarcodeFormat.QR_CODE] } };
         var results = reader.DecodeMultiple(source);
         var result = results?.Length == 1 ? results[0].Text : null;
-        return result is { Length: > 0 and <= 4096 } && result.StartsWith("chirp-device-pair-v1:", StringComparison.Ordinal) ? result : null;
+        return result is { Length: > 0 and <= 4096 } && (result.StartsWith("chirp://connect?", StringComparison.Ordinal) ||
+            result.StartsWith("chirp://pair?", StringComparison.Ordinal) || result.StartsWith("chirp://verify?", StringComparison.Ordinal)) ? result : null;
     }
 
     private static async Task RequireSinglePngFrame(IRandomAccessStream stream)

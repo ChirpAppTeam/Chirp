@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -108,7 +109,7 @@ func TestDailyRotationAcrossMidnightAndIdleCleanup(t *testing.T) {
 func TestLocalConcurrentJSONWritesAppendAndPermissions(t *testing.T) {
 	directory := filepath.Join(t.TempDir(), "log")
 	for range 2 {
-		logger, sink, err := Open(Options{Directory: directory})
+		logger, sink, err := Open(directory, slog.LevelInfo)
 		if err != nil {
 			t.Fatal(err)
 		}

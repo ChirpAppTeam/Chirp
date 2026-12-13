@@ -3,101 +3,154 @@ import SwiftUI
 struct AudioPresetSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var call: CallController
+    @ObservedObject private var audio: CallAudioController
     @State private var selection: AudioPreset
     @State private var errorMessage: ClientFailure?
-    @State private var microphoneTestOwner = UUID()
+    @State private var deviceError: ClientFailure?
 
     init(call: CallController) {
         self.call = call
+        audio = call.audio
         _selection = State(initialValue: call.audioPreset)
+    }
+
+    private var canApplySelection: Bool {
+        !call.isChangingAudioPreset && (selection != call.audioPreset || call.audioPresetNeedsRetry)
     }
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Label {
-                        VStack(alignment: .leading, spacing: 5) {
-                            MessageText("让声音更清楚").font(.headline)
-                            MessageText("选择适合当前设备的音频处理方式。")
-                                .font(.callout).foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: "headphones").font(.title2).foregroundStyle(ChirpTheme.accent)
-                            .frame(width: 48, height: 48)
-                            .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 16))
+            ChirpForm {
+                #if os(macOS)
+                MacPageHeading(title: "声音设置", symbol: "speaker.wave.2")
+                #endif
+                if let failure = deviceError ?? audio.error { ChirpFailureNotice(failure) }
+                if let failure = call.error { ChirpFailureNotice(failure, dismiss: call.dismissError) }
+                CallAudioSettingsSections(call: call, audio: audio, deviceError: $deviceError)
+                Section(header: Text("音频预设").foregroundStyle(ChirpTheme.secondary)) {
+                    AudioPresetPicker(selection: $selection).disabled(call.isChangingAudioPreset)
+                    #if os(iOS)
+                    if canApplySelection {
+                        Label("切换时声音可能短暂中断。麦克风的静音状态不会改变。", systemImage: "info.circle")
+                            .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.vertical, 8)
-                }
-                Section("音频预设") {
-                    Picker("处理方式", selection: $selection) {
-                        ForEach(AudioPreset.allCases) { preset in MessageText(preset.title).tag(preset) }
-                    }
-                    #if os(macOS)
-                    .pickerStyle(.radioGroup)
-                    #else
-                    .pickerStyle(.inline)
                     #endif
-                    .accessibilityIdentifier("audio-preset-picker")
-                    MessageText(selection.explanation).font(.callout).foregroundStyle(.secondary)
-                }
-                CallAudioSettingsSections(call: call, testOwner: microphoneTestOwner)
-                Section {
-                    MessageLabel(call.audioPreset.usesRNNoise ? "RNNoise 已启用" : "RNNoise 未启用", systemImage: "waveform")
-                    MessageText("所有预设都在本机处理音频后再加密发送。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    MessageText("切换无需重启应用。通话中切换时可能短暂调整音频，麦克风静音状态保持不变。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("当前状态") {
-                    MessageText(call.audioProcessingStatus).font(.callout).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("audio-preset-status")
-                    if let errorMessage {
-                        FailureText(errorMessage).foregroundStyle(ChirpTheme.danger).font(.callout).textSelection(.enabled)
+                    if call.isChangingAudioPreset {
+                        ProgressView("正在切换音频预设")
                     }
-                    if call.isChangingAudioPreset { ProgressView("正在切换音频预设") }
+                    if let errorMessage { ChirpFailureNotice(errorMessage) }
+                }
+                Section {
+                    LabeledContent("当前预设") { MessageText(call.audioPreset.title).foregroundStyle(ChirpTheme.secondary) }
+                    MessageText(call.audioProcessingStatus).font(.callout)
+                        .accessibilityIdentifier("audio-preset-status")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        MessageText("所有预设都在本机处理音频后再加密发送。")
+                        #if os(macOS)
+                        Text("关闭主窗口会自动静音，通话仍会继续。")
+                        #endif
+                    }.foregroundStyle(ChirpTheme.secondary)
                 }
             }
-            .formStyle(.grouped)
-            .chirpForm()
-            .messageNavigationTitle("声音设置")
             #if os(iOS)
+            .messageNavigationTitle("声音设置")
             .navigationBarTitleDisplayMode(.inline)
-            #endif
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if canApplySelection {
+                    applyButton.phoneFooter()
+                }
+            }
+            .onChange(of: selection) { errorMessage = nil }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }.disabled(call.isChangingAudioPreset)
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("应用") {
-                        errorMessage = nil
-                        Task {
-                            do { try await call.changeAudioPreset(to: selection) }
-                            catch is CancellationError { return }
-                            catch { errorMessage = ClientFailure.capture(error, fallback: .audioPresetUnconfirmed) }
-                        }
+                if !call.isMuted {
+                    ToolbarItem(placement: .primaryAction) {
+                        CallMuteButton(call: call)
                     }
-                    .disabled(selection == call.audioPreset || !call.canChangeAudioPreset)
-                    .accessibilityIdentifier("apply-audio-preset")
                 }
             }
+            #else
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if canApplySelection {
+                        Text("切换时声音可能短暂中断。麦克风的静音状态不会改变。")
+                            .foregroundStyle(ChirpTheme.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            CallMuteButton(call: call)
+                            Spacer(minLength: 0)
+                            presetActions
+                        }
+                        VStack(alignment: .leading, spacing: 10) {
+                            CallMuteButton(call: call)
+                            HStack(spacing: 12) { Spacer(minLength: 0); presetActions }
+                        }
+                    }
+                }.macSheetFooter()
+            }
+            .onChange(of: selection) { errorMessage = nil }
+            #endif
             .interactiveDismissDisabled(call.isChangingAudioPreset)
         }
-        .logScreen("audioSettings")
-        .task {
-            var releaseSession: (() -> Void)?
-            do { releaseSession = try call.audio.acquireSettingsSession() }
-            catch { errorMessage = ClientFailure.capture(error, fallback: .audioDeviceChangeFailed) }
-            defer { releaseSession?() }
-            await call.audio.refresh()
-            while !Task.isCancelled {
-                call.voiceActivation.refresh()
-                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-            }
-        }
-        .onDisappear { call.audio.cancelTest(owner: microphoneTestOwner) }
+        .onAppear { ClientLog.shared.record(.navigation, "audioSettings") }
+        .monitorAudioSettings(audio, error: $deviceError)
         #if os(macOS)
-        .frame(minWidth: 560, idealWidth: 600, minHeight: 560)
+        .frame(minWidth: 460, idealWidth: 560, minHeight: 420, idealHeight: 620)
         #endif
+    }
+
+    #if os(macOS)
+    @ViewBuilder private var presetActions: some View {
+        Button(selection == call.audioPreset ? "关闭" : "不应用预设并关闭") { dismiss() }
+            .disabled(call.isChangingAudioPreset)
+        if call.isChangingAudioPreset { ProgressView().controlSize(.small) }
+        else if canApplySelection { applyButton }
+    }
+    #endif
+
+    private var applyButton: some View {
+        Button("应用此预设", action: apply)
+            .chirpPrimaryAction().controlSize(.large)
+            .disabled(!call.canChangeAudioPreset)
+            .accessibilityIdentifier("apply-audio-preset")
+    }
+
+    private func apply() {
+        let next = selection
+        errorMessage = nil
+        Task {
+            do { try await call.changeAudioPreset(to: next) }
+            catch is CancellationError { return }
+            catch { errorMessage = ClientFailure.capture(error, fallback: .audioPresetUnconfirmed) }
+        }
+    }
+}
+
+struct AudioPresetPicker: View {
+    @Binding var selection: AudioPreset
+
+    var body: some View {
+        Picker("处理方式", selection: $selection) {
+            ForEach(AudioPreset.allCases) { preset in MessageText(preset.title).tag(preset) }
+        }
+        #if os(macOS)
+        .pickerStyle(.radioGroup)
+        #else
+        .pickerStyle(.inline)
+        .labelsHidden()
+        .accessibilityLabel("处理方式")
+        #endif
+        .accessibilityIdentifier("audio-preset-picker")
+        MessageText(selection.explanation).font(.callout).foregroundStyle(ChirpTheme.secondary)
+            #if os(iOS)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 6)
+            .listRowBackground(ChirpTheme.controlFill)
+            #endif
     }
 }

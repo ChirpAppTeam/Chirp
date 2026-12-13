@@ -26,7 +26,7 @@ sh scripts/go.sh run ./cmd/chirp version
 sh scripts/test-sqlite.sh local
 ```
 
-The first command builds the CLI and prints its version. The second runs the Go tests with race detection and temporary SQLite files, then runs `go vet`. To start the local API or test a Compose deployment, see the [server build and test guide](https://chirp.youzifeile.com/en/development/building).
+The first command builds the CLI and prints its version. The second runs the full suite with race detection and a 30-minute timeout per package, followed by `go vet`. Rust interoperability and room simulations require the Rust toolchain. You can also run `sh scripts/test-sqlite.sh docker`. Release images run `go test -short ./...` and `go vet ./...` without compiling Rust. To start the local API or test a Compose deployment, see the [server build and test guide](https://chirp.youzifeile.com/en/development/building).
 
 ## Test the components you changed
 

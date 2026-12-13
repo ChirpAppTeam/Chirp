@@ -2,220 +2,559 @@ import ChirpMLS
 import SwiftUI
 
 struct FriendsView: View {
-    @Environment(ApplicationSession.self) private var application
-    var showsToolbar = true
-    @State private var query = ""
-    #if DEBUG
-    @Environment(\.chirpDesignPreview) private var isPreview
-    #endif
-    private var social: SocialIdentity { application.social }
-    private var failure: String? {
-        #if DEBUG
-        if isPreview { return nil }
-        #endif
-        return social.failure
-    }
-    private var friends: [IdentityFriend] {
-        #if DEBUG
-        if isPreview { return SettingsDesignSamples.friends }
-        #endif
-        return social.friends
-    }
-    private var filteredFriends: [IdentityFriend] {
-        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return friends.filter { search.isEmpty || $0.name.localizedStandardContains(search) || $0.accountID.localizedStandardContains(search) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
+    let app: ApplicationSession
+    @State private var search = ""
+    @State private var showCode = false
+    @State private var scanning = false
+    @State private var requestCamera = false
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    SettingsPageHeading(title: "只向信任的人开口", subtitle: "声音只属于你们，其余皆是风声", systemImage: "person.2")
-                    if let failure { SettingsFailure(message: failure) }
-                    if friends.isEmpty {
-                        if social.isLoadingInitialFriends {
-                            ProgressView().frame(maxWidth: .infinity).padding(32)
-                        } else {
-                            SettingsEmptyState(title: "还没有好友", subtitle: "进入房间，点击成员头像即可添加好友。", systemImage: "person.2")
-                                .accessibilityIdentifier("friends-empty")
+            ChirpForm {
+                if let api = app.api, let own = app.device {
+                    #if os(macOS)
+                    Section {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 12) {
+                                friendsHeading
+                                Spacer(minLength: 0)
+                                codeButtons
+                            }
+                            VStack(alignment: .leading, spacing: 12) {
+                                friendsHeading
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(spacing: 10) { codeButtons }
+                                    VStack(alignment: .leading, spacing: 8) { codeButtons }
+                                }
+                            }
                         }
-                    } else if filteredFriends.isEmpty {
-                        SettingsEmptyState(title: "没有找到好友", subtitle: "试试其他昵称或用户编号。", systemImage: "magnifyingglass")
+                        .containerValue(\.macFormRole, .heading)
+                        Text("和好友逐组核对安全码。核验后，房间里会显示你设置的设备备注。")
+                            .foregroundStyle(ChirpTheme.secondary).fixedSize(horizontal: false, vertical: true)
+                            .containerValue(\.macFormRole, .plain)
+                        if scanning {
+                            scan(api)
+                        } else if showCode {
+                            myCode(api, own: own)
+                        }
+                    }
+                    #endif
+                    if let pairing = app.pairing, let request = pairing.request, request.room != nil {
+                        Section(header: Text("当前房间待核验").foregroundStyle(ChirpTheme.secondary)) {
+                            FriendProfileHint(app: app, account: request.account)
+                            OngoingRoomVerification(app: app, pairing: pairing)
+                        }
+                    } else if let call = app.call {
+                        RoomVerificationRequests(app: app, call: call)
                     } else {
-                        ChirpSectionHeading(title: "好友", detail: "\(filteredFriends.count) 位好友")
-                        if filteredFriends.count <= 40 {
-                            VStack(spacing: 12) { friendRows }
-                        } else {
-                            LazyVStack(spacing: 12) { friendRows }
-                        }
+                        VerificationRequests(app: app, targets: [])
                     }
+                    directory(api, own: own)
                 }
-                .frame(maxWidth: 720).padding(24).frame(maxWidth: .infinity)
             }
-            .background(ChirpTheme.canvas)
-            .messageNavigationTitle("好友")
+            .navigationTitle("好友")
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: app.pairing != nil) { if app.pairing != nil { showCode = false; scanning = false } }
             #if os(iOS)
-            .navigationBarTitleDisplayMode(.large)
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: Text("搜索好友"))
+            .onChange(of: search) { if !search.isEmpty { showCode = false; scanning = false } }
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "搜索好友或设备")
             #else
-            // Remove the native toolbar field without replacing the list or its navigation links.
-            .background {
-                if showsToolbar { Color.clear.searchable(text: $query, prompt: Text("搜索好友")) }
-            }
+            .searchable(text: $search, placement: .toolbar, prompt: "搜索好友或设备")
             #endif
-            .refreshable { await social.refresh() }
-            .toolbar {
-                if showsToolbar {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button { Task { await social.refresh() } } label: { MessageLabel("刷新好友", systemImage: "arrow.clockwise") }
-                            .disabled(social.isRefreshing).accessibilityIdentifier("refresh-friends")
-                    }
-                }
+            .navigationDestination(for: Data.self) { fingerprint in
+                FriendDeviceDetails(app: app, fingerprint: fingerprint)
             }
         }
-        .tint(ChirpTheme.accent)
-        .task { await social.refresh() }
-        .accessibilityIdentifier("friends-page")
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if app.busy && app.pairing == nil { ChirpProgressNotice() }
+        }
     }
+
+    #if os(macOS)
+    private var friendsHeading: some View {
+        MacPageHeading(title: "核验好友设备", symbol: "person.2.fill").fixedSize()
+    }
+
+    @ViewBuilder private var codeButtons: some View {
+        Button {
+            scanning.toggle()
+            showCode = false
+        } label: {
+            Label(scanning ? "收起扫码" : "扫码核验", systemImage: scanning ? "chevron.up" : "qrcode.viewfinder")
+        }
+        .macAction(scanning ? .primary : .secondary).fixedSize()
+        .disabled(!scanning && (app.busy || app.pairing != nil))
+        .accessibilityAddTraits(scanning ? .isSelected : []).accessibilityIdentifier("friend-scan")
+        Button {
+            showCode.toggle()
+            scanning = false
+        } label: {
+            Label(showCode ? "隐藏核验码" : "我的核验码", systemImage: showCode ? "chevron.up" : "qrcode")
+        }
+        .macAction(showCode ? .primary : .neutral).fixedSize()
+        .accessibilityAddTraits(showCode ? .isSelected : []).accessibilityIdentifier("friend-code")
+    }
+    #endif
 
     @ViewBuilder
-    private var friendRows: some View {
-        ForEach(filteredFriends) { friend in
-            NavigationLink {
-                FriendDetailView(friend: friend)
-                    #if os(macOS)
-                    .navigationBarBackButtonHidden(!showsToolbar)
-                    #endif
-            } label: { FriendRow(friend: friend, blocked: isBlocked(friend)) }
-            .buttonStyle(ChirpInteractiveCardStyle()).accessibilityIdentifier("friend-\(friend.id)")
-        }
-    }
+    private func directory(_ api: APIClient, own: LocalDevice) -> some View {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let members = app.profiles.filter {
+            $0.id != own.bundle.account && (query.isEmpty || $0.name.localizedStandardContains(query)
+                || $0.id.hexString.localizedStandardContains(query))
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let matchingAccounts = Set(members.map(\.id))
+        let devices = app.trust.devices.filter {
+            query.isEmpty || matchingAccounts.contains($0.device.account) || $0.label.localizedStandardContains(query)
+                || $0.device.account.hexString.localizedStandardContains(query)
+                || $0.device.fingerprint.hexString.localizedStandardContains(query)
+        }.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
 
-    private func isBlocked(_ friend: IdentityFriend) -> Bool {
-        social.blacklist.contains { $0.kind == "account" && ($0.subject == friend.accountID || $0.accountKey == friend.accountKey) }
-    }
-}
-
-private struct FriendRow: View {
-    let friend: IdentityFriend
-    let blocked: Bool
-
-    var body: some View {
-        HStack(spacing: 16) {
-            IdentityAvatar(name: friend.name, identity: friend.accountID, size: 48)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: friend.name).font(.system(.headline, design: .rounded)).foregroundStyle(ChirpTheme.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                if blocked {
-                    MessageLabel("账号已被拉黑", systemImage: "hand.raised").font(.caption).foregroundStyle(ChirpTheme.danger)
-                } else {
-                    MessageLabel(friend.trustedDevices.isEmpty ? "尚未核验设备" : "\(friend.trustedDevices.count) 台已信任设备", systemImage: friend.trustedDevices.isEmpty ? "shield" : "checkmark.shield")
-                        .font(.caption).foregroundStyle(ChirpTheme.secondary)
+        #if os(iOS)
+        if query.isEmpty {
+            Section {
+                PhoneGridLayout { verificationTools }
+                    .padding(.horizontal, 6).padding(.vertical, 10)
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                if scanning { scan(api).padding(.vertical, 6) }
+                else if showCode { myCode(api, own: own) }
+            } footer: {
+                if !scanning && !showCode && devices.isEmpty && !members.isEmpty {
+                    Text("核验后，房间里会显示你为好友设备设置的备注。")
+                        .foregroundStyle(ChirpTheme.secondary)
                 }
             }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right").font(.caption.weight(.semibold))
-                .foregroundStyle(ChirpTheme.secondary).accessibilityHidden(true)
         }
-        .chirpSurface(padding: 18).contentShape(.rect)
-    }
-}
-
-private struct FriendDetailView: View {
-    let friend: IdentityFriend
-    @Environment(ApplicationSession.self) private var application
-    @Environment(LoginSession.self) private var login
-    @Environment(\.dismiss) private var dismiss
-    @State private var pendingAction: Action?
-    @State private var isUpdating = false
-    #if DEBUG
-    @Environment(\.chirpDesignPreview) private var isPreview
-    #endif
-    private enum Action: Identifiable {
-        case remove, untrust(String)
-        var id: String { switch self { case .remove: "remove"; case .untrust(let key): key } }
-    }
-    private var social: SocialIdentity { application.social }
-    private var current: IdentityFriend { social.friends.first(where: { $0.id == friend.id }) ?? friend }
-    private var failure: String? {
-        #if DEBUG
-        if isPreview { return nil }
         #endif
-        return social.failure
+
+        deviceSection("已核验的设备", devices.filter { !app.revoked.contains($0.id) })
+        deviceSection("授权不可用的设备", devices.filter { app.revoked.contains($0.id) })
+
+        if query.isEmpty && devices.isEmpty && members.isEmpty {
+            Label("还没有核验过的设备。扫码或出示核验码，添加第一位好友。", systemImage: "person.badge.plus")
+                .foregroundStyle(ChirpTheme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 12)
+        }
+
+        if !members.isEmpty {
+            Section {
+                ForEach(members) { member in
+                    let request = VerificationOptions.Request(account: member.id, invitationID: nil)
+                    VerificationRow(request: request, name: member.name, context: .directory) {
+                        app.verify(request)
+                    }
+                }
+            } header: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("空间成员")
+                    #if os(macOS)
+                    Text("昵称和头像由服务器提供。下方显示账号前 12 位，请与本人核对安全码。")
+                        .font(.callout).fontWeight(.regular).textCase(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                    #else
+                    Text("昵称下方是账号前 12 位。昵称和头像仅供参考，请与本人核对安全码。")
+                        .font(.footnote).fontWeight(.regular).textCase(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                    #endif
+                }.foregroundStyle(ChirpTheme.secondary)
+            }.disabled(app.busy || app.pairing != nil)
+        } else if !query.isEmpty && devices.isEmpty {
+            ContentUnavailableView.search(text: query)
+        }
+    }
+
+    @ViewBuilder private func deviceSection(_ title: LocalizedStringKey, _ devices: [FriendDevice]) -> some View {
+        if !devices.isEmpty {
+            Section(header: Text(title).foregroundStyle(ChirpTheme.secondary)) {
+                ForEach(devices) { peer in
+                    NavigationLink(value: peer.device.fingerprint) {
+                        FriendSummary(peer: peer, unavailable: app.revoked.contains(peer.id))
+                    }
+                    .chirpNavigationRow()
+                }
+            }
+        }
+    }
+
+    #if os(iOS)
+    @ViewBuilder private var verificationTools: some View {
+        tool(scanning ? "收起扫码" : "扫码核验", icon: "qrcode.viewfinder", selected: scanning, primary: !showCode, enabled: !app.busy) {
+            showCode = false
+            scanning.toggle()
+            requestCamera = scanning
+        }.accessibilityIdentifier("friend-scan")
+        tool(showCode ? "隐藏核验码" : "出示核验码", icon: "qrcode", selected: showCode, primary: showCode) {
+            scanning = false
+            showCode.toggle()
+        }.accessibilityIdentifier("friend-code")
+    }
+
+    private func tool(_ title: LocalizedStringKey, icon: String, selected: Bool, primary: Bool,
+                      enabled: Bool = true, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: selected ? "chevron.up" : icon).accessibilityHidden(true)
+                Text(title)
+            }
+            .frame(minHeight: 34)
+        }
+        .phoneAction(primary ? .primary : .secondary, expand: true)
+        .disabled(!enabled)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+    #endif
+
+    private func scan(_ api: APIClient) -> some View {
+        CodeInput(purpose: .verification, requestCamera: $requestCamera) { input in
+            app.run {
+                let pin = try FriendCode(input, site: api.site)
+                try await app.verifyFriend(.init(account: pin.account, pin: pin))
+            }
+        }
+        .disabled(app.busy || app.pairing != nil)
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder private func myCode(_ api: APIClient, own: LocalDevice) -> some View {
+        if let code = try? FriendCode(own, core: api.native).string(api.site) {
+            VStack(spacing: 12) {
+                VerificationQR(value: code).accessibilityLabel("我的核验码")
+                Text("让好友扫描此码，然后在这里接受核验邀请。")
+                    .multilineTextAlignment(.center)
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 8).privacySensitive()
+        } else {
+            FailureText(ClientFailure(.qrGenerationFailed)).foregroundStyle(ChirpTheme.danger.foreground)
+        }
+    }
+}
+
+private struct RoomVerificationRequests: View {
+    let app: ApplicationSession
+    @ObservedObject var call: CallController
+
+    var body: some View {
+        VerificationRequests(app: app, targets: call.verificationTargets)
+    }
+}
+
+extension ApplicationSession {
+    func verify(_ request: VerificationOptions.Request, decline: Bool = false) {
+        run { try await self.verifyFriend(request, decline: decline) }
+    }
+}
+
+private struct VerificationRequests: View {
+    let app: ApplicationSession
+    let targets: [RoomVerification]
+
+    var body: some View {
+        let options = VerificationOptions(targets: targets, invitations: app.invitations, roomOnly: false)
+        section("核验邀请", options.incoming)
+        section("当前房间待核验", options.outgoing)
+    }
+
+    @ViewBuilder private func section(_ title: LocalizedStringKey, _ requests: [VerificationOptions.Request]) -> some View {
+        if !requests.isEmpty {
+            Section(header: Text(title).foregroundStyle(ChirpTheme.secondary)) {
+                ForEach(requests, id: \.self) { request in
+                    VerificationRow(request: request, name: app.profileName(request.account), decline: { app.verify(request, decline: true) }) {
+                        app.verify(request)
+                    }
+                }
+            }.disabled(app.busy)
+        }
+    }
+}
+
+struct VerificationRow: View {
+    enum Context { case friends, directory, room }
+    let request: VerificationOptions.Request
+    let name: String?
+    private var account: Data { request.account }
+    private var actionTitle: LocalizedStringKey { request.invitationID == nil ? "发起核验" : "接受邀请" }
+    var context: Context = .friends
+    var detail: LocalizedMessage?
+    var decline: (() -> Void)? = nil
+    let action: () -> Void
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var typeSize
+    #endif
+
+    var body: some View {
+        #if os(iOS)
+        let stacked = typeSize >= .xxLarge || context != .directory
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+                             : AnyLayout(HStackLayout(spacing: 8))
+        layout {
+            profile.frame(maxWidth: .infinity, alignment: .leading)
+            button
+                .fixedSize(horizontal: !stacked, vertical: true)
+        }
+        .padding(.vertical, 6).privacySensitive()
+        .accessibilityElement(children: .contain)
+        #else
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                profile
+                Spacer(minLength: 0)
+                button.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                profile
+                button
+            }
+        }
+        .padding(.vertical, 4)
+        .privacySensitive()
+        .accessibilityElement(children: .contain)
+        #endif
+    }
+
+    private var profile: some View {
+        HStack(spacing: 12) {
+            if let name, context != .room {
+                ProfileAvatar(name: name, account: account, size: 40)
+            } else {
+                IdentityAvatar(identity: .pending(account: account, needsVerification: true))
+            }
+            profileText
+        }
+    }
+
+    private var profileText: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let name {
+                Text(verbatim: name).font(.headline).lineLimit(2)
+                    .messageAccessibilityLabel("服务器昵称 \(name)（仅供参考）")
+                if context == .friends {
+                    Text("服务器昵称和头像仅供参考").font(.callout).foregroundStyle(ChirpTheme.secondary)
+                }
+            }
+            if let pin = request.pin {
+                MessageText("设备指纹 \(String(pin.fingerprint.hexString.prefix(12)))").font(.caption.monospaced())
+            }
+            if let id = request.invitationID {
+                MessageText("邀请编号 \(String(id.hexString.prefix(12)))").font(.caption.monospaced())
+            }
+            if let detail { MessageText(detail).font(.callout).fixedSize(horizontal: false, vertical: true) }
+            let prefix = String(account.hexString.prefix(12))
+            #if os(iOS)
+            if context == .directory {
+                PhoneIdentifierPrefix(value: prefix).font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+                    .messageAccessibilityLabel("账号 \(prefix)")
+            } else {
+                PhoneAccountPrefix(value: prefix).font(.callout.monospaced()).foregroundStyle(ChirpTheme.secondary)
+            }
+            #else
+            MessageText("账号 \(prefix)").font(.callout.monospaced()).foregroundStyle(ChirpTheme.secondary)
+            #endif
+        }
+    }
+
+    @ViewBuilder private var button: some View {
+        let button = Button(actionTitle, action: action)
+            .accessibilityHint(Text(verbatim: name ?? account.hexString))
+            .accessibilityIdentifier(request.invitationID == nil ? "invite-verification" : "accept-verification")
+            .controlSize(.large)
+        VStack(spacing: 8) {
+            #if os(macOS)
+            if context == .directory { button.macAction(.secondary, compact: true) }
+            else { button.chirpPrimaryAction() }
+            #else
+            if context == .room { button.chirpPrimaryAction() }
+            else {
+                button.phoneAction(context == .friends ? .primary : .secondary, expand: context == .friends)
+            }
+            #endif
+            if request.invitationID != nil, let decline {
+                Button("拒绝邀请", action: decline)
+                    .accessibilityIdentifier("decline-verification")
+                    .accessibilityHint(Text(verbatim: name ?? account.hexString))
+                    #if os(iOS)
+                    .phoneAction(.quietDanger, expand: true)
+                    #else
+                    .chirpBorderedButtons()
+                    #endif
+            }
+        }
+    }
+}
+
+private struct FriendSummary: View {
+    let peer: FriendDevice
+    let unavailable: Bool
+
+    var body: some View {
+        HStack(spacing: 12) {
+            IdentityAvatar(identity: .friend(label: peer.label, fingerprint: peer.device.fingerprint, account: peer.device.account))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: peer.label).font(.headline)
+                #if os(iOS)
+                ViewThatFits(in: .horizontal) {
+                    MessageText("设备指纹 \(peer.device.shortFingerprint)").fixedSize()
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("设备指纹")
+                        PhoneIdentifierPrefix(value: peer.device.shortFingerprint)
+                    }
+                }
+                .font(.footnote.monospaced()).foregroundStyle(ChirpTheme.secondary)
+                #else
+                MessageText("设备指纹 \(peer.device.shortFingerprint)").font(.callout.monospaced()).foregroundStyle(ChirpTheme.secondary)
+                #endif
+                if unavailable {
+                    Label("此设备的当前授权不可用", systemImage: "exclamationmark.shield")
+                        .font(.callout).foregroundStyle(ChirpTheme.warning.foreground)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .privacySensitive()
+    }
+}
+
+private struct FriendDeviceDetails: View {
+    let app: ApplicationSession
+    let fingerprint: Data
+    @Environment(\.dismiss) private var dismiss
+    @State private var editing: FriendDevice?
+    @State private var draft = ""
+    @State private var confirmingRemoval = false
+
+    @ViewBuilder private func editActions(peer: FriendDevice, label: String?) -> some View {
+        Button("保存备注") {
+            guard let label else { return }
+            app.run {
+                try await app.rename(peer, to: label)
+                editing = nil
+            }
+        }
+        #if os(iOS)
+        .phoneAction(.primary, expand: true)
+        #else
+        .chirpPrimaryAction().controlSize(.large)
+        #endif
+        .disabled(label == nil || label == peer.label)
+        Button("取消", role: .cancel) { editing = nil }
+            #if os(iOS)
+            .phoneAction(.neutral, expand: true)
+            #endif
+    }
+
+    private var peer: FriendDevice? {
+        app.trust.devices.first { $0.device.fingerprint == fingerprint }
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack(spacing: 16) {
-                        IdentityAvatar(name: current.name, identity: current.accountID, size: 64)
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(verbatim: current.name).font(.system(.title2, design: .rounded, weight: .semibold)).foregroundStyle(ChirpTheme.ink)
-                            Text(verbatim: current.accountID).font(.caption).foregroundStyle(ChirpTheme.secondary).textSelection(.enabled)
+        ChirpForm {
+            if let peer {
+                Section {
+                    FriendSummary(peer: peer, unavailable: app.revoked.contains(peer.id))
+                    if editing == peer {
+                        FriendLabelField(text: $draft, focusOnAppear: true)
+                        Text("请根据核验时确认的身份填写备注。如果不确定，请重新核验。")
+                            .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                        let label = FriendDevice.normalizedLabel(draft)
+                        #if os(macOS)
+                        HStack(spacing: 12) { editActions(peer: peer, label: label) }.chirpBorderedButtons()
+                        #else
+                        PhoneGridLayout { editActions(peer: peer, label: label) }
+                            .padding(.vertical, 4)
+                        #endif
+                    } else {
+                        Button { draft = peer.label; editing = peer } label: {
+                            Label("编辑备注", systemImage: "pencil")
                         }
-                    }
-                    IdentityFingerprint(key: current.accountKey, title: "账号指纹")
-                }.chirpSurface(padding: 20)
-                ChirpSectionHeading(title: "已信任设备", detail: "\(current.trustedDevices.count) 台设备")
-                if current.trustedDevices.isEmpty {
-                    SettingsEmptyState(title: "尚未核验设备", subtitle: "在同一个房间中核对安全码后，可建立设备信任。", systemImage: "shield")
-                } else {
-                    ForEach(current.trustedDevices.sorted(), id: \.self) { key in
-                        VStack(alignment: .leading, spacing: 14) {
-                            if deviceBlocked(key) {
-                                SettingsStatus(title: "已永久撤销", systemImage: "xmark.shield", color: ChirpTheme.danger)
-                            } else { SettingsStatus(title: "已信任", systemImage: "checkmark.shield") }
-                            IdentityFingerprint(key: key)
-                            Button(role: .destructive) { pendingAction = .untrust(key) } label: { MessageLabel("撤销个人信任", systemImage: "minus.circle").frame(minHeight: 32) }
-                                .buttonStyle(.bordered).controlSize(.small)
-                                .tint(ChirpTheme.danger).disabled(login.session == nil)
-                        }.chirpSurface(padding: 20)
+                        #if os(macOS)
+                        .macSecondaryAction()
+                        #endif
                     }
                 }
-                MessageText("删除好友或撤销个人信任会同步到本人其他设备，不封禁对方账号。")
-                    .font(.caption).foregroundStyle(ChirpTheme.secondary)
-                if let failure { SettingsFailure(message: failure) }
-                Button(role: .destructive) { pendingAction = .remove } label: {
-                    MessageLabel("删除好友", systemImage: "person.badge.minus")
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                #if os(macOS)
+                Section {
+                    MacReferenceValue(title: "完整指纹", value: fingerprint.hexString)
+                    FriendProfileHint(app: app, account: peer.device.account).foregroundStyle(ChirpTheme.secondary)
                 }
-                .buttonStyle(.bordered).tint(ChirpTheme.danger).disabled(login.session == nil)
-                .accessibilityIdentifier("remove-friend")
-                if isUpdating { ProgressView().frame(maxWidth: .infinity) }
+                #else
+                Section {
+                    PhoneReferenceValue(title: "完整指纹", value: fingerprint.hexString)
+                    FriendProfileHint(app: app, account: peer.device.account).foregroundStyle(ChirpTheme.secondary)
+                }
+                #endif
+                Section {
+                    ChirpDestructiveButton("移除信任") { confirmingRemoval = true }
+                        #if os(macOS)
+                        .containerValue(\.macFormRole, .plain)
+                        #endif
+                        .chirpConfirmation("移除此设备的信任？", isPresented: $confirmingRemoval) {
+                            Button("移除信任", role: .destructive) {
+                                app.run { try await app.forget(peer.device) }
+                            }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text("将从你的所有设备移除对「\(peer.label)」（指纹 \(peer.device.shortFingerprint)）的信任。再次信任时需要重新核验。")
+                        }
+                }
             }
-            .frame(maxWidth: 640).padding(24).frame(maxWidth: .infinity)
         }
-        .logScreen("friendDetails")
-        .background(ChirpTheme.canvas).navigationTitle(Text(verbatim: current.name))
-        .disabled(isUpdating)
-        .confirmationDialog("管理好友与信任", isPresented: Binding(get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } }), titleVisibility: .visible) {
-            if let action = pendingAction {
-                Button(role: .destructive) { pendingAction = nil; perform(action) } label: {
-                    switch action {
-                    case .remove: MessageText("删除好友及其全部设备信任")
-                    case .untrust: MessageText("撤销个人信任")
-                    }
-                }
-            }
-        } message: {
-            MessageText("删除好友或撤销个人信任会同步到本人其他设备，不封禁对方账号。")
+        .navigationTitle("好友设备")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .privacySensitive()
+        .disabled(app.busy)
+        .onChange(of: peer, initial: true) { _, current in
+            if current == nil { dismiss() }
+            if editing != current { editing = nil }
         }
     }
+}
 
-    private func deviceBlocked(_ key: String) -> Bool {
-        social.blacklist.contains { ($0.kind == "device" && $0.subject == key) || ($0.kind == "account" && ($0.subject == current.accountID || $0.accountKey == current.accountKey)) }
+extension ApplicationSession {
+    func profileName(_ account: Data) -> String? {
+        profiles.first(where: { $0.id == account })?.name
     }
-    private func perform(_ action: Action) {
-        isUpdating = true
-        Task {
-            defer { isUpdating = false }
-            let key: String?
-            switch action { case .remove: key = nil; case .untrust(let deviceKey): key = deviceKey }
-            await social.change(operation: key == nil ? "remove_friend" : "untrust", friendID: current.accountID,
-                device: V5Device(accountKey: current.accountKey, certificates: []), name: current.name, deviceKey: key)
-            if !social.friends.contains(where: { $0.id == friend.id }) { dismiss() }
+}
+
+struct FriendProfileHint: View {
+    let app: ApplicationSession
+    let account: Data
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let name = app.profileName(account) {
+                MessageText("服务器昵称 \(name)（仅供参考）").lineLimit(2)
+            }
+            MessageText("账号 \(String(account.hexString.prefix(12)))").font(.caption.monospaced())
+        }
+    }
+}
+
+struct FriendLabelField: View {
+    @Binding var text: String
+    @FocusState private var focused: Bool
+    var focusOnAppear = false
+
+    var body: some View {
+        let invalid = !text.isEmpty && FriendDevice.normalizedLabel(text) == nil
+        VStack(alignment: .leading, spacing: 6) {
+            Text("设备备注").font(.subheadline.weight(.medium))
+            TextField("设备备注", text: $text, prompt: Text("例如，小林的手机").foregroundColor(ChirpTheme.muted))
+                .focused($focused)
+                .autocorrectionDisabled().privacySensitive()
+                .submitLabel(.done)
+                .accessibilityLabel("设备备注")
+                .accessibilityIdentifier("friend-device-label")
+                .onAppear { if focusOnAppear { focused = true } }
+                .chirpInput(isFocused: focused, invalid: invalid) { focused = true }
+            if invalid {
+                Text("请输入单行备注，最多 64 个 UTF-8 字节。").font(.footnote).foregroundStyle(ChirpTheme.danger.foreground)
+            }
         }
     }
 }

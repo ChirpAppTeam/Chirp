@@ -8,10 +8,10 @@ import Vision
 enum DevicePairingImages {
     static let maxBytes = 8 * 1024 * 1024
 
-    static func png(request: DevicePairingRequest) throws -> Data {
-        try request.validate()
+    static func png(_ code: String) throws -> Data {
+        guard code.utf8.count <= 2048 else { throw DevicePairingError.invalidQR }
         let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(try request.code.utf8); filter.correctionLevel = "M"
+        filter.message = Data(code.utf8); filter.correctionLevel = "M"
         guard let image = filter.outputImage else { throw DevicePairingError.invalidQR }
         let border = image.extent.insetBy(dx: -4, dy: -4)
         let background = CIImage(color: .white).cropped(to: border)
@@ -24,7 +24,7 @@ enum DevicePairingImages {
         return data as Data
     }
 
-    static func request(fromImage data: Data) throws -> DevicePairingRequest {
+    static func request(fromImage data: Data) throws -> String {
         guard data.count <= maxBytes else { throw DevicePairingError.imageTooLarge }
         let decodeOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, decodeOptions),
@@ -53,18 +53,28 @@ enum DevicePairingImages {
             payloads = (detector?.features(in: oriented) ?? []).map { ($0 as? CIQRCodeFeature)?.messageString }
         }
         guard payloads.count == 1, let value = payloads[0] else { throw DevicePairingError.noQRCode }
-        return try DevicePairingRequest.parse(value)
+        return value
     }
 
-    static func request(fromImage url: URL) throws -> DevicePairingRequest {
-        #if os(macOS)
+    static func request(fromImage url: URL) throws -> String {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        #endif
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true, let size = values.fileSize, size <= maxBytes else { throw DevicePairingError.imageTooLarge }
         let file = try FileHandle(forReadingFrom: url); defer { try? file.close() }
         guard let data = try file.read(upToCount: maxBytes + 1) else { throw DevicePairingError.invalidQR }
         return try request(fromImage: data)
+    }
+}
+
+enum DevicePairingError: LocalizedError {
+    case cameraUnavailable, imageTooLarge, invalidQR, noQRCode
+    var errorDescription: String? {
+        let message: LocalizedMessage = switch self {
+        case .cameraUnavailable: "无法使用摄像头。请检查系统的摄像头权限。"
+        case .imageTooLarge: "二维码图片过大，请选择不超过 8 MB、4096 × 4096 像素的图片。"
+        case .invalidQR, .noQRCode: "请选择包含一个 Chirp 二维码的图片"
+        }
+        return message.localized(in: AppLanguage.load().locale)
     }
 }

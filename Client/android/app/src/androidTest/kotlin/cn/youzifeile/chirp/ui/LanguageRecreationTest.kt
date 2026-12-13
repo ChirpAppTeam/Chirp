@@ -8,6 +8,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class LanguageRecreationTest {
+    @Test fun regionalTagsUseTheFirstSupportedLanguageAndScript() {
+        assertEquals("", AppLanguage.option(""))
+        for (tags in listOf("zh-CN", "zh-Hans-CN", "zh-SG", "fr-FR,zh-Hans", "zh-Hans-SG,en-GB"))
+            assertEquals(tags, "zh-CN", AppLanguage.option(tags))
+        for (tags in listOf("en-US", "en-GB,zh-CN", "zh-Hant-HK,en-US", "ja-JP"))
+            assertEquals(tags, "en", AppLanguage.option(tags))
+    }
+
     private fun visibleTitle(node: AccessibilityNodeInfo?, title: String): Boolean {
         if (node == null) return false
         if (node.isVisibleToUser && (node.text?.toString() == title || node.contentDescription?.toString() == title)) return true

@@ -1,86 +1,130 @@
+import ChirpMLS
 import Foundation
 import CryptoKit
+import Synchronization
 
 final class AttachmentTransport: AttachmentServing {
     static let chunkBytes = 1024 * 1024
-    let baseURL: URL
-    let credential: String
+    let api: APIClient
     let admission: RoomAdmission
     let bandwidth: AttachmentBandwidth
     private let session: URLSession
     private let responses: AttachmentResponseDelegate
+    // A reservation already grants exactly one PUT. Consume it before I/O,
+    // so a failed or cancelled request can only retry with a fresh ticket.
+    private let firstPut = Mutex<(transfer: String, index: Int, ticket: CBOR)?>(nil)
 
-    init(baseURL: URL, credential: String, admission: RoomAdmission, configuration: URLSessionConfiguration? = nil,
-         bandwidth: AttachmentBandwidth = AttachmentBandwidth()) {
-        self.baseURL = baseURL; self.credential = credential; self.admission = admission; self.bandwidth = bandwidth
-        let configuration = configuration ?? .ephemeral
-        configuration.urlCache = nil; configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
-        configuration.timeoutIntervalForRequest = 15; configuration.timeoutIntervalForResource = 45
-        let responses = AttachmentResponseDelegate()
-        self.responses = responses
+    @MainActor init(api: APIClient, admission: RoomAdmission, bandwidth: AttachmentBandwidth = AttachmentBandwidth()) {
+        self.api = api
+        self.admission = admission
+        self.bandwidth = bandwidth
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.urlCredentialStorage = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 45
+        responses = AttachmentResponseDelegate(trust: api.outerDelegate)
         session = URLSession(configuration: configuration, delegate: responses, delegateQueue: nil)
     }
-    func close() { responses.close(session: session) }
-    private func url(_ suffix: String) -> URL { baseURL.appendingPathComponent("v1/rooms/\(admission.roomID)/attachments\(suffix)") }
-    private func makeRequest(_ suffix: String, method: String = "GET", body: Data? = nil, binary: Bool = false) -> URLRequest {
-        var request = URLRequest(url: url(suffix)); request.httpMethod = method; request.httpBody = body
-        request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
-        request.setValue(admission.entryID, forHTTPHeaderField: "X-Chirp-Entry")
-        request.setValue(binary ? "application/octet-stream" : "application/json", forHTTPHeaderField: "Content-Type")
-        return request
+    func close() {
+        firstPut.withLock { $0 = nil }
+        responses.close(session: session)
     }
-    func create(_ info: AttachmentInfo, recipients: [String]) async throws -> RemoteAttachment {
-        guard info.isValid, info.sender == admission.identity, info.roomID == admission.roomID else { throw ClientFailure(.attachmentInvalid) }
-        struct Create: Encodable { let id: String; let entry_id: String; let ciphertext_size: Int64; let ciphertext_sha256: String; let recipients: [String] }
-        let body = try JSONEncoder().encode(Create(id: info.id, entry_id: admission.entryID, ciphertext_size: info.ciphertextSize,
-                                                 ciphertext_sha256: info.digest, recipients: recipients))
-        let data = try await request("", method: "POST", body: body, maxBytes: 4096)
-        let result = try JSONDecoder().decode(RemoteAttachment.self, from: data); try result.validate(info); try result.requireActive(); return result
+
+    private func file(_ op: String, _ id: String, _ fields: [String: CBOR] = [:]) async throws -> CBOR {
+        guard AttachmentInfo.validID(id) else { throw ClientFailure(.attachmentInvalid) }
+        var q = admission.fields
+        q["id"] = .text(id)
+        for (k, v) in fields { q[k] = v }
+        return try await api.post("/files/" + op, q)
     }
+
+    func create(_ info: AttachmentInfo, round: String) async throws -> RemoteAttachment {
+        guard info.isValid, info.sender == admission.entryID, info.roomID == admission.roomID else { throw ClientFailure(.attachmentInvalid) }
+        let ticket = try await file("reserve", info.id, ["round": .text(round), "size": .uint(UInt64(info.ciphertextSize)), "sha384": .text(info.digest)])
+        let report = try await status(info)
+        guard try ticket.field("transfer_id").string == report.transferID else { throw MLSError.invalid }
+        try report.requireActive()
+        firstPut.withLock { $0 = (report.transferID, report.uploaded_chunks, ticket) }
+        return report
+    }
+
     func status(_ info: AttachmentInfo) async throws -> RemoteAttachment {
-        let data = try await request("/\(info.id)", maxBytes: 256 * 1024)
-        let result = try JSONDecoder().decode(RemoteAttachment.self, from: data); try result.validate(info, requireDigests: true); return result
+        let v = try await file("state", info.id)
+        let report = try RemoteAttachment(v.field("file"), digests: v.field("chunk_sha384"))
+        try report.validate(info, requireDigests: true)
+        return report
     }
+
     func catalog() async throws -> AttachmentCatalog {
-        let data = try await request("", maxBytes: 1024 * 1024)
-        let result = try JSONDecoder().decode(AttachmentCatalog.self, from: data); try result.validate(room: admission.roomID); return result
+        let v = try await api.post("/files/catalog", admission.fields)
+        let files = try v.field("files")
+        let list = try AttachmentCatalog(revision: v.field("revision").number,
+                                         attachments: files == .null ? [] : files.items.map { try RemoteAttachment($0) })
+        try list.validate(room: admission.roomID)
+        return list
     }
+
     func events() -> AttachmentEventSubscription {
-        var request = makeRequest("/events"); request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        let stream = HTTPEventConnection(request: request, configuration: session.configuration)
-        return AttachmentEventSubscription(events: stream.events, cancel: { stream.cancel() })
+        let pipe = AsyncThrowingStream<UInt64, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let task = Task { @MainActor [api, admission] in
+            do {
+                let (status, value) = try await api.request("/files/events", .map(admission.fields), onEvent: {
+                    pipe.continuation.yield(try $0.field("revision").number)
+                })
+                throw status == 200 ? URLError(.networkConnectionLost) : api.failure(status, value)
+            } catch { pipe.continuation.finish(throwing: error) }
+        }
+        return AttachmentEventSubscription(events: pipe.stream, cancel: { task.cancel() })
     }
+
     func cancel(_ info: AttachmentInfo) async throws -> RemoteAttachment {
-        let data = try await request("/\(info.id)/cancel", method: "POST", maxBytes: 4096)
-        let result = try JSONDecoder().decode(RemoteAttachment.self, from: data); try result.validate(info); return result
-    }
-    func received(_ info: AttachmentInfo) async throws -> RemoteAttachment {
-        let body = try JSONEncoder().encode(["ciphertext_sha256": info.digest])
-        let data = try await request("/\(info.id)/received", method: "POST", body: body, maxBytes: 4096)
-        let result = try JSONDecoder().decode(RemoteAttachment.self, from: data)
+        let result = try await RemoteAttachment(file("cancel", info.id))
         try result.validate(info)
-        guard result.state.isUploaded else { try result.requireActive(); throw ClientFailure(.attachmentInvalid) }
         return result
     }
-    func pause(_ id: String) async {
-        guard AttachmentInfo.validID(id) else { return }
-        _ = try? await request("/\(id)/pause", method: "POST", maxBytes: 4096, timeout: 3)
+    func received(_ info: AttachmentInfo) async throws -> RemoteAttachment {
+        let result = try await RemoteAttachment(file("received", info.id, ["sha384": .text(info.digest)]))
+        try result.validate(info)
+        guard result.state.isUploaded else { throw ClientFailure(.attachmentInvalid) }
+        return result
     }
+    func pause(_ id: String) async { _ = try? await file("pause", id) }
     func reportCancellation(_ ids: [String]) async {
-        // Cleanup has its own short-lived session and contains no plaintext
-        // metadata or keys. Closing the transfer session cannot cancel it.
-        let reporter = AttachmentTransport(baseURL: baseURL, credential: credential, admission: admission, configuration: session.configuration, bandwidth: bandwidth)
-        defer { reporter.close() }
-        await withTaskGroup(of: Void.self) { group in
-            for id in ids.prefix(16) where AttachmentInfo.validID(id) {
-                group.addTask { _ = try? await reporter.request("/\(id)/cancel", method: "POST", maxBytes: 4096, timeout: 3) }
-            }
+        for id in ids { _ = try? await file("cancel", id) }
+    }
+
+    // Each attempt needs a fresh capability, bound to this method, chunk and range.
+    private func request(_ id: String, transfer: String, index: Int, method: String, range: String = "") async throws -> URLRequest {
+        var fields: [String: CBOR] = ["method": .text(method)]
+        if index > 0 { fields["index"] = .uint(UInt64(index)) }
+        if !range.isEmpty { fields["range"] = .text(range) }
+        let reserved = firstPut.withLock { value -> CBOR? in
+            guard method == "PUT", let grant = value, grant.transfer == transfer, grant.index == index else { return nil }
+            value = nil
+            return grant.ticket
         }
+        let t: CBOR
+        if let reserved { t = reserved }
+        else { t = try await file("ticket", id, fields) }
+        let token = try t.field("token").string
+        _ = try Data(base64URL: token, count: 48)
+        _ = try Data(hex: transfer, count: 32)
+        guard try t.field("transfer_id").string == transfer,
+              try Double(t.field("expires_at").number) > Date().timeIntervalSince1970,
+              let url = URL(string: api.site.origin + "/v6/transfers/\(transfer)/chunks/\(index)") else { throw MLSError.invalid }
+        var r = URLRequest(url: url)
+        r.httpMethod = method
+        r.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        if !range.isEmpty { r.setValue(range, forHTTPHeaderField: "Range") }
+        return r
     }
 
     @concurrent func upload(_ info: AttachmentInfo, lease: AttachmentLease, authorize: @escaping @Sendable () async throws -> Void,
                 progress: @escaping @Sendable (Double) async -> Void) async throws -> RemoteAttachment {
-        guard info.sender == admission.identity else { throw ClientFailure(.attachmentInvalid) }
+        guard info.sender == admission.entryID else { throw ClientFailure(.attachmentInvalid) }
         let deadline = ContinuousClock.now.advanced(by: .seconds(900))
         try lease.check(); try await authorized(authorize, until: deadline)
         // Never re-encrypt on retry. Validate this exact sealed file and compare
@@ -88,7 +132,7 @@ final class AttachmentTransport: AttachmentServing {
         try await attachmentWork { try AttachmentCrypto.validateCiphertext(info: info, lease: lease) }
         let remote = try await status(info); try remote.requireActive()
         let file = try FileHandle(forReadingFrom: lease.url(info.id)); defer { try? file.close() }
-        let hashes = remote.chunk_sha256 ?? []
+        let hashes = remote.chunk_sha384 ?? []
         var offset: Int64 = 0
         for index in 0..<remote.uploaded_chunks {
             try lease.check()
@@ -104,13 +148,20 @@ final class AttachmentTransport: AttachmentServing {
             let count = Int(min(Int64(Self.chunkBytes), info.ciphertextSize - offset))
             let data = try AttachmentCrypto.read(file, count: count)
             try await bandwidth.acquire(count, deadline: deadline); try lease.check()
-            _ = try await request("/\(info.id)/chunks/\(index)", method: "PUT", body: data, binary: true, maxBytes: 4096,
-                                  transferDeadline: deadline, budgetBytes: count)
+            try await retrying(until: min(deadline, .now + .seconds(30)), operation: "uploadChunk") { attempt in
+                if attempt > 0 { try await self.bandwidth.acquire(count, deadline: deadline) }
+                try await authorize()
+                try lease.check()
+                var request = try await self.request(info.id, transfer: remote.transferID, index: index, method: "PUT")
+                request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                request.httpBody = data
+                _ = try await self.responses.perform(request, session: self.session, maxBytes: 0)
+            }
             try lease.check(); offset += Int64(count)
             await progress(Double(offset) / Double(info.ciphertextSize))
         }
-        let data = try await request("/\(info.id)/complete", method: "POST", maxBytes: 4096, transferDeadline: deadline)
-        let completed = try JSONDecoder().decode(RemoteAttachment.self, from: data); try completed.validate(info)
+        let completed = try await RemoteAttachment(self.file("complete", info.id))
+        try completed.validate(info)
         guard completed.state.isUploaded else { try completed.requireActive(); throw ClientFailure(.attachmentInvalid) }
         return completed
     }
@@ -138,7 +189,7 @@ final class AttachmentTransport: AttachmentServing {
         }
         let output = try FileHandle(forUpdating: partial); defer { try? output.close() }
         let length = try output.seekToEnd(); try output.seek(toOffset: 0)
-        let hashes = remote.chunk_sha256 ?? []
+        let hashes = remote.chunk_sha384 ?? []
         var offset: Int64 = 0, next = 0
         // Preserve only complete authenticated ciphertext network chunks. A
         // torn/corrupt local prefix is truncated rather than trusted by length.
@@ -150,16 +201,44 @@ final class AttachmentTransport: AttachmentServing {
             guard Self.hash(data) == hashes[next] else { break }
             offset += Int64(count); next += 1
         }
-        try output.truncate(atOffset: UInt64(offset)); try output.seek(toOffset: UInt64(offset))
-        await progress(Double(offset) / Double(info.ciphertextSize))
+        // Retain aligned in-progress ranges across cancellation. They are
+        // untrusted until the whole network chunk matches its SHA-384 digest.
+        var partialBytes = 0
+        if next < remote.chunkCount, length < UInt64(info.ciphertextSize),
+           length < UInt64(offset) + UInt64(Self.chunkBytes) {
+            partialBytes = Int(length - UInt64(offset)) / 65536 * 65536
+        }
+        try output.truncate(atOffset: UInt64(offset) + UInt64(partialBytes))
+        await progress(Double(offset + Int64(partialBytes)) / Double(info.ciphertextSize))
         while next < remote.chunkCount {
             let count = Int(min(Int64(Self.chunkBytes), info.ciphertextSize - offset))
-            let data = try await downloadChunk(info.id, index: next, length: count, deadline: deadline, check: check)
-            guard Self.hash(data) == hashes[next] else { throw ClientFailure(.attachmentIntegrity) }
-            try await check()
-            try output.write(contentsOf: data)
-            offset += Int64(count); next += 1
-            await progress(Double(offset) / Double(info.ciphertextSize))
+            try output.seek(toOffset: UInt64(offset))
+            var chunk = try AttachmentCrypto.read(output, count: partialBytes)
+            while chunk.count < count {
+                let start = chunk.count, index = next, transfer = remote.transferID
+                let size = try await bandwidth.acquire(upTo: count - start, direction: .download, deadline: deadline, check: check)
+                let part = AttachmentChunkPart(offset: start, count: size, total: count)
+                let bytes = try await retrying(until: min(deadline, .now + .seconds(30)), operation: "downloadChunk") { attempt in
+                    if attempt > 0 {
+                        var left = size
+                        while left > 0 { left -= try await self.bandwidth.acquire(upTo: left, direction: .download, deadline: deadline, check: check) }
+                    }
+                    try await check()
+                    let r = try await self.request(info.id, transfer: transfer, index: index, method: "GET", range: part.rangeHeader)
+                    return try await self.responses.perform(r, session: self.session, maxBytes: size, part: part)
+                }
+                try await check()
+                try output.write(contentsOf: bytes)
+                chunk.append(bytes)
+                await progress(Double(offset + Int64(chunk.count)) / Double(info.ciphertextSize))
+            }
+            guard Self.hash(chunk) == hashes[next] else {
+                try output.truncate(atOffset: UInt64(offset))
+                throw ClientFailure(.attachmentIntegrity)
+            }
+            partialBytes = 0
+            offset += Int64(count)
+            next += 1
         }
         try output.synchronize()
         do {
@@ -174,34 +253,7 @@ final class AttachmentTransport: AttachmentServing {
         try FileManager.default.moveItem(at: partial, to: destination)
     }
 
-    func downloadChunk(_ id: String, index: Int, length: Int, deadline: ContinuousClock.Instant,
-                       check: @escaping @Sendable () async throws -> Void) async throws -> Data {
-        guard (1...Self.chunkBytes).contains(length) else { throw ClientFailure(.attachmentInvalid) }
-        let path = "/\(id)/chunks/\(index)"
-        var chunk = Data()
-        while chunk.count < length {
-            let offset = chunk.count
-            @Sendable func reservePart(until limit: ContinuousClock.Instant) async throws -> AttachmentChunkPart {
-                let count = try await bandwidth.acquire(upTo: length - offset, direction: .download,
-                                                        deadline: limit, check: check)
-                return AttachmentChunkPart(offset: offset, count: count, total: length)
-            }
-            // A paused transfer may wait for its media permit before the HTTP retry window begins.
-            let first = try await reservePart(until: deadline)
-            let requestDeadline = min(deadline, ContinuousClock.now.advanced(by: .seconds(30)))
-            let data = try await retrying(until: requestDeadline, operation: "downloadChunk") { attempt in
-                let part = attempt == 0 ? first : try await reservePart(until: requestDeadline)
-                var request = self.makeRequest(path, binary: true)
-                request.setValue(part.rangeHeader, forHTTPHeaderField: "Range")
-                try await check()
-                return try await self.responses.perform(request, session: self.session, maxBytes: part.count, part: part)
-            }
-            if chunk.isEmpty { chunk.reserveCapacity(length) }
-            chunk.append(data)
-        }
-        return chunk
-    }
-    private static func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    private static func hash(_ data: Data) -> String { SHA384.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
     private func authorized(_ authorize: @escaping @Sendable () async throws -> Void, until deadline: ContinuousClock.Instant) async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -217,21 +269,9 @@ final class AttachmentTransport: AttachmentServing {
             return [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed].contains(error.code)
         }
         if let error = error as? ClientFailure, let status = error.httpStatus {
-            return error.code != ClientErrorCode.maintenanceActive.rawValue && (status == 408 || status == 429 || status >= 500)
+            return error.code != ClientErrorCode.maintenance.rawValue && (status == 408 || status == 429 || status >= 500)
         }
         return false
-    }
-
-    private func request(_ suffix: String, method: String = "GET", body: Data? = nil, binary: Bool = false, maxBytes: Int,
-                         timeout: Double = 30, transferDeadline: ContinuousClock.Instant? = nil, budgetBytes: Int = 0, operation: StaticString = #function) async throws -> Data {
-        let deadline = min(ContinuousClock.now.advanced(by: .seconds(timeout)), transferDeadline ?? .now.advanced(by: .seconds(timeout)))
-        let request = makeRequest(suffix, method: method, body: body, binary: binary)
-        return try await retrying(until: deadline, operation: operation) { attempt in
-            if attempt > 0, budgetBytes > 0 {
-                try await self.bandwidth.acquire(budgetBytes, deadline: deadline)
-            }
-            return try await self.responses.perform(request, session: self.session, maxBytes: maxBytes)
-        }
     }
 
     private func retrying<T: Sendable>(until deadline: ContinuousClock.Instant, operation: StaticString,
@@ -262,7 +302,7 @@ final class AttachmentTransport: AttachmentServing {
     }
 }
 
-private struct AttachmentChunkPart: Sendable {
+struct AttachmentChunkPart: Sendable {
     let offset: Int
     let count: Int
     let total: Int
@@ -277,7 +317,15 @@ private struct AttachmentChunkPart: Sendable {
 
 /// URLSession delivers bounded buffers instead of iterating every byte through
 /// an async iterator. All requests share the session's connection pool.
-private final class AttachmentResponseDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+final class AttachmentResponseDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let trust: (any URLSessionDelegate)?
+    init(trust: (any URLSessionDelegate)?) { self.trust = trust }
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if trust?.urlSession?(session, didReceive: challenge, completionHandler: completionHandler) == nil {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
     private let lock = NSLock()
     private var requests: [Int: AttachmentResponse] = [:]
     private var closed = false
@@ -376,6 +424,7 @@ private final class AttachmentResponse: @unchecked Sendable {
             self.response = response
             let success = (200..<300).contains(response.statusCode)
             limit = success ? maxBytes : 4096
+            if success, part == nil, response.statusCode != 204 { failure = ClientFailure(.invalidResponse); return false }
             if success, let part {
                 guard response.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream",
                       part.matches(response),
@@ -406,7 +455,7 @@ private final class AttachmentResponse: @unchecked Sendable {
             if let error = failure ?? error { return (continuation, .failure(error)) }
             guard let response else { return (continuation, .failure(ClientFailure(.invalidResponse))) }
             guard (200..<300).contains(response.statusCode) else {
-                return (continuation, .failure(ClientFailure.response(data: data, status: response.statusCode,
+                return (continuation, .failure(ClientFailure.transferResponse(data: data, status: response.statusCode,
                     retryAfter: response.value(forHTTPHeaderField: "Retry-After"))))
             }
             if part != nil, data.count != limit { return (continuation, .failure(ClientFailure(.attachmentIntegrity))) }

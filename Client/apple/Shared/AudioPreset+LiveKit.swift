@@ -38,7 +38,7 @@ enum AudioPresetRuntime {
     static func apply(_ preset: AudioPreset, to track: LocalAudioTrack) async throws {
         // The pinned SDK updates voice processing without restarting capture.
         // This call blocks on WebRTC's signaling thread, so keep it off the UI thread.
-        // https://github.com/livekit/client-sdk-swift/blob/2.20.1/Sources/LiveKit/Track/Local/LocalAudioTrack.swift#L124
+        // https://github.com/livekit/client-sdk-swift/blob/2.21.0/Sources/LiveKit/Track/Local/LocalAudioTrack.swift#L124
         _ = try await Task.detached(priority: .userInitiated) {
             try track.setAudioProcessingOptions(preset.processingOptions)
         }.value
@@ -58,12 +58,16 @@ enum AudioPresetRuntime {
         )
     }
 
-    static func waitUntilApplied(_ preset: AudioPreset) async throws {
+    static func waitUntilApplied(_ preset: AudioPreset, whileActive: () -> Bool = { true }) async throws {
         let clock = ContinuousClock(), deadline = ContinuousClock.now.advanced(by: .seconds(3))
         var interval = Duration.milliseconds(20)
         repeat {
             try Task.checkCancellation()
-            if await observation().matches(preset) { return }
+            guard whileActive() else { throw CancellationError() }
+            if await observation().matches(preset) {
+                guard whileActive() else { throw CancellationError() }
+                return
+            }
             try await clock.sleep(until: min(deadline, clock.now.advanced(by: interval)))
             interval = min(interval * 2, .milliseconds(100))
         } while clock.now < deadline

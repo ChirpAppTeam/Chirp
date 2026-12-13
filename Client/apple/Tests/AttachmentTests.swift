@@ -11,9 +11,11 @@ import ChirpMLS
 @testable import Chirp
 #endif
 
+private let audience = RoomAudience(sid: Data(repeating: 9, count: 32), session: Data(repeating: 8, count: 32), members: [])
+
 private func attachmentInfo(id: String = String(repeating: "a", count: 32), size: Int64) -> AttachmentInfo {
-    AttachmentInfo(version: 1, id: id, roomID: "friends", sender: "alice.login.entry", name: "example.bin",
-        mimeType: "application/octet-stream", size: size, digest: String(repeating: "0", count: 64), hasThumbnail: false)
+    AttachmentInfo(audience: audience, id: id, roomID: "friends", sender: String(repeating: "a", count: 64), name: "example.bin",
+        mimeType: "application/octet-stream", size: size, digest: String(repeating: "0", count: 96), hasThumbnail: false)
 }
 
 @Test func attachmentCacheReportsQuotaWhenValidFilesFillTheRoomCache() throws {
@@ -84,7 +86,7 @@ private func attachmentInfo(id: String = String(repeating: "a", count: 32), size
         #expect(throws: (any Error).self) { try AttachmentCrypto.validateCiphertext(info: encrypted, lease: lease) }
     }
     try ciphertext.write(to: url)
-    let wrong = AttachmentInfo(version: encrypted.version, id: encrypted.id, roomID: "other", sender: encrypted.sender,
+    let wrong = AttachmentInfo(audience: encrypted.audience, id: encrypted.id, roomID: "other", sender: encrypted.sender,
         name: encrypted.name, mimeType: encrypted.mimeType, size: encrypted.size, digest: encrypted.digest, hasThumbnail: false)
     #expect(throws: (any Error).self) { try AttachmentCrypto.validateCiphertext(info: wrong, lease: lease) }
     let thumb = try AttachmentCrypto.thumbnail(Data("private thumbnail".utf8), info: encrypted, lease: lease, decrypt: false)
@@ -112,63 +114,6 @@ private func attachmentInfo(id: String = String(repeating: "a", count: 32), size
     #expect(encrypted.ciphertextSize == 16)
     try AttachmentCrypto.validateCiphertext(info: encrypted, lease: lease)
     cache.end(lease)
-}
-
-@Test func attachmentChatBindsMetadataAndKeysToThePublishingGeneration() throws {
-    let a = RoomAdmission(roomID: "friends", entryID: "entry", identity: "alice.login.entry")
-    let b = RoomAdmission(roomID: "friends", entryID: "entryB", identity: "bob.login.entryB")
-    let members = [a,b].map { MLSPeer(identity: $0.identity, name: "friend", publicKey: "", keyPackage: "") }
-    var alice = RoomChat(), bob = RoomChat()
-    alice.begin(a); bob.begin(b)
-    for generation in ["friends/server/session/1"] {
-        alice.install(groupID: generation, members: members); alice.activate()
-        bob.install(groupID: generation, members: members); bob.activate()
-    }
-    let descriptor = AttachmentDescriptor(info: attachmentInfo(size: 32), key: Data(repeating: 5, count: 32), thumbnail: nil)
-    let (envelope, wire) = try alice.prepareAttachment(descriptor)
-    #expect(wire.count < RoomChat.maxPacketBytes)
-    #expect({ !bob.receive(wire, sender: a.identity, encrypted: false, onAttachment: { _ in true }) }())
-    var accepted = 0
-    #expect({ bob.receive(wire, sender: a.identity, encrypted: true, onAttachment: { _ in accepted += 1; return true }) }())
-    #expect(accepted == 1 && bob.messages.last?.attachment == descriptor.info && bob.messages.last?.text == "")
-    #expect({ !bob.receive(wire, sender: a.identity, encrypted: true, onAttachment: { _ in accepted += 1; return true }) }())
-    alice.pause(); alice.install(groupID: "friends/server/session/2", members: members); alice.activate()
-    #expect(alice.pendingID == nil && alice.messages.last?.messageID == envelope.id)
-    bob.end(); bob.begin(b); bob.install(groupID: "friends/server/session/2", members: members); bob.activate()
-    #expect({ !bob.receive(wire, sender: a.identity, encrypted: true, onAttachment: { _ in true }) }())
-    #expect(bob.messages.isEmpty)
-}
-
-@Test @MainActor func attachmentControllerClearsAllWindowsAndAllowsNewFilesWithoutRestoringOldKeys() throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let cache = AttachmentCache(directory: root)
-    let login = try ClientSession(data: JSONSerialization.data(withJSONObject: [
-        "device_identity": fixtureDeviceJSON(),
-        "member": ["id": "member_test", "display_name": "Test"],
-        "credential": "chirp_" + String(repeating: "c", count: 43),
-        "participant_identity": "member_test.login_test", "expires_at": Int(Date().timeIntervalSince1970) + 3600
-    ]), connection: testServerConnection)
-    let admission = RoomAdmission(roomID: "friends", entryID: "entry", identity: "member_test.login_test.entry")
-    let windows = [RoomAttachmentController(cache: cache), RoomAttachmentController(cache: cache)]
-    let descriptor = AttachmentDescriptor(info: attachmentInfo(size: 32), key: Data(repeating: 6, count: 32), thumbnail: nil)
-    for window in windows {
-        window.begin(login: login, admission: admission, authorize: {},
-            audience: { AttachmentAudience(groupID: "friends/server/session/1", identities: [admission.identity]) }, announce: { _, _ in })
-        #expect(window.receive(descriptor))
-        #expect(window.available(descriptor.info))
-    }
-    try cache.clearAll()
-    for window in windows {
-        #expect(!window.available(descriptor.info))
-        window.cacheWasCleared()
-        #expect(window.states.isEmpty && !window.isSending && window.preview == nil)
-        let fresh = AttachmentDescriptor(info: attachmentInfo(id: String(repeating: "b", count: 32), size: 32), key: Data(repeating: 7, count: 32), thumbnail: nil)
-        #expect(window.receive(fresh))
-        #expect(window.available(fresh.info) && !window.available(descriptor.info))
-        window.end()
-        #expect(!window.receive(fresh))
-    }
 }
 
 @Test func attachmentImagePipelineDownsamplesBeforeDisplaying() throws {
@@ -205,6 +150,77 @@ private func photoFixture(in root: URL) throws -> URL {
     return url
 }
 
+@Test func incomingThumbnailIsKeptOnlyAfterTheCacheWriteSucceeds() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = try photoFixture(in: root)
+    let cache = AttachmentCache(directory: root.appendingPathComponent("cache"))
+    let sender = try cache.begin(), receiver = try cache.begin()
+    defer { cache.end(sender); cache.end(receiver) }
+    let admission = RoomAdmission(roomID: "friends", entry: Data(repeating: 1, count: 32))
+    func photo() throws -> AttachmentDescriptor {
+        let file = try RoomAttachmentController.prepareFile(source: source, lease: sender, admission: admission, context: audience)
+        return try AttachmentDescriptor(packet: file.encode(), audience: audience, room: admission.roomID, sender: admission.entryID)
+    }
+
+    // The empty temporary cache folder disappeared after the lease was opened.
+    try FileManager.default.removeItem(at: receiver.directory)
+    let missed = try photo()
+    let failure = try AttachmentLease.receive(missed, in: receiver, existing: [:])
+    #expect(failure == .attachmentMissedCache)
+    #expect(!receiver.contains(missed.info.id))
+
+    try FileManager.default.createDirectory(at: receiver.directory, withIntermediateDirectories: false)
+    let next = try photo()
+    let result = try AttachmentLease.receive(next, in: receiver, existing: [:])
+    #expect(result == nil && receiver.contains(next.info.id))
+    let url = try receiver.url(next.info.id, thumbnail: true)
+    let stored = try Data(contentsOf: url)
+    #expect(stored == next.thumbnail)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: receiver.directory.path) == [url.lastPathComponent])
+
+    let pending = try photo()
+    try cache.clearAll()
+    let cleared = try AttachmentLease.receive(pending, in: receiver, existing: [:])
+    #expect(cleared == .attachmentMissedCache)
+    #expect(!receiver.contains(next.info.id) && !receiver.contains(pending.info.id))
+    #expect(cache.size() == 0)
+}
+
+@Test func incomingPhotoRespectsReservedBytesAndFitsAfterRelease() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = try photoFixture(in: root)
+    let cache = AttachmentCache(directory: root.appendingPathComponent("cache"))
+    let sender = try cache.begin(), receiver = try cache.begin()
+    defer { cache.end(sender); cache.end(receiver) }
+    let admission = RoomAdmission(roomID: "friends", entry: Data(repeating: 1, count: 32))
+
+    // Reserve only metadata. Include the per-record tags when filling the remaining space.
+    var remaining = AttachmentLease.maxBytes
+    for digit in 1...5 {
+        let info = attachmentInfo(id: String(repeating: String(digit), count: 32), size: AttachmentInfo.maxFileBytes)
+        try receiver.register(info, key: MLSClient.randomID())
+        remaining -= info.ciphertextSize
+    }
+    let records = Int64(attachmentInfo(size: remaining).chunkCount)
+    let last = attachmentInfo(size: remaining - records * 16)
+    try #require(last.ciphertextSize == remaining)
+    try receiver.register(last, key: MLSClient.randomID())
+    #expect(cache.size() == 0)
+
+    let missed = try RoomAttachmentController.prepareFile(source: source, lease: sender, admission: admission, context: audience)
+    let failure = try AttachmentLease.receive(missed, in: receiver, existing: [:])
+    #expect(failure == .attachmentMissedQuota)
+    #expect(receiver.contains(last.id) && !receiver.contains(missed.info.id))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: receiver.directory.path).isEmpty)
+
+    receiver.discard(last)
+    let next = try RoomAttachmentController.prepareFile(source: source, lease: sender, admission: admission, context: audience)
+    let result = try AttachmentLease.receive(next, in: receiver, existing: [:])
+    #expect(result == nil && receiver.contains(next.info.id))
+}
+
 @Test func photoProviderEncryptsItsTemporaryFileWithoutPersistingPlaintext() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -216,11 +232,11 @@ private func photoFixture(in root: URL) throws -> URL {
     }
     let cacheURL = root.appendingPathComponent("cache", isDirectory: true)
     let cache = AttachmentCache(directory: cacheURL), lease = try cache.begin()
-    let admission = RoomAdmission(roomID: "friends", entryID: "entry", identity: "alice.login.entry")
-    var descriptor = try await AttachmentPhotoSource(provider: provider).prepare(lease: lease, admission: admission)
+    let admission = RoomAdmission(roomID: "friends", entry: Data(repeating: 0xaa, count: 32))
+    var descriptor = try await AttachmentPhotoSource(provider: provider).prepare(lease: lease, admission: admission, context: audience)
     defer { descriptor.key.resetBytes(in: 0..<descriptor.key.count) }
     #expect(descriptor.info.name == "Holiday.png" && descriptor.info.mimeType == "image/png")
-    #expect(descriptor.info.sender == admission.identity && descriptor.info.roomID == admission.roomID)
+    #expect(descriptor.info.sender == admission.entryID && descriptor.info.roomID == admission.roomID)
     #expect(descriptor.info.hasThumbnail && descriptor.thumbnail != nil)
     try FileManager.default.removeItem(at: url)
     var restored = Data()
@@ -257,9 +273,9 @@ private final class PendingPhotoProvider: @unchecked Sendable {
     defer { try? FileManager.default.removeItem(at: root) }
     let url = try photoFixture(in: root)
     let cache = AttachmentCache(directory: root.appendingPathComponent("cache")), lease = try cache.begin()
-    let admission = RoomAdmission(roomID: "friends", entryID: "entry", identity: "alice.login.entry")
+    let admission = RoomAdmission(roomID: "friends", entry: Data(repeating: 0xaa, count: 32))
     let pending = PendingPhotoProvider(), source = AttachmentPhotoSource(provider: pending.provider())
-    let task = Task { try await source.prepare(lease: lease, admission: admission) }
+    let task = Task { try await source.prepare(lease: lease, admission: admission, context: audience) }
     for _ in 0..<200 where !pending.requested { try await Task.sleep(for: .milliseconds(5)) }
     try #require(pending.requested)
     try cache.clearAll()
@@ -271,7 +287,7 @@ private final class PendingPhotoProvider: @unchecked Sendable {
     try await Task.sleep(for: .milliseconds(50))
     #expect(cache.size() == 0)
     #expect(throws: (any Error).self) {
-        try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission)
+        try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission, context: audience)
     }
 }
 
@@ -281,11 +297,11 @@ private final class PendingPhotoProvider: @unchecked Sendable {
     let url = try photoFixture(in: root)
     let cache = AttachmentCache(directory: root.appendingPathComponent("cache")), lease = try cache.begin()
     defer { cache.end(lease) }
-    let admission = RoomAdmission(roomID: "friends", entryID: "entry", identity: "alice.login.entry")
+    let admission = RoomAdmission(roomID: "friends", entry: Data(repeating: 0xaa, count: 32))
     let writer = try FileHandle(forWritingTo: url)
     defer { try? writer.close() }
     try writer.truncate(atOffset: UInt64(AttachmentInfo.maxImageBytes))
-    let previewable = try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission)
+    let previewable = try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission, context: audience)
     #expect(previewable.info.isImage && previewable.info.hasThumbnail && previewable.thumbnail != nil)
     lease.discard(previewable.info)
 
@@ -295,7 +311,7 @@ private final class PendingPhotoProvider: @unchecked Sendable {
     for size in [AttachmentInfo.maxImageBytes + 1, AttachmentInfo.maxFileBytes] {
         try writer.truncate(atOffset: UInt64(size))
         let original = try Data(contentsOf: url, options: .mappedIfSafe)
-        let file = try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission,
+        let file = try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission, context: audience,
                                                            contentType: .png, name: "Holiday.png")
         #expect(file.isValid && file.info.name == "Holiday.png" && file.info.size == size)
         #expect(file.info.mimeType == "application/octet-stream" && !file.info.isImage)
@@ -313,22 +329,325 @@ private final class PendingPhotoProvider: @unchecked Sendable {
     defer { try? FileManager.default.removeItem(at: root) }
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let cache = AttachmentCache(directory: root.appendingPathComponent("cache")), lease = try cache.begin()
-    let admission = RoomAdmission(roomID: "friends", entryID: "entry", identity: "alice.login.entry")
+    let admission = RoomAdmission(roomID: "friends", entry: Data(repeating: 0xaa, count: 32))
     let url = root.appendingPathComponent("file.bin")
     try Data().write(to: url)
     let writer = try FileHandle(forWritingTo: url)
     try writer.truncate(atOffset: UInt64(AttachmentInfo.maxFileBytes + 1)); try writer.close()
     for type: UTType? in [nil, .jpeg] {
         do {
-            _ = try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission, contentType: type)
+            _ = try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission, context: audience, contentType: type)
             Issue.record("File larger than 100 MiB accepted")
         } catch let error as ClientFailure { #expect(error.code == ClientErrorCode.attachmentTooLarge.rawValue) }
     }
     #expect(cache.size() == 0)
     try Data("invalid image".utf8).write(to: url)
     #expect(throws: (any Error).self) {
-        try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission, contentType: .jpeg, name: "Photo.jpg")
+        try RoomAttachmentController.prepareFile(source: url, lease: lease, admission: admission, context: audience, contentType: .jpeg, name: "Photo.jpg")
     }
     #expect(cache.size() == 0)
     cache.end(lease)
 }
+
+@Test func descriptorBindsRoomRosterSessionAndSender() throws {
+    let info = attachmentInfo(size: AttachmentInfo.maxFileBytes)
+    let descriptor = AttachmentDescriptor(info: info, key: Data(repeating: 7, count: 32), thumbnail: nil)
+    let packet = try descriptor.encode()
+    let opened = try AttachmentDescriptor(packet: packet, audience: audience, room: info.roomID, sender: info.sender)
+    #expect(opened.info == info)
+    #expect(opened.key == descriptor.key)
+    let other = RoomAudience(sid: audience.sid, session: Data(repeating: 0, count: 32), members: [])
+    #expect(throws: ClientFailure.self) { try AttachmentDescriptor(packet: packet, audience: other, room: info.roomID, sender: info.sender) }
+    #expect(throws: ClientFailure.self) { try AttachmentDescriptor(packet: packet, audience: audience, room: "other", sender: info.sender) }
+    #expect(throws: ClientFailure.self) { try AttachmentDescriptor(packet: packet, audience: audience, room: info.roomID, sender: String(repeating: "b", count: 64)) }
+    #expect(throws: ClientFailure.self) { try AttachmentDescriptor(info: info, key: Data(count: 16), thumbnail: nil).encode() }
+}
+
+#if SWIFT_PACKAGE
+// The Stage 3 Rust reviewer consumes these same Apple attachment vectors.
+@Test func attachmentMatchesStage3Vector() throws {
+    let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("../../../internal/testv6/testdata/attachment.cbor").standardizedFileURL
+    func id(_ byte: UInt8) -> Data { Data(repeating: byte, count: 32) }
+    let members = try [UInt8(3), 6].map { n in
+        try RoomMember(.map(["entry_id": .text(id(n).hexString), "account": .text(id(n + 1).hexString),
+                             "device": .bytes(id(n + 2)), "admitted": .bool(true)]))
+    }
+    let audience = RoomAudience(sid: id(1), session: id(2), members: members)
+    let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+    let info = AttachmentInfo(audience: audience, id: "102132435465768798a9bacbdcedfe0f", roomID: "friends",
+                              sender: members[0].entry.hexString, name: "像素.png", mimeType: "image/png",
+                              size: Int64(png.count), digest: String(repeating: "0", count: 96), hasThumbnail: true)
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let cache = AttachmentCache(directory: root.appendingPathComponent("cache")), lease = try cache.begin()
+    defer { cache.end(lease) }
+    func encrypt(_ data: Data, _ info: AttachmentInfo, key: Data) throws -> AttachmentInfo {
+        let source = root.appendingPathComponent(info.name)
+        try data.write(to: source)
+        try lease.register(info, key: key)
+        return try AttachmentCrypto.encrypt(source: source, info: info, lease: lease)
+    }
+
+    let vector = try CBOR.decode(Data(contentsOf: fixture)).items
+    try #require(vector.count == 3)
+    let key = id(9), encrypted = try encrypt(png, info, key: key)
+    let packet = try vector[0].blob
+    let opened = try AttachmentDescriptor(packet: packet, audience: audience, room: info.roomID, sender: info.sender)
+    #expect(opened.info == encrypted && opened.key == key)
+    // Thumbnail encryption chooses a fresh nonce. Authenticate the saved JPEG
+    // and reuse its sealed bytes when checking the deterministic descriptor.
+    let thumbnail = try #require(opened.thumbnail)
+    let jpeg = try AttachmentCrypto.thumbnail(thumbnail, info: encrypted, lease: lease, decrypt: true)
+    let image = try AttachmentImages.decode(jpeg).image
+    #expect(image.width == 1 && image.height == 1)
+    #expect(try AttachmentDescriptor(info: encrypted, key: key, thumbnail: thumbnail).encode() == packet)
+    #expect(try Data(contentsOf: lease.url(info.id)) == vector[1].blob)
+
+    // The second descriptor commits to both records through the whole-file
+    // digest, so the fixture need not carry another 256 KiB of ciphertext.
+    let data = Data(repeating: 0x5a, count: 256 * 1024 + 1), fileKey = id(10)
+    let file = AttachmentInfo(audience: audience, id: String(repeating: "b", count: 32), roomID: info.roomID,
+                              sender: info.sender, name: "example.bin", mimeType: "application/octet-stream",
+                              size: Int64(data.count), digest: String(repeating: "0", count: 96), hasThumbnail: false)
+    let sealed = try encrypt(data, file, key: fileKey)
+    let description = try AttachmentDescriptor(info: sealed, key: fileKey, thumbnail: nil).encode()
+    #expect(try description == vector[2].blob)
+}
+#endif
+
+@Test func selectedAttachmentsCannotFollowRoomOrCacheChanges() throws {
+    let revision = UUID()
+    let selection = AttachmentSelection(revision: revision, audience: audience)
+    #expect(selection.isCurrent(revision: revision, audience: audience))
+    #expect(!selection.isCurrent(revision: UUID(), audience: audience))
+    #expect(!selection.isCurrent(revision: revision, audience: nil))
+    let member = try RoomMember(.map([
+        "entry_id": .text(String(repeating: "a", count: 64)), "account": .text(String(repeating: "b", count: 64)),
+        "device": .bytes(Data(repeating: 7, count: 32)), "admitted": .bool(true)
+    ]))
+    let changed = RoomAudience(sid: audience.sid, session: audience.session, members: [member])
+    #expect(!selection.isCurrent(revision: revision, audience: changed))
+    let nextSession = RoomAudience(sid: audience.sid, session: Data(count: 32), members: [])
+    #expect(!selection.isCurrent(revision: revision, audience: nextSession))
+}
+
+@MainActor @Test func unavailableUploadReportsThatSelectionWasNotAccepted() {
+    let controller = RoomAttachmentController()
+    let selection = AttachmentSelection(revision: controller.selectionRevision, audience: audience)
+    let accepted = controller.send(source: URL(fileURLWithPath: "/unopened"), selection: selection)
+    #expect(!accepted)
+    #expect(controller.error == ClientFailure(.attachmentUnavailable))
+    #expect(!controller.isSending)
+}
+
+#if DEBUG
+// The controller encrypts a real file. Interleave roster changes at the
+// transport boundaries without putting keys or plaintext in test output.
+@MainActor private final class AttachmentRelay: AttachmentServing {
+    var reserving: () throws -> Void = {}
+    var reserved = [String]()
+    var cancelled = 0
+    var uploads = [String]()
+    private var remote: RemoteAttachment?
+    var incoming = [RemoteAttachment]()
+    var downloads = [String: Int]()
+
+    func report(_ info: AttachmentInfo, _ state: RemoteAttachmentState) -> RemoteAttachment {
+        let now = Int64(Date().timeIntervalSince1970)
+        let result = RemoteAttachment(id: info.id, room_id: info.roomID, ciphertext_size: info.ciphertextSize,
+            uploaded_chunks: state.isUploaded ? 1 : 0, ciphertext_sha384: info.digest, state: state,
+            revision: state == .reserved ? 1 : 2, updated_at: now, completed_at: state.isUploaded ? now : 0,
+            expires_at: now + 900, chunk_sha384: nil, transferID: String(repeating: "1", count: 64))
+        remote = result
+        return result
+    }
+
+    func create(_ info: AttachmentInfo, round: String) async throws -> RemoteAttachment {
+        reserved.append(round)
+        try reserving()
+        return report(info, .reserved)
+    }
+    func cancel(_ info: AttachmentInfo) async throws -> RemoteAttachment {
+        cancelled += 1
+        guard remote != nil else { throw ClientFailure(.notFound, httpStatus: 404) }
+        return report(info, .cancelled)
+    }
+    func upload(_ info: AttachmentInfo, lease: AttachmentLease, authorize: @escaping @Sendable () async throws -> Void,
+                progress: @escaping @Sendable (Double) async -> Void) async throws -> RemoteAttachment {
+        try await authorize()
+        try AttachmentCrypto.validateCiphertext(info: info, lease: lease)
+        uploads.append(info.id)
+        if uploads.count == 1 { throw URLError(.timedOut) }
+        return report(info, .completed)
+    }
+    func catalog() async throws -> AttachmentCatalog {
+        if !incoming.isEmpty { return AttachmentCatalog(revision: UInt64(incoming.count), attachments: incoming) }
+        return AttachmentCatalog(revision: remote?.revision ?? 1, attachments: remote.map { [$0] } ?? [])
+    }
+    nonisolated func events() -> AttachmentEventSubscription {
+        let pipe = AsyncThrowingStream<UInt64, Error>.makeStream()
+        return AttachmentEventSubscription(events: pipe.stream, cancel: { pipe.continuation.finish() })
+    }
+    func status(_ info: AttachmentInfo) async throws -> RemoteAttachment { throw MLSError.invalid }
+    func received(_ info: AttachmentInfo) async throws -> RemoteAttachment { throw MLSError.invalid }
+    func download(_ info: AttachmentInfo, lease: AttachmentLease, authorize: @escaping @Sendable () async throws -> Void,
+                  progress: @escaping @Sendable (Double) async -> Void) async throws {
+        downloads[info.id, default: 0] += 1
+        try await Task.sleep(for: .seconds(60))
+    }
+    func pause(_ id: String) async {}
+    func reportCancellation(_ ids: [String]) async {}
+    nonisolated func close() {}
+}
+
+@MainActor @Test(.serialized, arguments: ["selection", "preparation", "reserveDenied", "reserved", "lostAnnouncement", "resume",
+                           "maintenanceSelection", "maintenancePreparation", "maintenanceAfterReserve"])
+func attachmentKeepsConfirmedDevicesAcrossChanges(_ stage: String) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let relay = AttachmentRelay(), fixture = try ClientLogFixture(enabled: stage == "resume")
+    let controller = RoomAttachmentController(cache: AttachmentCache(directory: dir.appendingPathComponent("cache")),
+                                              log: fixture.log, makeTransport: { _, _, _ in relay })
+    let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { _, _, _ in throw MLSError.invalid }
+    defer { controller.end(); api.close(); try? FileManager.default.removeItem(at: dir) }
+    let source = dir.appendingPathComponent("file.bin")
+    try Data([1, 2, 3]).write(to: source)
+    func member(_ n: UInt8) throws -> RoomMember {
+        let id = Data(repeating: n, count: 32)
+        return try RoomMember(.map(["entry_id": .text(id.hexString), "account": .text(id.hexString),
+                                    "device": .bytes(id), "admitted": .bool(true)]))
+    }
+    let abc = try [member(1), member(2), member(3)]
+    let original = RoomAudience(sid: api.site.sid, session: audience.session, members: abc)
+    let expanded = try RoomAudience(sid: api.site.sid, session: audience.session, members: abc + [member(4)])
+    let admission = RoomAdmission(roomID: "friends", entry: abc[0].entry)
+    var current = AttachmentAudience(groupID: "first", context: original)
+    let joined = AttachmentAudience(groupID: "expanded", context: expanded)
+    var announced = [AttachmentInfo]()
+    controller.begin(login: api, admission: admission, authorize: {}, audience: { current }, announce: { descriptor in
+        var file = try descriptor()
+        defer { file.clearKey() }
+        try #require(current.groupID == "rotated" && file.info.audience == original && file.isValid)
+        announced.append(file.info)
+        current = joined
+        return Task { if stage == "lostAnnouncement" { throw URLError(.timedOut) } }
+    })
+    let choice = AttachmentSelection(revision: controller.selectionRevision, audience: original)
+    func waitFor(_ done: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(4)
+        while !done() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(done())
+    }
+    if stage == "maintenanceSelection" {
+        controller.setMaintenance(true)
+        #expect(!controller.send(source: source, selection: choice) && controller.error == ClientFailure(.maintenance))
+        controller.setMaintenance(false)
+        #expect(!controller.send(source: source, selection: choice) && controller.error == ClientFailure(.recipientsChanged))
+        #expect(relay.reserved.isEmpty)
+        return
+    }
+    if stage == "selection" {
+        current = joined
+        #expect(!controller.send(source: source, selection: choice))
+        #expect(controller.error == ClientFailure(.recipientsChanged) && relay.reserved.isEmpty)
+        return
+    }
+    relay.reserving = {
+        if stage == "maintenanceAfterReserve" { controller.setMaintenance(true) }
+        if stage == "reserveDenied" {
+            current = joined
+            throw ClientFailure(.denied, httpStatus: 403)
+        }
+        current = stage == "reserved" ? joined : AttachmentAudience(groupID: "rotated", context: original)
+    }
+    try #require(controller.send(source: source, selection: choice))
+    if stage == "maintenancePreparation" {
+        controller.setMaintenance(true)
+        try await waitFor { !controller.isSending }
+        #expect(relay.reserved.isEmpty && controller.states.isEmpty && announced.isEmpty)
+        return
+    }
+    if stage == "preparation" { current = joined }
+    try await waitFor { !controller.isSending }
+    if stage == "preparation" {
+        #expect(controller.error == ClientFailure(.recipientsChanged))
+        #expect(relay.reserved.isEmpty && controller.states.isEmpty && announced.isEmpty)
+        return
+    }
+    #expect(relay.reserved == ["first"])
+    if stage == "reserveDenied" || stage == "reserved" {
+        try await waitFor { relay.cancelled == 1 && controller.unpublished.isEmpty }
+        #expect(announced.isEmpty && relay.uploads.isEmpty && controller.error != nil)
+        #expect(controller.states.isEmpty)
+        if stage == "reserved" { #expect(controller.error == ClientFailure(.recipientsChanged)) }
+        return
+    }
+    let info = try #require(announced.first)
+    if stage == "lostAnnouncement" {
+        try await waitFor { relay.cancelled == 1 && controller.states[info.id]?.phase == .cancelled }
+        #expect(!controller.canRetry(info) && !controller.available(info) && relay.uploads.isEmpty)
+        return
+    }
+    try #require(controller.canRetry(info) && current == joined)
+    controller.retry(info)
+    try await waitFor { !controller.isSending }
+    #expect(controller.states[info.id]?.phase == .completed && relay.uploads == [info.id, info.id])
+    #expect(relay.reserved == ["first"] && announced.count == 1 && relay.cancelled == 0)
+    if stage == "resume" {
+        let rows = try fixture.rows(await fixture.log.export(), "SELECT event FROM attachment WHERE event LIKE 'retry%'")
+        #expect(rows == [["retryUpload"]])
+    }
+}
+
+@MainActor @Test func pausedDownloadsStayPausedWhenASlotReopens() async throws {
+    let fixture = try ClientLogFixture(enabled: true), relay = AttachmentRelay()
+    let controller = RoomAttachmentController(cache: AttachmentCache(directory: fixture.root.appending(path: "cache")),
+                                              log: fixture.log, makeTransport: { _, _, _ in relay })
+    let site = try ServerConnection(invite: v6Invite())
+    let api = try APIClient(testSite: site) { _, _, _ in throw MLSError.invalid }
+    defer { controller.end(); api.close() }
+    let admission = RoomAdmission(roomID: "friends", entry: Data(repeating: 1, count: 32))
+    controller.begin(login: api, admission: admission, authorize: {}, audience: { throw MLSError.invalid },
+                     announce: { _ in throw MLSError.invalid })
+    func receive(_ digit: String, _ state: RemoteAttachmentState) throws -> AttachmentInfo {
+        let info = attachmentInfo(id: String(repeating: digit, count: 32), size: 100)
+        relay.incoming.append(relay.report(info, state))
+        let descriptor = AttachmentDescriptor(info: info, key: Data(repeating: 3, count: 32), thumbnail: nil)
+        try #require(try controller.receive(descriptor))
+        return info
+    }
+    let first = try receive("1", .reserved), second = try receive("2", .reserved)
+    let a = Task { await controller.download(first) }
+    let b = Task { await controller.download(second) }
+    try await wait { relay.downloads.count == 2 }
+    let third = try receive("3", .completed)
+    try await wait { controller.states[third.id]?.remoteState == .completed }
+    #expect(relay.downloads[third.id] == nil)
+    controller.pauseDownload(first)
+    _ = await a.value
+    // The manual request may join a download that just got the released slot.
+    let c = Task { await controller.download(third) }
+    try await wait { relay.downloads[third.id] == 1 }
+    let fourth = try receive("4", .completed)
+    try await wait { controller.states[fourth.id]?.remoteState == .completed }
+    controller.pauseDownload(third)
+    _ = await c.value
+    // Seeing a later eligible file start proves scheduling ran after the pause.
+    try await wait { relay.downloads[fourth.id] == 1 }
+    #expect(controller.states[third.id]?.phase == .downloadPaused && controller.canRetry(third))
+    #expect(relay.downloads[third.id] == 1)
+    controller.pauseDownload(second)
+    _ = await b.value
+    controller.retry(third)
+    try await wait { relay.downloads[third.id] == 2 }
+    controller.pauseDownload(third)
+    try await wait { controller.canRetry(third) }
+    let save = Task { await controller.prepareExport(third) }
+    try await wait { relay.downloads[third.id] == 3 }
+    controller.pauseDownload(third)
+    _ = await save.value
+    let rows = try fixture.rows(await fixture.log.export(),
+        "SELECT event FROM attachment WHERE event LIKE 'retry%' OR event = 'prepareExport' ORDER BY seq")
+    #expect(rows == [["retryDownload"], ["prepareExport"]])
+}
+#endif

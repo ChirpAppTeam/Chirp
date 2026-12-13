@@ -1,144 +1,130 @@
 package cn.youzifeile.chirp.media
 
-import cn.youzifeile.chirp.data.ClientLog
-import cn.youzifeile.chirp.data.CallStage
+import android.Manifest
 import android.content.Context
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.AudioTimestamp
+import android.content.pm.PackageManager
 import android.os.SystemClock
-import cn.youzifeile.chirp.data.Admission
-import cn.youzifeile.chirp.data.ChirpException
-import cn.youzifeile.chirp.data.SessionRepository
-import cn.youzifeile.chirp.data.verify
-import cn.youzifeile.chirp.data.randomBytes
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import cn.youzifeile.chirp.data.*
 import io.livekit.android.AudioOptions
 import io.livekit.android.ConnectOptions
 import io.livekit.android.LiveKit
 import io.livekit.android.LiveKitOverrides
 import io.livekit.android.RoomOptions
-import io.livekit.android.audio.NoAudioHandler
 import io.livekit.android.audio.AudioProcessorOptions
-import io.livekit.android.e2ee.BaseKeyProvider
-import io.livekit.android.e2ee.ChirpDataGate
-import io.livekit.android.e2ee.E2EEOptions
-import io.livekit.android.e2ee.E2EEState
-import io.livekit.android.e2ee.KeyProvider
-import io.livekit.android.e2ee.KeyProviderKeySize
+import io.livekit.android.audio.NoAudioHandler
+import io.livekit.android.e2ee.installChirpReceiver
 import io.livekit.android.e2ee.withFreshAudioEncoder
 import io.livekit.android.events.RoomEvent
+import io.livekit.android.room.ChirpTransport
+import io.livekit.android.room.ProtocolVersion
 import io.livekit.android.room.Room
-import io.livekit.android.room.network.ReconnectPolicy
-import io.livekit.android.room.participant.Participant
-import io.livekit.android.room.track.RemoteTrackPublication
-import io.livekit.android.room.track.Track
+import io.livekit.android.room.restartChirpPlayout
 import io.livekit.android.room.track.LocalAudioTrack
 import io.livekit.android.room.track.RemoteAudioTrack
-import livekit.LivekitModels.Encryption
-import livekit.org.webrtc.FrameCryptorKeyDerivationAlgorithm
-import livekit.org.webrtc.audio.JavaAudioDeviceModule
-import livekit.org.webrtc.audio.ChirpAudioDeviceRoutes
-import kotlinx.coroutines.CompletableDeferred
+import io.livekit.android.room.track.RemoteTrackPublication
+import io.livekit.android.room.track.Track
+import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.channels.ReceiveChannel
+import livekit.LivekitModels.Encryption
+import livekit.org.webrtc.AudioTrackSink
+import livekit.org.webrtc.FrameDecryptor
+import livekit.org.webrtc.FrameEncryptor
+import livekit.org.webrtc.RtpSender
+import livekit.org.webrtc.audio.JavaAudioDeviceModule
 
-private const val LISTENING_ATTRIBUTE = "chirp.listening"
+/** Only the original, still audible subscriber may turn a retry timeout into an interruption. */
+internal suspend fun retryPlayout(restore: suspend () -> Unit, failed: () -> Unit, needed: () -> Boolean) {
+    if (!needed()) return
+    val started = try { withTimeoutOrNull(3_000) { restore(); true } == true }
+        catch (_: Exception) { currentCoroutineContext().ensureActive(); false }
+    currentCoroutineContext().ensureActive()
+    if (!started && needed()) failed()
+}
 
-internal data class RoomMember(
-    val identity: String,
-    val name: String,
-    val microphoneEnabled: Boolean? = null,
-    val listening: Boolean? = null,
-    val speaking: Boolean = false,
-    val present: Boolean = true,
-)
-
+/** WebRTC identities are aliases only. The ordered active roster supplies the alias-to-entry mapping. */
 internal class RoomMedia(
-    context: Context,
-    private val session: SessionRepository,
-    private val admission: Admission,
-    group: GroupSnapshot,
-    keys: Map<String, ByteArray>,
-    private val scope: CoroutineScope,
-    private val onMembers: (List<RoomMember>) -> Unit,
-    private val onData: (String, ByteArray) -> Unit,
-    private val onFault: () -> Unit,
-    private val onReady: () -> Unit,
-    private val audio: AudioControl,
-    private val audioMonitor: RoomAudioMonitor,
-    private val onDiagnostics: (List<TrackDiagnostic>, Long) -> Unit,
-    private val onStage: (CallStage) -> Unit,
-) : GroupMedia, AttachmentAccess {
-    var group = group
-        private set
-    override val gate = MediaGate(group.position.groupID, authorizationDeadline = { session.accountIdentity.deadline })
-    private val denoiser = RNNoiseProcessor(gate, audio.settings)
-    var roster = group.members.associate { it.identity to it.name }
-        private set
-    override val recipients get() = roster.keys.filter { it != admission.identity }
+    private val context: Context, private val group: GroupSession, parent: CoroutineScope, private val audio: AudioControl,
+    private val audioMonitor: RoomAudioMonitor, private val fault: (String) -> Unit,
+    private val microphoneChanged: (Boolean, String?) -> Unit, private val speakers: (Set<String>) -> Unit,
+    private val audioReady: () -> Unit, private val diagnostics: (ReceptionSample, Long) -> Unit,
+) : ChirpTransport {
+    private val place = group.place
+    private val gate = MediaGate()
     private val capture = CaptureHandoff()
-    private val keyProvider: RoomKeys
+    private val denoiser = RNNoiseProcessor(gate, audio.settings)
+    private val voice = NativeVoice(group.core)
     private val room: Room
-    private var events: Job? = null
-    private var statistics: Job? = null
-    private val trackChanges = Channel<Unit>(Channel.CONFLATED)
-    private val remoteDecryptionOK = mutableMapOf<String, Long>()
-    private val remoteFailures = mutableMapOf<String, Pair<VoiceFailure, Long>>()
-    private val failedSubscriptions = mutableSetOf<String>()
-    var volumes: Map<String, Float> = emptyMap()
-        set(value) { field = value; refreshTracks() }
-    private var active = false
-    private var retired = false
-    private var subscribed = mutableSetOf<String>()
-    private var nextListeningUpdateAt = 0L
-    var listening = true
-        set(value) {
-            if (field == value) return
-            field = value
-            refreshTracks()
-            publishListening(force = true)
-            publishMembers()
+    private val jobs = SupervisorJob(parent.coroutineContext[Job])
+    private val scope = CoroutineScope(jobs + Dispatchers.Main.immediate)
+    private val micUpdates = Channel<Unit>(Channel.CONFLATED)
+    private val failures = mutableMapOf<String, RemoteTrackPublication>()
+    private val recovery = DecryptionRecovery()
+    private class Receiver(
+        val entry: String, val publication: RemoteTrackPublication, val track: RemoteAudioTrack, val frame: NativeVoice.Frame,
+    ) {
+        val meter = VoiceActivity(SystemClock.elapsedRealtime())
+        private val sink = AudioTrackSink { data, bits, _, channels, frames, _ ->
+            meter.render(data, bits, channels, frames, SystemClock.elapsedRealtime())
+        }
+        private var gain: Double? = null
+        init {
+            try { track.addSink(sink) } catch (e: Throwable) { frame.close(); throw e }
         }
 
+        fun play(enabled: Boolean, volume: Float) {
+            val target = if (enabled) volume.toDouble() else 0.0
+            if (gain != target) {
+                track.setVolume(target)
+                gain = target
+            }
+            if (track.enabled != enabled) track.enabled = enabled
+        }
+
+        fun close() {
+            frame.close()
+            runCatching { track.removeSink(sink) }
+        }
+    }
+    private val receivers = mutableMapOf<String, Receiver>()
+    private val txLock = Any()
+    private var tx: NativeVoice.Frame? = null
+    private var txRound: String? = null
+    private var exhaustedRound: String? = null
+    @Volatile private var targetRound: String? = null
+    @Volatile private var localAlias: String? = null
+    @Volatile private var retired = false
+    @Volatile private var transportClosed = false
+    private val request = MicrophoneRequest()
+    private var listening = true
+    private var held = false
+    private var volumes: Map<String, Float> = emptyMap()
+    private class ReceptionWindow(val round: String, val since: Long = SystemClock.elapsedRealtime()) {
+        var outputRetry: Job? = null
+    }
+    private var reception: ReceptionWindow? = null
+    private var awaitingPlayback = false
+    private var playoutRunning = false
+    private var outputFailed = false
+    private var appliedIntent: RoomAudioStatus? = null
+    private var recording = false
+    var connected = false
+        private set
+    val micOn get() = !transportClosed && request.confirmed && gate.micAllowed && !gate.systemMuted && gate.remaining() > 0 &&
+        capture.receivingFreshAudio && denoiser.reading.processing
+    private val microphonePermitted get() =
+        context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
     init {
-        LiveKit.init(context)
-        keyProvider = RoomKeys(gate, scope, firstSlot = group.firstSlot)
         var allocated: Room? = null
         try {
-            keyProvider.install(keys, group.firstSlot)
-            val signalingOrigin = admission.signaling.replaceFirst("wss:", "https:").replaceFirst("ws:", "http:").toHttpUrl()
-            val secureClient = session.http.client.newBuilder()
-                .addInterceptor { chain ->
-                    val request = chain.request()
-                    val url = request.url
-                    val origin = signalingOrigin
-                    if (url.host != origin.host || url.port != origin.port || url.scheme != origin.scheme) {
-                        throw ChirpException("INVALID_MEDIA_ORIGIN")
-                    }
-                    chain.proceed(request)
-                }.build()
+            LiveKit.init(context)
             room = LiveKit.create(
                 context,
-                RoomOptions(
-                    e2eeOptions = E2EEOptions(keyProvider),
-                    audioTrackCaptureDefaults = audio.settings.preset.options(),
-                    reconnectPolicy = object : ReconnectPolicy {
-                        override fun getNextRetryDelay(context: io.livekit.android.room.network.ReconnectContext) = null
-                    },
-                ),
+                RoomOptions(audioTrackCaptureDefaults = audio.settings.preset.options()),
                 LiveKitOverrides(
-                    okHttpClient = secureClient,
+                    // All signaling is supplied by ChirpTransport. Also refuse auxiliary HTTP calls.
+                    okHttpClient = group.api.outer.newBuilder().addInterceptor { throw ChirpException("INVALID_MEDIA_ORIGIN") }.build(),
                     audioOptions = AudioOptions(
                         audioHandler = NoAudioHandler(),
                         disableAudioPrewarming = true,
@@ -149,6 +135,16 @@ internal class RoomMedia(
                             builder.setUseHardwareNoiseSuppressor(false)
                             builder.setUseHardwareAcousticEchoCanceler(false)
                             builder.setUseStereoInput(false)
+                            builder.setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
+                                override fun onWebRtcAudioRecordInitError(message: String?) = recordingFailed()
+                                override fun onWebRtcAudioRecordStartError(code: JavaAudioDeviceModule.AudioRecordStartErrorCode?,
+                                    message: String?) = recordingFailed()
+                                override fun onWebRtcAudioRecordError(message: String?) = recordingFailed()
+                            })
+                            builder.setAudioTrackStateCallback(object : JavaAudioDeviceModule.AudioTrackStateCallback {
+                                override fun onWebRtcAudioTrackStart() = playoutChanged(true)
+                                override fun onWebRtcAudioTrackStop() = playoutChanged(false)
+                            })
                             builder.setAudioTrackErrorCallback(object : JavaAudioDeviceModule.AudioTrackErrorCallback {
                                 override fun onWebRtcAudioTrackInitError(message: String?) = playoutFailed()
                                 override fun onWebRtcAudioTrackStartError(code: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
@@ -169,569 +165,535 @@ internal class RoomMedia(
             allocated = room
             val module = room.lkObjects.audioDeviceModule as JavaAudioDeviceModule
             capture.module = module
-            audio.attach(denoiser, module) { preset ->
-                val track = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
-                track?.applyOptions(preset.options())?.getOrThrow()
+            audio.attach(denoiser, module, room.localParticipant) { preset ->
+                // A held capture may still be unpublishing. Leave that track
+                // alone. applyMic checks the saved defaults before the next Tx.
+                if (!held) microphone()?.applyOptions(preset.options())?.getOrThrow()
                 room.audioTrackCaptureDefaults = preset.options()
-                denoiser.resetCapture()
             }
             audioMonitor.captureModule = module
         } catch (failure: Exception) {
             audio.detach(denoiser)
-            runCatching { keyProvider.stop() }.onFailure(failure::addSuppressed)
-            runCatching { allocated?.release() }.onFailure(failure::addSuppressed)
-            runCatching { denoiser.close() }.onFailure(failure::addSuppressed)
-            runCatching { keyProvider.rtcKeyProvider.dispose() }.onFailure(failure::addSuppressed)
+            jobs.cancel()
+            voice.close()
+            runCatching { allocated?.release() }
+            denoiser.close()
             throw failure
         }
     }
-
+    private fun recordingFailed() {
+        val attempt = request.current ?: return
+        gate.micAllowed = false
+        guarded { revokeMicrophone(attempt, "MICROPHONE_UNAVAILABLE") }
+    }
+    private fun revokeMicrophone(attempt: MicrophoneRequest.Attempt, reason: String) {
+        if (retired || !request.reject(attempt)) return
+        gate.micAllowed = false
+        intent()
+        // Clear both owners before a conflated update can retry a failed open.
+        microphoneChanged(false, reason)
+        micUpdates.trySend(Unit)
+    }
+    private fun playoutChanged(running: Boolean) {
+        guarded {
+            if (retired) return@guarded
+            playoutRunning = running
+            if (running) outputFailed = false
+            if (connected) refreshTracks()
+        }
+    }
     private fun playoutFailed() {
-        scope.launch(Dispatchers.Main.immediate) { if (!retired) audioMonitor.playoutFailed() }
+        scope.launch {
+            if (retired) return@launch
+            playoutRunning = false
+            outputFailed = true
+            audioMonitor.playoutFailed()
+        }
+    }
+    suspend fun restoreOutput() {
+        if (!connected || retired || playoutRunning && !outputFailed) return
+        val needed = receivers.values.any { !it.publication.muted && it.publication.subscribed }
+        if (!outputFailed && !needed) return
+        room.restartChirpPlayout()
+        while (!retired && !playoutRunning && receivers.values.any { !it.publication.muted && it.publication.subscribed }) delay(25)
+        currentCoroutineContext().ensureActive()
+        verify(!retired, "MEDIA_DISCONNECTED")
+    }
+    private fun guarded(action: suspend CoroutineScope.() -> Unit) = scope.launch {
+        try { action() } catch (e: Exception) {
+            if (isActive && !retired) fault(e.clientFailure("MEDIA_DISCONNECTED").code)
+        }
     }
 
-    suspend fun connect(access: cn.youzifeile.chirp.data.MediaAccess) {
-        events = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+    override suspend fun signal(offer: ByteArray?, outgoing: ReceiveChannel<ByteArray>, receive: (ByteArray) -> Unit) {
+        verify(!retired && !transportClosed, "MEDIA_DISCONNECTED")
+        group.api.signal(place.room, place.entry, offer, outgoing, receive)
+    }
+    override fun disconnected() {
+        if (!retired) {
+            // The network callback may precede its main-dispatcher teardown.
+            // A queued permit refresh must not revive either direction.
+            transportClosed = true
+            gate.revoke()
+            runCatching { voice.intent(false, false) }
+            scope.launch { if (!retired) fault("MEDIA_DISCONNECTED") }
+        }
+    }
+    override fun installSender(sender: RtpSender, identity: String) = synchronized(txLock) {
+        val round = targetRound ?: invalid("GROUP_STATE_CHANGED")
+        verify(!retired && !transportClosed && identity == localAlias, "INVALID_MEDIA_IDENTITY")
+        tx?.close()
+        tx = voice.bind(place.entry, round) { handle -> sender.setFrameEncryptor(FrameEncryptor { handle }) }
+        txRound = round
+    }
+
+    suspend fun connect() {
+        guarded {
             room.events.events.collect { event ->
                 if (retired) return@collect
                 when (event) {
-                    is RoomEvent.Disconnected, is RoomEvent.Reconnecting, is RoomEvent.FailedToConnect -> {
-                        gate.revoke()
-                        onFault()
-                    }
-                    is RoomEvent.DataReceived -> {
-                        val sender = event.participant?.identity?.value
-                        try {
-                            if (event.topic == CHAT_TOPIC && event.encryptionType == Encryption.Type.GCM &&
-                                sender != null && sender in roster && keyProvider.mayDeliverData(event.keyEpoch)
-                            ) onData(sender, event.data)
-                        } finally {
-                            event.data.fill(0)
+                    is RoomEvent.Disconnected, is RoomEvent.Reconnecting, is RoomEvent.Reconnected,
+                    is RoomEvent.FailedToConnect -> disconnected()
+                    is RoomEvent.ActiveSpeakersChanged -> return@collect // never use SFU levels
+                    is RoomEvent.TrackMuted -> {
+                        if (event.participant === room.localParticipant && event.publication.muted &&
+                            event.publication === room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)) {
+                            request.current?.let { revokeMicrophone(it, "MICROPHONE_UNAVAILABLE") }
                         }
                     }
-                    is RoomEvent.TrackE2EEStateEvent -> {
-                        if (event.participant.identity?.value in roster &&
-                            event.state in setOf(E2EEState.ENCRYPTION_FAILED, E2EEState.INTERNAL_ERROR)) {
-                            gate.revoke()
-                            throw ChirpException("AUDIO_ENCRYPTION_FAILED")
-                        }
-                        if (event.participant == room.localParticipant && gate.micAllowed &&
-                            event.state == E2EEState.MISSING_KEY
-                        ) {
-                            gate.revoke()
-                            onFault()
-                        } else if (event.participant != room.localParticipant && event.participant.identity?.value in roster &&
-                            event.publication.source == Track.Source.MICROPHONE) {
-                            val sid = event.publication.sid
-                            if (event.state == E2EEState.OK) remoteDecryptionOK[sid] = android.os.SystemClock.elapsedRealtime()
-                            val failure = when (event.state) {
-                                E2EEState.MISSING_KEY -> VoiceFailure.MissingKey
-                                E2EEState.DECRYPTION_FAILED -> VoiceFailure.DecryptionFailed
-                                else -> null
-                            }
-                            if (failure == null) remoteFailures.remove(sid)
-                            else remoteFailures[sid] = failure to android.os.SystemClock.elapsedRealtime()
+                    is RoomEvent.TrackUnpublished -> {
+                        if (event.participant === room.localParticipant && event.publication.source == Track.Source.MICROPHONE &&
+                            request.confirmed && microphone() == null) {
+                            request.current?.let { revokeMicrophone(it, "MICROPHONE_UNAVAILABLE") }
                         }
                     }
-                    is RoomEvent.TrackSubscriptionFailed -> failedSubscriptions.add(event.sid)
-                    is RoomEvent.ParticipantAttributesChanged -> {
-                        if (LISTENING_ATTRIBUTE in event.changedAttributes) publishMembers()
+                    is RoomEvent.TrackSubscriptionFailed -> {
+                        val publication = event.participant.trackPublications[event.sid] as? RemoteTrackPublication
+                        if (reception != null && publication != null && !publication.subscribed && !publication.muted &&
+                            publication.kind == Track.Kind.AUDIO && publication.source == Track.Source.MICROPHONE) {
+                            failures[event.sid] = publication
+                        }
                     }
                     is RoomEvent.TrackSubscriptionPermissionChanged -> {
-                        if (event.subscriptionAllowed) {
-                            failedSubscriptions.remove(event.trackPublication.sid)
-                            subscribed.remove(event.trackPublication.sid)
-                            refreshTracks()
-                        } else failedSubscriptions.add(event.trackPublication.sid)
+                        if (event.subscriptionAllowed) failures.remove(event.trackPublication.sid)
+                        else failures[event.trackPublication.sid] = event.trackPublication
                     }
-                    is RoomEvent.TrackSubscribed -> {
-                        failedSubscriptions.remove(event.publication.sid)
-                        refreshTracks()
-                        publishMembers()
-                    }
-                    // Initial track events can be suppressed while LiveKit is connecting.
-                    // Reconcile the publications once the transport is connected as well.
-                    is RoomEvent.Connected, is RoomEvent.TrackPublished, is RoomEvent.TrackUnpublished,
-                    is RoomEvent.TrackMuted, is RoomEvent.TrackUnmuted, is RoomEvent.ParticipantConnected,
-                    is RoomEvent.ParticipantDisconnected, is RoomEvent.ActiveSpeakersChanged -> {
-                        refreshTracks()
-                        publishMembers()
-                    }
+                    is RoomEvent.TrackSubscribed -> failures.remove(event.publication.sid)
                     else -> Unit
                 }
-                if ((ClientLog.current?.generation ?: 0L) != 0L) {
-                    when (event) {
-                        is RoomEvent.TrackPublished, is RoomEvent.TrackUnpublished, is RoomEvent.TrackMuted,
-                        is RoomEvent.TrackUnmuted, is RoomEvent.TrackSubscribed, is RoomEvent.TrackUnsubscribed,
-                        is RoomEvent.TrackSubscriptionFailed, is RoomEvent.TrackSubscriptionPermissionChanged,
-                        is RoomEvent.TrackE2EEStateEvent, is RoomEvent.ParticipantDisconnected,
-                        is RoomEvent.ConnectionQualityChanged -> trackChanges.trySend(Unit)
-                        else -> Unit
-                    }
-                }
+                if (connected && !retired) refreshTracks()
             }
         }
-        try {
-            room.connect(admission.signaling, access.token,
-                ConnectOptions(autoSubscribe = false, audio = false, video = false, singlePeerConnection = false))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            throw ChirpException("MEDIA_CONNECT_FAILED")
-        }
-        verify(room.localParticipant.identity?.value == admission.identity && room.name == admission.room.id,
-            "INVALID_MEDIA_IDENTITY")
-        statistics = scope.launch {
-            var nextTimingWindow = 0L
-            while (kotlinx.coroutines.currentCoroutineContext().isActive) {
-                val generation = ClientLog.current?.generation ?: 0L
-                val now = android.os.SystemClock.elapsedRealtime()
-                if (now >= nextTimingWindow) {
-                    keyProvider.voice.flushTiming()
-                    nextTimingWindow = now + 1000
+        // The patched SDK uses this local identity only to satisfy its Room API. Neither value is dialled.
+        room.connect("wss://chirp.invalid", "", ConnectOptions(autoSubscribe = false, singlePeerConnection = true,
+            protocolVersion = ProtocolVersion.v16, chirp = this))
+        val alias = room.localParticipant.identity?.value ?: invalid("INVALID_MEDIA_IDENTITY")
+        verify(entryIDPattern.matches(alias) && room.name == place.room, "INVALID_MEDIA_IDENTITY")
+        // The ordered event that publishes our alias may race the JOIN response.
+        withTimeout(10_000) {
+            while (true) {
+                verify(!retired && !transportClosed && !group.stopped, "MEDIA_DISCONNECTED")
+                val own = group.activeMembers.firstOrNull { it.entry == place.entry }?.alias
+                if (own != null) {
+                    verify(own == alias, "INVALID_MEDIA_IDENTITY")
+                    break
                 }
-                publishListening()
-                val tracks = mutableListOf<TrackDiagnostic>()
-                for ((identity, participant) in room.remoteParticipants) {
-                    if (identity.value !in roster) continue
-                    for (publication in participant.trackPublications.values.filterIsInstance<RemoteTrackPublication>()) {
-                        if (publication.source != Track.Source.MICROPHONE || publication.kind != Track.Kind.AUDIO) continue
-                        val report = publication.track?.getRTCStats()?.statsMap?.values.orEmpty()
-                        val inbound = report.firstOrNull { it.type == "inbound-rtp" && (it.members["kind"] == "audio" || it.members["mediaType"] == "audio") }
-                        val transportID = inbound?.members?.get("transportId")
-                        val transport = report.firstOrNull { it.type == "transport" && (transportID == null || it.id == transportID) }
-                        val selectedPair = transport?.members?.get("selectedCandidatePairId")
-                        val pair = report.firstOrNull { it.type == "candidate-pair" && it.id == selectedPair }
-                        fun number(value: Any?): Double? = (value as? Number)?.toDouble()?.takeIf { it.isFinite() && it >= 0 }
-                        val bufferDelaySeconds = number(inbound?.members?.get("jitterBufferDelay"))
-                        val emittedSamples = number(inbound?.members?.get("jitterBufferEmittedCount"))
-                        val averageBufferMS = if (bufferDelaySeconds != null && emittedSamples != null && emittedSamples > 0) {
-                            bufferDelaySeconds / emittedSamples * 1000
-                        } else null
-                        val trackID = publication.track?.rtcTrack?.id() ?: publication.sid
-                        val success = keyProvider.voice.lastDecryption(trackID)
-                        val remoteFailure = remoteFailures[publication.sid]?.takeIf { success == null || success < it.second }?.first
-                        tracks += TrackDiagnostic(identity.value, publication.subscribed, publication.muted,
-                            participant.connectionQuality.name, number(inbound?.members?.get("jitter"))?.times(1000),
-                            number(pair?.members?.get("currentRoundTripTime"))?.times(1000),
-                            number(inbound?.members?.get("packetsLost"))?.toLong(), number(inbound?.members?.get("packetsReceived"))?.toLong(),
-                            success,
-                            publication.encryptionType == Encryption.Type.GCM, trackID, keyProvider.voice.failure(trackID) ?: remoteFailure,
-                            android.os.SystemClock.elapsedRealtime(), publication.sid in failedSubscriptions || !publication.subscriptionAllowed,
-                            firstDecryptedAt = keyProvider.voice.firstDecryption(trackID), averageJitterBufferMS = averageBufferMS,
-                            lastDecryptionEventAt = remoteDecryptionOK[publication.sid])
+                delay(25)
+            }
+        }
+        localAlias = alias
+        connected = true
+        guarded { for (update in micUpdates) applyMic() }
+        guarded {
+            while (isActive) {
+                request.current?.let {
+                    if (!microphonePermitted) revokeMicrophone(it, "MICROPHONE_PERMISSION")
+                }
+                // A live preset change temporarily clears the meter. Restore
+                // the native intent as soon as fresh processing resumes.
+                if (request.confirmed) intent()
+                publishSpeakers()
+                delay(100)
+            }
+        }
+        guarded {
+            var generation = 0L
+            while (isActive) {
+                val expected = ClientLog.current?.generation ?: 0L
+                if (expected != 0L || generation != 0L) recordVoice(expected, generation)
+                generation = expected
+                val sender = synchronized(txLock) { tx?.sample() to txRound }
+                if (sender.first?.failed == true) invalid("AUDIO_ENCRYPTION_FAILED")
+                if (sender.first?.exhausted == true && sender.second == group.active) {
+                    exhaustedRound = sender.second
+                    request.current?.let { revokeMicrophone(it, "AUDIO_ROUND_EXHAUSTED") }
+                }
+                refreshTracks()
+                val window = reception
+                val sample = window?.let { collectStats(it) }
+                if (!retired && window === reception && sample != null && group.permitted && !group.awaitingSwitch &&
+                    sample.round == group.active) {
+                    diagnostics(sample, expected)
+                    if (retired) break
+                    when (val action = recovery.observe(sample.tracks, SystemClock.elapsedRealtime())) {
+                        is DecryptionRecovery.Action.Recover -> retryReception(action.entry, repairDecryption = true)
+                        DecryptionRecovery.Action.Stop -> invalid("AUDIO_ENCRYPTION_FAILED")
+                        null -> Unit
                     }
                 }
-                val publications = room.remoteParticipants.values.flatMap { it.trackPublications.keys }
-                remoteDecryptionOK.keys.retainAll(publications)
-                remoteFailures.keys.retainAll(publications)
-                failedSubscriptions.retainAll(publications)
-                if (!retired) onDiagnostics(tracks, generation)
-                if (generation == 0L) kotlinx.coroutines.delay(1000)
-                else if (withTimeoutOrNull(1000) { trackChanges.receive() } != null) {
-                    // Coalesce publication changes before asking WebRTC for fresh statistics.
-                    kotlinx.coroutines.delay(100)
-                }
+                delay(1000)
             }
         }
     }
+    private fun recordVoice(epoch: Long, previous: Long) {
+        val log = ClientLog.current ?: return
+        val drops = voice.switchDrops(epoch != 0L)
+        val large = synchronized(txLock) { tx?.timing(epoch)?.oversize ?: 0L }
+        var count = 0L
+        var total = 0L
+        var longest = 0L
+        for (rx in receivers.values) {
+            val timing = rx.frame.timing(epoch) ?: continue
+            count += timing.frames
+            total += timing.totalNS
+            longest = maxOf(longest, timing.maximumNS)
+        }
+        if (epoch == 0L || epoch != previous) return
+        if (drops > 0) log.record(LogEvent.voiceDropsWhileStaged, details = LogDetails.Dropped(drops), expected = epoch)
+        if (large > 0) log.record(LogEvent.voicePayloadTooLarge, details = LogDetails.Dropped(large), expected = epoch)
+        if (count > 0) log.record(LogEvent.voiceDecrypt, details = LogDetails.Voice(count, total, longest), expected = epoch)
+    }
 
-    override fun granted(index: Int) {
-        verify(!retired, "MEDIA_DISCONNECTED")
-        keyProvider.authorize(index)
-        if (!active) {
-            active = true
-            onStage(CallStage.mediaLeaseGranted)
+    fun update(mic: Boolean, listen: Boolean, onHold: Boolean, systemMute: Boolean, volume: Map<String, Float>) {
+        if (retired || transportClosed) return
+        val outputChanged = listening != listen || held != onHold
+        listening = listen
+        held = onHold
+        volumes = volume
+        gate.systemMuted = systemMute
+        val round = group.active
+        val valid = connected && group.permitted
+        request.update(mic && !onHold && !systemMute, round, valid)
+        if (round != targetRound || !valid || request.current == null) gate.micAllowed = false
+        gate.until = if (valid && !onHold) group.lease ?: 0 else 0
+        val listeningRound = round?.takeIf { valid && !group.awaitingSwitch && !onHold && listen }
+        if (listeningRound != reception?.round) {
+            reception?.outputRetry?.cancel()
+            reception = listeningRound?.let { ReceptionWindow(it) }
+            recovery.observe(emptyList(), SystemClock.elapsedRealtime())
+            failures.clear()
+        }
+        if (outputChanged) room.setSpeakerMute(!listen || onHold)
+        if (connected) {
+            val me = group.activeMembers.firstOrNull { it.entry == place.entry }
+            if (me != null) verify(me.alias == localAlias, "INVALID_MEDIA_IDENTITY")
+            // Rust alone decides if a previously granted receive grace is still alive.
+            intent()
             refreshTracks()
-            if (gate.remaining() == 0L) return
-            publishListening(force = true)
-            publishMembers()
-            onReady()
+            micUpdates.trySend(Unit)
+        }
+    }
+    private fun intent() {
+        val value = RoomAudioStatus(micOn, !transportClosed && listening && !held && group.active != null)
+        if (appliedIntent != value) {
+            voice.intent(value.microphone, value.listening)
+            appliedIntent = value
         }
     }
 
-    fun setSystemMuted(muted: Boolean) {
-        val wasMuted = gate.systemMuted
-        gate.systemMuted = muted
-        if (muted && !wasMuted && gate.micAllowed) denoiser.resetCapture()
-        if (!retired && (muted || gate.micAllowed)) {
-            room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.muted = muted
-        }
-        publishMembers()
-    }
-
-    fun stopMicrophone() {
+    private fun microphone() = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
+    private fun stopMic() {
         gate.micAllowed = false
-        val participant = room.localParticipant
-        participant.getTrackPublication(Track.Source.MICROPHONE)?.track?.let { participant.unpublishTrack(it) }
-        denoiser.resetCapture()
-        publishMembers()
+        targetRound = null
+        if (!retired) intent()
+        synchronized(txLock) { tx?.close(); tx = null; txRound = null }
+        microphone()?.let { room.localParticipant.unpublishTrack(it) }
+        if (recording) denoiser.resetCapture()
+        recording = false
     }
-
-    suspend fun startMicrophone(stillRequested: () -> Boolean) {
-        val participant = room.localParticipant
-        fun permitted() = !retired && !gate.systemMuted && gate.remaining() > 0 && stillRequested()
-        verify(permitted(), "GROUP_LEASE_LOST")
-        denoiser.resetCapture()
-        val changed = participant.setMicrophoneEnabled(true)
-        currentCoroutineContext().ensureActive()
-        val publication = participant.getTrackPublication(Track.Source.MICROPHONE)
-        val identity = participant.identity
-        verify(changed && permitted() && publication?.encryptionType == Encryption.Type.GCM && identity != null &&
-            room.e2eeManager?.chirpSenderReady(publication.sid, identity) == true, "MICROPHONE_UNAVAILABLE")
-        gate.micAllowed = true
+    private suspend fun applyMic() {
+        if (retired) return
+        val attempt = request.current
+        if (attempt == null) {
+            stopMic()
+            microphoneChanged(false, null)
+            return
+        }
+        val round = attempt.round
+        fun authorized() = !retired && !transportClosed && request.current === attempt && !held && !gate.systemMuted &&
+            group.active == round && group.permitted && gate.remaining() > 0
+        if (round == exhaustedRound) return revokeMicrophone(attempt, "AUDIO_ROUND_EXHAUSTED")
+        if (!microphonePermitted) return revokeMicrophone(attempt, "MICROPHONE_PERMISSION")
+        if (!authorized()) return
+        if (request.confirmed && gate.micAllowed && audio.state.value.changingPreset) return
+        if (micOn && synchronized(txLock) { txRound == round }) {
+            intent()
+            return
+        }
         try {
-            kotlinx.coroutines.withTimeout(3_000) {
-                while (!denoiser.reading.processing) {
-                    verify(!denoiser.reading.failed && permitted(), "MICROPHONE_UNAVAILABLE")
-                    kotlinx.coroutines.delay(25)
-                }
-                verify(permitted(), "GROUP_LEASE_LOST")
-            }
-        } catch (failure: Exception) {
             gate.micAllowed = false
-            throw failure
+            request.preparing()
+            intent()
+            val old = microphone()
+            if (old == null) {
+                capture.resume()
+                targetRound = round
+                denoiser.resetCapture()
+                verify(room.localParticipant.setMicrophoneEnabled(true), "MICROPHONE_UNAVAILABLE")
+                recording = true
+            } else {
+                capture.block(recording, minOf(gate.remaining(), 2000L))
+                if (!authorized()) return
+                targetRound = round
+                old.withFreshAudioEncoder { sender ->
+                    denoiser.resetCapture()
+                    installSender(sender, localAlias ?: invalid("INVALID_MEDIA_IDENTITY"))
+                    capture.resume()
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            if (!authorized()) return
+            if (!microphonePermitted) return revokeMicrophone(attempt, "MICROPHONE_PERMISSION")
+            val publication = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)
+            val track = microphone() ?: invalid("MICROPHONE_UNAVAILABLE")
+            verify(publication?.encryptionType == Encryption.Type.GCM &&
+                synchronized(txLock) { tx != null && txRound == round }, "AUDIO_ENCRYPTION_FAILED")
+            verify(publication?.muted == false, "MICROPHONE_UNAVAILABLE")
+            // LiveKit keeps the default local track after unpublishing it on
+            // mute. A preset chosen while muted only updated the room defaults.
+            val options = audio.settings.preset.options()
+            if (track.options != options) track.applyOptions(options).getOrThrow()
+            audio.resetObservation(denoiser)
+            gate.micAllowed = true
+            // Starting a recorder does not prove a fresh PCM buffer crossed the capture fence.
+            // Keep native Tx disabled until the capture and processing callbacks agree.
+            withTimeout(3_000) {
+                while (gate.micAllowed && authorized()) {
+                    val input = denoiser.reading
+                    verify(!input.failed, "MICROPHONE_UNAVAILABLE")
+                    if (capture.receivingFreshAudio && input.processing && input.preset == audio.settings.preset &&
+                        audio.state.value.applied) {
+                        if (!microphonePermitted) return@withTimeout revokeMicrophone(attempt, "MICROPHONE_PERMISSION")
+                        if (!audioMonitor.checkCapture()) return@withTimeout
+                        if (!request.confirm(attempt)) return@withTimeout
+                        intent()
+                        microphoneChanged(true, null)
+                        break
+                    }
+                    delay(25)
+                }
+            }
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (e is ChirpException && e.code in setOf("INVALID_MEDIA_IDENTITY", "AUDIO_ENCRYPTION_FAILED")) throw e
+            revokeMicrophone(attempt, when {
+                !microphonePermitted -> "MICROPHONE_PERMISSION"
+                audio.state.value.unconfirmed -> "AUDIO_PRESET_FAILED"
+                else -> "MICROPHONE_UNAVAILABLE"
+            })
         }
-        publishMembers()
     }
 
-    suspend fun send(data: ByteArray, groupID: String) {
-        fun requireLease() = verify(!retired && gate.groupID == groupID && gate.remaining() > 0, "CHAT_NOT_READY")
-        requireLease()
-        publishChatBatches(recipients, authorizedEpoch = {
-            requireLease()
-            keyProvider.dataEpoch.takeIf(keyProvider::maySendData)
-        }) { batch ->
-            room.localParticipant.publishData(data, topic = CHAT_TOPIC, identities = batch.map { Participant.Identity(it) }).getOrThrow()
+    private fun playable(entry: String, pub: RemoteTrackPublication): Boolean {
+        val rx = receivers[pub.sid] ?: return false
+        return playoutRunning && rx.entry == entry && rx.publication === pub && rx.track === pub.track &&
+            pub.subscribed && rx.track.enabled
+    }
+
+    // A silent microphone (including Opus DTX) need not produce a packet to be ready.
+    // Consult the live publications, not the last periodic stats or just the signaling connection.
+    fun readyToListen(): Boolean {
+        if (!connected || retired) return false
+        val members = group.activeMembers
+        for ((identity, participant) in room.remoteParticipants) {
+            val entry = members.singleOrNull { it.alias == identity.value && it.entry != place.entry }?.entry ?: continue
+            for (pub in participant.trackPublications.values.filterIsInstance<RemoteTrackPublication>()) {
+                if (pub.kind != Track.Kind.AUDIO || pub.source != Track.Source.MICROPHONE || pub.muted) continue
+                if (!playable(entry, pub)) {
+                    awaitingPlayback = true
+                    return false
+                }
+            }
         }
-    }
-
-    override suspend fun prepareKeys(keys: Map<String, ByteArray>, index: Int) {
-        verify(!retired && gate.remaining() > 0 && index in 0..1 && index != keyProvider.sendIndex && keys.keys == roster.keys,
-            "MEDIA_KEY_REJECTED")
-        keyProvider.install(keys, index)
-        onStage(CallStage.keysInstalled)
-    }
-
-    override suspend fun switchKeys(index: Int) {
-        verify(!retired, "MEDIA_KEY_REJECTED")
-        keyProvider.switch(index) { checkNotNull(room.e2eeManager).chirpSwitchKey(index) }
-    }
-
-    override suspend fun handoff(source: String, next: GroupSnapshot, keys: Map<String, ByteArray>, permit: MediaPermit) {
-        val index = next.firstSlot
-        verify(!retired && active && group.position.groupID == source && source == gate.groupID &&
-            next.position.groupID == permit.groupID && permit.slot == index && keyProvider.sendIndex != index &&
-            admission.identity in keys && keys.keys == next.members.map { it.identity }.toSet(), "MEDIA_KEY_REJECTED")
-        fun microphone() = room.localParticipant.getTrackPublication(Track.Source.MICROPHONE)?.track as? LocalAudioTrack
-        fun switch() {
-            denoiser.resetCapture()
-            keyProvider.clearPendingData()
-            keyProvider.install(keys, index)
-            gate.handoff(source, permit)
-            keyProvider.switch(index) { checkNotNull(room.e2eeManager).chirpSwitchKey(index) }
-            group = next
-            roster = next.members.associate { it.identity to it.name }
-            keyProvider.authorize(index)
-            capture.resume()
-        }
-        try {
-            capture.block(microphone() != null && gate.micAllowed && !gate.systemMuted, gate.remaining())
-            val track = microphone()
-            if (track == null) switch() else track.withFreshAudioEncoder(::switch)
-            onStage(CallStage.keysInstalled)
-            refreshTracks()
-            publishMembers()
-            onReady()
-        } catch (e: Exception) { gate.revoke(); throw e }
-    }
-
-    override fun retireKeys(index: Int) {
-        verify(!retired && index in 0..1 && index != keyProvider.sendIndex, "MEDIA_KEY_REJECTED")
-        keyProvider.retire(index)
+        return true
     }
 
     private fun refreshTracks() {
-        val allowed = !retired && active && gate.remaining() > 0
+        if (!connected || retired) return
+        val aliases = group.activeMembers.mapNotNull { m -> m.alias?.let { it to m.entry } }.toMap()
+        val permitted = group.permitted
+        val bridging = group.canPrepareMic
+        val installed = mutableSetOf<String>()
         val present = mutableSetOf<String>()
         for ((identity, participant) in room.remoteParticipants) {
-            for (publication in participant.trackPublications.values.filterIsInstance<RemoteTrackPublication>()) {
-                val microphone = identity.value in roster && publication.kind == Track.Kind.AUDIO && publication.source == Track.Source.MICROPHONE
-                if (active && !retired && gate.remaining() > 0 && microphone && publication.encryptionType != Encryption.Type.GCM) {
-                    gate.revoke()
-                    scope.launch { throw ChirpException("REMOTE_TRACK_UNENCRYPTED") }
-                    return
+            val entry = aliases[identity.value]?.takeIf { it != place.entry }
+            val publications = participant.trackPublications.values.filterIsInstance<RemoteTrackPublication>()
+            for (pub in publications) {
+                val audio = pub.kind == Track.Kind.AUDIO && pub.source == Track.Source.MICROPHONE
+                if (entry != null && audio && pub.encryptionType != Encryption.Type.GCM) invalid("REMOTE_TRACK_UNENCRYPTED")
+                val subscribe = (permitted || bridging && pub.isDesired) && entry != null && audio &&
+                    pub.subscriptionAllowed && pub.encryptionType == Encryption.Type.GCM
+                if (pub.isDesired != subscribe) pub.setSubscribed(subscribe)
+                val track = pub.track as? RemoteAudioTrack ?: continue
+                if (!subscribe || !pub.subscribed) {
+                    track.enabled = false
+                    continue
                 }
-                val eligible = microphone && publication.encryptionType == Encryption.Type.GCM && publication.subscriptionAllowed
-                val enable = allowed && eligible
-                if (enable) {
-                    present.add(publication.sid)
-                    if (publication.sid !in subscribed) publication.setSubscribed(true)
-                } else if (publication.sid in subscribed || publication.subscribed) {
-                    publication.setSubscribed(false)
-                }
-                publication.track?.enabled = enable
-                val volume = if (listening) volumes[identity.value] ?: 1f else 0f
-                (publication.track as? RemoteAudioTrack)?.setVolume(volume.toDouble())
-            }
-        }
-        subscribed = present
-    }
-
-    private fun publishListening(force: Boolean = false) {
-        val participant = room.localParticipant
-        if (!active || retired || room.state != Room.State.CONNECTED || participant.permissions?.canUpdateMetadata != true) return
-        val value = listening.toString()
-        val now = SystemClock.elapsedRealtime()
-        // A switch can change back before the server echoes the previous value.
-        if (!force && (participant.attributes[LISTENING_ATTRIBUTE] == value || now < nextListeningUpdateAt)) return
-        nextListeningUpdateAt = now + 3_000
-        participant.updateAttributes(mapOf(LISTENING_ATTRIBUTE to value))
-    }
-
-    private fun publishMembers() {
-        if (!active || retired) return
-        val speaking = room.activeSpeakers.mapNotNull { it.identity?.value }.toSet()
-        onMembers(roster.map { (identity, name) ->
-            val self = identity == admission.identity
-            val remote = room.remoteParticipants[Participant.Identity(identity)]
-            val participant = if (self) room.localParticipant else remote
-            val microphoneEnabled = participant?.let {
-                val publication = it.getTrackPublication(Track.Source.MICROPHONE)
-                publication?.muted == false && publication.encryptionType == Encryption.Type.GCM &&
-                    (!self || gate.micAllowed && !gate.systemMuted)
-            }
-            RoomMember(identity, name, microphoneEnabled = microphoneEnabled,
-                listening = if (self) listening else remote?.attributes?.get(LISTENING_ATTRIBUTE)?.toBooleanStrictOrNull(),
-                speaking = microphoneEnabled == true && identity in speaking, present = self || remote != null)
-        })
-    }
-
-    override fun pause() {
-        if (retired) return
-        gate.revoke()
-        active = false
-        retired = true
-        try {
-            try { keyProvider.stop() } finally { stopMicrophone() }
-        } finally {
-            events?.cancel()
-            statistics?.cancel()
-            audio.detach(denoiser)
-            refreshTracks()
-        }
-    }
-
-    suspend fun close() {
-        try { pause() } finally {
-            try {
-                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-                    try { room.release() } finally {
-                        try { denoiser.close() } finally { keyProvider.rtcKeyProvider.dispose() }
+                verify(present.add(entry), "INVALID_MEDIA_IDENTITY")
+                val old = receivers[pub.sid]
+                if (old == null || old.track !== track || old.publication !== pub || old.entry != entry) {
+                    track.enabled = false
+                    old?.close()
+                    track.installChirpReceiver { rtp ->
+                        val frame = voice.bind(entry, null) { handle -> rtp.setFrameDecryptor(FrameDecryptor { handle }) }
+                        receivers[pub.sid] = Receiver(entry, pub, track, frame)
                     }
                 }
-            } finally {
-                audioMonitor.captureModule = null
+                installed.add(pub.sid)
+                receivers.getValue(pub.sid).play(listening && !held, volumes[entry] ?: 1f)
             }
         }
+        for ((sid, rx) in receivers.toMap()) if (sid !in installed) {
+            rx.close()
+            receivers.remove(sid)
+        }
+        if (awaitingPlayback && readyToListen()) {
+            awaitingPlayback = false
+            // refreshTracks can be called from CallController.synchronize. Never re-enter it inline.
+            guarded { yield(); if (!retired) audioReady() }
+        }
+        publishSpeakers()
     }
-}
 
-internal class RoomKeys(
-    private val gate: MediaGate,
-    private val scope: CoroutineScope,
-    provider: BaseKeyProvider = BaseKeyProvider(
-        ratchetSalt = "LKFrameEncryptionKey",
-        uncryptedMagicBytes = "",
-        ratchetWindowSize = 0,
-        enableSharedKey = false,
-        keyRingSize = 2,
-        discardFrameWhenCryptorNotReady = true,
-        keyDerivationAlgorithm = FrameCryptorKeyDerivationAlgorithm.HKDF,
-        keySize = KeyProviderKeySize.BITS_128,
-    ),
-    firstSlot: Int = 0,
-) : KeyProvider by provider, ChirpDataGate {
-    @Volatile override var dataEpoch = firstSlot.toLong()
-        private set
-    val sendIndex get() = (dataEpoch and 1L).toInt()
-    @Volatile private var authorizedEpoch: Long? = null
-    private val installedEpochs = java.util.concurrent.atomic.AtomicReferenceArray<Long?>(2)
-    private val incoming = PendingRoomData(::receiveDataEpoch) { index ->
-        val epoch = dataEpoch
-        if (index in 0..1 && installedEpochs.get(index) == epoch + 1 && gate.maySend(epoch)) epoch + 1 else null
-    }
-    private val slots = mutableMapOf<Int, Set<String>>()
-    private val expires = mutableMapOf<Int, Long>()
-    private var stopped = false
-    private val clock = android.os.SystemClock::elapsedRealtime
-    val voice = VoiceKeys({ gate.remaining() > 0 }, clock, receiveAllowed = { index ->
-        gate.receiveEpoch(index, voice = true)?.let { it == installedEpochs.get(index) } == true
-    })
-    private val timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor {
-        Thread(it, "Chirp media key expiry").apply { isDaemon = true }
-    }
-    @Synchronized fun install(keys: Map<String, ByteArray>, index: Int) {
-        verify(!stopped && index in 0..1 && keys.isNotEmpty() && keys.values.all { it.size == 32 }, "MEDIA_KEY_REJECTED")
-        val epoch = if (index == sendIndex) dataEpoch else dataEpoch + 1
-        installedEpochs.set(index, null)
-        expires.remove(index)
-        slots[index] = keys.keys.toSet()
-        try {
-            for ((identity, key) in keys) {
-                verify(rtcKeyProvider.setKey(identity, index, key), "MEDIA_KEY_REJECTED")
-                voice.install(identity, index, key)
+    private fun publishSpeakers() {
+        if (!connected || retired || !group.permitted || held) {
+            speakers(emptySet())
+            return
+        }
+        val active = buildSet {
+            if (micOn) {
+                val input = denoiser.reading
+                if (if (audio.settings.activation) input.open else input.db >= -45f) add(place.entry)
             }
-            installedEpochs.set(index, epoch)
-        } catch (e: Exception) { stop(); throw e }
-    }
-    @Synchronized fun authorize(index: Int) {
-        verify(!stopped && index == sendIndex && installedEpochs.get(index) == dataEpoch && gate.maySend(dataEpoch),
-            "GROUP_LEASE_LOST")
-        if (authorizedEpoch != dataEpoch) {
-            if (authorizedEpoch == null) timer.scheduleWithFixedDelay(::expire, 20, 20, java.util.concurrent.TimeUnit.MILLISECONDS)
-            voice.activate(index)
-            authorizedEpoch = dataEpoch
-            scope.launch(Dispatchers.Default) { incoming.drain() }
+            val window = reception
+            if (listening && window != null && window.round == group.active) for (rx in receivers.values) {
+                val pub = rx.publication
+                if (pub.muted || !pub.subscribed || pub.track !== rx.track) continue
+                val stamp = rx.frame.sample()?.last?.takeIf { it > window.since }
+                if (rx.meter.active(stamp, SystemClock.elapsedRealtime(), window.since)) add(rx.entry)
+            }
         }
+        speakers(active)
     }
-    @Synchronized private fun expire() {
-        if (stopped) return
-        if (gate.remaining() == 0L) { stop(); return }
-        expires.filterValues { it <= clock() }.keys.forEach(::retire)
-    }
-    @Synchronized fun switch(index: Int, cutover: () -> Unit) {
-        val next = dataEpoch + 1
-        verify(!stopped && index in 0..1 && index != sendIndex && installedEpochs.get(index) == next && gate.maySend(next),
-            "MEDIA_KEY_REJECTED")
-        val previous = sendIndex
-        expires[previous] = clock() + 1000
-        voice.expire(previous, 1000)
-        dataEpoch = next
-        cutover()
-    }
-    @Synchronized fun retire(index: Int) {
-        installedEpochs.set(index, null)
-        voice.retire(index)
-        expires.remove(index)
-        slots.remove(index)?.forEach { identity ->
-            val tombstone = randomBytes(32)
-            try { check(rtcKeyProvider.setKey(identity, index, tombstone)) } finally { tombstone.fill(0) }
+
+    fun retryReception(entry: String, repairDecryption: Boolean = false) {
+        val window = reception ?: return
+        if (!connected || retired || transportClosed || !group.permitted || group.awaitingSwitch ||
+            window.round != group.active || held || !listening || entry == place.entry) return
+        val alias = group.activeMembers.firstOrNull { it.entry == entry }?.alias ?: return
+        val participant = room.remoteParticipants.entries.firstOrNull { it.key.value == alias }?.value ?: return
+        for (pub in participant.trackPublications.values.filterIsInstance<RemoteTrackPublication>()) {
+            if (pub.kind != Track.Kind.AUDIO || pub.source != Track.Source.MICROPHONE || pub.muted) continue
+            if (playable(entry, pub) &&
+                (!repairDecryption || receivers[pub.sid]?.frame?.sample()?.authenticationFailed != true)) continue
+            val receiver = receivers[pub.sid]
+            if (!playoutRunning && pub.subscribed && receiver != null && receiver.track === pub.track && !repairDecryption) {
+                if (window.outputRetry?.isActive != true) window.outputRetry = guarded {
+                    retryPlayout(restore = ::restoreOutput, failed = audioMonitor::playoutFailed) {
+                        window === reception && !retired && !transportClosed && connected && listening && !held &&
+                            !playoutRunning && group.permitted && !group.awaitingSwitch && group.active == window.round &&
+                            receivers[pub.sid] === receiver && receiver.publication === pub &&
+                            receiver.track === pub.track && !pub.muted && pub.subscribed
+                    }
+                }
+                continue
+            }
+            pub.track?.enabled = false
+            receivers.remove(pub.sid)?.close()
+            if (pub.isDesired) pub.setSubscribed(false)
+            failures.remove(pub.sid)
         }
+        recovery.resetTracks(entry)
+        refreshTracks()
     }
-    @Synchronized fun stop() {
-        if (stopped) return
-        stopped = true
+    // A slow or replaced track must not stall other participants' diagnostics
+    // or count its packets against a new receiver.
+    private suspend fun collectStats(window: ReceptionWindow): ReceptionSample = coroutineScope {
+        val aliases = group.activeMembers.mapNotNull { m -> m.alias?.let { it to m.entry } }.toMap()
+        val tracks = mutableListOf<Deferred<TrackDiagnostic?>>()
+        val present = mutableSetOf<String>()
+        val participants = mutableSetOf<String>()
+        for ((identity, participant) in room.remoteParticipants) {
+            val entry = aliases[identity.value]?.takeUnless { it == place.entry } ?: continue
+            participants.add(entry)
+            for (pub in participant.trackPublications.values.filterIsInstance<RemoteTrackPublication>()) {
+                if (pub.source != Track.Source.MICROPHONE || pub.kind != Track.Kind.AUDIO) continue
+                present.add(pub.sid)
+                val track = pub.track
+                val rx = receivers[pub.sid]
+                tracks += async {
+                    val report = try {
+                        withTimeoutOrNull(1000) { track?.getRTCStats() }?.statsMap?.values.orEmpty()
+                    } catch (_: Exception) {
+                        ensureActive()
+                        emptyList()
+                    }
+                    if (retired || window !== reception || room.remoteParticipants[identity] !== participant ||
+                        pub.track !== track || participant.trackPublications[pub.sid] !== pub ||
+                        receivers[pub.sid] !== rx || group.activeMembers.none { it.entry == entry && it.alias == identity.value }
+                    ) return@async null
+                    val inbound = report.firstOrNull { it.type == "inbound-rtp" &&
+                        (it.members["kind"] == "audio" || it.members["mediaType"] == "audio") }
+                    val transportID = inbound?.members?.get("transportId")
+                    val transport = report.firstOrNull { it.type == "transport" && (transportID == null || it.id == transportID) }
+                    val selected = transport?.members?.get("selectedCandidatePairId")
+                    val pair = report.firstOrNull { it.type == "candidate-pair" && it.id == selected }
+                    fun number(value: Any?) = (value as? Number)?.toDouble()?.takeIf { it.isFinite() && it >= 0 }
+                    val delay = number(inbound?.members?.get("jitterBufferDelay"))
+                    val count = number(inbound?.members?.get("jitterBufferEmittedCount"))
+                    val buffer = if (delay != null && count != null && count > 0) trackMilliseconds(delay / count) else null
+                    val sample = rx?.frame?.sample()
+                    verify(sample?.failed != true, "AUDIO_ENCRYPTION_FAILED")
+                    val playable = playable(entry, pub)
+                    val last = sample?.last?.takeIf { playable && it > window.since }
+                    val first = sample?.first?.takeIf { playable && it > window.since }
+                    val failure = if (sample?.authenticationFailed == true && sample.errorAt > window.since)
+                        VoiceFailure.DecryptionFailed else null
+                    TrackDiagnostic(entry, pub.subscribed, pub.muted, participant.connectionQuality.name,
+                        trackMilliseconds(number(inbound?.members?.get("jitter"))),
+                        trackMilliseconds(number(pair?.members?.get("currentRoundTripTime"))),
+                        number(inbound?.members?.get("packetsLost"))?.toLong(), number(inbound?.members?.get("packetsReceived"))?.toLong(),
+                        last, pub.encryptionType == Encryption.Type.GCM, pub.sid, failure, SystemClock.elapsedRealtime(),
+                        failures[pub.sid] === pub || !pub.subscriptionAllowed, first, buffer, last, playable)
+                }
+            }
+        }
+        failures.keys.retainAll(present)
+        val results = tracks.awaitAll().filterNotNull()
+        ReceptionSample(window.round, SystemClock.elapsedRealtime(), participants, results)
+    }
+
+    fun retire() {
+        if (retired) return
+        retired = true
+        request.update(false, null, false)
         gate.revoke()
-        incoming.clear()
-        timer.shutdown()
-        authorizedEpoch = null
-        dataEpoch++
-        voice.clear()
-        slots.keys.toList().forEach(::retire)
+        targetRound = null
+        runCatching { voice.intent(false, false) }
+        synchronized(txLock) { tx?.close(); tx = null }
+        receivers.values.forEach { it.close() }
+        receivers.clear()
+        voice.close()
+        jobs.cancel()
+        audio.detach(denoiser)
+        connected = false
     }
-    override fun installVoiceReceiver(receiver: livekit.org.webrtc.RtpReceiver, identity: String) =
-        VoiceReceiver(voice, identity).install(receiver)
-    override fun installVoiceSender(sender: livekit.org.webrtc.RtpSender, identity: String) =
-        VoiceSender(voice, identity, { sendIndex }) { index ->
-            val epoch = dataEpoch
-            index == (epoch and 1L).toInt() && gate.micAllowed && !gate.systemMuted && maySendData(epoch)
-        }.install(sender)
-    override fun getLatestKeyIndex(participantId: String): Int = sendIndex
-    override fun setSifTrailer(trailer: ByteArray) = Unit
-    override fun maySendData(epoch: Long): Boolean =
-        epoch == authorizedEpoch && epoch == dataEpoch && gate.maySend(epoch)
-
-    override fun receiveEncryptedData(index: Int, wireBytes: Int, deliver: (Long) -> Unit) =
-        incoming.receive(index, wireBytes, deliver)
-
-    fun clearPendingData() = incoming.clear()
-
-    override fun receiveDataEpoch(index: Int): Long? {
-        if (index !in 0..1) return null
-        val installed = installedEpochs.get(index) ?: return null
-        return installed.takeIf { gate.receiveEpoch(index) == it }
-    }
-
-    fun mayDeliverData(epoch: Long): Boolean = receiveDataEpoch((epoch and 1).toInt()) == epoch
-}
-
-internal class CaptureHandoff {
-    private class Boundary(val time: Long, val drained: CompletableDeferred<Unit>? = null)
-    @Volatile var module: JavaAudioDeviceModule? = null
-    @Volatile private var boundary: Boundary? = null
-    private var recorder: AudioRecord? = null
-    private var reader: Thread? = null
-    private var consumed = 0L
-    private var fenced: Boundary? = null
-    private var firstSafeFrame = 0L
-    private val stamp = AudioTimestamp()
-
-    suspend fun block(recording: Boolean, leaseMillis: Long) {
-        val drained = CompletableDeferred<Unit>()
-        boundary = Boundary(Long.MAX_VALUE, drained)
-        // The read thread calls nativeDataIsRecorded synchronously. Its next callback proves all
-        // preceding reads reached WebRTC before we stop and drain the old sender's encoder queue.
-        if (recording) verify(withTimeoutOrNull(leaseMillis) { drained.await(); true } == true, "GROUP_LEASE_LOST")
-    }
-
-    fun resume() { boundary = Boundary(System.nanoTime()) }
-
-    @Synchronized fun accept(format: Int, channels: Int, bytesRead: Int, timestamp: Long): Boolean {
-        val source = module?.let(ChirpAudioDeviceRoutes::recordingSource)
-        val thread = Thread.currentThread()
-        if (source !== recorder || thread !== reader) {
-            recorder = source
-            reader = thread
-            consumed = 0
-            fenced = null
+    suspend fun close() {
+        retire()
+        withContext(NonCancellable + Dispatchers.IO) {
+            jobs.join()
+            try { room.release() } finally { denoiser.close() }
         }
-        val first = consumed
-        val realRead = source != null && format == AudioFormat.ENCODING_PCM_16BIT && channels in 1..2 &&
-            bytesRead > 0 && bytesRead % (2 * channels) == 0
-        if (realRead) consumed += bytesRead / (2 * channels)
-        val cut = boundary ?: return true
-        cut.drained?.let { it.complete(Unit); return false }
-        if (!realRead || timestamp <= 0) return false
-        if (fenced !== cut) {
-            // getTimestamp describes the capture head, which can be ahead of the PCM just read.
-            // Discard whole buffers until the read cursor reaches a verified post-cutover frame.
-            if (source.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS ||
-                stamp.nanoTime !in cut.time..System.nanoTime() || stamp.framePosition <= 0) return false
-            firstSafeFrame = stamp.framePosition
-            fenced = cut
-        }
-        return captureAfterHandoff(cut.time, timestamp, System.nanoTime(), first, firstSafeFrame)
-    }
-}
-
-internal fun captureAfterHandoff(boundary: Long, timestamp: Long, now: Long, firstFrame: Long, firstSafeFrame: Long) =
-    timestamp in boundary..now && firstSafeFrame > 0 && firstFrame >= firstSafeFrame
-
-/** Routine rekeys can retry before submission while the caller still holds the original audience. */
-internal suspend fun publishChatBatches(recipients: List<String>, authorizedEpoch: () -> Long?, publish: suspend (List<String>) -> Unit) {
-    val batches = recipients.chunked(8).iterator()
-    if (!batches.hasNext()) return
-    val first = batches.next()
-    val epoch = submitFirstChatBatch(authorizedEpoch) { publish(first) }
-    for (batch in batches) {
-        verify(authorizedEpoch() == epoch, "GROUP_CHANGED")
-        publish(batch)
-    }
-}
-
-/** Retry only an explicit pre-SCTP refusal. The caller bounds this wait and serializes packets. */
-private suspend fun submitFirstChatBatch(authorizedEpoch: () -> Long?, publish: suspend () -> Unit): Long {
-    while (true) {
-        val epoch = authorizedEpoch()
-        if (epoch != null) {
-            try {
-                publish()
-                return epoch
-            } catch (_: io.livekit.android.e2ee.ChirpDataKeyNotReady) {
-                // The SDK rechecked the lease after waiting for the data channel. It did not send this batch.
-            }
-        }
-        kotlinx.coroutines.delay(20)
+        audioMonitor.captureModule = null
     }
 }

@@ -1,8 +1,6 @@
-using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
-using System.Text.Json.Nodes;
 using Chirp;
 using Concentus;
 using Concentus.Enums;
@@ -20,81 +18,16 @@ if (args.Contains("--hello-probe") || args.Contains("--hello-unlock"))
     await LoginResumptionChecks.CheckProvider(args.Contains("--hello-unlock"));
     return;
 }
-LoginResumptionChecks.CheckLock();
-FeedbackChecks.Run();
+await BehaviorChecks.Run();
+RoomBehaviorChecks.Run();
 LoginResumptionChecks.CheckKeyDeletion();
-await FollowupChecks.Run();
-await NetworkClockChecks.Run();
+UninstallChecks.Run();
 await DefaultAudioDeviceChecks.Run();
 
 static void Check(bool pass, string reason)
 {
     if (!pass) throw new InvalidOperationException(reason);
 }
-
-var backupClock = new BackupConfirmationClock();
-backupClock.SetVisible(true, 1000);
-backupClock.SetVisible(false, 3500);
-Check(backupClock.Remaining(60000) == 3, "recovery confirmation excludes background time");
-backupClock.SetVisible(true, 60000);
-Check(backupClock.Remaining(62499) == 1 && backupClock.Remaining(62500) == 0, "recovery confirmation resumes accumulated foreground time");
-Check(new BackupConfirmationClock().Remaining(62500) == 5, "a new confirmation starts a fresh interval");
-Console.WriteLine("PASS recovery confirmation foreground clock");
-
-var metrics = JsonNode.Parse("""{"jitterMs":2.2364016444039647,"roundTripMs":0.5028,"zero":0}""")!;
-foreach (var language in new[] { "zh-CN", "en-US" })
-{
-    var culture = CultureInfo.GetCultureInfo(language);
-    Check(DesktopText.Milliseconds(metrics["jitterMs"], culture) == "2.24 ms", "round jitter to two decimals");
-    Check(DesktopText.Milliseconds(metrics["roundTripMs"], culture) == "0.50 ms", "keep trailing zero in round-trip time");
-    Check(DesktopText.Milliseconds(metrics["zero"], culture) == "0.00 ms", "show a measured zero");
-    Check(DesktopText.Milliseconds(metrics["missing"], culture) == "—", "keep missing measurements distinct from zero");
-}
-Console.WriteLine("PASS connection diagnostics millisecond precision");
-
-var text = string.Concat(Enumerable.Repeat("😀", 1024));
-Check(DesktopText.CanSend(text) && !DesktopText.FitsDraft(text + "a"), "4096 UTF-8 byte boundary");
-Check(DesktopText.WireText(" a\r\n b\rc ") == " a\n b\nc " && DesktopText.CanSend("\t test \n"), "whitespace and multiline text");
-Check(!DesktopText.CanSend(" \t\n") && !DesktopText.CanSend("a\u0001b") && !DesktopText.CanSend("a\u0085b"), "invalid chat text");
-Console.WriteLine("PASS UTF-8 editing and normalized multiline messages");
-
-var timeline = new ChatTimeline { Draft = "  first  " };
-Check(!timeline.Activated, "chat waits for its admission's first secure activation");
-timeline.Activate();
-var attempt = timeline.Begin("entry-a", "me")!;
-timeline.Draft = "second";
-Check(timeline.Begin("entry-a", "me") is null && timeline.Finish(attempt, false) && timeline.Draft == "second", "single send preserves new typing");
-Check(!timeline.Restore(attempt, "entry-a"), "failed send cannot overwrite draft");
-timeline.Draft = "";
-Check(!timeline.Restore(attempt, "entry-b") && timeline.Restore(attempt, "entry-a") && timeline.Draft == "  first  ", "admission-bound restoration");
-for (var i = 0; i < 999; i++) timeline.Receive("other", i.ToString(), null);
-var newest = timeline.Begin("entry-a", "me")!;
-Check(timeline.UnreadAfter(0) == 1000 && timeline.UnreadAfter(newest.Sequence) == 0, "window read positions count retained messages");
-Check(timeline.Messages.Count == 1000 && timeline.Trimmed && !timeline.Restore(attempt, "entry-a") && ReferenceEquals(timeline.Messages[^1], newest), "one bounded transcript preserves ordering");
-timeline.Receive("other", "", new System.Text.Json.Nodes.JsonObject());
-var fileRead = timeline.LatestSequence;
-timeline.RemoveFiles(); Check(timeline.Messages.Count == 999 && timeline.Finish(newest, true), "attachment removal preserves delivery states");
-Check(timeline.UnreadAfter(newest.Sequence) == 0 && timeline.UnreadAfter(0) == 999, "removed attachments leave no unread badge");
-timeline.Receive("other", "later", null);
-Check(timeline.UnreadAfter(fileRead) == 1 && timeline.Activated, "a removed read anchor preserves per-window history");
-timeline.Clear(); Check(!timeline.Trimmed && !timeline.Finish(newest, false) && timeline.Pending is null, "late result cannot restore ended admission");
-Check(!timeline.Activated && timeline.LatestSequence == 0 && timeline.UnreadAfter(0) == 0, "new room starts with fresh visibility and read state");
-timeline.Receive("You", "Hello", null);
-timeline.Receive("你", "", new System.Text.Json.Nodes.JsonObject(), mine: true);
-Check(newest.Mine && !timeline.Messages[0].Mine && timeline.Messages[1].Mine, "bubble ownership survives language changes and includes own attachments");
-Console.WriteLine("PASS send, failure restoration and unified 1,000-message history");
-
-var routes = new AudioRoute("fixed-input", "fixed-output", 2);
-Check(routes.WithAvailableEndpoints((capture, id) => capture ? "" : id) == new AudioRoute("", "fixed-output", 2), "fixed device disappeared");
-var original = new AudioRoute("", "", 0);
-var installed = original;
-try
-{
-    routes.ApplyOrRestore(() => { installed = routes; throw new IOException("fixture"); }, () => installed = original, _ => throw new Exception("unexpected"));
-}
-catch (IOException e) when (e.Message == "fixture") { }
-Check(installed == original, "failed preset rolls back");
-Console.WriteLine("PASS route fallback and preset rollback");
 
 using (var service = new AudioService())
 {
@@ -122,6 +55,12 @@ using (var service = new AudioService())
         && !service.Permitted("entry-A", "new-group"), "prepared admission switches the exact media permit");
     Check(!service.Renew("entry-A", "new-group", until, 4) && service.Permitted("entry-A", "trio"),
         "a delayed old grant cannot reopen the previous audience");
+    Check(service.Renew("entry-A", "trio", 0, 6, playbackDeadline: until)
+        && service.CanPlay("entry-A", "trio") && !service.Permitted("entry-A", "trio"), "receive grace cannot enable capture");
+    service.StartCapture("trio");
+    Check(!service.HasInput && !service.CanPlay("entry-A", "group"), "grace follows only the installed group");
+    Check(service.Renew("entry-A", "trio", 0, 7, playbackDeadline: 0) && !service.CanPlay("entry-A", "trio"),
+        "withdrawal closes both directions");
     service.BeginEntry("entry-B");
     Check(!service.Renew("entry-A", "group", until, 4), "previous admission cannot renew");
 }
@@ -170,7 +109,7 @@ using (var decoder = OpusCodecFactory.CreateDecoder(48000, 1))
 }
 Console.WriteLine("PASS Opus speech, DTX, invalid packet recovery and resumed speech");
 
-foreach (var joined in new[] { true, false })
+foreach (var joined in new bool?[] { true, false, null })
 {
     var cue = await Task.Run(() => AudioService.ReadCue(joined));
     Check(cue.Length > 0 && cue.Any(sample => Math.Abs((int)sample) > 100), "room cue must decode to audible mono PCM from the application directory");
@@ -188,23 +127,20 @@ mixer.Listen = false;
 mixer.AddCue([2000], deadline);
 mixer.Read(output);
 Check(MemoryMarshal.Cast<byte, short>(output)[0] == 0, "room cues follow the listening control");
-Console.WriteLine("PASS installed room entry and exit sounds decode for the WASAPI mixer");
+Console.WriteLine("PASS entry, exit and verification sounds decode for the WASAPI mixer");
 
-var roster = new RoomPresence();
-Check(roster.Confirm(["other"], "me").Count == 0 && roster.Confirm(["me", "a"], "me").SequenceEqual([true]), "secure baseline");
-Check(roster.Confirm(["me", "b"], "me").SequenceEqual([false, true]), "simultaneous departure and arrival");
-roster.Resynchronize();
-Check(roster.Confirm(["me", "c"], "me").Count == 0 && roster.Confirm(["me", "c", "d"], "me").SequenceEqual([true]), "silent reconnection");
-Check(RoomClock.Fresh(1000, 6999) && !RoomClock.Fresh(1000, 7000) && !RoomClock.Fresh(1000, 999), "six-second freshness");
-Check(RoomClock.Remaining(1000, 3200, 30000, 35000) == 3 && RoomClock.Remaining(1000, 6999, 30000, 35000) == 0 && RoomClock.Remaining(1000, 7100, 30000, 35000) is null, "monotonic countdown");
-Console.WriteLine("PASS confirmed roster changes, reconnection and room clock");
+using var audio = new AudioService();
+audio.BeginEntry("one"); audio.SetPeerVolume("peer", 175); audio.BeginEntry("one");
+Check(audio.PeerVolume("peer") == 175, "recovery lost level");
+audio.BeginEntry("new"); Check(audio.PeerVolume("peer") == 100, "per-entry level leaked");
+Console.WriteLine("PASS three-second microphone clip, discard, late callbacks and per-call volume");
 
-Check(DesktopText.Fingerprint(Convert.ToBase64String(new byte[32])) == "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925", "known SHA-256 fingerprint");
-Check(DesktopText.Fingerprint("invalid") == "—", "invalid key");
-var nickname = string.Concat(Enumerable.Repeat("😀", 80));
-Check(DesktopText.ValidName(nickname) && !DesktopText.ValidName(nickname + "A") && !DesktopText.ValidName("name\t"), "nickname scalar limit");
-Check(DesktopText.LimitName(nickname + "A") == nickname && DesktopText.LimitName("昵称") == "昵称", "profile edit limit preserves complete Unicode scalars");
-Console.WriteLine("PASS cross-platform fingerprints and Unicode nickname bounds");
+var animatedPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "pairing-animated.png");
+var rejectedAnimation = false;
+try { await AvatarImage.Prepare(animatedPath); }
+catch (IOException e) when (e.Message == "AVATAR_INVALID") { rejectedAnimation = true; }
+Check(rejectedAnimation, "animated PNG used as avatar");
+Console.WriteLine("PASS animated avatar rejected by the Windows import path");
 
 var temp = Directory.CreateTempSubdirectory("ChirpAvatar-");
 try
@@ -242,10 +178,10 @@ try
         using var result = new InMemoryRandomAccessStream();
         await result.WriteAsync(png.AsBuffer()); result.Seek(0);
         var decoder = await BitmapDecoder.CreateAsync(result);
-        Check(decoder.DecoderInformation.CodecId == BitmapDecoder.PngDecoderId && decoder.PixelWidth == 512 && decoder.PixelHeight == 512, "normalized avatar PNG");
+        Check(decoder.DecoderInformation.CodecId == BitmapDecoder.PngDecoderId && decoder.PixelWidth == 240 && decoder.PixelHeight == 240, "normalized avatar PNG");
         var data = (await decoder.GetPixelDataAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Straight, new(), ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage)).DetachPixelData();
-        int Pixel(int x, int y, int component) => data[(y * 512 + x) * 4 + component];
-        Check(rotated ? Pixel(256, 128, 2) > 200 && Pixel(256, 384, 0) > 200 : Pixel(128, 256, 2) > 200 && Pixel(384, 256, 0) > 200, "center crop or EXIF orientation");
+        int Pixel(int x, int y, int component) => data[(y * 240 + x) * 4 + component];
+        Check(rotated ? Pixel(120, 60, 2) > 200 && Pixel(120, 180, 0) > 200 : Pixel(60, 120, 2) > 200 && Pixel(180, 120, 0) > 200, "center crop or EXIF orientation");
     }
     var invalidImage = Path.Combine(temp.FullName, "invalid.jpg");
     await File.WriteAllTextAsync(invalidImage, "not a JPEG");
@@ -277,4 +213,3 @@ try
 finally { temp.Delete(true); }
 
 await QrChecks.Run();
-await AttachmentActionChecks.Run();

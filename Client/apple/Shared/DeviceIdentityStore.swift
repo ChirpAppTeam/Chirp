@@ -1,228 +1,345 @@
 import ChirpMLS
 import CryptoKit
 import Foundation
-import Observation
+import LocalAuthentication
 import Security
 
-@MainActor
-protocol IdentityPersistence {
-    func load() throws -> Data?
-    func save(_ data: Data) throws
-    func clear() throws
-}
-
-
-@MainActor
-final class MemoryIdentityPersistence: IdentityPersistence {
-    var data: Data?
-    func load() throws -> Data? { data }
-    func save(_ data: Data) throws { self.data = data }
-    func clear() throws { data = nil }
-}
-
-@MainActor
-final class KeychainIdentityPersistence: IdentityPersistence {
-    private let service: String
-    init(service: String = "cn.youzifeile.chirp.identity.v5") { self.service = service }
-    private var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-         kSecAttrAccount as String: "device-and-trust", kSecAttrSynchronizable as String: false,
-         kSecUseDataProtectionKeychain as String: true]
+struct LocalDevice: Sendable {
+    let bundle: DeviceBundle
+    let keys: DeviceKeys
+    let syncKey: Data
+    struct Application: Sendable {
+        let id: String
+        var name: String? // Only a registration supplies a nickname.
     }
-    func load() throws -> Data? {
-        var request = query; request[kSecReturnData as String] = true; request[kSecMatchLimit as String] = kSecMatchLimitOne
+    var application: Application?
+    var pendingRequest: String? { application?.id }
+    var activating: Bool { application?.name != nil }
+
+    var cbor: CBOR {
+        var fields: [CBOR] = [bundle.cbor, .bytes(keys.raw), .bytes(syncKey),
+                              pendingRequest.map(CBOR.text) ?? .null, .bool(activating)]
+        if let name = application?.name { fields.append(.text(name)) }
+        return .array(fields)
+    }
+    init(bundle: DeviceBundle, keys: DeviceKeys, syncKey: Data, application: Application? = nil) throws {
+        guard syncKey.count == 32 else { throw MLSError.invalid }
+        self.bundle = bundle; self.keys = keys; self.syncKey = syncKey
+        self.application = application
+    }
+    init(_ bytes: Data, core: MLSClient, account: Data) throws {
+        let v = try CBOR.decode(bytes).items
+        guard v.count == 5 || v.count == 6, try v[4].flag == (v.count == 6) else { throw MLSError.invalid }
+        let name = try v.count == 6 ? v[5].string : nil
+        let application: Application?
+        if v[3] == .null {
+            guard name == nil else { throw MLSError.invalid }
+            application = nil
+        } else {
+            let id = try v[3].string
+            _ = try Data(hex: id, count: 32)
+            application = Application(id: id, name: name)
+        }
+        try self.init(bundle: DeviceBundle(v[0]), keys: DeviceKeys(raw: v[1].blob), syncKey: v[2].blob, application: application)
+        let cert = try core.verify(bundle)
+        guard account == bundle.account, try core.publicKeys(keys) == [cert.signing, cert.login, cert.peer] else { throw MLSError.rejected }
+    }
+}
+
+/// One atomic Keychain value per site and account. Only explicit permanent
+/// denials enter this record. A parent certificate remains usable as history.
+struct AuthorizationHistory: Equatable {
+    private(set) var revision: UInt64
+    private(set) var banned = false
+    private(set) var revoked = Set<Data>()
+
+    init(revision: UInt64) { self.revision = revision }
+    init(_ data: Data) throws {
+        let fields = try CBOR.decode(data).items
+        guard fields.count == 3 else { throw MLSError.invalid }
+        revision = try fields[0].number
+        banned = try fields[1].flag
+        for item in try fields[2].items {
+            let id = try item.blob
+            guard id.count == 32, revoked.insert(id).inserted else { throw MLSError.invalid }
+        }
+    }
+    var data: Data {
+        let ids = revoked.sorted { $0.lexicographicallyPrecedes($1) }
+        return CBOR.array([.uint(revision), .bool(banned), .array(ids.map(CBOR.bytes))]).data
+    }
+    func denies(_ device: Data) -> Bool { banned || revoked.contains(device) }
+    func requireAllowed(_ device: Data) throws {
+        guard !denies(device) else { throw ClientFailure(.identityBlacklisted) }
+    }
+    mutating func record(device: Data?, banned: Bool, revoked: Bool, revision next: UInt64?) throws {
+        if let device {
+            guard device.count == 32 else { throw MLSError.invalid }
+            if revoked { self.revoked.insert(device) }
+            else if !banned { try requireAllowed(device) }
+        } else {
+            guard banned && !revoked else { throw MLSError.invalid }
+        }
+        self.banned = self.banned || banned
+        if let next { revision = max(revision, next) }
+    }
+}
+
+struct PairingAttempt: Equatable {
+    let account: Data
+    let device: Data
+}
+
+/// Private items have a user-presence ACL. Public pins and authorization history
+/// are also device-only and never synchronized. No room key is accepted here.
+@MainActor enum DeviceIdentityStore {
+    nonisolated private static let identityService = "cn.youzifeile.chirp.identity.v6"
+
+    nonisolated private static func serviceQuery(_ service: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+         kSecUseDataProtectionKeychain as String: true, kSecAttrSynchronizable as String: false]
+    }
+
+    private static func query(_ account: String) -> [String: Any] {
+        var q = serviceQuery(identityService)
+        q[kSecAttrAccount as String] = account
+        return q
+    }
+
+    // Match the entire local identity service, including orphaned or unreadable
+    // entries. No account selection, decoded key material or server is required.
+    nonisolated static func clearAll(in service: String = identityService) throws {
+        try delete(serviceQuery(service))
+    }
+
+    static func authorize(_ context: LAContext = LAContext(), forRecovery: Bool = false) async throws -> LAContext {
+        let locale = AppLanguage.load().locale
+        let reason: LocalizedMessage = forRecovery ? "验证身份以重新登录 Chirp" : "验证身份以使用本机设备密钥"
+        let policy: LAPolicy = forRecovery ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication
+        if forRecovery { context.localizedFallbackTitle = LocalizedMessage("手动登录").localized(in: locale) }
+        do {
+            guard try await context.evaluatePolicy(policy, localizedReason: reason.localized(in: locale)) else { throw ClientFailure(.localUnlockFailed) }
+        } catch {
+            context.invalidate()
+            throw ClientFailure(.localUnlockFailed)
+        }
+        return context
+    }
+    private static func read(_ name: String, _ context: LAContext? = nil) throws -> Data? {
+        var q = query(name)
+        q[kSecReturnData as String] = true
+        if let context { q[kSecUseAuthenticationContext as String] = context }
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else { throw V5IdentityError.invalid }
+        guard status == errSecSuccess, let data = result as? Data else { throw ClientFailure(.localUnlockFailed) }
         return data
     }
-    func clear() throws {
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw V5IdentityError.invalid }
+    private static func write(_ name: String, data: Data, context: LAContext? = nil) throws {
+        var q = query(name)
+        if let context { q[kSecUseAuthenticationContext as String] = context }
+        let update = [kSecValueData as String: data] as CFDictionary
+        let status = SecItemUpdate(q as CFDictionary, update)
+        if status == errSecSuccess { return }
+        guard status == errSecItemNotFound else { throw ClientFailure(.localUnlockFailed) }
+        q[kSecValueData as String] = data
+        if context != nil {
+            guard let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, .userPresence, nil)
+            else { throw ClientFailure(.localUnlockFailed) }
+            q[kSecAttrAccessControl as String] = acl
+        } else { q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }
+        guard SecItemAdd(q as CFDictionary, nil) == errSecSuccess else { throw ClientFailure(.localUnlockFailed) }
     }
-    func save(_ data: Data) throws {
-        let updates: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
-        let status = SecItemUpdate(query as CFDictionary, updates as CFDictionary)
-        if status == errSecItemNotFound {
-            var request = query; updates.forEach { request[$0.key] = $0.value }
-            guard SecItemAdd(request as CFDictionary, nil) == errSecSuccess else { throw V5IdentityError.invalid }
-        } else if status != errSecSuccess { throw V5IdentityError.invalid }
+    private static func remove(_ name: String, context: LAContext? = nil) throws {
+        var q = query(name)
+        if let context { q[kSecUseAuthenticationContext as String] = context }
+        try delete(q)
     }
-}
+    nonisolated private static func delete(_ q: [String: Any]) throws {
+        let status = SecItemDelete(q as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw ClientFailure(.localUnlockFailed) }
+    }
+    static func generation(_ site: ServerConnection) throws -> UInt64 {
+        guard let data = try read("server/" + site.pinAuthority) else { return 0 }
+        let a = try CBOR.decode(data).items
+        guard a.count == 3, try a[0].blob == site.sid, try a[1].blob == site.pin else { throw ClientFailure(.serverConfigurationChanged) }
+        return try a[2].number
+    }
+    static func remember(_ site: ServerConnection, generation g: UInt64) throws {
+        let floor = try generation(site)
+        guard g > 0, g >= floor else { throw ClientFailure(.serverConfigurationChanged) }
+        if g > floor { try write("server/" + site.pinAuthority, data: CBOR.array([.bytes(site.sid), .bytes(site.pin), .uint(g)]).data) }
+    }
+    struct AccountChoice: Identifiable, Equatable {
+        let id: Data
+        let hasPendingIdentity: Bool
+    }
 
-private struct StoredIdentity: Codable {
-    var version = 5
-    var privateKey: Data
-    var bound = false
-    var device: V5Device?
-}
+    static func accountScope(_ site: ServerConnection) -> String {
+        let scope = CBOR.array([.bytes(site.sid), .text(site.origin), .bytes(site.pin)])
+        return Data(SHA384.hash(data: scope.data)).hexString
+    }
 
-private struct IdentityVault: Codable {
-    var activeScope = ""
-    var identities: [String: StoredIdentity] = [:]
-    var enrollmentCandidates: [String: StoredIdentity] = [:]
-}
+    // Even enumerating attributes of a protected item can require user
+    // presence. Keep the picker and selection in one public, device-only
+    // record for this site. Neither authorizes access to the keys.
+    struct AccountIndex {
+        fileprivate(set) var selected: Data?
+        fileprivate var saved = Set<Data>()
+        fileprivate var pending = Set<Data>()
 
-// This application-lifetime owner intentionally survives logout and SSO kicks.
-// Only temporary MLS material belongs to LoginSession/GroupSession teardown.
-@MainActor @Observable
-final class DeviceIdentityStore {
-    private let persistence: any IdentityPersistence
-    private var state: StoredIdentity?
-    private var vault = IdentityVault()
-    private(set) var currentScope = ""
-    private(set) var failure: ClientFailure?
-    private(set) var revision: UInt64 = 0
-
-    init(persistence: any IdentityPersistence) {
-        self.persistence = persistence
-        do {
-            if let data = try persistence.load() {
-                let loaded = try JSONDecoder().decode(IdentityVault.self, from: data)
-                guard loaded.activeScope.isEmpty ? loaded.identities.isEmpty : loaded.identities[loaded.activeScope] != nil,
-                      loaded.enrollmentCandidates.values.allSatisfy({ !$0.bound }) else { throw V5IdentityError.invalid }
-                for (scope, value) in Array(loaded.identities) + Array(loaded.enrollmentCandidates) {
-                    let parts = scope.split(separator: "|", omittingEmptySubsequences: false)
-                    guard parts.count == 2, !parts[1].isEmpty,
-                          try ServerAddress.identityOrigin(ServerAddress.origin(String(parts[0]))) == String(parts[0]),
-                          value.version == 5, value.privateKey.count == 32, !value.bound || value.device != nil else {
-                        throw V5IdentityError.invalid
-                    }
-                    if let device = value.device {
-                        guard try Curve25519.Signing.PrivateKey(rawRepresentation: value.privateKey).publicKey.rawRepresentation.base64EncodedString() == device.leafKey else { throw V5IdentityError.wrongDevice }
-                    }
-                }
-                vault = loaded; currentScope = loaded.activeScope; state = loaded.identities[currentScope]
+        var choices: [AccountChoice] {
+            saved.union(pending).sorted { $0.lexicographicallyPrecedes($1) }.map {
+                AccountChoice(id: $0, hasPendingIdentity: pending.contains($0))
             }
-        } catch { failure = ClientFailure(.v5IdentityInvalid) }
-    }
-
-    var isEnrolled: Bool { state?.device != nil && failure == nil }
-    var device: V5Device? { state?.device }
-    var fingerprint: String { guard let key = state?.device?.accountKey else { return "" }; return (try? V5Crypto.fingerprint(key)) ?? "" }
-    var canEnroll: Bool { isBound && state?.device?.certificates.last?.canEnroll == true }
-
-    private func persist(_ next: StoredIdentity) throws {
-        guard failure == nil, !currentScope.isEmpty else { throw V5IdentityError.invalid }
-        var updated = vault; updated.activeScope = currentScope; updated.identities[currentScope] = next
-        try persistence.save(JSONEncoder().encode(updated))
-        vault = updated; state = next; revision &+= 1
-    }
-    private func requireState() throws -> StoredIdentity {
-        guard failure == nil else { throw V5IdentityError.invalid }
-        return state ?? StoredIdentity(privateKey: Curve25519.Signing.PrivateKey().rawRepresentation)
-    }
-    func requireDevice() throws -> V5Device {
-        guard failure == nil, let value = state?.device else { throw V5IdentityError.notEnrolled }
-        try value.validate()
-        return value
-    }
-
-    var savedScopes: [String] { vault.identities.keys.sorted() }
-    var isBound: Bool { state?.bound == true && isEnrolled }
-    func select(origin: String, accountID: String) throws {
-        guard failure == nil else { throw IdentitySetupError.invalid("本机身份存储损坏，请恢复或清空本机数据，不能自动重建账号根。") }
-        guard !accountID.isEmpty, !accountID.contains("|"),
-              try ServerAddress.identityOrigin(ServerAddress.origin(origin)) == origin else { throw V5IdentityError.invalid }
-        currentScope = origin + "|" + accountID; state = vault.identities[currentScope]; revision &+= 1
-    }
-    func selectSavedScope(_ scope: String) throws {
-        guard vault.identities[scope] != nil, failure == nil else { throw V5IdentityError.invalid }
-        currentScope = scope; state = vault.identities[scope]; revision &+= 1
-    }
-    func clearAll() throws {
-        try persistence.clear(); state = nil; vault = IdentityVault(); currentScope = ""; failure = nil; revision &+= 1
-    }
-    func makeCandidate(rootSeed: Data) throws -> V5Device {
-        let root = try Curve25519.Signing.PrivateKey(rawRepresentation: rootSeed)
-        let key = Curve25519.Signing.PrivateKey()
-        let accountKey = root.publicKey.rawRepresentation.base64EncodedString()
-        let now = Int64(Date().timeIntervalSince1970)
-        var certificate = V5Certificate(accountKey: accountKey, deviceKey: key.publicKey.rawRepresentation.base64EncodedString(), issuerKey: accountKey, parentHash: "", serial: V5Crypto.random(16).base64EncodedString(), canEnroll: true, notBefore: now, notAfter: now + V5Crypto.deviceLifetime)
-        certificate.signature = try V5Crypto.sign(rootSeed, certificate.message)
-        let device = V5Device(accountKey: accountKey, certificates: [certificate])
-        try persist(StoredIdentity(privateKey: key.rawRepresentation, bound: false, device: device))
-        return device
-    }
-    func markBound() throws { guard var value = state, value.device != nil else { throw V5IdentityError.notEnrolled }; value.bound = true; try persist(value) }
-    // Recovery/enrollment cannot overwrite the active key until the server has
-    // accepted its replacement. Persist candidates separately for lost replies.
-    func enrollmentCandidate() throws -> DeviceIdentityStore {
-        guard failure == nil else { throw V5IdentityError.invalid }
-        let candidate = DeviceIdentityStore(persistence: MemoryIdentityPersistence())
-        candidate.currentScope = currentScope
-        candidate.state = vault.enrollmentCandidates[currentScope]
-        candidate.vault.identities[currentScope] = candidate.state
-        return candidate
-    }
-    func saveEnrollmentCandidate(_ candidate: DeviceIdentityStore) throws {
-        guard failure == nil, candidate.failure == nil, candidate.currentScope == currentScope,
-              var value = candidate.state else { throw V5IdentityError.invalid }
-        value.bound = false
-        var updated = vault
-        updated.enrollmentCandidates[currentScope] = value
-        try persistence.save(JSONEncoder().encode(updated)); vault = updated
-    }
-    func activateEnrollmentCandidate(_ candidate: DeviceIdentityStore) throws {
-        guard failure == nil, candidate.currentScope == currentScope,
-              var value = candidate.state, try candidate.requireDevice() == vault.enrollmentCandidates[currentScope]?.device else { throw V5IdentityError.invalid }
-        value.bound = true
-        var updated = vault; updated.activeScope = currentScope; updated.identities[currentScope] = value
-        updated.enrollmentCandidates.removeValue(forKey: currentScope)
-        try persistence.save(JSONEncoder().encode(updated))
-        vault = updated; state = value; revision &+= 1
-    }
-    func signIdentityMessage(_ message: Data) throws -> String {
-        guard let value = state, failure == nil else { throw V5IdentityError.notEnrolled }
-        return try V5Crypto.sign(value.privateKey, message)
-    }
-
-    func preparePairingKey(replacing: Bool = false) throws -> String {
-        let value = try replacing ? StoredIdentity(privateKey: Curve25519.Signing.PrivateKey().rawRepresentation, bound: false) : requireState()
-        guard value.device == nil else { throw V5IdentityError.changed }
-        try persist(value)
-        return try Curve25519.Signing.PrivateKey(rawRepresentation: value.privateKey).publicKey.rawRepresentation.base64EncodedString()
-    }
-
-    // Called only after the pairing session has verified both SAS MACs and the
-    // user has confirmed the exact candidate. Never import private root keys.
-    func issuePairedDevice(_ request: DevicePairingRequest, issuer: V5Device, canEnroll: Bool) throws -> V5Device {
-        try request.validate()
-        guard currentScope == request.origin + "|" + request.accountID, try requireDevice() == issuer,
-              issuer.accountKey == request.accountKey, self.canEnroll,
-              issuer.certificates.count < V5Crypto.maxChain, issuer.leafKey != request.deviceKey else { throw V5IdentityError.untrusted }
-        let now = Int64(Date().timeIntervalSince1970)
-        var certificate = V5Certificate(accountKey: issuer.accountKey, deviceKey: request.deviceKey, issuerKey: issuer.leafKey,
-            parentHash: issuer.certificates.last!.digest, serial: V5Crypto.random(16).base64EncodedString(), canEnroll: canEnroll,
-            notBefore: now, notAfter: min(now + V5Crypto.deviceLifetime, issuer.notAfter))
-        certificate.signature = try signIdentityMessage(certificate.message)
-        let device = V5Device(accountKey: issuer.accountKey, certificates: issuer.certificates + [certificate])
-        try device.validate()
-        return device
-    }
-
-    func acceptPairedDevice(_ approval: DevicePairingApproval, request: DevicePairingRequest, issuer: V5Device) throws {
-        try request.validate(); try approval.validate(request: request, issuer: issuer)
-        var value = try requireState()
-        guard currentScope == request.origin + "|" + request.accountID, value.device == nil,
-              try Curve25519.Signing.PrivateKey(rawRepresentation: value.privateKey).publicKey.rawRepresentation.base64EncodedString() == request.deviceKey else { throw V5IdentityError.wrongDevice }
-        value.device = approval.device
-        try persist(value)
-    }
-
-    func entryBinding(login: ClientSession, admission: RoomAdmission, mlsKey: String, policy: V5RoomPolicy) throws -> V5EntryBinding {
-        let device = try requireDevice()
-        guard let value = state, login.deviceIdentity == device else { throw V5IdentityError.wrongDevice }
-        guard policy == .mutual(origin: ServerAddress.identityOrigin(login.connection.passkeyOrigin), roomID: admission.roomID) else {
-            throw V5IdentityError.untrusted
         }
-        let now = Int64(Date().timeIntervalSince1970)
-        var binding = V5EntryBinding(device: device, origin: policy.origin, roomID: admission.roomID, trustID: policy.trustID, policyHash: policy.digest,
-            identity: admission.identity, mlsKey: mlsKey, nonce: V5Crypto.random().base64EncodedString(), notBefore: now,
-            notAfter: min(now + V5Crypto.entryLifetime, Int64(login.expiresAt.timeIntervalSince1970), device.notAfter))
-        binding.signature = try V5Crypto.sign(value.privateKey, binding.message)
-        try binding.validate(policy: policy)
-        return binding
+
+        fileprivate func contains(_ id: Data) -> Bool { saved.contains(id) || pending.contains(id) }
+
+        init(_ data: Data? = nil) throws {
+            guard let data else { return }
+            let fields = try CBOR.decode(data).items
+            guard fields.count == 3 else { throw MLSError.invalid }
+            func ids(_ field: CBOR) throws -> Set<Data> {
+                var ids = Set<Data>()
+                for value in try field.items {
+                    let id = try value.blob
+                    guard id.count == 32, ids.insert(id).inserted else { throw MLSError.invalid }
+                }
+                return ids
+            }
+            saved = try ids(fields[1])
+            pending = try ids(fields[2])
+            if fields[0] != .null {
+                let id = try fields[0].blob
+                guard contains(id) else { throw MLSError.invalid }
+                selected = id
+            }
+        }
+
+        var data: Data {
+            func list(_ ids: Set<Data>) -> CBOR {
+                .array(ids.sorted { $0.lexicographicallyPrecedes($1) }.map(CBOR.bytes))
+            }
+            return CBOR.array([selected.map(CBOR.bytes) ?? .null, list(saved), list(pending)]).data
+        }
+    }
+
+    static func accountIndex(_ site: ServerConnection) throws -> AccountIndex {
+        try AccountIndex(read("accounts/" + accountScope(site)))
+    }
+
+    static func select(_ account: Data, site: ServerConnection) throws {
+        var index = try accountIndex(site)
+        guard index.contains(account) else { throw ClientFailure(.deviceIdentityRequired) }
+        index.selected = account
+        try write("accounts/" + accountScope(site), data: index.data)
+    }
+
+    static func selected(_ site: ServerConnection) throws -> Data? {
+        try accountIndex(site).selected
+    }
+
+    // Only public identifiers survive an interrupted exchange. Neither a
+    // reminder nor a directory match authorizes login, pickup or revocation.
+    static func pairingAttempt(_ site: ServerConnection) throws -> PairingAttempt? {
+        guard let data = try read("pair-attempt/" + accountScope(site)) else { return nil }
+        guard data.count == 64 else { throw MLSError.invalid }
+        return PairingAttempt(account: data.prefix(32), device: Data(data.suffix(32)))
+    }
+    static func rememberAttempt(_ attempt: PairingAttempt?, site: ServerConnection) throws {
+        let key = "pair-attempt/" + accountScope(site)
+        guard let attempt else { return try remove(key) }
+        guard attempt.account.count == 32, attempt.device.count == 32 else { throw MLSError.invalid }
+        try write(key, data: attempt.account + attempt.device)
+    }
+    static func issuedFingerprints(_ site: ServerConnection, account: Data) throws -> [Data] {
+        guard let data = try read("pair-review/" + accountScope(site) + "/" + account.hexString) else { return [] }
+        return try CBOR.decode(data).items.map {
+            let fp = try $0.blob
+            guard fp.count == 48 else { throw MLSError.invalid }
+            return fp
+        }
+    }
+    static func reviewPairing(_ site: ServerConnection, account: Data, fingerprint: Data, keep: Bool) throws {
+        guard account.count == 32, fingerprint.count == 48 else { throw MLSError.invalid }
+        var list = try issuedFingerprints(site, account: account)
+        list.removeAll { $0 == fingerprint }
+        if keep { list.append(fingerprint) }
+        let key = "pair-review/" + accountScope(site) + "/" + account.hexString
+        if list.isEmpty { return try remove(key) }
+        try write(key, data: CBOR.array(list.map(CBOR.bytes)).data)
+    }
+    static func load(_ site: ServerConnection, account: Data, context: LAContext) throws -> LocalDevice {
+        guard let device = try saved(site, account: account, context: context) else {
+            throw ClientFailure(.deviceIdentityRequired)
+        }
+        return device
+    }
+    static func saved(_ site: ServerConnection, account: Data, context: LAContext) throws -> LocalDevice? {
+        guard let raw = try read("keys/" + accountScope(site) + "/" + account.hexString, context) else { return nil }
+        return try LocalDevice(raw, core: MLSClient(sid: site.sid, origin: site.origin), account: account)
+    }
+    static func save(_ device: LocalDevice, site: ServerConnection, context: LAContext) throws {
+        try store(device, site: site, pending: false, context: context)
+    }
+    // Keep an applicant or verified child separate from the usable device until
+    // fresh login and the signed snapshot both succeed. Both records have the same ACL.
+    static func stage(_ device: LocalDevice, site: ServerConnection, context: LAContext) throws {
+        try store(device, site: site, pending: true, context: context)
+    }
+    private static func store(_ device: LocalDevice, site: ServerConnection, pending: Bool, context: LAContext) throws {
+        let scope = accountScope(site), account = device.bundle.account
+        var index = try accountIndex(site)
+        let prefix = pending ? "pending/" : "keys/"
+        try write(prefix + scope + "/" + account.hexString, data: device.cbor.data, context: context)
+        if pending { index.pending.insert(account) } else { index.saved.insert(account) }
+        index.selected = account
+        try write("accounts/" + scope, data: index.data)
+    }
+    static func pending(_ site: ServerConnection, account: Data, context: LAContext) throws -> LocalDevice? {
+        guard let data = try read("pending/" + accountScope(site) + "/" + account.hexString, context) else { return nil }
+        return try LocalDevice(data, core: MLSClient(sid: site.sid, origin: site.origin), account: account)
+    }
+    static func finishPending(_ site: ServerConnection, device: LocalDevice, context: LAContext) throws {
+        guard let p = try pending(site, account: device.bundle.account, context: context), p.bundle == device.bundle else { return }
+        let scope = accountScope(site), account = device.bundle.account
+        var index = try accountIndex(site)
+        index.pending.remove(account)
+        if index.selected == account && !index.saved.contains(account) { index.selected = nil }
+        // Remove the selection before deleting a rejected account's last
+        // identity so an interruption cannot cause an unintended unlock.
+        try write("accounts/" + scope, data: index.data)
+        try remove("pending/" + scope + "/" + account.hexString, context: context)
+    }
+
+    static func acceptFriends(_ response: CBOR, site: ServerConnection, local: LocalDevice) throws -> FriendList {
+        let key = "sync/" + site.sid.hexString + "/" + local.bundle.account.hexString
+        let previous = try read(key)
+        let (list, record) = try FriendList.checked(response, for: local, previous: previous)
+        if let record, record != previous { try write(key, data: record) }
+        return list
+    }
+
+    private static func historyKey(_ site: ServerConnection, _ account: Data) -> String {
+        let scope = CBOR.array([.bytes(site.sid), .text(site.origin), .bytes(site.pin), .bytes(account)])
+        return "authorization/" + Data(SHA384.hash(data: scope.data)).hexString
+    }
+    static func history(_ site: ServerConnection, _ account: Data) throws -> AuthorizationHistory {
+        if let data = try read(historyKey(site, account)) { return try AuthorizationHistory(data) }
+        return AuthorizationHistory(revision: 0)
+    }
+    @discardableResult static func recordStatus(_ site: ServerConnection, account: Data, device: Data?, generation: UInt64,
+                                              revision: UInt64?, banned: Bool, revoked: Bool) throws -> Bool {
+        // Re-read both floors after network I/O. No suspension between read and write.
+        try remember(site, generation: generation)
+        let old = try history(site, account)
+        var next = old
+        try next.record(device: device, banned: banned, revoked: revoked, revision: revision)
+        if next != old { try write(historyKey(site, account), data: next.data) }
+        // Rust checked the request's original floor. A concurrent refresh may
+        // have advanced it. Keep any verified denial, but reject the late snapshot.
+        if let revision, revision < old.revision { throw ClientFailure(.authorizationStale) }
+        return next.banned != old.banned || next.revoked != old.revoked
     }
 }

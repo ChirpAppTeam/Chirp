@@ -1,0 +1,97 @@
+--- a/Client/apple/Voice/ChirpVoiceReceiver.mm
++++ b/Client/apple/Voice/ChirpVoiceReceiver.mm
+@@ -3,6 +3,8 @@
+
+ #import <LiveKitWebRTC/RTCRtpSender.h>
+ #include <algorithm>
++#include <mutex>
++#include <CommonCrypto/CommonDigest.h>
+ #include <cstring>
+ #include "api/crypto/frame_decryptor_interface.h"
+ #include "api/crypto/frame_encryptor_interface.h"
+@@ -49,6 +51,55 @@
+   }
+ }
+
++
++// Temporary synthetic room measurement only. Remove this patch before building
++// an application. A digest covers a whole run of 32 protected packets.
++class Measurement {
++ public:
++  void record(bool tx, std::span<const uint8_t> wire, uint64_t start, uint64_t finish) {
++    std::lock_guard<std::mutex> guard(lock_);
++    const char *side = tx ? "send" : "receive";
++    times_.push_back(finish - start);
++    if (last_ && start >= last_) intervals_.push_back(start - last_);
++    last_ = start;
++    if (times_.size() == 2000) {
++      for (auto values : {&times_, &intervals_}) {
++        std::sort(values->begin(), values->end());
++        if (!values->empty()) {
++          uint64_t sum = 0;
++          for (auto x : *values) sum += x;
++          fprintf(stderr, "Bridge %s %s count mean p99 max ns %zu %llu %llu %llu\n",
++                  side, values == &times_ ? "callback" : "interval", values->size(),
++                  sum / values->size(), (*values)[values->size() * 99 / 100], values->back());
++        }
++        values->clear();
++      }
++    }
++    if (wire.size() < 31 || wire.size() > 4126) return;
++    const auto *p = wire.data();
++    unsigned i = (p[wire.size() - 14] << 8) | p[wire.size() - 13];
++    if (i == 512) { batch_.clear(); next_ = i; }
++    if (i != next_ || i < 512 || i >= 544) { next_ = 0; return; }
++    batch_.push_back(wire.size() >> 8);
++    batch_.push_back(wire.size() & 255);
++    batch_.insert(batch_.end(), p, p + wire.size());
++    if (++next_ == 544) {
++      uint8_t hash[CC_SHA256_DIGEST_LENGTH];
++      CC_SHA256(batch_.data(), static_cast<CC_LONG>(batch_.size()), hash);
++      char hex[65];
++      for (size_t j = 0; j < sizeof hash; ++j) snprintf(hex + 2*j, 3, "%02x", hash[j]);
++      fprintf(stderr, "Synthetic batch %s %s\n", side, hex);
++      batch_.clear();
++    }
++  }
++ private:
++  std::mutex lock_;
++  std::vector<uint64_t> times_, intervals_;
++  uint64_t last_ = 0;
++  std::vector<uint8_t> batch_;
++  unsigned next_ = 0;
++};
++
+ class VoiceSender : public webrtc::FrameEncryptorInterface {
+  public:
+   explicit VoiceSender(OpenFrame seal) : seal_([seal copy]) {}
+@@ -59,11 +110,14 @@
+
+   int Encrypt(webrtc::MediaType type, uint32_t, std::span<const uint8_t>,
+               std::span<const uint8_t> input, std::span<uint8_t> output, size_t *written) override {
++    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     *written = Process(seal_, input, output, GetMaxCiphertextByteSize(type, input.size()));
++    if (*written) measurement_.record(true, output.first(*written), start, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
+     return *written ? 0 : -1;
+   }
+
+  private:
++  Measurement measurement_;
+   OpenFrame const seal_;
+ };
+
+@@ -83,11 +137,14 @@
+                  std::span<uint8_t> output) override {
+     if (type != webrtc::MediaType::AUDIO || input.size() <= kOverhead ||
+         input.size() > kMaxOpus + kOverhead) return {Status::kFailedToDecrypt, 0};
++    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     size_t written = Process(open_, input, output, input.size() - kOverhead);
++    if (written) measurement_.record(false, input, start, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
+     return {written ? Status::kOk : Status::kFailedToDecrypt, written};
+   }
+
+  private:
++  Measurement measurement_;
+   OpenFrame const open_;
+ };
+ }  // namespace

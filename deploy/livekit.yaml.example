@@ -1,19 +1,19 @@
-# 源码构建与绑定目录方案的配置模板。使用 deploy/compose.yaml 时，在 deploy/livekit.yaml 中填写 rtc.node_ip。
-# 公开成品镜像部署通过根目录 compose.yaml 的 CHIRP_RTC_NODE_IP 设置媒体 IP。
+# 自托管 LiveKit 配置模板。部署前填写公网 IP。
+# 默认部署：Debian 13、Docker bridge 网络，通过 Compose 显式发布所需端口。
+# 启动前必须填写下方 rtc.node_ip，将本文件另存为 deploy/livekit.yaml。
 
-# HTTP 管理与 WebSocket 信令端口；已有 Nginx 负责公网 HTTPS/WSS 和 SSL 证书。
-# 修改此容器端口时，同步修改 Compose 中 app 的 LIVEKIT_HTTP_URL 和 LiveKit 端口映射。
+# HTTP 管理与 WebSocket 信令端口；公网不暴露 /rtc，仅由同网络的 app 内层隧道代理连接 livekit:7880。
 port: 7880
+
+# 不输出日常房间和音轨事件。错误仍可能含信令细节，Compose 不保存容器日志。
+logging:
+  level: error
 
 # 容器内监听所有 IPv4 地址，供 Docker 发布端口与同网络的 app 服务访问。
 # 保留 0.0.0.0，不要填写容器回环地址、宿主机 IP 或 Nginx 的 IP。
-# 宿主机 7880/TCP 由 .env 的 CHIRP_HTTP_PUBLISH_IP=127.0.0.1 仅发布到宿主机回环地址。
+# 7880/TCP 仅在 Compose 内网使用。
 bind_addresses:
   - "0.0.0.0"
-
-# 仅供 Compose 网络内的 app 采集通话质量。不要发布此端口或配置公网反向代理。
-prometheus:
-  port: 6789
 
 rtc:
   # 语音统一使用 UDP 7882，可直接保留；在服务器防火墙/云安全组放行 UDP 7882。
@@ -42,9 +42,9 @@ rtc:
   allow_tcp_fallback: false
   allow_udp_unstable_fallback: false
 
-# 房间不设固定人数上限（0）；保留 Opus 与音频冗余编码支持，不启用视频编码。
+# 与应用的 10 人上限一致。
 room:
-  max_participants: 0
+  max_participants: 10
   enabled_codecs:
     - mime: audio/opus
     - mime: audio/red
@@ -53,16 +53,5 @@ room:
 turn:
   enabled: false
 
-# 容器内回调。deploy/compose.yaml 通过 LIVEKIT_WEBHOOK_API_KEY 选择签名密钥。
-webhook:
-  filter_params:
-    include_events: [room_started, room_finished, participant_joined, participant_left, participant_connection_aborted]
-  urls:
-    - http://app:18115/internal/livekit/webhook
-
-# Compose 用 LIVEKIT_API_KEY 和 LIVEKIT_API_SECRET 生成 LIVEKIT_KEYS，app 使用同一对凭据。
-# 公开 Compose 在 media-keys 卷中生成媒体凭据。运维说明请查阅知识库网站的《服务端配置与运维》。
-
-# 上游 LiveKit 仍可能在入房响应中下发默认公共 STUN 列表，单靠此 YAML 无法阻止。
-# 项目的 Apple、Android SDK 补丁和 Windows Go SDK 构建脚本都会清空外部 ICE 服务器列表。
-# 仅保留客户端与这台自有 LiveKit 之间必需的 ICE/STUN 协议交互，不建立客户端之间的 P2P。
+# 只读挂载 chirp init 生成的密钥映射。
+key_file: /etc/livekit.keys

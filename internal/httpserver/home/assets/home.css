@@ -1,0 +1,488 @@
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#f9fbfc, #0d1b25);
+  --ink: light-dark(#102e40, #edf6fa);
+  --text: light-dark(#415b6b, #c0d1db);
+  --sea: light-dark(#086787, #88d6ed);
+  --line: light-dark(#d7e3e8, #2d4553);
+  --wash: light-dark(#e7f1f5, #193444);
+  --day: url("tide.jpg");
+  --night: var(--day);
+  --tide: var(--day);
+  --gutter: clamp(5vw, 16vw - 7rem, 8vw);
+  font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+@supports (background-image: image-set(url("tide.avif") type("image/avif"))) {
+  :root {
+    --day: image-set(url("tide.avif") type("image/avif"), url("tide.jpg") type("image/jpeg"));
+    --night: image-set(url("tide-night.avif") type("image/avif"), url("tide.jpg") type("image/jpeg"));
+  }
+}
+
+:root:has(#scene:checked) { color-scheme: dark; --tide: var(--night); }
+.sun, .day-label { display: none; }
+:root:has(#scene:checked) .sun { display: block; }
+:root:has(#scene:checked) .moon { display: none; }
+
+@media (prefers-color-scheme: dark) {
+  :root { --tide: var(--night); }
+  :root:has(#scene:checked) { color-scheme: light; --tide: var(--day); }
+  .moon, .night-label, :root:has(#scene:checked) .sun { display: none; }
+  .sun, .day-label, :root:has(#scene:checked) .moon { display: block; }
+}
+
+* { box-sizing: border-box; }
+body, h1, h2, h3, p, ol, fieldset { margin: 0; }
+
+body {
+  container-type: inline-size;
+  background-color: var(--paper);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+.wrap {
+  width: min(76rem, 100% - 2 * var(--gutter));
+  margin-inline: auto;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+svg {
+  display: block;
+  width: 1.25rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+:focus-visible, label:has(input:focus-visible) {
+  outline: 3px solid var(--sea);
+  outline-offset: 4px;
+}
+
+/* Keep the full wingspan below the navigation, even in wide windows. */
+.hero {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  min-height: clamp(34rem, 47vw, 51rem);
+  background-color: #124c62;
+  background-image: linear-gradient(125deg, light-dark(#75a7b9, #0c2834), light-dark(#0f4e6e, #092333));
+  color: white;
+}
+
+.hero::before, .hero::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+}
+
+.hero::before {
+  top: 4.5rem;
+  background: var(--tide) 35% 10% / cover;
+  mask-image: radial-gradient(ellipse 110% 100% at 78% 103%, black 95%, transparent 103%);
+}
+
+.hero::after {
+  background: linear-gradient(105deg, #04263cbd, #062f49a6 30%, transparent 63%),
+              linear-gradient(#05283f67, transparent 25%);
+}
+
+.masthead, nav, .brand, .eyebrow, .guide-link, .guide-heading, .platform,
+label, summary, footer, footer a {
+  display: flex;
+  align-items: center;
+}
+
+.masthead, .guide-heading, summary, footer { justify-content: space-between; }
+.masthead {
+  gap: clamp(1.25rem, 2.7vw, 3rem);
+  padding-block: 1.5rem;
+}
+
+.brand {
+  gap: 0.65rem;
+  font-size: 1.875rem;
+  font-weight: 720;
+  letter-spacing: -0.05em;
+}
+
+.brand img {
+  background-color: #bee0ea;
+  border-radius: 30%;
+}
+
+nav { margin-inline-start: auto; gap: inherit; }
+nav a, footer a {
+  line-height: 2.75rem;
+  font-size: 0.95rem;
+  font-weight: 550;
+}
+
+nav a:hover, footer a:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.35em;
+}
+
+.hero :focus-visible, .hero label:has(input:focus-visible) { outline-color: white; }
+label {
+  position: relative;
+  justify-content: center;
+  border-radius: 3rem;
+}
+
+input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.scene {
+  width: 2.75rem;
+  height: 2.75rem;
+  border: 1px solid #ffffff66;
+  background-color: #ffffff14;
+}
+
+.scene:hover { background-color: #ffffff30; }
+.scene svg { width: 1.375rem; }
+
+.intro {
+  margin-block: auto;
+  padding-block: 2rem clamp(3.75rem, 6vw, 6.25rem);
+}
+
+.eyebrow {
+  gap: 0.75rem;
+  font-weight: 550;
+  letter-spacing: 0.18em;
+  font-size: 0.9375rem;
+}
+
+.eyebrow svg {
+  width: 2.5rem;
+  stroke-width: 3;
+  color: #ffcf78;
+}
+
+.eyebrow:lang(en) {
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+h1 {
+  margin: 0.27em 0 0.3em -0.045em;
+  font-family: "Songti SC", STSong, "Noto Serif CJK SC", serif;
+  font-size: clamp(3.75rem, 6.1vw, 6.5rem);
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+}
+
+h1:lang(en) {
+  font-family: Georgia, "Times New Roman", serif;
+  font-weight: 400;
+  letter-spacing: -0.038em;
+  line-height: 1.07;
+  text-wrap: balance;
+}
+
+h1 span { color: #ffcf78; }
+.description {
+  font-size: clamp(1rem, 1.4vw, 1.2rem);
+  line-height: 1.7;
+  text-wrap: balance;
+}
+
+.guide-link {
+  width: fit-content;
+  gap: 1.5rem;
+  margin-top: 2.25rem;
+  padding: 1rem 1.6rem;
+  background: white;
+  color: #0c3d55;
+  border-radius: 3rem;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.guide-link:hover { background-color: #e6f7fc; }
+.guide-link:active { background-color: #ceeaf3; }
+
+section {
+  padding-block: clamp(3rem, 4.8vw, 5.5rem);
+  outline: none;
+}
+
+h2 {
+  font-size: clamp(1.75rem, 2.5vw, 2.5rem);
+  line-height: 1.35;
+  font-weight: 650;
+  letter-spacing: -0.035em;
+}
+
+.guide-heading { flex-wrap: wrap; gap: 1.25rem; }
+.platform {
+  min-inline-size: 0;
+  padding: 0.25rem;
+  border: 0;
+  border-radius: 3rem;
+  background: var(--wash);
+}
+
+.platform label {
+  gap: 0.55rem;
+  min-height: 2.75rem;
+  min-width: 7.25rem;
+  color: var(--text);
+  font-weight: 550;
+  font-size: 0.95rem;
+}
+
+.platform label:hover { color: var(--sea); }
+.platform label:has(:checked) {
+  color: var(--paper);
+  background-color: var(--sea);
+}
+
+.steps {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: clamp(1.5rem, 4.75vw, 5rem);
+  margin-top: 3rem;
+  padding: 0;
+  list-style: none;
+}
+
+.step-icon {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  color: var(--sea);
+}
+
+.step-icon svg {
+  width: 2.125rem;
+  stroke-width: 2;
+}
+
+.step-icon::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--line);
+}
+
+.steps li { counter-increment: step; }
+h3 {
+  margin: 1.25rem 0 0.75rem;
+  font-size: 1.325rem;
+  font-weight: 650;
+}
+
+h3::before {
+  content: counter(step, decimal-leading-zero);
+  color: var(--sea);
+  font-size: 0.8em;
+  font-variant-numeric: tabular-nums;
+  margin-right: 0.65rem;
+}
+
+main p {
+  color: var(--text);
+  line-height: 1.85;
+  text-wrap: pretty;
+}
+
+main p:lang(en) { line-height: 1.65; }
+strong { color: var(--ink); font-weight: 620; }
+code { font: 0.9em ui-monospace, monospace; }
+.mac, #join:has([value="mac"]:checked) .iphone { display: none; }
+#join:has([value="mac"]:checked) .mac { display: inline; }
+
+#faq {
+  display: grid;
+  grid-template-columns: 1fr 2fr;
+  gap: 2rem;
+  border-block: 1px solid var(--line);
+}
+
+details + details { border-top: 1px solid var(--line); }
+summary {
+  padding: 1.45rem 0;
+  gap: 1rem;
+  cursor: pointer;
+  list-style: none;
+  font-size: 1.15rem;
+  font-weight: 560;
+  text-wrap: pretty;
+}
+
+summary::-webkit-details-marker { display: none; }
+details:first-child summary { padding-top: 0.5rem; }
+details:last-child:not([open]) summary { padding-bottom: 0.5rem; }
+summary:hover, details[open] summary { color: var(--sea); }
+
+summary::after {
+  content: "";
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  margin-inline: 0.5rem;
+  background: linear-gradient(currentColor 0 0) center / 100% 2px no-repeat,
+              linear-gradient(currentColor 0 0) center / 2px 100% no-repeat;
+}
+
+details[open] summary::after { background-size: 100% 2px, 0 0; }
+details p { padding: 0 2.5rem 1.25rem 0; }
+footer { padding-block: 2rem; color: var(--text); }
+footer .brand { font-size: 1.35rem; }
+footer a { gap: 0.6rem; }
+
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth; }
+  .guide-link, .scene { transition: background-color 180ms ease-out; }
+  .guide-link svg { transition: transform 180ms ease-out; }
+  .guide-link:hover svg { transform: translateY(3px); }
+}
+
+@container (width > 120rem) {
+  .hero::before {
+    max-width: 120rem;
+    margin-inline: auto;
+    mask-image: linear-gradient(transparent, black 8%),
+                linear-gradient(90deg, transparent, black 12% 88%, transparent);
+    mask-composite: intersect;
+  }
+}
+
+@container (width <= 64rem) {
+  .hero::before { background-position-x: 47%; }
+  .steps { gap: 2rem; }
+}
+
+@container (width > 54rem) {
+  .description:lang(en) { max-width: 33vw; }
+}
+
+@container (width <= 54rem) {
+  .wrap { --gutter: max(1.25rem, 6vw); }
+  .hero {
+    min-height: auto;
+    background-image: linear-gradient(150deg, light-dark(#417890, #0c2834), light-dark(#083851, #062436));
+  }
+  .hero::before {
+    height: min(72vw, 28rem);
+    background-position: 70% 0;
+    mask-image: linear-gradient(transparent, black 8% 66%, transparent);
+  }
+
+  .hero::after {
+    background: linear-gradient(#052b4270, transparent 29%, #002d451a 38%, #052942bd 75%);
+  }
+
+  .masthead { padding-block: 1rem; gap: 1rem; }
+  .brand { gap: 0.45rem; font-size: 1.5rem; }
+  .brand img { width: 2.25rem; height: 2.25rem; }
+  nav a { font-size: 0.875rem; }
+
+  .intro { padding-block: min(60vw, 22rem) 3rem; }
+  .eyebrow { font-size: 0.875rem; }
+  h1 { font-size: clamp(2rem, 10vw, 3.75rem); margin-block: 0.4em; }
+  h1:lang(en) { font-size: clamp(1.75rem, 9.3vw, 3.75rem); }
+  h1 br { display: none; }
+  .description { font-size: clamp(0.9375rem, 4vw, 1.125rem); }
+  .guide-link { margin-top: 1.5rem; padding-block: 0.875rem; }
+
+  .steps { grid-template-columns: 1fr; margin-top: 2rem; }
+  .steps li { position: relative; padding-left: 3rem; }
+  .step-icon { position: absolute; left: 0; }
+  .step-icon svg { width: 1.75rem; }
+  .step-icon::after { display: none; }
+  h3 { margin: 0 0 0.5rem; font-size: 1.2rem; }
+  #faq { grid-template-columns: 1fr; gap: 1.25rem; }
+  summary { font-size: 1.05rem; }
+  details p { padding-right: 0; }
+}
+
+@container (width <= 34rem) {
+  .platform { width: 100%; }
+  .platform label { flex: 1; min-width: 0; }
+  footer { padding-block: 1.25rem; }
+}
+
+@container (18rem <= width < 23rem) {
+  nav a:first-child { display: none; }
+}
+
+/* Keep both navigation links accessible with large text on a narrow screen. */
+@container (width < 18rem) {
+  .wrap { --gutter: 6vw; }
+  .masthead { flex-wrap: wrap; gap: 0.25rem; }
+  .brand { font-size: 1.25rem; }
+  .brand img { width: 1.75rem; height: 1.75rem; }
+  .scene { width: 2.25rem; height: 2.25rem; }
+  nav { order: 1; width: 100%; justify-content: space-between; }
+  .hero::before { top: 6.75rem; }
+  .eyebrow { letter-spacing: 0.04em; }
+  .eyebrow svg, .platform svg, .step-icon, footer .brand { display: none; }
+  h1, h1:lang(en) { font-size: 16vw; }
+  h1 br { display: revert; }
+  h2 { font-size: min(1.75rem, 14vw); }
+  .guide-link { gap: 0.75rem; padding-inline: 1rem; }
+  .steps li { padding-left: 0; }
+}
+
+/* Older browsers can show both sets of instructions without a selector. */
+@supports not selector(:has(*)) {
+  .scene, .platform { display: none; }
+  .iphone, .mac { display: inline; }
+}
+
+@supports not (color: light-dark(black, white)) {
+  :root {
+    --paper: Canvas;
+    --ink: CanvasText;
+    --text: CanvasText;
+    --sea: LinkText;
+    --line: GrayText;
+    --wash: ButtonFace;
+  }
+}
+
+@supports not (container-type: inline-size) {
+  .masthead { flex-wrap: wrap; gap: 0.5rem; }
+  .hero::after { background: #032d46ad; }
+  h1 { font-size: min(12vw, 5rem); }
+  .steps, #faq { grid-template-columns: 1fr; }
+}
+
+@media (forced-colors: active) {
+  .hero::before { display: none; }
+  .intro { padding-top: 2rem; }
+  .platform label:has(:checked), .guide-link { border: 2px solid Highlight; }
+  summary::after { color: ButtonText; forced-color-adjust: none; }
+}

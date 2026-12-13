@@ -98,6 +98,21 @@ void chirp_rnnoise_destroy(ChirpRNNoise *p) {
     free(p);
 }
 
+bool chirp_rnnoise_reset(ChirpRNNoise *p) {
+    if (!p || p->failed) return false;
+    for (int i = 0; i < p->channels; i++) {
+        Channel *c = &p->channel[i];
+        memset(c->up.history, 0, sizeof(c->up.history));
+        memset(c->down.history, 0, sizeof(c->down.history));
+        c->up.head = c->down.head = 0;
+        if (rnnoise_init(c->state, NULL) != 0) {
+            p->failed = true;
+            return false;
+        }
+    }
+    return true;
+}
+
 bool chirp_rnnoise_process(ChirpRNNoise *p, float *samples, int frames, int channel) {
     if (!samples || frames <= 0) return false;
     if (!p || p->failed || frames != p->rate / 100 || channel < 0 || channel >= p->channels) goto failed;

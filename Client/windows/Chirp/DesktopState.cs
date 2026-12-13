@@ -1,11 +1,85 @@
-using System.Security.Cryptography;
+using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 
 namespace Chirp;
 
+// All values are physical pixels. The caller translates the display-local
+// work area to virtual-desktop coordinates before applying these bounds.
+internal readonly record struct WindowPlacement(int X, int Y, int Width, int Height, int MinWidth, int MinHeight)
+{
+    internal static WindowPlacement Fit(int x, int y, int width, int height, uint dpi)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+        var scale = (dpi == 0 ? 96 : dpi) / 96.0;
+        var minimum = (int)Math.Ceiling(420 * scale);
+        var inset = (int)Math.Round(12 * scale);
+        int Span(int available, int preferred) => Math.Min(available,
+            Math.Max(minimum, Math.Min((int)Math.Round(preferred * scale), available - inset * 2)));
+        var w = Span(width, 1184);
+        var h = Span(height, 780);
+        return new(x + (width - w) / 2, y + (height - h) / 2, w, h,
+            Math.Min(width, minimum), Math.Min(height, minimum));
+    }
+}
+
+// The engine assigns each state projection a strictly increasing number.
+// Per-login lobby and authorization snapshots have independent counters.
+internal sealed class SessionOrder
+{
+    private long accepted;
+    internal bool Advance(JsonNode next)
+    {
+        long number = next.Num("sequence");
+        if (number <= accepted) return false;
+        accepted = number;
+        return true;
+    }
+    internal static JsonNode? Latest(JsonNode? current, JsonNode? next) =>
+        current.Num("sequence") > next.Num("sequence") ? current : next;
+}
+
+// A late network recovery or a switch back to an old foreground window
+// must never sign in by surprise. Start the window after unlocking the vault.
+internal sealed class LaunchLogin
+{
+    private bool armed = true;
+    private long? opened;
+    internal void Disarm() => armed = false;
+    internal void Clock(string status)
+    {
+        if (status is "offset" or "unavailable") Disarm();
+    }
+    internal bool Take(long now, bool ready)
+    {
+        if (!armed) return false;
+        opened ??= now;
+        if (now - opened.Value is < 0 or >= 10_000)
+        {
+            Disarm();
+            return false;
+        }
+        if (!ready) return false;
+        Disarm();
+        return true;
+    }
+}
+
 internal static class DesktopText
 {
+    // A system Uri may represent an empty path as "/". Keep the raw
+    // escaped query, including duplicate fields, for the engine to check.
+    internal static string? ActivationLink(string? link)
+    {
+        if (link is not { Length: > 0 and <= 4096 } || link.Any(char.IsControl) || link.Contains('#')) return null;
+        var split = link.IndexOf('?');
+        if (split <= 0 || split == link.Length - 1) return null;
+        var address = link[..split];
+        if (address.EndsWith('/')) address = address[..^1];
+        return address is "chirp://connect" or "chirp://pair" or "chirp://verify" ? address + link[split..] : null;
+    }
+
     internal static bool English(int choice, IEnumerable<string> preferred)
     {
         if (choice != 0) return choice == 2;
@@ -21,16 +95,6 @@ internal static class DesktopText
         return true;
     }
 
-    internal static string Fingerprint(string key)
-    {
-        try
-        {
-            var bytes = Convert.FromBase64String(key);
-            return bytes.Length == 32 ? Convert.ToHexStringLower(SHA256.HashData(bytes)) : "—";
-        }
-        catch (FormatException) { return "—"; }
-    }
-
     internal static string Milliseconds(JsonNode? sample, IFormatProvider culture) =>
         sample is JsonValue value && value.TryGetValue<double>(out var ms) && double.IsFinite(ms)
             ? ms.ToString("F2", culture) + " ms" : "—";
@@ -39,8 +103,38 @@ internal static class DesktopText
     internal static bool FitsDraft(string value) => Encoding.UTF8.GetByteCount(value) <= 4096;
     internal static bool CanSend(string text) => !string.IsNullOrWhiteSpace(text) && FitsDraft(text)
         && !text.EnumerateRunes().Any(r => Rune.IsControl(r) && r.Value is not ('\n' or '\t'));
+    private static bool UnsafeLabelRune(Rune rune) =>
+        Rune.IsControl(rune) || rune.Value is 0x061c or 0x200e or 0x200f
+            or >= 0x2028 and <= 0x202e or >= 0x2066 and <= 0x2069;
+
+    // Mirror unicode.Cf, Other_Default_Ignorable_Code_Point and
+    // Variation_Selector used by the V6 private directory.
+    private static bool Ignorable(Rune rune) =>
+        Rune.GetUnicodeCategory(rune) == UnicodeCategory.Format ||
+        rune.Value is 0x034f or 0x115f or 0x1160 or 0x17b4 or 0x17b5 or 0x180f or 0x2065
+            or 0x3164 or 0xffa0 or >= 0x180b and <= 0x180d or >= 0xfe00 and <= 0xfe0f
+            or >= 0xfff0 and <= 0xfff8 or >= 0xe0000 and <= 0xe0fff;
+
+    internal static bool ValidLabel(string value)
+    {
+        if (value.Length == 0 || value.Trim() != value || Encoding.UTF8.GetByteCount(value) > 64) return false;
+        var visible = false;
+        foreach (var rune in value.EnumerateRunes())
+        {
+            if (UnsafeLabelRune(rune)) return false;
+            if (!Rune.IsWhiteSpace(rune) && !Ignorable(rune)) visible = true;
+        }
+        return visible;
+    }
+
     internal static bool ValidName(string text) => text.Length > 0 && text.Trim() == text
+        && text.EnumerateRunes().Count() <= 80 && !text.EnumerateRunes().Any(UnsafeLabelRune)
+        && text.EnumerateRunes().Any(r => !Rune.IsWhiteSpace(r) && !Ignorable(r) && r.Value != 0x2800
+            && Rune.GetUnicodeCategory(r) is not (UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark));
+    internal static bool ValidRoomName(string text) => text.Length > 0 && text.Trim() == text
         && text.EnumerateRunes().Count() <= 80 && !text.EnumerateRunes().Any(Rune.IsControl);
+    internal static bool CertificateDue(bool admin, long expiry, long now) =>
+        admin && expiry > now && expiry - now <= 30 * 86400;
     internal static string LimitName(string text)
     {
         int length = 0, count = 0;
@@ -74,16 +168,6 @@ internal sealed class RoomPresence
         peers = next;
         rebaseline = false;
         return sounds;
-    }
-}
-
-internal static class RoomClock
-{
-    internal static bool Fresh(long observed, long now) => observed > 0 && now >= observed && now - observed < 6000;
-    internal static long? Remaining(long observed, long now, long server, long next)
-    {
-        if (!Fresh(observed, now) || next <= 0 || server <= 0) return null;
-        return (long)Math.Max(0, Math.Ceiling(((double)next - server - (now - observed)) / 1000));
     }
 }
 

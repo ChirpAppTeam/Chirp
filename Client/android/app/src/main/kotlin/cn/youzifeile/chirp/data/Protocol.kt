@@ -1,139 +1,159 @@
 package cn.youzifeile.chirp.data
 
 import java.io.IOException
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.longOrNull
-import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-internal const val GROUP_PROTOCOL = "chirp-mls-authenticated-v5"
+internal const val VOICE_PROFILE = "chirp-voice-tree-v1"
 internal val roomIDPattern = Regex("[A-Za-z0-9_-]{1,64}")
-internal val entryIDPattern = Regex("entry_[A-Za-z0-9_-]{32}")
-internal val memberIDPattern = Regex("member_[A-Za-z0-9_-]{16}")
-internal val entryIdentityPattern = Regex("member_[A-Za-z0-9_-]{16}\\.login_[A-Za-z0-9_-]{16}\\.entry_[A-Za-z0-9_-]{32}")
-internal val tokenPattern = Regex("[A-Za-z0-9_-]{43}")
-internal val wireJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-internal val random = SecureRandom()
-
+internal val entryIDPattern = Regex("[0-9a-f]{64}")
+internal val digestPattern = Regex("[0-9a-f]{96}")
 internal val clientErrorCode = Regex("[A-Z0-9_]{1,80}")
-
-internal data class ClientFailure(val code: String, val retryAfterSeconds: Long? = null, val policy: VersionPolicy? = null)
-
-internal fun Exception.clientFailure(fallback: String = "CLIENT_UNEXPECTED"): ClientFailure = when (this) {
-    is ChirpException -> ClientFailure(code, retryAfterSeconds, policy)
-    is java.io.InterruptedIOException -> ClientFailure("CLIENT_NETWORK_TIMEOUT")
-    is java.net.UnknownHostException, is java.net.NoRouteToHostException -> ClientFailure("CLIENT_NETWORK_UNAVAILABLE")
-    is IOException -> ClientFailure("CLIENT_NETWORK_FAILURE")
-    else -> ClientFailure(fallback)
-}
-
-internal class ChirpException(val code: String, val status: Int = 0, val retryAfterSeconds: Long? = null,
-    val policy: VersionPolicy? = null, val diagnosticCode: String = code) : IOException(code) {
-    val sessionFailure: String? get() = when {
-        status == 403 && code == "MEMBER_DISABLED" -> code
-        status == 401 -> "SESSION_EXPIRED"
-        code == "IDENTITY_BLACKLISTED" -> code
-        else -> null
-    }
-}
-
-internal fun verify(valid: Boolean, code: String = "INVALID_RESPONSE") {
-    if (!valid) throw ChirpException(code)
-}
-
+private val entropy = SecureRandom()
+internal fun randomBytes(size: Int = 32) = ByteArray(size).also(entropy::nextBytes)
+internal fun sha384(b: ByteArray): ByteArray = MessageDigest.getInstance("SHA-384").digest(b)
 internal fun nowSeconds(): Long = System.currentTimeMillis() / 1000
-internal fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
-internal fun base64(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
-internal fun base64url(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-internal fun randomBytes(size: Int): ByteArray = ByteArray(size).also(random::nextBytes)
-internal fun String.base64Bytes(min: Int, max: Int = min): ByteArray {
-    verify(length <= ((max + 2) / 3) * 4)
-    val value = try {
-        Base64.getDecoder().decode(this)
-    } catch (_: IllegalArgumentException) {
-        throw ChirpException("INVALID_RESPONSE")
+internal fun Long.be(): ByteArray = ByteBuffer.allocate(8).putLong(this).array()
+internal fun ByteArray.readLong(): Long {
+    verify(size == 8)
+    return ByteBuffer.wrap(this).long.also { verify(it >= 0) }
+}
+internal fun ByteArray.hex(): String = toHexString()
+internal fun String.unhex(count: Int = 32): ByteArray {
+    verify(length == count * 2 && all { it in '0'..'9' || it in 'a'..'f' })
+    return hexToByteArray()
+}
+internal fun ByteArray.url64(): String = Base64.getUrlEncoder().withoutPadding().encodeToString(this)
+internal fun String.from64(size: Int): ByteArray {
+    verify(length == (size * 8 + 5) / 6)
+    val bytes = try { Base64.getUrlDecoder().decode(this) } catch (_: IllegalArgumentException) { invalid() }
+    verify(bytes.size == size && bytes.url64() == this)
+    return bytes
+}
+internal fun String.utf8(): ByteArray = encodeToByteArray(throwOnInvalidSequence = true)
+internal fun ByteArray.textUtf8(): String = decodeToString(throwOnInvalidSequence = true)
+// Input methods can temporarily expose an unmatched surrogate. Validate text before
+// creating protocol bytes, without making extra plaintext copies of passwords or drafts.
+internal fun CharSequence.utf8Length(limit: Int): Int {
+    if (length > limit) return -1
+    var size = 0
+    var i = 0
+    while (i < length) {
+        val ch = this[i++]
+        val width = when {
+            ch.code < 0x80 -> 1
+            ch.code < 0x800 -> 2
+            !ch.isSurrogate() -> 3
+            ch.isHighSurrogate() && i < length && this[i].isLowSurrogate() -> { i++; 4 }
+            else -> return -1
+        }
+        if (size > limit - width) return -1
+        size += width
     }
-    verify(value.size in min..max && base64(value) == this)
-    return value
+    return size
 }
 
-internal fun validName(value: String): Boolean =
-    value.isNotBlank() && value.codePointCount(0, value.length) <= 80 && value.none(Char::isISOControl)
+internal fun Char.bidiControl() = this in "\u061c\u200e\u200f" || this in '\u202a'..'\u202e' || this in '\u2066'..'\u2069'
 
-internal fun JsonObject.text(key: String): String =
-    (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw ChirpException("INVALID_RESPONSE")
-internal fun JsonObject.long(key: String): Long =
-    (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull ?: throw ChirpException("INVALID_RESPONSE")
-internal fun JsonObject.int(key: String): Int =
-    (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull ?: throw ChirpException("INVALID_RESPONSE")
-internal fun JsonObject.bool(key: String): Boolean =
-    (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull ?: throw ChirpException("INVALID_RESPONSE")
-internal fun JsonObject.obj(key: String): JsonObject =
-    get(key) as? JsonObject ?: throw ChirpException("INVALID_RESPONSE")
-
-internal fun HttpUrl.sameOrigin(other: HttpUrl): Boolean =
-    scheme == other.scheme && host == other.host && port == other.port
-
-internal fun parseServerAddress(raw: String, debugLoopback: Boolean): HttpUrl {
-    val address = raw.trim()
-    // Before the first slash, a scheme ends in ':' and a host with a port ends in a digit.
-    val hasScheme = address.substringBefore('/').endsWith(':')
-    val url = if (hasScheme) address else "https://$address"
-    return validatedHttpUrl(url, debugLoopback).directory()
+// Match the Unicode Default_Ignorable_Code_Point test used by Apple labels
+// and the site's visible nickname check. Java identifier rules differ.
+internal fun visibleLabelScalar(code: Int): Boolean = when (code) {
+    0xad, 0x34f, 0x61c, in 0x115f..0x1160, in 0x17b4..0x17b5, in 0x180b..0x180f,
+    in 0x200b..0x200f, in 0x202a..0x202e, in 0x2060..0x206f, 0x3164, in 0xfe00..0xfe0f,
+    0xfeff, 0xffa0, in 0xfff0..0xfff8, in 0x1bca0..0x1bca3, in 0x1d173..0x1d17a,
+    in 0xe0000..0xe0fff -> false
+    else -> !Character.isWhitespace(code) && !Character.isSpaceChar(code)
 }
 
-internal fun validatedHttpUrl(text: String, debugLoopback: Boolean): HttpUrl {
-    val parsed = text.toHttpUrlOrNull()
-    val authority = text.substringAfter("://", "").substringBefore('/')
-    verify(parsed != null && text.length <= 2048 && authority.isNotEmpty() && '@' !in authority &&
-        (text.startsWith("https://", true) || text.startsWith("http://", true)) &&
-        !unsafeUrlCharacters(text) && !ambiguousPath(text.substringAfter("://", "").substringAfter('/', "")) &&
-        (parsed.isHttps || (debugLoopback && parsed.host in setOf("localhost", "127.0.0.1", "::1"))) &&
-        !cloudHost(parsed.host), "INVALID_SERVER_ADDRESS")
-    return requireNotNull(parsed)
-}
-
-private fun ambiguousPath(path: String): Boolean = path.split('/').any { segment ->
-    val dots = segment.replace("%2e", ".", ignoreCase = true)
-    dots == "." || dots == ".." || segment.contains("%2f", true) || segment.contains("%5c", true)
-}
-
-internal fun discoveryEndpoint(base: HttpUrl, raw: String, debug: Boolean, authenticationOrigin: HttpUrl? = null): HttpUrl {
-    verify(raw.isNotEmpty() && !unsafeUrlCharacters(raw) && !raw.startsWith("//"), "INVALID_SERVER_ADDRESS")
-    val absolute = raw.startsWith("https://", true) || raw.startsWith("http://", true)
-    val result = if (absolute) validatedHttpUrl(raw, debug) else {
-        verify(authenticationOrigin == null && ':' !in raw.substringBefore('/') && !ambiguousPath(raw), "INVALID_SERVER_ADDRESS")
-        val resolved = base.resolve(raw) ?: throw ChirpException("INVALID_SERVER_ADDRESS")
-        validatedHttpUrl(resolved.toString(), debug)
+internal fun validName(value: String) = value.utf8Length(320) > 0 && value.codePointCount(0, value.length) <= 80 &&
+    value.none { it.isISOControl() || it.bidiControl() || it == '\u2028' || it == '\u2029' } &&
+    value.codePoints().anyMatch {
+        visibleLabelScalar(it) && !Character.isIdentifierIgnorable(it) && it != 0x2800 &&
+            // The site's NFKC + full case fold turns combining iota into a letter.
+            (it == 0x345 || Character.getType(it) !in Character.NON_SPACING_MARK.toInt()..Character.COMBINING_SPACING_MARK.toInt())
     }
-    verify((!base.isHttps || result.isHttps) && (authenticationOrigin == null || result.sameOrigin(authenticationOrigin)),
-        "INVALID_SERVER_ADDRESS")
-    return result
+
+internal data class ClientFailure(val code: String)
+internal open class ChirpException(val code: String, val status: Int = 0) : IOException(code) {
+    val diagnosticCode get() = code
+}
+internal fun Exception.clientFailure(fallback: String = "CLIENT_UNEXPECTED"): ClientFailure = ClientFailure(when (this) {
+    is ChirpException -> code
+    is javax.net.ssl.SSLException -> "NATIVE_REJECTED"
+    is java.net.ProtocolException, is java.nio.charset.CharacterCodingException -> "INVALID_RESPONSE"
+    is java.io.InterruptedIOException, is kotlinx.coroutines.TimeoutCancellationException -> "CLIENT_NETWORK_TIMEOUT"
+    is java.net.UnknownHostException, is java.net.NoRouteToHostException -> "CLIENT_NETWORK_UNAVAILABLE"
+    is IOException -> "CLIENT_NETWORK_FAILURE"
+    else -> fallback
+})
+internal fun invalid(code: String = "INVALID_RESPONSE"): Nothing = throw ChirpException(code)
+internal fun verify(valid: Boolean, code: String = "INVALID_RESPONSE") { if (!valid) invalid(code) }
+
+internal fun parseCode(raw: String, purpose: String, keys: Set<String>): Map<String, String> {
+    verify(raw.utf8Length(4096) >= 0, "INVALID_CODE")
+    try {
+        val uri = URI(raw)
+        verify(uri.scheme == "chirp" && uri.rawAuthority == purpose && uri.rawPath == "" &&
+            uri.rawFragment == null, "INVALID_CODE")
+        val parts = uri.rawQuery?.split('&') ?: invalid("INVALID_CODE")
+        verify(parts.size == keys.size, "INVALID_CODE")
+        fun decode(v: String) = URLDecoder.decode(v.replace("+", "%2B"), "UTF-8")
+        return parts.associate {
+            verify('=' in it, "INVALID_CODE")
+            decode(it.substringBefore('=')) to decode(it.substringAfter('='))
+        }.also { verify(it.keys == keys, "INVALID_CODE") }
+    } catch (_: java.net.URISyntaxException) { invalid("INVALID_CODE") }
+    catch (_: IllegalArgumentException) { invalid("INVALID_CODE") }
 }
 
-internal fun unsafeUrlCharacters(value: String): Boolean =
-    value.any { it.isWhitespace() || it.isISOControl() || it in "\\?#" }
+/** The signed origin is never normalized. Equivalent network endpoints share their pin. */
+internal data class Site(val origin: String, val sid: String, val pin: String) {
+    val authority: String
+    val pinAuthority: String
+    val key: String
+    // Human verification uses exactly the text following sid= and root= in the admin invitation.
+    val invitationID get() = sid.unhex().url64()
+    val rootFingerprint get() = pin.unhex(48).url64()
+    init {
+        verify(origin.startsWith("https://") && origin.length <= 4096, "INVALID_CODE")
+        val u = origin.toHttpUrlOrNull() ?: invalid("INVALID_CODE")
+        verify(u.isHttps && u.username.isEmpty() && u.password.isEmpty() && u.encodedPath == "/" &&
+            u.query == null && u.fragment == null, "INVALID_CODE")
+        authority = origin.removePrefix("https://")
+        verify(authority.isNotEmpty() && authority.all { it in 'a'..'z' || it in 'A'..'Z' || it in "0123456789.-:[]" } &&
+            !authority.endsWith(':') && !u.host.endsWith('.'), "INVALID_CODE")
+        // Match the signed host grammar in identity.rs before showing a site
+        // for approval. OkHttp also accepts labels starting or ending in '-'.
+        if (!authority.startsWith('[')) {
+            val host = authority.substringBefore(':')
+            verify(host.length <= 253 && host.split('.').all { label ->
+                label.length in 1..63 && !label.startsWith('-') && !label.endsWith('-') &&
+                    label.all { it.isLetterOrDigit() || it == '-' }
+            }, "INVALID_CODE")
+        }
+        pinAuthority = "[${u.host}]:${u.port}"
+        key = sha384(Cbor.encode(listOf(origin, sid.unhex(), pin.unhex(48)))).hex()
+    }
+    fun code(purpose: String, vararg values: Pair<String, String>): String =
+        "chirp://$purpose?" + (listOf("sid" to invitationID, "origin" to origin) + values)
+            .joinToString("&") { (key, v) -> key + "=" + URLEncoder.encode(v, "UTF-8") }
 
-private fun cloudHost(raw: String): Boolean {
-    val host = raw.trimEnd('.')
-    return '*' in host || listOf("livekit.cloud", "livekit.run", "livekit.io").any {
-        host == it || host.endsWith(".$it")
+    fun readCode(raw: String, purpose: String, vararg keys: String): Map<String, String> {
+        val items = parseCode(raw, purpose, setOf("sid", "origin", *keys))
+        verify(items["sid"] == sid.unhex().url64() && items["origin"] == origin, "WRONG_SITE")
+        return items
+    }
+    companion object {
+        fun parse(raw: String): Site {
+            val q = parseCode(raw.trim(), "connect", setOf("v", "sid", "origin", "root"))
+            verify(q["v"] == "6", "WRONG_PROTOCOL")
+            return Site(q.getValue("origin"), q.getValue("sid").from64(32).hex(), q.getValue("root").from64(48).hex())
+        }
     }
 }
-
-internal fun HttpUrl.path(vararg segments: String): HttpUrl =
-    newBuilder().apply { segments.forEach(::addPathSegment) }.build()
-
-internal fun HttpUrl.directory(): HttpUrl =
-    if (encodedPath.endsWith('/')) this else newBuilder().addPathSegment("").build()
-
-internal fun JsonObject.unsigned(key: String): ULong =
-    (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toULongOrNull()
-        ?: throw ChirpException("INVALID_RESPONSE")

@@ -1,70 +1,114 @@
-import Foundation
+import ChirpMLS
+import Observation
 
-enum CallPhase: String, Codable, Sendable {
-    case idle, authorizing, connecting, securing, verifying, active, recovering, leaving
+enum CallPhase: Sendable {
+    case idle, securing, verifying, active
+}
+
+/// The lobby observes navigation separately from frequent call and audio updates.
+/// Once inside, a renewal, interruption or rebuild stays on the call screen.
+@MainActor @Observable final class RoomEntry {
+    enum Screen { case negotiating, verifying, connecting, call }
+    private(set) var screen: Screen = .negotiating
+
+    func update(needsVerification: Bool, admitted: Bool, ready: @autoclosure () -> Bool) {
+        guard screen != .call else { return }
+        let next: Screen
+        if admitted { next = ready() ? .call : .connecting }
+        else { next = needsVerification ? .verifying : .negotiating }
+        if next != screen { screen = next }
+    }
+}
+
+enum MicrophoneAction: Equatable {
+    case mute, unmute
+
+    static func available(isMuted: Bool, connected: Bool, interrupted: Bool,
+                          changingPreset: Bool, changingMicrophone: Bool) -> Self? {
+        if !isMuted { return .mute }
+        return connected && !interrupted && !changingPreset && !changingMicrophone ? .unmute : nil
+    }
+}
+
+struct RoomAudioStatus: Equatable, Sendable {
+    let microphone: Bool
+    let listening: Bool
+}
+
+extension RoomAudioStatus {
+    // Zero is an encrypted "unknown" update, sent on the same schedule.
+    var code: UInt8 { 1 + (listening ? 2 : 0) + (microphone ? 1 : 0) }
+
+    init?(code: UInt8) {
+        guard (1...4).contains(code) else { return nil }
+        microphone = code.isMultiple(of: 2)
+        listening = code >= 3
+    }
+}
+
+/// Local playback is independent of the microphone and listening bits sent to the room.
+struct MemberVolume: Equatable, Sendable {
+    static let range = 0.0...200.0
+    static let step = 5.0
+    private(set) var lastAudiblePercent = 100
+    private(set) var isMuted = false
+    var percent: Int { isMuted ? 0 : lastAudiblePercent }
+    var muteTogglePercent: Double { isMuted ? Double(lastAudiblePercent) : 0 }
+    var gain: Double { Double(percent) / 100 }
+
+    mutating func set(_ value: Double) {
+        guard value.isFinite else { return }
+        let bounded = min(Self.range.upperBound, max(Self.range.lowerBound, value))
+        let percent = Int((bounded / Self.step).rounded() * Self.step)
+        isMuted = percent == 0
+        if !isMuted { lastAudiblePercent = percent }
+    }
+}
+
+struct CallPlayback: Equatable, Sendable {
+    var listening = true
+    // Keep the entry across key rotations and verification pauses, never across departures.
+    private var volumes = [String: MemberVolume]()
+
+    func volume(for member: CallMember) -> MemberVolume? {
+        guard case .friend = member.identity else { return nil }
+        return volumes[member.id] ?? MemberVolume()
+    }
+
+    mutating func setVolume(_ percent: Double, for id: String, in members: [CallMember]) {
+        guard let member = members.first(where: { $0.id == id }), var value = volume(for: member) else { return }
+        value.set(percent)
+        volumes[id] = value == MemberVolume() ? nil : value
+    }
+
+    mutating func retainMembers(_ members: [CallMember]) {
+        volumes = volumes.filter { id, _ in members.contains { $0.id == id } }
+    }
+
+    func gain(for entryID: String?) -> Double {
+        guard listening, let entryID else { return 0 }
+        return volumes[entryID]?.gain ?? 1
+    }
 }
 
 struct CallMember: Identifiable, Equatable, Sendable {
     let id: String
-    let name: String
-    let microphoneEnabled: Bool?
-    let speaking: Bool
-    let listening: Bool?
-    var identityVerified = false
+    let identity: RoomIdentity
+    let isSpeaking: Bool
+    let audio: RoomAudioStatus?
 
-    var isSpeaking: Bool { speaking && microphoneEnabled == true }
-}
-
-/// Closed fields only: no credentials, identities, server addresses or user content.
-struct CallDiagnostic: Codable, Sendable {
-    enum Event: String, Codable, Sendable {
-        case authorizationStarted, authorizationCancelled, authorizationRejected, admissionAccepted
-        case mediaConnected, keysInstalled, activated, recoveryStarted, microphoneChanged
-        case sessionValidated, mediaConnectStarted, groupStarted, verificationPending, mediaLeaseGranted
-        case microphoneRequested, microphonePermissionGranted, firstRemoteDecryption
-        case audioPresetChanged, leaving, cleanedUp, staleEventIgnored, failed
-        case audioRouteChanged, audioInterrupted, audioResumed, audioResumeDeclined, audioServicesReset
-        case listeningChanged, memberVolumeChanged, microphoneTestStarted, microphoneTestStopped, decryptionRecovery
+    init(_ member: RoomMember, identity: RoomIdentity, participants: [CallMediaParticipant], audio: RoomAudioStatus? = nil) {
+        id = member.entry.hexString
+        self.identity = identity
+        if case .pending = identity {
+            isSpeaking = false
+            self.audio = nil
+        } else {
+            let participant = participants.first { $0.identity == member.alias }
+            isSpeaking = participant?.microphoneEnabled == true && participant?.speaking == true
+            // Track signaling is controlled by the relay. Never substitute it
+            // for a missing or expired authenticated audio report.
+            self.audio = audio
+        }
     }
-    struct Audio: Codable, Sendable {
-        let microphoneMuted: Bool
-        let listening: Bool
-        let preset: AudioPreset
-        let route: CallAudioRoute
-    }
-    let audio: Audio?
-    let sequence: UInt64
-    let elapsedMilliseconds: Int64
-    let event: Event
-    let phase: CallPhase
-    let transportGeneration: UInt64
-    let keyRevision: UInt64
-    let failure: ClientErrorCode?
-}
-
-struct CallDiagnostics {
-    private var generation: UInt64 = 0
-    private var started = ContinuousClock.now
-    private var sequence: UInt64 = 0
-
-    mutating func record(_ event: CallDiagnostic.Event, phase: CallPhase, transport: UInt64 = 0, keys: UInt64 = 0,
-                         failure: ClientErrorCode? = nil, audio: CallDiagnostic.Audio? = nil, into log: ClientLog) {
-        let epoch = log.recordingGeneration
-        guard epoch != 0 else { return }
-        if epoch != generation { generation = epoch; started = .now; sequence = 0 }
-        sequence &+= 1
-        let duration = started.duration(to: .now).components
-        let elapsed = duration.seconds * 1_000 + duration.attoseconds / 1_000_000_000_000_000
-        let diagnostic = CallDiagnostic(audio: audio, sequence: sequence, elapsedMilliseconds: elapsed,
-            event: event, phase: phase, transportGeneration: transport, keyRevision: keys, failure: failure)
-        log.record(.call, "lifecycle", details: .lifecycle(diagnostic), generation: epoch)
-    }
-}
-
-/// Revoked synchronously before any async teardown; also checked by SDK send queues.
-final class CallMediaGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var valid = true
-    var isValid: Bool { lock.withLock { valid } }
-    func revoke() { lock.withLock { valid = false } }
 }

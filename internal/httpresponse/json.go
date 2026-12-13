@@ -6,9 +6,6 @@ import (
 )
 
 func Error(w http.ResponseWriter, status int, code, message string) {
-	if recorder, ok := w.(interface{ RecordError(string) }); ok {
-		recorder.RecordError(code)
-	}
 	JSON(w, status, struct {
 		Error struct {
 			Code    string `json:"code"`

@@ -1,111 +1,94 @@
-import CryptoKit
-import Foundation
-import Security
 import ChirpMLS
+import Foundation
 
-struct ClientLoginRequest: Sendable {
-    let connection: ServerConnection
-    static let callbackScheme = "cn.youzifeile.chirp"
-    static let redirectURI = "cn.youzifeile.chirp://auth/callback"
-    static let clientID = "chirp-apple"
-    let verifier: String
-    let state: String
-
-    init(connection: ServerConnection) throws {
-        self.connection = connection
-        verifier = try Self.randomValue()
-        state = try Self.randomValue()
+extension APIClient {
+    enum LoginMode {
+        case signIn
+        case resume(Data)
+        case onlyIfIdle
     }
 
-    var challenge: String { Self.base64URL(Data(SHA256.hash(data: Data(verifier.utf8)))) }
-
-    var authorizationURL: URL {
-        var components = URLComponents(url: connection.endpoints.authorizationURL, resolvingAgainstBaseURL: false)!
-        components.queryItems = [
-            URLQueryItem(name: "client_id", value: Self.clientID),
-            URLQueryItem(name: "redirect_uri", value: Self.redirectURI),
-            URLQueryItem(name: "state", value: state),
-            URLQueryItem(name: "code_challenge", value: challenge),
-            URLQueryItem(name: "code_challenge_method", value: "S256"),
-        ]
-        return components.url!
+    // Only this response to a conditional login permits trying an idle-only
+    // login. A similar error from discovery, /me or a status read must not.
+    struct ForgottenLogin: ClientFailureProviding {
+        let clientFailure = ClientFailure(.loginExpired, httpStatus: 409)
     }
 
-    func code(from callback: URL) throws -> String {
-        guard callback.scheme == Self.callbackScheme, callback.host == "auth", callback.path == "/callback",
-              callback.user == nil, callback.password == nil, callback.port == nil, callback.fragment == nil,
-              let components = URLComponents(url: callback, resolvingAgainstBaseURL: false) else {
-            throw ClientFailure(.invalidLoginCallback)
-        }
-        let items = components.queryItems ?? []
-        guard items.count == 2, items.filter({ $0.name == "state" }).count == 1,
-              items.first(where: { $0.name == "state" })?.value == state,
-              let code = items.first(where: { $0.name == "code" })?.value,
-              code.count == 43, code.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else {
-            throw ClientFailure(.loginVerificationFailed)
-        }
-        return code
+    func authenticate(_ local: LocalDevice) async throws -> (name: String, admin: Bool) {
+        try await finishLogin(local, challenge: loginChallenge(local))
     }
 
-    private static func randomValue() throws -> String {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
-            throw ClientFailure(.secureLoginFailed)
-        }
-        return base64URL(Data(bytes))
-    }
-
-    private static func base64URL(_ data: Data) -> String {
-        data.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-    }
-}
-
-struct ClientSession: Sendable {
-    // Allow one minute of clock skew when validating a server timestamp.
-    static let maximumReportedLifetime: TimeInterval = 20 * 60 * 60 + 60
-    let connection: ServerConnection
-    let member: MemberInfo
-    let credential: String
-    let expiresAt: Date
-    let participantIdentity: String
-    let deviceIdentity: V5Device
-    struct Response: Decodable {
-        let member: MemberInfo
-        let credential: String
-        let expiresAt: Double
-        let participantIdentity: String
-        let deviceIdentity: V5Device
-        let resumeToken: String?
-        enum CodingKeys: String, CodingKey {
-            case member, credential
-            case expiresAt = "expires_at", participantIdentity = "participant_identity"
-            case deviceIdentity = "device_identity"
-            case resumeToken = "resume_token"
+    // An approval or rejection can commit before a lost response is retried.
+    func checkReceipt(_ receipt: CBOR, for local: LocalDevice) throws -> Enrollment.Receipt {
+        let fingerprint = try native.verify(local.bundle).fingerprint.hexString
+        guard let id = local.pendingRequest, try receipt.field("request").string == id,
+              try receipt.field("account").blob == local.bundle.account,
+              try receipt.field("kind").string == (local.activating ? "register" : "recover"),
+              try receipt.field("fingerprint").string == fingerprint else { throw MLSError.rejected }
+        let state = try receipt.field("state").string
+        switch state {
+        case "approved", "pending": return Enrollment.Receipt(id: id, fingerprint: fingerprint, approved: state == "approved")
+        case "rejected": throw ClientFailure(.registrationRejected)
+        default: throw MLSError.invalid
         }
     }
 
-    init(response: Response, connection: ServerConnection, expectedDevice: V5Device) throws {
-        self.connection = connection
-        member = response.member
-        credential = response.credential
-        expiresAt = Date(timeIntervalSince1970: response.expiresAt)
-        participantIdentity = response.participantIdentity
-        deviceIdentity = response.deviceIdentity
-        guard deviceIdentity == expectedDevice else { throw V5IdentityError.wrongDevice }
-        try deviceIdentity.validate()
-        guard credential.range(of: #"^chirp_[A-Za-z0-9_-]{43}\z"#, options: .regularExpression) != nil,
-              !member.id.isEmpty, participantIdentity.utf8.count > member.id.utf8.count + 7,
-              participantIdentity.hasPrefix(member.id + ".login_"),
-              expiresAt > Date(), response.expiresAt <= Double(deviceIdentity.notAfter), expiresAt.timeIntervalSinceNow <= Self.maximumReportedLifetime else {
-            throw ClientFailure(.invalidLoginSession)
+    func loginChallenge(_ local: LocalDevice, onReceipt: (Enrollment.Receipt) throws -> Void = { _ in }) async throws -> Data {
+        try await networkClock.verify()
+        let cert = try native.verify(local.bundle)
+        let ids: [String: CBOR] = ["account": .bytes(local.bundle.account), "device": .bytes(cert.id)]
+        if let id = local.pendingRequest {
+            let response: CBOR
+            do { response = try await post("/request", ["request": .text(id)]) }
+            catch let error as ClientFailure where error == ClientFailure(.notFound, httpStatus: 404) {
+                // A later 404 from activation or login says nothing about submission.
+                throw ClientFailure(.applicationNotReceived)
+            }
+            let receipt = try checkReceipt(response, for: local)
+            try onReceipt(receipt)
+            guard receipt.approved else { throw ClientFailure(.registrationPending) }
         }
+        if local.activating {
+            // A previous activation might have committed before the reply was lost.
+            // Only an independently successful fresh login may recover that state.
+            try networkClock.requireReady()
+            let (code, challenge) = try await request("/activate/challenge", .map(ids))
+            if code == 200 {
+                try networkClock.requireReady()
+                let mac = try native.loginMAC(bundle: local.bundle, keys: local.keys, challenge: challenge.blob)
+                try await post("/activate", ["mac": .bytes(mac), "backup_confirmed": .bool(true)])
+            } else if code != 403 { throw failure(code, challenge) }
+        }
+        try networkClock.requireReady()
+        return try await post("/login/challenge", ids).blob
     }
-}
 
-enum ClientLoginAPI {
-    static func authenticate(_ login: ClientLoginRequest, callback: URL, configuration: URLSessionConfiguration? = nil) async throws -> AuthenticatedIdentitySetup {
-        struct Request: Encodable { let code: String; let code_verifier: String; let client_id: String; let redirect_uri: String }
-        return try await IdentitySetupAPI.post("api/client/exchange", connection: login.connection,
-            body: JSONEncoder().encode(Request(code: login.code(from: callback), code_verifier: login.verifier, client_id: ClientLoginRequest.clientID, redirect_uri: ClientLoginRequest.redirectURI)), configuration: configuration, endpoint: login.connection.endpoints.tokenURL)
+    func finishLogin(_ local: LocalDevice, challenge: Data, mode: LoginMode = .signIn) async throws -> (name: String, admin: Bool) {
+        try networkClock.requireReady()
+        let mac = try native.loginMAC(bundle: local.bundle, keys: local.keys, challenge: challenge)
+        var fields: [String: CBOR] = ["mac": .bytes(mac)]
+        switch mode {
+        case .signIn: break
+        case .resume(let previous): fields["previous"] = .bytes(previous)
+        case .onlyIfIdle: fields["only_if_idle"] = .bool(true)
+        }
+        let reply: CBOR
+        do { reply = try await post("/login", fields) }
+        catch let error as ClientFailure {
+            guard case .resume = mode, error == ForgottenLogin().clientFailure else { throw error }
+            throw ForgottenLogin()
+        }
+        let marker = try reply.field("continuity").blob
+        guard marker.count == 32 else { throw MLSError.rejected }
+        if case .resume(let previous) = mode, marker != previous { throw MLSError.rejected }
+        loginContinuity = marker
+        return try await currentIdentity(local)
+    }
+
+    func currentIdentity(_ local: LocalDevice) async throws -> (name: String, admin: Bool) {
+        let cert = try native.verify(local.bundle)
+        let me = try await post("/me")
+        guard try me.field("account").blob == local.bundle.account, try me.field("device").blob == cert.id else { throw MLSError.rejected }
+        return try (me.field("name").string, me.field("is_admin").flag)
     }
 }

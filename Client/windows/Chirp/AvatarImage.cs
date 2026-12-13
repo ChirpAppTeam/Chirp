@@ -20,7 +20,7 @@ internal static class AvatarImage
             throw new IOException("AVATAR_INVALID");
         var w = decoder.PixelWidth; var h = decoder.PixelHeight;
         if (w is 0 or > 8192 || h is 0 or > 8192 || (ulong)w * h > 32_000_000) throw new IOException("AVATAR_DIMENSIONS_EXCEEDED");
-        const int size = 512;
+        const int size = 240;
         var scale = Math.Min(1d, size / (double)Math.Min(w, h));
         var transform = new BitmapTransform { ScaledWidth = (uint)Math.Max(1, Math.Round(w * scale)), ScaledHeight = (uint)Math.Max(1, Math.Round(h * scale)), InterpolationMode = BitmapInterpolationMode.Fant };
         using var oriented = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, transform, ExifOrientationMode.RespectExifOrientation, ColorManagementMode.ColorManageToSRgb);

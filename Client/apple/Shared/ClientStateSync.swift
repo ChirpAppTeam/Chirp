@@ -1,171 +1,162 @@
+import ChirpMLS
 import Foundation
 
-struct ClientStateSnapshot: Decodable, Sendable {
-    let serverID: String
+struct LobbyMaintenance: Equatable {
     let revision: UInt64
-    let serverTime: Int64
-    let maintenance: MaintenanceWindow
-    let rooms: [RoomOverview]
-    let members: [MemberProfile]
-    enum CodingKeys: String, CodingKey { case serverID = "server_id", revision, serverTime = "server_time", maintenance, rooms, members }
+    let deadline: Date?
+    var active: Bool { deadline != nil }
 
-    func validated(defaultRoomID: String) throws -> ClientStateSnapshot {
-        guard !serverID.isEmpty, serverID.utf8.count <= 128, revision > 0,
-              ServerTimeSample.valid(serverTime), maintenance.isValid else { throw ClientFailure(.invalidResponse) }
-        try RoomOverview.validateDirectory(rooms, defaultRoomID: defaultRoomID)
-        try MemberProfile.validateDirectory(members)
-        return self
+    init(_ row: CBOR) throws {
+        revision = try row.field("revision").number
+        let active = try row.field("active").flag
+        let start = try row.field("started_at").number
+        let end = try row.field("deadline_at").number
+        guard active ? (start > 0 && end > start && end <= 253_402_300_799) : (start == 0 && end == 0)
+        else { throw MLSError.invalid }
+        deadline = active ? Date(timeIntervalSince1970: Double(end)) : nil
     }
 }
 
-struct ClientStateHint: Decodable, Sendable {
-    let serverID: String
-    let revision: UInt64
-    enum CodingKeys: String, CodingKey { case serverID = "server_id", revision }
-}
+struct LobbySnapshot {
+    let profile: MemberChoice
+    let rooms: [LobbyRoom]
+    let invitations: [FriendInvitation]
+    let maintenance: LobbyMaintenance
 
-struct ClientStateStream: Sendable {
-    let events: AsyncThrowingStream<HTTPEvent, Error>
-    let cancel: @Sendable () -> Void
-}
-
-struct ClientStateSource: Sendable {
-    let snapshot: @Sendable () async throws -> ClientStateSnapshot
-    let connect: @Sendable () -> ClientStateStream
-    let close: @Sendable () -> Void
-
-    static func live(_ login: ClientSession) -> ClientStateSource {
-        let api = APIClient(baseURL: login.connection.apiURL, credential: login.credential)
-        return ClientStateSource(snapshot: { try await api.state() }, connect: {
-            var request = URLRequest(url: login.connection.apiURL.appendingPathComponent("v1/events"))
-            request.setValue("Bearer \(login.credential)", forHTTPHeaderField: "Authorization")
-            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            let connection = HTTPEventConnection(request: request)
-            return ClientStateStream(events: connection.events, cancel: { connection.cancel() })
-        }, close: { api.close() })
+    init(_ state: CBOR) throws {
+        maintenance = try LobbyMaintenance(state.field("maintenance"))
+        profile = try MemberChoice(state.field("profile"))
+        rooms = try LobbyRoom.rooms(state)
+        let account = profile.id
+        for room in rooms {
+            let admitted = room.members.contains { $0.account == account }
+            if admitted && !room.hasPlace { throw MLSError.invalid }
+            if room.hasPlace && !admitted && room.waitingCount == 0 { throw MLSError.invalid }
+        }
+        let rows = try state.field("invitations").items
+        guard rows.count <= 64 else { throw MLSError.invalid }
+        invitations = try rows.map(FriendInvitation.init)
+        guard Set(invitations.map(\.id)).count == invitations.count,
+              invitations.allSatisfy({ $0.account != account }) else { throw MLSError.invalid }
     }
 }
 
-/// One foreground feed per application login. Windows register independently;
-/// closing one window cannot stop synchronization for the remaining windows.
-@MainActor
-final class ClientStateSync {
-    private let directory: RoomDirectory
-    private let profiles: MemberProfiles
-    private let invalidSession: @MainActor (ClientFailure) -> Void
-    private let makeSource: @Sendable (ClientSession) -> ClientStateSource
-    private var visible: Set<UUID> = []
-    private var login: ClientSession?
-    private var task: Task<Void, Never>?
-    private var connection: ClientStateStream?
-    private var source: ClientStateSource?
-    private var epoch = UUID()
-    private var previous: (serverID: String, revision: UInt64, maintenance: MaintenanceWindow)?
-    var onSnapshot: ((MaintenanceWindow, ServerTimeSample) -> Void)?
-    var onReconnect: (() -> Void)?
-
-    init(directory: RoomDirectory, profiles: MemberProfiles,
-         makeSource: @escaping @Sendable (ClientSession) -> ClientStateSource = ClientStateSource.live,
-         invalidSession: @escaping @MainActor (ClientFailure) -> Void) {
-        self.directory = directory; self.profiles = profiles
-        self.makeSource = makeSource; self.invalidSession = invalidSession
+struct LobbyRoom: Identifiable, Equatable {
+    static let capacity = 10
+    let id: String
+    let name: String
+    let description: String
+    let isDefault: Bool
+    struct Member: Identifiable, Equatable {
+        let id: String
+        let account: Data
+        let name: String
+        init(_ row: CBOR) throws {
+            id = try row.field("entry_id").string
+            _ = try Data(hex: id, count: 32)
+            account = try row.field("account").blob
+            guard account.count == 32 else { throw MLSError.invalid }
+            name = try row.field("display_name").string
+        }
     }
+    let members: [Member]
+    let waitingCount: Int
+    let hasPlace: Bool
+    let passwordRequired: Bool
+    var occupiedCount: Int { members.count + waitingCount }
+    var isFull: Bool { occupiedCount == Self.capacity }
+    var canRequestPlace: Bool { !isFull || hasPlace }
+    var fullLabel: LocalizedMessage { hasPlace ? "已满（含你）" : "已满" }
+    var occupancyLabel: LocalizedMessage { "已占 \(occupiedCount) 个名额，共 \(Self.capacity) 个" }
+    var occupancyDetails: LocalizedMessage { "\(members.count) 人已加入 · \(waitingCount) 人候场" }
 
-    func reset(for login: ClientSession?) {
-        stop()
-        self.login = login
-        previous = nil
-        directory.reset(for: login)
-        startIfNeeded()
+    init(_ row: CBOR) throws {
+        id = try row.field("room_id").string
+        name = try row.field("display_name").string
+        description = try row.field("description").string
+        isDefault = try row.field("is_default").flag
+        let people = try row.field("members").items
+        let waiting = try row.field("waiting_count").number
+        guard !id.isEmpty, try row.field("max_members").number == UInt64(Self.capacity),
+              people.count <= Self.capacity, waiting <= UInt64(Self.capacity - people.count) else { throw MLSError.invalid }
+        waitingCount = Int(waiting)
+        hasPlace = try row.field("has_place").flag
+        members = try people.map(Member.init)
+        guard Set(members.map(\.id)).count == members.count,
+              Set(members.map(\.account)).count == members.count else { throw MLSError.invalid }
+        passwordRequired = try row.field("password_required").flag
     }
-
-    func refresh() {
-        stop()
-        startIfNeeded()
-    }
-
-    func setVisible(_ window: UUID, _ isVisible: Bool) {
-        if isVisible { visible.insert(window) } else { visible.remove(window) }
-        if visible.isEmpty { stop(); markStale() } else { startIfNeeded() }
-    }
-
-    private func stop() {
-        epoch = UUID()
-        task?.cancel(); task = nil
-        connection?.cancel(); connection = nil
-        source?.close(); source = nil
-    }
-
-    private func markStale() {
-        guard let login else { return }
-        directory.markStale(credential: login.credential)
-        profiles.markStale(credential: login.credential)
-    }
-
-    private func startIfNeeded() {
-        guard task == nil, !visible.isEmpty, let login else { return }
-        let operation = epoch, source = makeSource(login)
-        self.source = source
-        task = Task { [weak self] in await self?.run(login, source: source, operation: operation) }
-    }
-
-    private func run(_ login: ClientSession, source: ClientStateSource, operation: UUID) async {
-        var failures = 0
-        while !Task.isCancelled, epoch == operation {
-            let stream = source.connect()
-            connection = stream
-            do {
-                // A new connection always obtains a complete snapshot. The
-                // stream buffers its latest hint while this request is running.
-                var state = try await fetch(login, source: source, operation: operation)
-                if failures > 0 { onReconnect?() }
-                for try await event in stream.events {
-                    try check(operation)
-                    if event.name == "revoked" { throw APIError.unauthorized }
-                    guard event.name == "state" else { throw URLError(.networkConnectionLost) }
-                    let hint = try JSONDecoder().decode(ClientStateHint.self, from: event.data)
-                    guard !hint.serverID.isEmpty, hint.serverID.utf8.count <= 128, hint.revision > 0 else {
-                        throw ClientFailure(.invalidResponse)
-                    }
-                    failures = 0
-                    if hint.serverID != state.serverID || hint.revision > state.revision {
-                        state = try await fetch(login, source: source, operation: operation)
-                    }
-                }
-                throw URLError(.networkConnectionLost)
-            } catch {
-                stream.cancel()
-                guard !Task.isCancelled, epoch == operation else { return }
-                connection = nil
-                if case APIError.unauthorized = error { invalidSession(ClientFailure(.unauthorized)); return }
-                if case APIError.disabled = error { invalidSession(ClientFailure(.memberDisabled)); return }
-                markStale()
-                failures = min(failures + 1, 4)
-                let delay = [500, 1_000, 2_000, 5_000][failures - 1]
-                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
-            }
+    static func matching(_ search: String, in rooms: [Self]) -> [Self] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return rooms }
+        return rooms.filter { room in
+            room.name.localizedStandardContains(query) || room.description.localizedStandardContains(query)
+                || room.members.contains { $0.name.localizedStandardContains(query) }
         }
     }
 
-    private func fetch(_ login: ClientSession, source: ClientStateSource, operation: UUID) async throws -> ClientStateSnapshot {
-        let started = ContinuousClock.now
-        let state = try await source.snapshot().validated(defaultRoomID: login.connection.defaultRoomID)
-        try check(operation)
-        if let previous, state.serverID == previous.serverID {
-            guard state.revision >= previous.revision, state.maintenance.revision >= previous.maintenance.revision,
-                  state.maintenance == previous.maintenance ||
-                    (state.revision > previous.revision && state.maintenance.revision > previous.maintenance.revision)
-            else { throw ClientFailure(.invalidResponse) }
+    static func rooms(_ state: CBOR) throws -> [Self] {
+        let rooms = try state.field("rooms").items.map(Self.init)
+        guard Set(rooms.map(\.id)).count == rooms.count else { throw MLSError.invalid }
+        return rooms
+    }
+}
+
+enum NicknameInput {
+    static func value(_ input: String) -> String? {
+        let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...80).contains(name.unicodeScalars.count),
+              !name.unicodeScalars.contains(where: {
+                  [.control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
+              }) else { return nil }
+        return name
+    }
+}
+
+struct MemberChoice: Identifiable, Equatable {
+    let id: Data
+    let name: String
+    let revision: UInt64
+    let avatarRevision: Data?
+    init(_ row: CBOR) throws {
+        id = try row.field("account").blob; name = try row.field("display_name").string
+        revision = try row.field("profile_revision").number
+        guard id.count == 32, case .map(let fields) = row else { throw MLSError.invalid }
+        avatarRevision = try fields["avatar_revision"].map { try Data(hex: $0.string, count: 48) }
+    }
+}
+
+struct MemberDirectory {
+    private(set) var members = [MemberChoice]()
+
+    // A directory read and a profile write can finish in either order.
+    // Keep the newest profile for each account still in the directory.
+    mutating func refresh(_ incoming: [MemberChoice], own: Data) throws {
+        guard incoming.contains(where: { $0.id == own }),
+              Set(incoming.map(\.id)).count == incoming.count else { throw MLSError.invalid }
+        let known = Dictionary(uniqueKeysWithValues: members.map { ($0.id, $0) })
+        members = incoming.map { profile in
+            if let saved = known[profile.id], saved.revision >= profile.revision { return saved }
+            return profile
         }
-        previous = (state.serverID, state.revision, state.maintenance)
-        onSnapshot?(state.maintenance, ServerTimeSample(seconds: state.serverTime, sampledAt: started))
-        directory.apply(state.rooms, credential: login.credential)
-        profiles.applySnapshot(state.members, credential: login.credential)
-        return state
     }
 
-    private func check(_ operation: UUID) throws {
-        try Task.checkCancellation()
-        guard epoch == operation else { throw CancellationError() }
+    @discardableResult mutating func update(_ profile: MemberChoice) -> Bool {
+        guard let index = members.firstIndex(where: { $0.id == profile.id }),
+              members[index].revision < profile.revision else { return false }
+        members[index] = profile
+        return true
+    }
+}
+
+struct FriendInvitation: Identifiable, Hashable {
+    let id: Data
+    let sender: FriendCode
+    var account: Data { sender.account }
+    init(_ row: CBOR) throws {
+        id = try row.field("id").blob
+        guard id.count == 32 else { throw MLSError.invalid }
+        sender = try FriendCode(account: row.field("account").blob, device: row.field("device").blob,
+                                fingerprint: row.field("fingerprint").blob)
     }
 }

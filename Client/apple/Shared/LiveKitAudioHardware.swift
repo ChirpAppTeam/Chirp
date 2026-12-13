@@ -3,6 +3,7 @@ import Foundation
 import LiveKit
 #if os(macOS)
 import AppKit
+import CoreAudio
 #elseif os(iOS)
 import UIKit
 
@@ -14,13 +15,22 @@ extension CallAudioSystemEvent {
 }
 #endif
 
-/// SDK device access and blocking track-volume setters share a dedicated queue.
+/// Serialize SDK device changes, session ownership and blocking volume setters.
 enum CallAudioQueue {
     private static let queue = DispatchQueue(label: "cn.youzifeile.chirp.audio-control")
     static func perform<T: Sendable>(_ action: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { continuation.resume(with: Result(catching: action)) }
         }
+    }
+
+    // LiveKit synchronously activates/deactivates AVAudioSession when the first
+    // requirement arrives or the last goes away. Queue both, in order, without
+    // blocking the UI or changing the SDK's ownership of the audio session.
+    static func acquireSession(_ requirement: SessionRequirement) async throws -> @Sendable () -> Void {
+        try Task.checkCancellation()
+        let handle = try await perform { try AudioManager.shared.acquireSessionRequirement(requirement) }
+        return { queue.async { try? handle.release() } }
     }
 }
 
@@ -62,7 +72,6 @@ final class LiveKitAudioHardware: CallAudioHardware {
     private var sampleData = Data()
     private var releasePlayback: (() -> Void)?
     private let makeTestPlayer: (Data) throws -> AVAudioPlayer
-    private let presenceSounds = RoomPresenceSounds()
     #if os(macOS)
     private var preparedDevices = false
     private var preparingDevices: Task<Void, Error>?
@@ -71,12 +80,11 @@ final class LiveKitAudioHardware: CallAudioHardware {
 
     func setVoiceActivation(_ control: VoiceActivationControl) { voiceActivation = control }
 
-    func acquireSettingsSession() throws -> () -> Void {
+    func acquireSettingsSession() async throws -> () -> Void {
         #if os(iOS)
-        // No player, capture, or room: own only session activation so manual
-        // receiver/speaker choices remain effective while settings are visible.
-        let requirement = try AudioManager.shared.acquireSessionRequirement(.playbackOnly)
-        return { try? requirement.release() }
+        // availableInputs is empty in a playback-only AVAudioSession. This
+        // scoped route requirement does not start the WebRTC input or output.
+        return try await CallAudioQueue.acquireSession(.chirpRouteSelection)
         #else
         return {}
         #endif
@@ -104,19 +112,21 @@ final class LiveKitAudioHardware: CallAudioHardware {
             MainActor.assumeIsolated { self?.onEvent?(.system(event)) }
         }
         observe(UIApplication.didBecomeActiveNotification) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.onEvent?(.system(.becameActive(otherAudioPlaying: AVAudioSession.sharedInstance().isOtherAudioPlaying)))
-            }
+            // Refresh the route without suspending a healthy call or clearing
+            // an actual interruption that still needs user action.
+            Task { @MainActor [weak self] in await self?.refresh() }
         }
         for name in [AVAudioSession.mediaServicesWereLostNotification, AVAudioSession.mediaServicesWereResetNotification] {
             observe(name) { [weak self] _ in Task { @MainActor [weak self] in self?.onEvent?(.system(.servicesReset)) } }
         }
         #elseif os(macOS)
         observe(NSWorkspace.willSleepNotification, center: NSWorkspace.shared.notificationCenter) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.onEvent?(.system(.systemSleep)) }
+            // observe delivers on the main queue. Retire before returning
+            // from willSleep, since a queued task may first run after wake.
+            MainActor.assumeIsolated { self?.onEvent?(.system(.systemSleep)) }
         }
         observe(NSWorkspace.didWakeNotification, center: NSWorkspace.shared.notificationCenter) { [weak self] _ in
-            Task { @MainActor [weak self] in await self?.refresh(); self?.onEvent?(.system(.resumeRecommended)) }
+            Task { @MainActor [weak self] in await self?.refresh() }
         }
         #endif
     }
@@ -125,7 +135,6 @@ final class LiveKitAudioHardware: CallAudioHardware {
         for (center, token) in observers { center.removeObserver(token) }
         AudioManager.shared.onDeviceUpdate = nil
         player?.stop(); releasePlayback?()
-        presenceSounds.stop()
         _ = probe?.sample.finish(includeSample: false)
     }
 
@@ -134,8 +143,7 @@ final class LiveKitAudioHardware: CallAudioHardware {
         observers.append((center, center.addObserver(forName: name, object: nil, queue: .main, using: action)))
     }
 
-    // Opening diagnostics must never select a device or trigger route recovery.
-    func readDevices() async -> CallAudioSnapshot? {
+    private func readDevices() async -> CallAudioSnapshot? {
         guard !changingRoute else { return nil }
         #if os(macOS)
         let input = preferredInput, output = preferredOutput
@@ -149,7 +157,7 @@ final class LiveKitAudioHardware: CallAudioHardware {
             snapshot.outputID = snapshot.outputs.contains(where: { $0.id == output }) ? output : "system"
             snapshot.inputName = inputs.first { input == "system" ? $0.isDefault : $0.deviceId == input }?.name ?? ""
             snapshot.outputName = outputs.first { output == "system" ? $0.isDefault : $0.deviceId == output }?.name ?? ""
-            snapshot.route = .other
+            snapshot.route = Self.macOutputRoute(snapshot.outputID)
             return snapshot
         }
         #else
@@ -159,10 +167,27 @@ final class LiveKitAudioHardware: CallAudioHardware {
         #endif
     }
 
-    #if os(iOS)
+    #if os(macOS)
+    // Use the actual terminal, including the current system default. Device
+    // names are user-editable and cannot reliably distinguish headphones.
+    private nonisolated static func macOutputRoute(_ id: String) -> CallAudioRoute {
+        do {
+            let system = AudioHardwareSystem.shared
+            let device = try id == "system" ? system.defaultOutputDevice : system.device(forUID: id)
+            guard let device else { return .unknown }
+            for stream in try device.streams where try stream.direction == .output {
+                switch try stream.terminalType {
+                case kAudioStreamTerminalTypeSpeaker: return .speaker
+                case kAudioStreamTerminalTypeHeadphones: return .wired
+                default: continue
+                }
+            }
+        } catch { return .unknown }
+        return .other
+    }
+    #else
     private static func readRoute(into snapshot: inout CallAudioSnapshot) {
         let route = AVAudioSession.sharedInstance().currentRoute
-        snapshot.activeInputID = route.inputs.first?.uid
         snapshot.inputName = route.inputs.first?.portName ?? ""
         snapshot.outputName = route.outputs.first?.portName ?? ""
         snapshot.route = Self.routeKind(route.outputs.first?.portType)
@@ -203,7 +228,7 @@ final class LiveKitAudioHardware: CallAudioHardware {
         let session = AVAudioSession.sharedInstance()
         snapshot = CallAudioSnapshot()
         snapshot.inputs = (session.availableInputs ?? []).map {
-            .init(id: $0.uid, name: $0.portName, route: Self.routeKind($0.portType))
+            .init(id: $0.uid, name: $0.portName)
         }
         if preferredInput != "system", !snapshot.inputs.contains(where: { $0.id == preferredInput }) {
             do { try session.setPreferredInput(nil); snapshot.fellBackToDefault = true }
@@ -222,9 +247,6 @@ final class LiveKitAudioHardware: CallAudioHardware {
             $0.inputName != snapshot.inputName || $0.outputName != snapshot.outputName || $0.route != snapshot.route
         } ?? false
         previous = snapshot
-        #if os(macOS)
-        presenceSounds.setOutputDeviceID(snapshot.outputID == "system" ? nil : snapshot.outputID)
-        #endif
         onEvent?(.devices(snapshot))
         if changed { onEvent?(.system(.routeChanged)) }
     }
@@ -283,7 +305,6 @@ final class LiveKitAudioHardware: CallAudioHardware {
 
     func selectOutput(_ id: String) async throws {
         #if os(macOS)
-        presenceSounds.stop()
         try await prepareDevices()
         let previous = preferredOutput
         preferredOutput = id; snapshotRevision &+= 1
@@ -297,7 +318,6 @@ final class LiveKitAudioHardware: CallAudioHardware {
             try manager.chirpSelectAudioDevice(device, input: false)
         }
         preferredOutput = id; fallback = false
-        presenceSounds.setOutputDeviceID(id == "system" ? nil : id)
         succeeded = true
         #else
         throw ClientFailure(.audioControlUnavailable)
@@ -338,9 +358,6 @@ final class LiveKitAudioHardware: CallAudioHardware {
         outputPreference = output; preferredInput = inputID; fallback = false
         #endif
     }
-
-    func playRoomSound(_ sound: RoomPresenceSound) { presenceSounds.enqueue(sound) }
-    func stopRoomSounds() { presenceSounds.stop() }
 
     func startTest(preset: AudioPreset) async throws {
         guard !recording, probe == nil, player == nil else { throw ClientFailure(.audioControlBusy) }
@@ -396,10 +413,8 @@ final class LiveKitAudioHardware: CallAudioHardware {
         // stopping capture lets its deactivation interrupt the new player.
         var playbackFailure: Error?
         if playSample, !Task.isCancelled, sample != nil {
-            do {
-                let requirement = try AudioManager.shared.acquireSessionRequirement(.playbackOnly)
-                releasePlayback = { try? requirement.release() }
-            } catch { playbackFailure = error }
+            do { releasePlayback = try await CallAudioQueue.acquireSession(.playbackOnly) }
+            catch { playbackFailure = error }
         }
         #endif
         if let probe { AudioManager.shared.remove(localAudioRenderer: probe) }
@@ -416,6 +431,9 @@ final class LiveKitAudioHardware: CallAudioHardware {
         #endif
         guard let data = sample else { throw ClientFailure(.microphoneTestFailed) }
         let player = try makeTestPlayer(data)
+        #if os(macOS)
+        player.currentDevice = preferredOutput == "system" ? nil : preferredOutput
+        #endif
         guard player.prepareToPlay(), player.play() else { throw ClientFailure(.microphoneTestFailed) }
         self.player = player; sampleData = data
     }

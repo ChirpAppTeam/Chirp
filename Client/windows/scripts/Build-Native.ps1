@@ -6,106 +6,65 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $dest = Join-Path $root '.build/winui-native'
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $previousPath = $env:Path
+$previousGOOS, $previousGOARCH, $previousCGO, $previousAMD64 = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED, $env:GOAMD64
+$triple = 'x86_64-pc-windows-msvc'
+$release = Join-Path $dest "$triple/release"
 # rustup selects Client/windows/rust-toolchain.toml from Cargo's working directory.
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
+    $env:GOOS, $env:GOARCH, $env:CGO_ENABLED, $env:GOAMD64 = 'windows', 'amd64', '0', 'v1'
     & (Join-Path $PSScriptRoot 'Use-DevTools.ps1')
     & (Join-Path $PSScriptRoot 'Build-Audio.ps1') -Output $dest
-    cargo rustc --locked --release --lib --manifest-path ../apple/MLS/native/Cargo.toml --target-dir $dest --crate-type cdylib
-    if ($LASTEXITCODE) { throw 'OpenMLS build failed' }
-    cargo build --locked --release --manifest-path audio/Cargo.toml --target-dir $dest
-    if ($Test) {
-        cargo test --locked --release --manifest-path audio/Cargo.toml --target-dir $dest
+    # The offline notice collector needs the locked target metadata, including
+    # optional manifests a normal incremental build might never download.
+    foreach ($manifest in '../apple/MLS/native/Cargo.toml', 'audio/Cargo.toml') {
+        cargo fetch --locked --target $triple --manifest-path $manifest
+        if ($LASTEXITCODE) { throw "Could not prepare locked dependencies for $manifest" }
     }
-    python (Join-Path $root 'scripts/prepare-mls-notices.py') --windows
+    cargo rustc --locked --target $triple --release --lib --manifest-path ../apple/MLS/native/Cargo.toml --target-dir $dest --crate-type cdylib
+    if ($LASTEXITCODE) { throw 'OpenMLS build failed' }
+    cargo build --locked --target $triple --release --manifest-path audio/Cargo.toml --target-dir $dest
+    if ($Test) {
+        cargo test --locked --target $triple --release --manifest-path audio/Cargo.toml --target-dir $dest
+    }
+    python -X utf8 (Join-Path $root 'scripts/prepare-mls-notices.py') --windows
 
     Set-Location -LiteralPath $root
-    foreach ($source in @((Join-Path $dest 'release/chirp_mls_native.dll'),(Join-Path $dest 'release/chirp_windows_audio.dll'),'Client/apple/Shared/Resources/AuthorizationTrust.json')) {
+    foreach ($source in @((Join-Path $release 'chirp_mls_native.dll'),(Join-Path $release 'chirp_windows_audio.dll'))) {
         $target = Join-Path $dest (Split-Path $source -Leaf)
         if (!(Test-Path -LiteralPath $target) -or (Get-FileHash $source).Hash -ne (Get-FileHash $target).Hash) {
             Copy-Item -LiteralPath $source -Destination $target -Force
         }
     }
 
-    # Build only this client with the pinned SDK overlay. The server and the Go
-    # module cache keep their upstream source and build flags.
-    $sdk = go list -m -f '{{.Dir}}' github.com/livekit/server-sdk-go/v2
-    if (!$sdk) { go mod download github.com/livekit/server-sdk-go/v2; $sdk = go list -m -f '{{.Dir}}' github.com/livekit/server-sdk-go/v2 }
-    $sdkCopy = Join-Path $dest 'livekit-sdk'
-    $pinned = (Split-Path $sdk -Leaf)
-    $stamp = Join-Path $sdkCopy '.chirp-version'
-    if (!(Test-Path -LiteralPath $stamp) -or [IO.File]::ReadAllText($stamp) -ne $pinned) {
-        New-Item -ItemType Directory -Force -Path $sdkCopy | Out-Null
-        Get-ChildItem -LiteralPath $sdk | Copy-Item -Destination $sdkCopy -Recurse -Force
-        [IO.File]::WriteAllText($stamp,$pinned)
-    }
-    function Edit-SdkFile($file, $anchor, $replacement, $append, $extra = @()) {
-        $original = Join-Path $sdk $file
-        $source = [IO.File]::ReadAllText($original)
-        if ($source.Split([string[]]@($anchor),[StringSplitOptions]::None).Length -ne 2) { throw "Review LiveKit overlay for $file" }
-        $patched = $source.Replace($anchor,$replacement) + $append
-        foreach ($edit in $extra) {
-            if ($patched.Split([string[]]@($edit.Anchor),[StringSplitOptions]::None).Length -ne ($edit.CountExpected + 1)) { throw "Review LiveKit overlay for $file" }
-            $patched = $patched.Replace($edit.Anchor,$edit.Value)
-        }
-        $output = Join-Path $sdkCopy $file
-        (Get-Item -LiteralPath $output).IsReadOnly = $false
-        [IO.File]::WriteAllText($output,$patched)
-    }
-    $channelAccess = @'
-
-func (r *Room) ChirpReliable() (*webrtc.DataChannel, *webrtc.DataChannel) {
-    return r.engine.GetDataChannel(livekit.DataPacket_RELIABLE), r.engine.GetDataChannelSub(livekit.DataPacket_RELIABLE)
-}
-func (r *Room) ChirpAllowLoopback() { r.engine.chirpLoopback = true }
-func (r *Room) ChirpPrepareData() {
-    if publisher, ok := r.engine.Publisher(); ok && !publisher.IsConnected() {
-        publisher.Negotiate()
-    }
-}
-'@
-    $engineEdits = @(
-        @{ Anchor='type RTCEngine struct {'; Value="type RTCEngine struct {`n    chirpLoopback bool"; CountExpected=1 }
-        @{ Anchor='IPv6Only:                   connParams.IPv6Only,'; Value="IPv6Only:                   connParams.IPv6Only,`n        chirpLoopback: e.chirpLoopback,"; CountExpected=2 }
-    )
-    Edit-SdkFile 'engine.go' 'protosignalling.FromProtoIceServers(iceServers)' 'protosignalling.FromProtoIceServers(nil)' $channelAccess $engineEdits
-    $transportSettings = @'
-if err := webrtc.ConfigureStatsInterceptor(i); err != nil {
-        return nil, err
-    }
-    se := webrtc.SettingEngine{}
-    se.SetIncludeLoopbackCandidate(params.chirpLoopback)
-    se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
-'@
-    # The microphone encodes Opus. Only the subscriber can consume an encrypted RED track.
-    $receiveRed = @'
-if !params.IsSender && len(params.Codecs) == 0 {
-        if err := m.RegisterCodec(codecs.RedCodecParameters, webrtc.RTPCodecTypeAudio); err != nil {
-            return nil, err
-        }
-    }
-    audioLevelExtension :=
-'@
-    Edit-SdkFile 'transport.go' 'se := webrtc.SettingEngine{}' $transportSettings '' @(
-        @{ Anchor='type PCTransportParams struct {'; Value="type PCTransportParams struct {`n    chirpLoopback bool"; CountExpected=1 }
-        @{ Anchor='"github.com/pion/webrtc/v4"'; Value='"github.com/pion/webrtc/v4"' + "`n" + '    "github.com/livekit/protocol/codecs"'; CountExpected=1 }
-        @{ Anchor='audioLevelExtension :='; Value=$receiveRed; CountExpected=1 }
-    )
     $modfile = Join-Path $dest 'windows.mod'
-    Copy-Item -LiteralPath 'go.mod' -Destination $modfile -Force
-    Copy-Item -LiteralPath 'go.sum' -Destination (Join-Path $dest 'windows.sum') -Force
-    go mod edit "-modfile=$modfile" "-replace=github.com/livekit/server-sdk-go/v2=$sdkCopy"
-    python Client/windows/scripts/Notices.py go $modfile (Join-Path $dest 'go-third-party.txt')
+    python -X utf8 Client/windows/scripts/Prepare-LiveKit.py $modfile
+    python -X utf8 Client/windows/scripts/Notices.py go $modfile (Join-Path $dest 'go-third-party.txt')
     go build -trimpath "-modfile=$modfile" -o (Join-Path $dest 'Chirp.Protocol.exe') ./Client/windows/engine
     if ($LASTEXITCODE) { throw 'Native protocol build failed' }
     if ($Test) {
-        go test "-modfile=$modfile" -count=1 -v ./Client/windows/engine
-        if ($LASTEXITCODE) { throw 'Protocol tests failed' }
+        $tests = Join-Path $dest 'Chirp.Protocol.test.exe'
+        go test "-modfile=$modfile" -c -o $tests ./Client/windows/engine
+        if ($LASTEXITCODE) { throw 'Protocol test build failed' }
+        $checks = Join-Path $dest 'CoreChecks'
+        dotnet build Client/windows/tests/CoreChecks/CoreChecks.csproj -c Release -o $checks --nologo
+        if ($LASTEXITCODE) { throw 'Portable desktop checks failed to build' }
+        $previousChecks = $env:CHIRP_WINDOWS_CORE_CHECKS
+        Push-Location (Join-Path $root 'Client/windows/engine')
+        try {
+            $env:CHIRP_WINDOWS_CORE_CHECKS = Join-Path $checks 'CoreChecks.dll'
+            & $tests '-test.count=1' '-test.v'
+            if ($LASTEXITCODE) { throw 'Protocol tests failed' }
+        } finally {
+            $env:CHIRP_WINDOWS_CORE_CHECKS = $previousChecks
+            Pop-Location
+        }
     }
     if ($ProjectAssetsFile) {
-        python (Join-Path $PSScriptRoot 'Notices.py') dotnet $ProjectAssetsFile (Join-Path $dest 'dotnet-third-party.txt')
+        python -X utf8 (Join-Path $PSScriptRoot 'Notices.py') dotnet $ProjectAssetsFile (Join-Path $dest 'dotnet-third-party.txt')
     }
 } finally {
     Pop-Location
     $env:Path = $previousPath
+    $env:GOOS, $env:GOARCH, $env:CGO_ENABLED, $env:GOAMD64 = $previousGOOS, $previousGOARCH, $previousCGO, $previousAMD64
 }

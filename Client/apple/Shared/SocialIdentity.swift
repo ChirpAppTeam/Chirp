@@ -1,379 +1,179 @@
 import ChirpMLS
+import CryptoKit
 import Foundation
-import Observation
-import Network
 
-struct BlacklistRecord: Codable, Sendable, Equatable {
-    let sequence: Int64
-    let kind: String
-    let subject: String
-    let accountID: String
-    let accountKey: String
-    let username: String
-    let createdAt: Int64
-    enum CodingKeys: String, CodingKey { case sequence, kind, subject, username, accountID = "account_id", accountKey = "account_key", createdAt = "created_at" }
+struct TrustedDevice: Hashable, Sendable, Identifiable {
+    let account: Data
+    let root: Data
+    let id: Data
+    let fingerprint: Data
+    var shortFingerprint: String { fingerprint.prefix(6).hexString }
+
+    func named(_ label: String) throws -> FriendDevice {
+        try FriendDevice(self, label: label)
+    }
 }
 
-/// Account revocation also produces a record for every registered device.
-/// Group those records without treating an account key as a device fingerprint.
-struct BlacklistedIdentity: Identifiable, Sendable {
-    let accountID: String
-    let accountKey: String
-    let records: [BlacklistRecord]
-    var id: String { accountID + "|" + accountKey }
-    var name: String { records.last(where: { !$0.username.isEmpty })?.username ?? accountID }
-    var accountBlocked: Bool { records.contains { $0.kind == "account" } }
-    var devices: [BlacklistRecord] { records.filter { $0.kind == "device" } }
-
-    static func grouped(_ records: [BlacklistRecord]) -> [Self] {
-        Dictionary(grouping: records, by: { $0.accountID + "|" + $0.accountKey })
-            .values.map { records in
-                let sorted = records.sorted { $0.sequence < $1.sequence }
-                return Self(accountID: sorted[0].accountID, accountKey: sorted[0].accountKey, records: sorted)
-            }
-            .sorted { ($0.records.last?.sequence ?? 0) > ($1.records.last?.sequence ?? 0) }
+extension TrustedDevice {
+    init(_ bundle: DeviceBundle, _ certificate: DeviceCertificate) {
+        account = bundle.account; root = bundle.root; id = certificate.id; fingerprint = certificate.fingerprint
     }
-}
-struct RegisteredIdentityDevice: Decodable, Identifiable, Sendable {
-    let deviceKey: String
-    let accountID: String
-    let accountKey: String
-    let device: V5Device
-    let name: String
-    let platform: String
-    let createdAt: Int64
-    let lastLoginAt: Int64
-    let revoked: Bool
-    var id: String { deviceKey }
-    enum CodingKeys: String, CodingKey { case deviceKey = "device_key", accountID = "account_id", accountKey = "account_key", device, name, platform, createdAt = "created_at", lastLoginAt = "last_login_at", revoked }
-}
-struct SocialIdentityEvent: Codable, Sendable {
-    let origin: String
-    let accountID: String
-    let version: Int64
-    let previousHash: String
-    let operation: String
-    let friendID: String
-    let friendKey: String
-    let deviceKey: String
-    let name: String
-    let signer: V5Device
-    var signature = ""
-    var message: Data { V5Crypto.message("Chirp account social event v5", [origin, accountID, String(version), previousHash, operation, friendID, friendKey, deviceKey, name, signer.digest]) }
-    var digest: String { V5Crypto.hash(V5Crypto.record("Chirp account social event digest v5", [message, Data(signature.utf8)])) }
-    enum CodingKeys: String, CodingKey { case origin, accountID = "account_id", version, previousHash = "previous_hash", operation, friendID = "friend_id", friendKey = "friend_key", deviceKey = "device_key", name, signer, signature }
-}
-struct IdentityFriend: Identifiable, Sendable {
-    let accountID: String
-    let accountKey: String
-    var name: String
-    var trustedDevices: Set<String> = []
-    var id: String { accountID + "|" + accountKey }
-}
-private struct SocialAccountState: Codable {
-    var version: Int64 = 0
-    var previousHash = ""
-    var friends: [IdentityFriend] = []
-    var pending: SocialIdentityEvent?
-    var pendingRevocation: String?
-
-    // A private friend list and its head come only from verified in-memory history.
-    enum CodingKeys: String, CodingKey { case pending, pendingRevocation }
-}
-private struct SocialVault: Codable {
-    var accounts: [String: SocialAccountState] = [:]
-    var blacklists: [String: [BlacklistRecord]] = [:]
-    var checkpoints: [String: [String: AuthorizationCheckpoint]] = [:]
-    var localRevocations: [String: Set<String>] = [:]
 }
 
-@MainActor @Observable
-final class SocialIdentity {
-    private let identity: DeviceIdentityStore
-    private let persistence: any IdentityPersistence
-    private let configuration: URLSessionConfiguration?
-    private var vault = SocialVault()
-    private var scope = ""
-    private var origin = ""
-    private var login: ClientSession?
-    private var task: Task<Void, Never>?
-    @ObservationIgnored private var pathMonitor: NWPathMonitor?
-    private var authorizationDeadline: ContinuousClock.Instant?
-    private var authorized: [String: AuthorizedAccount] = [:]
-    private var observedRoots: Set<String> = []
-    private var candidateRoots: [UUID: Set<String>] = [:]
-    private var requestedRoots: Set<String> { candidateRoots.values.reduce(observedRoots) { $0.union($1) } }
+// Keep the private label out of certificate equality and authorization.
+struct FriendDevice: Equatable, Sendable, Identifiable {
+    let device: TrustedDevice
+    let label: String
+    var id: Data { device.id }
 
-    func observeCandidate(_ id: UUID, members: [MLSPeer]) async throws {
-        let roots = Set(members.compactMap { $0.binding?.device.accountKey })
-        candidateRoots[id] = roots
-        while isRefreshing { try await Task.sleep(for: .milliseconds(15)) }
-        try Task.checkCancellation()
-        guard candidateRoots[id] == roots else { throw CancellationError() }
-        await refresh()
-        try Task.checkCancellation()
-        guard candidateRoots[id] == roots, voiceAllowed, failure == nil,
-              roots.allSatisfy({ authorized[$0] != nil }) else { throw V5IdentityError.untrusted }
+    static func normalizedLabel(_ raw: String) -> String? {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard name.utf8.count <= 64,
+              name.unicodeScalars.contains(where: { !$0.properties.isWhitespace && !$0.properties.isDefaultIgnorableCodePoint }),
+              !name.unicodeScalars.contains(where: {
+                  $0.properties.generalCategory == .control || $0.properties.isBidiControl || CharacterSet.newlines.contains($0)
+              }) else { return nil }
+        return name
     }
-    func releaseCandidate(_ id: UUID) { candidateRoots[id] = nil }
 
-    private let authorityConfiguration: AuthorizationConfiguration?
-    private var refreshID: UUID?
-    private(set) var devices: [RegisteredIdentityDevice] = []
-    private var storageCorrupt = false
-    private var hasSocialSnapshot = false
-    private(set) var failure: String?
-    private(set) var revision: UInt64 = 0
-    var onChange: (@MainActor () -> Void)?
-    var onRevoked: (@MainActor () -> Void)?
-    var verifiedSocialVersion: Int64 { vault.accounts[scope]?.version ?? 0 }
-    var socialVersion: Int64 { vault.accounts[scope]?.pending?.version ?? verifiedSocialVersion }
-    var hasPendingTrustWrite: Bool { vault.accounts[scope]?.pending?.operation == "trust" }
-    var friends: [IdentityFriend] { vault.accounts[scope]?.friends ?? [] }
-    var blacklist: [BlacklistRecord] { vault.blacklists[origin] ?? [] }
-    var voiceAllowed: Bool {
-        guard !storageCorrupt, let device = login?.deviceIdentity, let deadline = authorizationDeadline, deadline > .now else { return false }
-        return authorized[device.accountKey]?.active(device) == true && !blocked(accountID: login?.member.id ?? "", device: device)
+    init(_ device: TrustedDevice, label: String) throws {
+        guard let name = Self.normalizedLabel(label) else { throw MLSError.invalid }
+        self.device = device
+        self.label = name
     }
-    var sendingDeadline: ContinuousClock.Instant? { voiceAllowed ? authorizationDeadline : nil }
-    var isRefreshing: Bool { refreshID != nil }
-    var isLoadingInitialFriends: Bool { !hasSocialSnapshot && isRefreshing }
-    init(identity: DeviceIdentityStore, persistence: any IdentityPersistence = KeychainIdentityPersistence(service: "cn.youzifeile.chirp.social.v5"), configuration: URLSessionConfiguration? = nil, authority: AuthorizationConfiguration? = nil) {
-        self.identity = identity; self.persistence = persistence; self.configuration = configuration; self.authorityConfiguration = authority
-        do {
-            if let data = try persistence.load() {
-                let loaded = try JSONDecoder().decode(SocialVault.self, from: data)
-                for accounts in loaded.checkpoints.values {
-                    for checkpoint in accounts.values { try checkpoint.validate() }
-                }
-                guard loaded.blacklists.values.allSatisfy({ $0.allSatisfy { $0.createdAt > 0 } }) else {
-                    throw V5IdentityError.invalid
-                }
-                vault = loaded
-            }
-        } catch { storageCorrupt = true; failure = "Local trust storage is damaged. Reset local data before using voice." }
+
+    var row: CBOR {
+        .array([.bytes(device.account), .bytes(device.root), .bytes(id), .bytes(device.fingerprint), .text(label)])
     }
-    private func persist() throws {
-        guard !storageCorrupt else { throw V5IdentityError.invalid }
-        try persistence.save(JSONEncoder().encode(vault))
-        revision &+= 1
-        onChange?()
+
+    init(_ row: CBOR) throws {
+        let fields = try row.items
+        guard fields.count == 5 else { throw MLSError.invalid }
+        let v = try fields.prefix(4).map { try $0.blob }
+        let name = try fields[4].string
+        guard v.map(\.count) == [32, 2592, 32, 48], Self.normalizedLabel(name) == name else { throw MLSError.invalid }
+        device = TrustedDevice(account: v[0], root: v[1], id: v[2], fingerprint: v[3])
+        label = name
     }
-    func reset(for session: ClientSession?) {
-        task?.cancel(); task = nil; pathMonitor?.cancel(); pathMonitor = nil; refreshID = nil; authorizationDeadline = nil; authorized = [:]; observedRoots = []; candidateRoots = [:]; hasSocialSnapshot = false; login = session; devices = []
-        if let previous = vault.accounts[scope] {
-            vault.accounts[scope] = SocialAccountState(pending: previous.pending, pendingRevocation: previous.pendingRevocation)
-        }
-        guard let session else { onChange?(); return }
-        origin = ServerAddress.identityOrigin(session.connection.passkeyOrigin); scope = origin + "|" + session.member.id
-        if configuration == nil {
-            let monitor = NWPathMonitor(); pathMonitor = monitor
-            monitor.pathUpdateHandler = { [weak self] path in
-                if path.status == .satisfied { Task { @MainActor [weak self] in await self?.refresh() } }
+}
+
+struct FriendList: Equatable {
+    let version: UInt64
+    var devices: [FriendDevice]
+
+    enum Edit {
+        case verify(FriendDevice)
+        case rename(FriendDevice, String)
+        case remove(TrustedDevice)
+    }
+
+    mutating func apply(_ edit: Edit) throws {
+        switch edit {
+        case .verify(let friend):
+            let peer = friend.device
+            guard !devices.contains(where: {
+                ($0.device.account == peer.account && $0.device.root != peer.root) || ($0.id == peer.id && $0.device != peer)
+            }) else { throw ClientFailure(.identityChanged) }
+            devices.removeAll { $0.id == peer.id }
+            devices.append(friend)
+        case .rename(let previous, let name):
+            // Editing a stale row must never restore trust removed on another device.
+            guard let index = devices.firstIndex(of: previous) else { throw ClientFailure(.identityChanged) }
+            devices[index] = try previous.device.named(name)
+        case .remove(let peer):
+            guard !devices.contains(where: { $0.id == peer.id && $0.device != peer }) else {
+                throw ClientFailure(.identityChanged)
             }
-            monitor.start(queue: DispatchQueue(label: "cn.youzifeile.chirp.identity-network"))
-        }
-        task = Task { [weak self] in
-            var elapsed = 20
-            while !Task.isCancelled {
-                guard let self else { return }
-                if elapsed >= 20 { await refresh(); elapsed = 0 }
-                onChange?()
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }; elapsed += 1
-            }
+            devices.removeAll { $0.device == peer }
         }
     }
-    func observe(_ peers: [MLSPeer]) {
-        let roots = Set(peers.compactMap { $0.binding?.device.accountKey })
-        guard roots != observedRoots else { return }
-        observedRoots = roots
-        if refreshID == nil { Task { await refresh() } }
-    }
-    func deviceAuthorized(_ device: V5Device) -> Bool {
-        voiceAllowed && authorized[device.accountKey]?.active(device) == true
-    }
-    func authorizationHash(for peers: [MLSPeer]) throws -> String {
-        guard voiceAllowed else { throw V5IdentityError.expired }
-        let roots = Set(peers.compactMap { $0.binding?.device.accountKey }).sorted()
-        let fields = try roots.flatMap { root -> [String] in
-            guard let account = authorized[root] else { throw V5IdentityError.untrusted }
-            return [root, String(account.checkpoint.version), account.checkpoint.hash]
+
+    static func open(_ response: CBOR, for owner: LocalDevice, floor: UInt64) throws -> Self {
+        let version = try response.field("version").number, sealed = try response.field("sealed")
+        guard version <= Int64.max else { throw MLSError.invalid }
+        guard version >= floor else { throw ClientFailure(.authorizationStale) }
+        if version == 0 {
+            guard sealed == .null else { throw MLSError.invalid }
+            return Self(version: 0, devices: [])
         }
-        return V5Crypto.hash(V5Crypto.message("Chirp approved authorization v5", fields))
+        let box = try AES.GCM.SealedBox(combined: sealed.blob)
+        let clear = try AES.GCM.open(box, using: SymmetricKey(data: owner.syncKey),
+                                     authenticating: CBOR.array([.bytes(owner.bundle.account), .uint(version)]).data)
+        let devices = try CBOR.decode(clear).items.map(FriendDevice.init)
+        guard Set(devices.map(\.id)).count == devices.count,
+              devices.allSatisfy({ $0.device.account != owner.bundle.account }),
+              Dictionary(grouping: devices, by: \.device.account).values.allSatisfy({ Set($0.map(\.device.root)).count == 1 })
+        else { throw MLSError.invalid }
+        return Self(version: version, devices: devices)
     }
-    private func authorizationAPI() throws -> AuthorizationAPI {
-        guard let login else { throw V5IdentityError.untrusted }
-        let identity = identity
-        return try AuthorizationAPI(configuration: authorityConfiguration ?? login.connection.authorizationConfiguration, network: configuration,
-            device: identity.requireDevice(), signer: { try identity.signIdentityMessage($0) })
-    }
-    private func event(operation: String, account: AuthorizedAccount, target: String = "", social: SocialIdentityEvent? = nil) throws -> AuthorizationEvent {
-        var event = AuthorizationEvent(origin: origin, version: account.checkpoint.version + 1, previousHash: account.checkpoint.hash,
-            operation: operation, signer: try identity.requireDevice(), targetKey: target, social: social)
-        event.signature = try identity.signIdentityMessage(event.message)
-        return event
-    }
-    func refresh() async {
-        guard refreshID == nil, let login, !storageCorrupt else { return }
-        let device = login.deviceIdentity
-        let id = UUID(), startingRoots = requestedRoots
-        refreshID = id
-        defer {
-            if refreshID == id {
-                refreshID = nil
-                // A roster change during a snapshot needs a challenge covering the new roots.
-                if requestedRoots != startingRoots { Task { await self.refresh() } }
-            }
+
+    // A CAS attempt is sealed before the server chooses a winner. Pin the
+    // exact accepted ciphertext so a second candidate cannot replace it.
+    static func checked(_ response: CBOR, for owner: LocalDevice, previous: Data?) throws -> (list: Self, record: Data?) {
+        let floor: UInt64, digest: Data?
+        switch try previous.map(CBOR.decode) {
+        case nil: floor = 0; digest = nil
+        case .array(let fields) where fields.count == 2:
+            floor = try fields[0].number
+            let hash = try fields[1].blob
+            guard floor > 0, hash.count == 48 else { throw MLSError.invalid }
+            digest = hash
+        default: throw MLSError.invalid
         }
-        do {
-            let api = try authorizationAPI()
-            let pendingRoots = vault.accounts[scope]?.pending.map { [$0.friendKey] } ?? []
-            let roots = Array(requestedRoots.union(pendingRoots).union([device.accountKey])).sorted()
-            var response = try await api.snapshot(roots: roots, checkpoints: vault.checkpoints[origin] ?? [:], prior: authorized)
-            guard self.login?.credential == login.credential, refreshID == id else { return }
-            guard var own = response.accounts[device.accountKey] else { throw V5IdentityError.untrusted }
-            if own.devices[device.leafKey] == nil && !own.revoked.contains(device.leafKey) {
-                guard !blocked(accountID: login.member.id, device: device) else { throw V5IdentityError.untrusted }
-                try await api.append(event(operation: "enroll", account: own))
-                response = try await api.snapshot(roots: roots, checkpoints: vault.checkpoints[origin] ?? [:], prior: authorized)
-                guard self.login?.credential == login.credential, refreshID == id, let enrolled = response.accounts[device.accountKey] else { return }
-                own = enrolled
-            }
-            guard own.active(device) else {
-                authorizationDeadline = nil
-                authorized.removeAll()
-                hasSocialSnapshot = false
-                defer { onRevoked?() }
-                if own.revoked.contains(device.leafKey) {
-                    // Pin the observed revocation before sign-out can discard this session.
-                    vault.checkpoints[origin, default: [:]][device.accountKey] = own.checkpoint
-                    vault.localRevocations[origin + "|" + device.accountKey, default: []].insert(device.leafKey)
-                    do { try persist() } catch { storageCorrupt = true; throw error }
-                }
-                throw V5IdentityError.untrusted
-            }
-            guard own.hasCompleteSocial else { throw V5IdentityError.untrusted }
-            var value = vault.accounts[scope] ?? SocialAccountState()
-            var committed = SocialAccountState()
-            for social in own.social {
-                guard social.accountID == login.member.id else { throw V5IdentityError.changed }
-                try apply(social, to: &committed)
-                committed.version = social.version; committed.previousHash = social.digest
-            }
-            committed.pending = value.pending; committed.pendingRevocation = value.pendingRevocation
-            if let pending = committed.pending, own.social.contains(where: { $0.digest == pending.digest }) { committed.pending = nil }
-            if let target = committed.pendingRevocation, own.revoked.contains(target) { committed.pendingRevocation = nil }
-            // Local removal intent survives an older, otherwise valid snapshot.
-            if let pending = committed.pending, ["untrust", "remove_friend"].contains(pending.operation) { try apply(pending, to: &committed) }
-            value = committed
-            vault.accounts[scope] = value
-            for (root, account) in response.accounts { vault.checkpoints[origin, default: [:]][root] = account.checkpoint }
-            try persist()
-            authorized = response.accounts; authorizationDeadline = response.deadline; hasSocialSnapshot = true
-            // Server-owned labels and administrator bans may only reduce trust.
-            let business = APIClient(baseURL: login.connection.apiURL, credential: login.credential, configuration: configuration)
-            defer { business.close() }
-            if let records = try? await business.identityBlacklist(), self.login?.credential == login.credential, refreshID == id,
-               Set(records.map(\.sequence)).count == records.count, records.allSatisfy({ $0.createdAt > 0 && ["account", "device"].contains($0.kind) }),
-               blacklist.allSatisfy({ records.contains($0) }) { vault.blacklists[origin] = records }
-            let labels = (try? await business.identityDevices()) ?? []
-            guard self.login?.credential == login.credential, refreshID == id else { return }
-            devices = own.devices.values.map { registered in
-                let label = labels.first { $0.device == registered }
-                return RegisteredIdentityDevice(deviceKey: registered.leafKey, accountID: login.member.id, accountKey: device.accountKey,
-                    device: registered, name: label?.name ?? "", platform: label?.platform ?? "", createdAt: label?.createdAt ?? 0,
-                    lastLoginAt: label?.lastLoginAt ?? 0, revoked: own.revoked.contains(registered.leafKey))
-            }
-            try persist()
-            // Re-read pending intent after network suspension; UI may have added a removal.
-            value = vault.accounts[scope] ?? value
-            if let target = value.pendingRevocation {
-                if !own.revoked.contains(target) { try await api.append(event(operation: "revoke", account: own, target: target)) }
-                guard self.login?.credential == login.credential, refreshID == id else { return }
-                // Keep the pending marker until a signed snapshot confirms it.
-                refreshID = nil; await refresh(); return
-            }
-            if let pending = value.pending {
-                var rebased = SocialIdentityEvent(origin: origin, accountID: login.member.id, version: Int64(own.social.count) + 1,
-                    previousHash: own.social.last?.digest ?? "", operation: pending.operation, friendID: pending.friendID,
-                    friendKey: pending.friendKey, deviceKey: pending.deviceKey, name: pending.name, signer: try identity.requireDevice())
-                rebased.signature = try identity.signIdentityMessage(rebased.message)
-                value.pending = rebased; vault.accounts[scope] = value; try persist()
-                try await api.append(event(operation: "social", account: own, social: rebased))
-                guard self.login?.credential == login.credential, refreshID == id else { return }
-                refreshID = nil; await refresh(); return
-            }
-            failure = nil; onChange?()
-        } catch { if self.login?.credential == login.credential { failure = error.localizedDescription; onChange?() } }
+        let list = try open(response, for: owner, floor: floor)
+        guard list.version > 0 else { return (list, nil) }
+        let hash = Data(SHA384.hash(data: try response.field("sealed").blob))
+        if list.version == floor, let digest, digest != hash { throw ClientFailure(.authorizationStale) }
+        return (list, CBOR.array([.uint(list.version), .bytes(hash)]).data)
     }
-    func revokeDevice(_ key: String) async throws {
-        guard !storageCorrupt else { throw V5IdentityError.invalid }
-        ClientLog.shared.record(.identity, "revokeDevice")
-        guard let login else { throw V5IdentityError.notEnrolled }
-        let device = login.deviceIdentity
-        guard device.certificates.last?.canEnroll == true,
-              key != device.leafKey, authorized[device.accountKey]?.devices[key] != nil else { throw V5IdentityError.untrusted }
-        vault.localRevocations[origin + "|" + device.accountKey, default: []].insert(key)
-        var value = vault.accounts[scope] ?? SocialAccountState()
-        guard value.pendingRevocation == nil || value.pendingRevocation == key else { throw V5IdentityError.changed }
-        value.pendingRevocation = key; vault.accounts[scope] = value; try persist()
-        await refresh()
-        guard authorized[device.accountKey]?.revoked.contains(key) == true else {
-            throw IdentitySetupError.invalid("本机已禁用此设备；授权服务尚未确认撤销，请保持联网重试。")
-        }
-        let api = APIClient(baseURL: login.connection.apiURL, credential: login.credential, configuration: configuration); defer { api.close() }
-        try? await api.revokeIdentityDevice(key)
+
+    func seal(for owner: LocalDevice) throws -> Data {
+        guard version < Int64.max else { throw MLSError.invalid }
+        let plain = CBOR.array(devices.map(\.row)).data
+        guard plain.count <= 256 * 1024 - 64 else { throw MLSError.invalid }
+        let aad = CBOR.array([.bytes(owner.bundle.account), .uint(version + 1)]).data
+        guard let data = try AES.GCM.seal(plain, using: SymmetricKey(data: owner.syncKey), authenticating: aad).combined else { throw MLSError.invalid }
+        return data
     }
-    func change(operation: String, friendID: String, device: V5Device, name: String, deviceKey: String? = nil) async {
-        let action: StaticString
-        switch operation {
-        case "friend": action = "addFriend"
-        case "remove_friend": action = "removeFriend"
-        case "trust": action = "trustDevice"
-        case "untrust": action = "untrustDevice"
-        default: action = "changeTrust"
-        }
-        ClientLog.shared.record(.identity, action, outcome: .started)
-        guard !storageCorrupt, let login, (operation != "trust" && operation != "friend") || !blocked(accountID: friendID, device: device) else { return }
-        let span = ClientLog.shared.begin()
-        do {
-            guard vault.accounts[scope]?.pending == nil else { throw IdentitySetupError.invalid("请先同步上一次好友修改。") }
-            var value = vault.accounts[scope] ?? SocialAccountState()
-            var event = SocialIdentityEvent(origin: origin, accountID: login.member.id, version: value.version + 1, previousHash: value.previousHash, operation: operation,
-                friendID: friendID, friendKey: device.accountKey, deviceKey: ["trust", "untrust"].contains(operation) ? (deviceKey ?? device.leafKey) : "", name: name, signer: try identity.requireDevice())
-            event.signature = try identity.signIdentityMessage(event.message)
-            // Persist the signed intent before returning; local revocations take
-            // effect even if upload is interrupted and cannot be rolled back by
-            // an older server response.
-            if ["untrust", "remove_friend"].contains(operation) { try apply(event, to: &value) }; value.pending = event; vault.accounts[scope] = value; try persist()
-            await refresh()
-            ClientLog.shared.finish(span, .identity, action)
-        } catch {
-            ClientLog.shared.finish(span, .identity, action, error: error)
-            failure = error.localizedDescription
-        }
+}
+extension APIClient {
+    func putFriend(_ edit: FriendList.Edit, local: LocalDevice, base: FriendList) async throws -> CBOR {
+        var list = base
+        try list.apply(edit)
+        guard !list.devices.contains(where: { $0.device.account == local.bundle.account }) else { throw ClientFailure(.identityChanged) }
+        let seal = try list.seal(for: local)
+        let response = try await post("/sync/put", ["version": .uint(list.version), "sealed": .bytes(seal)])
+        guard try response.field("sealed").blob == seal, try response.field("version").number == list.version + 1 else { throw MLSError.rejected }
+        return response
     }
-    func blocked(accountID: String, device: V5Device) -> Bool {
-        authorized[device.accountKey]?.revoked.contains(device.leafKey) == true ||
-        vault.localRevocations[origin + "|" + device.accountKey]?.contains(device.leafKey) == true ||
-        blacklist.contains { ($0.kind == "account" && ($0.subject == accountID || $0.accountKey == device.accountKey)) || ($0.kind == "device" && $0.subject == device.leafKey) }
+}
+
+struct FriendCode: Hashable {
+    let account: Data, device: Data, fingerprint: Data
+    init(account: Data, device: Data, fingerprint: Data) throws {
+        guard account.count == 32, device.count == 32, fingerprint.count == 48 else { throw MLSError.invalid }
+        self.account = account; self.device = device; self.fingerprint = fingerprint
     }
-    func trusts(accountID: String, device: V5Device) -> Bool {
-        deviceAuthorized(device) && !blocked(accountID: accountID, device: device) && hasTrustRecord(accountID: accountID, device: device)
+    init(_ peer: TrustedDevice) {
+        account = peer.account; device = peer.id; fingerprint = peer.fingerprint
     }
-    func hasTrustRecord(accountID: String, device: V5Device) -> Bool {
-        hasSocialSnapshot && friends.contains { $0.accountID == accountID && $0.accountKey == device.accountKey && $0.trustedDevices.contains(device.leafKey) }
+    init(_ local: LocalDevice, core: MLSClient) throws {
+        self.init(TrustedDevice(local.bundle, try core.verify(local.bundle)))
     }
-    private func apply(_ event: SocialIdentityEvent, to value: inout SocialAccountState) throws {
-        _ = try V5Crypto.bytes(event.friendKey, count: 32)
-        let index = value.friends.firstIndex { $0.accountID == event.friendID && $0.accountKey == event.friendKey }
-        switch event.operation {
-        case "friend": if let index { value.friends[index].name = event.name } else { value.friends.append(IdentityFriend(accountID: event.friendID, accountKey: event.friendKey, name: event.name)) }
-        case "remove_friend": if let index { value.friends.remove(at: index) }
-        case "trust": _ = try V5Crypto.bytes(event.deviceKey, count: 32); if index == nil { value.friends.append(IdentityFriend(accountID: event.friendID, accountKey: event.friendKey, name: event.name)) }; let target = value.friends.firstIndex { $0.accountID == event.friendID && $0.accountKey == event.friendKey }!; value.friends[target].trustedDevices.insert(event.deviceKey)
-        case "untrust": if let index { value.friends[index].trustedDevices.remove(event.deviceKey) }
-        default: throw V5IdentityError.invalid
-        }
+    func string(_ site: ServerConnection) -> String {
+        var u = URLComponents(); u.scheme = "chirp"; u.host = "verify"
+        u.queryItems = [URLQueryItem(name: "sid", value: site.sid.base64URL), URLQueryItem(name: "origin", value: site.origin),
+                        URLQueryItem(name: "account", value: account.base64URL), URLQueryItem(name: "device", value: device.base64URL),
+                        URLQueryItem(name: "fingerprint", value: fingerprint.base64URL)]
+        return u.string!
     }
-    func clearAll() throws { task?.cancel(); task = nil; pathMonitor?.cancel(); pathMonitor = nil; login = nil; refreshID = nil; authorizationDeadline = nil; authorized = [:]; observedRoots = []; candidateRoots = [:]; hasSocialSnapshot = false; try persistence.clear(); vault = SocialVault(); storageCorrupt = false; failure = nil; devices = []; revision &+= 1 }
+    init(_ code: String, site: ServerConnection) throws {
+        guard code.utf8.count <= 4096, let u = URLComponents(string: code), u.scheme == "chirp", u.host == "verify", u.path.isEmpty,
+              u.user == nil, u.password == nil, u.port == nil, u.fragment == nil, let items = u.queryItems, items.count == 5,
+              Set(items.map(\.name)) == ["sid","origin","account","device","fingerprint"] else { throw MLSError.invalid }
+        func item(_ key: String) throws -> String { guard let v = items.first(where: { $0.name == key })?.value else { throw MLSError.invalid }; return v }
+        guard try item("sid") == site.sid.base64URL, try item("origin") == site.origin else { throw MLSError.rejected }
+        account = try Data(base64URL: item("account"), count: 32); device = try Data(base64URL: item("device"), count: 32)
+        fingerprint = try Data(base64URL: item("fingerprint"), count: 48)
+    }
 }

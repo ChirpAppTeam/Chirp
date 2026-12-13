@@ -6,7 +6,9 @@
 
 # Chirp
 
-**Self-Hosted · 4 Native Clients Ready · End-to-End Encrypted Voice Rooms**
+**Self-hosted, end-to-end encrypted voice rooms**
+
+**V6 compatibility.** The server in this checkout works with the iOS and macOS clients at 2026.12.8 (build 1). Android and Windows still use V5. Keep your V5 deployment and backups if you need those clients. V6 requires a fresh database, a site-specific key pair and a separate offline root backup. See the [V6 deployment guide](../deploy/README.md) before starting Compose.
 
 <p>
   <a href="../README.md"><strong>简体中文</strong></a>
@@ -33,7 +35,7 @@
 </p>
 
 <p>
-  <a href="https://chirp.youzifeile.com/en/hosting/"><strong>🚀 Self-Host Server</strong></a>
+  <a href="../deploy/README.md"><strong>🚀 Self-Host Server</strong></a>
   &nbsp;·&nbsp;
   <a href="https://chirp.youzifeile.com/en/guide/first-call"><strong>🎙️ Your First Call</strong></a>
   &nbsp;·&nbsp;
@@ -79,77 +81,15 @@ For local development, testing and pull requests, see the [contributing guide](C
 
 ---
 
-## 📱 All 4 Native Clients Built & Ready
+## V6 clients and deployment
 
-Chirp ships **complete native clients across all 4 desktop and mobile platforms**, sharing a single **Rust OpenMLS + vodozemac SAS** crypto core and the unified *Chirp — Together* design system:
+Build the Apple apps from [Chirp.xcodeproj](../Client/apple/Chirp.xcodeproj) for iOS 27 or macOS 27 on Apple Silicon. Join with a verified server invitation. Voice uses UDP 7882. The HTTPS endpoint carries discovery, the V6 tunnel and encrypted attachment chunks.
 
-| Client | Minimum OS & Arch | Stack & Security Highlights | Distribution & Compatibility Notes | Source |
-| :--- | :--- | :--- | :--- | :--- |
-| **macOS** | **macOS 27+**<br>Apple Silicon (`arm64`) | Swift 6 Strict Concurrency · SwiftUI · Data Protection Keychain · RNNoise | Open-source `.dmg` builds are developer-signed and **Apple Notarized**; closing windows keeps active calls running | [`Client/apple`](../Client/apple/) |
-| **iOS** | **iOS 27+**<br>`arm64` | Shares 90%+ core logic with macOS · CallKit · Data Protection Keychain | Distributed as `.ipa` outside the App Store; re-sign with your Apple Developer or sideloading workflow | [`Client/apple`](../Client/apple/) |
-| **Android** | **Android 15 (API 35)+**<br>`arm64-v8a` / `x86_64` | Kotlin · Jetpack Compose · Material 3 · Core-Telecom · Android Keystore AES-GCM · C++ JNI | Universal APK bundling both ABIs; heavily customized OEM Android forks may show compatibility quirks | [`Client/android`](../Client/android/) |
-| **Windows** | **Windows 11 24H2+**<br>`x64` (`Build ≥ 26100`) | **C# / WinUI 3** UI + **Go protocol subprocess** (anonymous `stdin/stdout`, zero local ports) + **DPAPI** + Rust Sonora AEC3 | `Setup.exe` and `MSIX` installers; Windows on Arm64 has not been tested yet | [`Client/windows`](../Client/windows/) |
+Use the [published image configuration](../compose.yaml) with a matching V6 image, or [build from source](../deploy/compose.yaml). After configuring the public origin and media address, run `sh deploy/start.sh` at the repository root for the published image or `sh start.sh` inside `deploy/` for a source build. The launcher initializes an empty site once and starts Compose. Immediately retrieve `root-backup/server-root.chirproot` and `root-backup/root-password.txt`. Verify the copies, keep the encrypted backup offline, store the password separately and remove both server copies. See the [deployment guide](../deploy/README.md) for manual initialization, administrator enrollment and key rotation.
 
-> [!TIP]
-> **Full cross-platform parity**: Passkey passwordless login + phone QR sign-in · Pairwise 3-group SAS safety code verification · Seamless 60s dual-slot OpenMLS key rotation · Ephemeral encrypted text chat (zero server storage) · Chunked E2EE file attachments.
+The author's cross-platform notes and the V5 resources below describe the previous release. The Android and Windows sources remain in the repository for reference.
 
----
-
-## 🧭 System Architecture
-
-```mermaid
-flowchart LR
-    subgraph Clients["4 Native Clients (Hold All Device Private Keys & Content Keys Locally)"]
-        Mac[" macOS 27+<br/>Swift 6 + Keychain"]
-        iOS["📱 iOS 27+<br/>Swift 6 + CallKit"]
-        And["🤖 Android 15+<br/>Kotlin + Keystore"]
-        Win["🪟 Windows 11 x64<br/>WinUI 3 + Go + DPAPI"]
-        Core["🦀 Shared Rust Crypto & Audio Core<br/>OpenMLS · vodozemac SAS · .chirpkey · RNNoise"]
-        Mac & iOS & And & Win --> Core
-    end
-
-    subgraph Server["Self-Hosted Server (Zero Plaintext Access — Auth, Coordination & Ciphertext Relay)"]
-        Proxy["🔒 Reverse Proxy (443/TCP HTTPS & WSS)<br/>Bundled SWAG Nginx or Existing Nginx"]
-        GoApp["🐹 Chirp Go Server (18115/TCP)<br/>Passkeys · Admin · V5 Auth Log · Group Coordinator · Ciphertext Staging"]
-        SFU["📡 Self-Hosted LiveKit SFU (7882/UDP)<br/>Relays AES-256-GCM Encrypted Opus Frames & DataChannels"]
-        Proxy --> GoApp
-        Proxy -. "/rtc WSS" .-> SFU
-    end
-
-    Clients -- "443/TCP Control Plane · SSE · Chunks" --> Proxy
-    Clients <-- "7882/UDP Encrypted Voice" --> SFU
-```
-
----
-
-## ⚡ Quick Self-Hosting
-
-Bring up the entire stack on any Linux host with **Docker Compose 2.26+** following the [Getting Started Guide](https://chirp.youzifeile.com/en/hosting/):
-
-<details>
-<summary>Expand quick Docker Compose commands & repository map</summary>
-
-```sh
-mkdir -p ~/chirp && cd ~/chirp
-curl -fL https://raw.githubusercontent.com/YouZiFeiLe/Chirp/main/compose.yaml -o compose.yaml
-# Configure .env for bundled HTTP-01 / DNS-01 HTTPS or an existing Nginx proxy
-sudo docker compose up -d --wait --wait-timeout 600
-```
-
-| Directory | Purpose |
-| :--- | :--- |
-| [`cmd/`](../cmd/) & [`internal/`](../internal/) | Go backend CLI, Passkey/WebAuthn portals, admin console, V5 authorization log, and OpenMLS coordinator |
-| [`Client/apple/`](../Client/apple/) | macOS & iOS SwiftUI apps plus [`MLS/native/`](../Client/apple/MLS/native/) shared Rust core |
-| [`Client/android/`](../Client/android/) | Android Kotlin / Jetpack Compose / C++ JNI app & release signing setup |
-| [`Client/windows/`](../Client/windows/) | Windows C# WinUI 3 shell, Go protocol subprocess & Rust Sonora audio processing |
-| [`deploy/`](../deploy/) & [`compose.yaml`](../compose.yaml) | Public production Compose, Nginx templates & `FROM scratch` Dockerfile |
-| [`scripts/`](../scripts/) | Dependency prep & automated integration test scripts |
-
-</details>
-
----
-
-## 📚 Full Documentation Site
+## 📚 Documentation and V5 references
 
 Deployment guides, per-platform client architecture, the V5 E2EE protocol spec, `.chirpkey` / `.chirplog` formats, security review notes, and build instructions all live on the documentation portal:
 

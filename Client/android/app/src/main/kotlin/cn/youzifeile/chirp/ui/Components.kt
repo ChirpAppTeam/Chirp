@@ -1,7 +1,5 @@
 package cn.youzifeile.chirp.ui
 
-import cn.youzifeile.chirp.data.LogEvent
-import cn.youzifeile.chirp.data.LogOutcome
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -29,9 +27,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -45,6 +45,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -56,7 +57,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.withResumed
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,12 +71,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.graphics.shapes.CornerRounding
-import androidx.graphics.shapes.RoundedPolygon
-import androidx.graphics.shapes.star
-import androidx.graphics.shapes.toPath
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -90,17 +86,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.core.graphics.drawable.toBitmap
 import androidx.core.net.toUri
+import androidx.graphics.shapes.CornerRounding
+import androidx.graphics.shapes.RoundedPolygon
+import androidx.graphics.shapes.star
+import androidx.graphics.shapes.toPath
 import androidx.window.core.layout.WindowSizeClass
-import cn.youzifeile.chirp.data.ClientFailure
-import cn.youzifeile.chirp.data.VersionPolicy
-import cn.youzifeile.chirp.data.clientErrorCode
 import cn.youzifeile.chirp.R
+import cn.youzifeile.chirp.data.ClientFailure
+import cn.youzifeile.chirp.data.LogEvent
+import cn.youzifeile.chirp.data.LogOutcome
 import cn.youzifeile.chirp.data.Profile
-import cn.youzifeile.chirp.data.RoomInfo
-import cn.youzifeile.chirp.media.CallPhase
-import cn.youzifeile.chirp.media.CallState
 
 internal fun View.chirpHaptic(confirm: Boolean = false) {
     performHapticFeedback(if (confirm) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CLOCK_TICK)
@@ -172,13 +168,15 @@ internal fun Avatar(
     speaking: Boolean = false,
     padded: Boolean = true,
 ) {
-    val index = remember(identity) { identity.substringBefore(".login_").codePoints().sum() and 3 }
+    val index = remember(identity) { identity.take(2).toIntOrNull(16)?.and(3) ?: (identity.hashCode() and 3) }
     val palette = LocalChirpAvatarPalette.current
     val swatch = palette[index]
     val colors = MaterialTheme.colorScheme
-    val bitmap = androidx.compose.runtime.key(profile?.id, profile?.avatar) {
+    val bitmap = androidx.compose.runtime.key(profile?.id, profile?.avatarRevision) {
         produceState<android.graphics.Bitmap?>(null) {
-            if (profile?.avatar != null && load != null) value = load(profile)
+            if (profile?.avatarRevision != null && load != null) try { value = load(profile) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { value = null }
         }.value
     }
     val mark = remember(name) {
@@ -254,7 +252,7 @@ internal fun AvatarStack(
     ) {
         visible.forEach { (id, name) ->
             Box(Modifier.background(cutoutColor, CircleShape).padding(1.75.dp)) {
-                Avatar(id, name, profiles[id.substringBefore('.')], load, size = avatarSize, padded = false)
+                Avatar(id, name, profiles[id], load, size = avatarSize, padded = false)
             }
         }
         if (overflow > 0) {
@@ -275,30 +273,34 @@ internal fun AvatarStack(
 }
 
 @Composable
-internal fun ChirpAppIcon() {
-    val context = LocalContext.current
-    val size = 30.dp
-    val pixels = with(LocalDensity.current) { size.roundToPx() }
-    val icon = remember(context, pixels) {
-        requireNotNull(ContextCompat.getDrawable(context, R.mipmap.ic_launcher))
-            .toBitmap(pixels, pixels).asImageBitmap()
+internal fun ChirpAppIcon(size: Dp = 36.dp) {
+    // Both assets are the full-color gull. The splash vector includes Android's 54 dp safe inset on each side.
+    if (size <= 48.dp) {
+        Image(painterResource(R.drawable.ic_chirp_avatar), null, Modifier.size(size))
+    } else {
+        Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+            Image(painterResource(R.drawable.ic_chirp_splash), null, Modifier.requiredSize(size * (288f / 180f)))
+        }
     }
-    Image(icon, contentDescription = null, modifier = Modifier.size(size))
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ScreenBar(title: String, onBack: (() -> Unit)? = null, brand: Boolean = false,
     scrollBehavior: TopAppBarScrollBehavior? = null, containerColor: Color = MaterialTheme.colorScheme.surface,
-    actions: @Composable () -> Unit = {}) {
+    subtitle: String? = null, backEnabled: Boolean = true, actions: @Composable () -> Unit = {}) {
     val titleContent: @Composable () -> Unit = {
         if (brand) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             ChirpAppIcon()
             Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        } else if (title.isNotEmpty()) Text(title, Modifier.semantics { heading() }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        } else if (title.isNotEmpty()) Column {
+            Text(title, Modifier.semantics { heading() }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
     val navigation: @Composable () -> Unit = {
-        if (onBack != null) IconButton(onBack) { Glyph(R.drawable.ic_back, label = stringResource(R.string.back)) }
+        if (onBack != null) IconButton(onBack, enabled = backEnabled) { Glyph(R.drawable.ic_back, label = stringResource(R.string.back)) }
     }
     TopAppBar(titleContent, navigationIcon = navigation, actions = { actions() }, scrollBehavior = scrollBehavior,
         colors = TopAppBarDefaults.topAppBarColors(
@@ -314,10 +316,37 @@ internal fun compactWindowHeight(): Boolean = !currentWindowAdaptiveInfoV2().win
     .isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
 
 @Composable
+private fun SettingIcon(@DrawableRes icon: Int, destructive: Boolean = false, enabled: Boolean = true) {
+    val colors = MaterialTheme.colorScheme
+    Surface(shape = RoundedCornerShape(12.dp),
+        color = if (destructive) colors.errorContainer else colors.primaryContainer,
+        contentColor = when {
+            !enabled -> colors.onSurface.copy(alpha = .38f)
+            destructive -> colors.onErrorContainer
+            else -> colors.onPrimaryContainer
+        }) {
+        Glyph(icon, Modifier.padding(9.dp).size(20.dp))
+    }
+}
+
+@Composable
+internal fun SettingSwitchRow(@DrawableRes icon: Int, title: String, checked: Boolean, change: (Boolean) -> Unit) {
+    ListItem(
+        content = { Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) },
+        leadingContent = { SettingIcon(icon) },
+        trailingContent = { Switch(checked = checked, onCheckedChange = null) },
+        modifier = Modifier.clip(RoundedCornerShape(6.dp))
+            .toggleable(checked, role = Role.Switch, onValueChange = change),
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+    )
+}
+
+@Composable
 internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: String? = null,
     onClick: (() -> Unit)? = null, enabled: Boolean = true, expanded: Boolean? = null,
     destructive: Boolean = false, supportingColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
-    onClickLabel: String? = null, supportingSelectable: Boolean = false) {
+    onClickLabel: String? = null, supportingSelectable: Boolean = false, fullColor: Boolean = false,
+    avatar: (@Composable () -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     val disabledInk = colors.onSurface.copy(alpha = .38f)
     val titleColor = if (destructive) colors.error else colors.onSurface
@@ -342,11 +371,9 @@ internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: Strin
             if (supportingSelectable) SelectionContainer(content = detail) else detail()
         } },
         leadingContent = {
-            Surface(shape = RoundedCornerShape(12.dp),
-                color = if (destructive) colors.errorContainer else colors.primaryContainer,
-                contentColor = if (!enabled) disabledInk else if (destructive) colors.onErrorContainer else colors.primary) {
-                Glyph(icon, Modifier.padding(9.dp).size(20.dp))
-            }
+            if (avatar != null) avatar()
+            else if (fullColor) Image(painterResource(icon), null, Modifier.size(38.dp))
+            else SettingIcon(icon, destructive, enabled)
         },
         trailingContent = onClick?.let { {
             if (expanded == null) Glyph(R.drawable.ic_chevron, Modifier.size(18.dp))
@@ -374,150 +401,57 @@ internal fun RadioSetting(label: String, selected: Boolean, onSelect: () -> Unit
 internal fun ErrorNote(code: String) = ErrorNote(ClientFailure(code))
 
 @Composable
-internal fun VersionPolicy.description(): String =
-    stringResource(R.string.version_policy, latest.version, latest.build.toString(), minimum.version, minimum.build.toString())
+internal fun ErrorNote(failure: ClientFailure) {
+    SelectionContainer {
+        Notice(errorMessage(failure), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, isError = true)
+    }
+    if (failure.code == "MICROPHONE_PERMISSION") MicrophoneSettingsButton()
+}
+
+private fun android.content.Context.openChirpSettings(): Boolean = try {
+    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
+    true
+} catch (_: android.content.ActivityNotFoundException) {
+    false
+} catch (_: SecurityException) {
+    false
+}
 
 @Composable
-internal fun ErrorNote(failure: ClientFailure) {
+internal fun MicrophoneSettingsDialog(failure: ClientFailure, dismiss: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var unavailable by remember { mutableStateOf(false) }
+    if (unavailable) {
+        PermissionDialog(ChirpPermission.Microphone, PermissionPrompt.Unavailable, dismiss, dismiss)
+    } else Decision(stringResource(R.string.microphone_access), stringResource(R.string.permission_settings), dismiss, {
+        if (context.openChirpSettings()) dismiss() else unavailable = true
+    }, icon = R.drawable.ic_mic_off, dismissLabel = stringResource(R.string.close)) {
+        Text(errorMessage(failure))
+    }
+}
+
+@Composable
+internal fun MicrophoneSettingsButton() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var unavailable by remember { mutableStateOf(false) }
+    if (unavailable) Detail(stringResource(R.string.permission_mic_settings_detail))
+    else TextButton({ unavailable = !context.openChirpSettings() }) { Text(stringResource(R.string.permission_settings)) }
+}
+
+@Composable
+internal fun errorMessage(failure: ClientFailure): String {
     val resources = androidx.compose.ui.platform.LocalResources.current
-    val messages = androidx.compose.runtime.remember(resources, androidx.compose.ui.platform.LocalConfiguration.current) {
+    val messages = remember(resources, androidx.compose.ui.platform.LocalConfiguration.current) {
         resources.getStringArray(R.array.client_error_messages).associate { it.substringBefore('=') to it.substringAfter('=') }
     }
-    val code = failure.code.takeIf(clientErrorCode::matches) ?: "CLIENT_HTTP_FAILURE"
-    val specific = messages[code] ?: messages["CLIENT_$code"] ?: messages[localMessageKeys[code]]
-    val label = errorLabel(code)
-    var message = specific ?: if (label != null) stringResource(label) else messages.getValue("CLIENT_UNKNOWN_SERVER_ERROR") + " ($code)"
-    if (code == "CLIENT_UPDATE_REQUIRED") failure.policy?.let { message += "\n" + it.description() }
-    failure.retryAfterSeconds?.takeIf { it > 0 }?.let { message += stringResource(R.string.retry_after, it) }
-    Notice(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, isError = true)
+    return messages[failure.code] ?: messages.getValue("CLIENT_UNEXPECTED")
 }
-
-private val localMessageKeys = mapOf(
-    "ATTACHMENT_FAILED" to "CLIENT_ATTACHMENT_TRANSFER_FAILED",
-    "CALL_SERVICE_UNAVAILABLE" to "CLIENT_AUDIO_CONTROL_UNAVAILABLE",
-    "GROUP_CHANGED" to "CLIENT_GROUP_STATE_CHANGED",
-    "GROUP_CONFLICT" to "CLIENT_GROUP_STATE_CHANGED",
-    "GROUP_EVENTS_CLOSED" to "CLIENT_GROUP_CONNECTION_LOST",
-    "GROUP_LEASE_LOST" to "CLIENT_GROUP_LEASE_EXPIRED",
-    "GROUP_SUSPENDED" to "CLIENT_GROUP_UNAVAILABLE",
-    "GROUP_REKEY_REQUIRED" to "CLIENT_GROUP_STATE_CHANGED",
-    "GROUP_TRANSITION_TIMEOUT" to "CLIENT_GROUP_UPDATE_TIMED_OUT",
-    "IDENTITY_KEY_CHANGED" to "CLIENT_IDENTITY_CHANGED",
-    "INVALID_GROUP" to "CLIENT_INVALID_GROUP_RESPONSE",
-    "INVALID_MEDIA_IDENTITY" to "CLIENT_GROUP_IDENTITY_INVALID",
-    "INVALID_MEDIA_ORIGIN" to "CLIENT_INVALID_MEDIA_LEASE",
-    "MEDIA_CONNECT_FAILED" to "CLIENT_VOICE_CONNECTION_FAILED",
-    "MEDIA_CONNECT_TIMEOUT" to "CLIENT_NETWORK_TIMEOUT",
-    "MEDIA_DISCONNECTED" to "CLIENT_VOICE_DISCONNECTED",
-    "MEDIA_KEY_REJECTED" to "CLIENT_LOCAL_ENCRYPTION_FAILED",
-    "MLS_CONFIRMATION_MISMATCH" to "CLIENT_GROUP_CONFIRMATION_MISMATCH",
-    "MLS_KEY_MISSING" to "CLIENT_GROUP_CRYPTO_FAILED",
-    "MLS_PACKAGE_CHANGED" to "CLIENT_GROUP_STATE_CHANGED",
-    "MLS_REQUEST_TOO_LARGE" to "CLIENT_GROUP_REQUEST_REJECTED",
-    "MLS_UNAVAILABLE" to "CLIENT_GROUP_UNAVAILABLE",
-    "SERVER_UNAVAILABLE" to "CLIENT_NETWORK_FAILURE",
-    "SESSION_EXPIRED" to "CLIENT_LOGIN_EXPIRED",
-    "BROWSER_UNAVAILABLE" to "CLIENT_BROWSER_OPEN_FAILED",
-)
-
-internal fun isKnownLocalError(code: String) = code in localMessageKeys || errorLabel(code) != null
-
-@StringRes
-private fun errorLabel(code: String): Int? = when (code) {
-    "AUDIO_DECRYPTION_RECOVERY_FAILED" -> R.string.remote_decryption_failed
-    "REMOTE_TRACK_UNENCRYPTED" -> R.string.remote_track_unencrypted
-    "AUDIO_ENCRYPTION_FAILED" -> R.string.track_encryption_failed
-    "IDENTITY_INVALID", "DEVICE_IDENTITY_REQUIRED", "MLS_FAILED" -> R.string.identity_invalid
-    "IDENTITY_STORAGE_INVALID" -> R.string.identity_store_corrupt
-    "IDENTITY_HISTORY_CHANGED", "IDENTITY_CONFLICT" -> R.string.identity_conflict
-    "AUDIO_RESUME_DECLINED" -> R.string.audio_resume_declined
-    "ROOM_IDENTITY_REVOKED" -> R.string.room_identity_revoked
-    "ROOM_TRUST_SYNC_UNAVAILABLE" -> R.string.room_trust_sync_unavailable
-    "PEER_IDENTITY_REVOKED" -> R.string.peer_device_revoked
-    "IDENTITY_BLACKLISTED" -> R.string.identity_blocked
-    "AUTHORIZATION_TRUST_INVALID" -> R.string.authority_key_needed
-    "AUTHORIZATION_STALE" -> R.string.auth_stale
-    "RECOVERY_PASSWORD_INVALID" -> R.string.recovery_password_rules
-    "RECOVERY_INVALID" -> R.string.recovery_failure_password
-    "RESET_FAILED" -> R.string.reset_failed
-    "RECOVERY_SAVE_REQUIRED" -> R.string.recovery_save_required
-    "RECOVERY_STATE_WRITE_FAILED" -> R.string.recovery_state_write_failed
-    "RECOVERY_EXPORT_FAILED" -> R.string.backup_save_error
-    "RECOVERY_READ_FAILED" -> R.string.backup_read_error
-    "RECOVERY_TOO_LARGE" -> R.string.recovery_file_large
-    "RECOVERY_ACCOUNT_MISMATCH" -> R.string.recovery_other_account
-    "IDENTITY_CHANGE_PENDING" -> R.string.friend_change_pending
-    "PAIR_INVALID_QR" -> R.string.pair_bad_qr
-    "NETWORK_TIME_REQUIRED" -> R.string.clock_required
-    "DEVICE_PAIRING_EXPIRED" -> R.string.pair_expired
-    "PAIR_IDENTITY_CHANGED" -> R.string.pair_identity_changed
-    "PAIR_IMAGE_SIZE" -> R.string.pair_image_size
-    "PAIR_IMAGE_READ_FAILED" -> R.string.pair_image_read_failed
-    "PAIR_IMAGE_UNREADABLE" -> R.string.pair_image_unreadable
-    "PAIR_IMAGE_SAVE_FAILED" -> R.string.pair_image_save_failed
-    "PAIR_ONE_QR" -> R.string.pair_one_qr
-    "DEVICE_PAIRING_CANCELLED" -> R.string.pair_cancelled_detail
-    "PAIR_CODE_MISMATCH" -> R.string.pair_wrong_digits
-    "PAIR_UNLOCK_REQUIRED" -> R.string.pair_unlock_required
-    "LOGIN_BIOMETRICS_CHANGED" -> R.string.login_biometrics_changed
-    "INVALID_SERVER_ADDRESS" -> R.string.error_address
-    "INVALID_RESPONSE" -> R.string.error_response
-    "CLIENT_UPDATE_REQUIRED" -> R.string.error_upgrade
-    "MEMBER_DISABLED" -> R.string.member_disabled
-    "SESSION_EXPIRED" -> R.string.error_session
-    "SERVER_CONFIGURATION_CHANGED" -> R.string.parity_configuration_changed
-    "INVALID_LOGIN_CALLBACK" -> R.string.parity_callback_invalid
-    "DEVICE_AUTHORIZATION_EXPIRED" -> R.string.error_auth_expired
-    "BROWSER_UNAVAILABLE" -> R.string.error_browser
-    "ROOM_PASSWORD_REQUIRED", "ROOM_PASSWORD_INVALID", "ROOM_PASSWORD_INCORRECT", "ROOM_PASSWORD_CHANGED" -> R.string.error_password
-    "ROOM_PASSWORD_RATE_LIMITED", "ROOM_PASSWORD_BUSY" -> R.string.error_rate_limit
-    "MAINTENANCE_ACTIVE" -> R.string.feedback_maintenance
-    "MAINTENANCE_CHANGED" -> R.string.feedback_window_changed
-    "JOIN_QUEUE_FULL" -> R.string.feedback_queue_full_error
-    "JOIN_WAIT_TIMEOUT" -> R.string.feedback_wait_timeout
-    "ADMISSION_EXPIRED", "ADMISSION_CHANGED" -> R.string.feedback_entry_expired
-    "ROOM_JOIN_OUTCOME_UNKNOWN" -> R.string.error_admission
-    "MICROPHONE_UNAVAILABLE", "MICROPHONE_PERMISSION_REQUIRED" -> R.string.error_mic
-    "AUDIO_ROUTE_UNAVAILABLE" -> R.string.error_route
-    "AUDIO_PRESET_FAILED" -> R.string.error_audio_preset
-    "MICROPHONE_NO_SAMPLE" -> R.string.error_microphone_sample
-    "AUDIO_TEST_BUSY" -> R.string.microphone_test_leave
-    "CHAT_SEND_FAILED", "INVALID_CHAT_TEXT" -> R.string.error_chat
-    "INVALID_DISPLAY_NAME", "AVATAR_INVALID", "AVATAR_TOO_LARGE" -> R.string.error_profile
-    "LOGOUT_OFFLINE" -> R.string.error_logout
-    "ATTACHMENT_TOO_LARGE" -> R.string.error_file_size
-    "ATTACHMENT_CACHE_FULL" -> R.string.error_cache_full
-    "ATTACHMENT_CACHE_CLEAR_FAILED" -> R.string.cache_clear_failed
-    "ATTACHMENT_EXPORT_FAILED" -> R.string.error_export
-    "AUDIO_PREFERENCE_SAVE_FAILED" -> R.string.audio_preference_save_failed
-    "DIAGNOSTICS_EXPORT_FAILED" -> R.string.diagnostics_export_failed
-    else -> null
-}
-
-@Composable
-internal fun RoomInfo.title(): String = if (isDefault && (name.isEmpty() || name == "公开大厅")) stringResource(R.string.default_room) else name
-
-@Composable
-internal fun RoomInfo.displayDescription(): String =
-    description.ifBlank { stringResource(R.string.room_overview) }
-
-@Composable
-internal fun CallState.status(): String = stringResource(when {
-    held -> R.string.call_held
-    phase == CallPhase.Joining -> R.string.join_status
-    phase == CallPhase.Securing && trust.pending -> R.string.verify_wait
-    phase == CallPhase.Securing && chatVisible -> R.string.recovering_voice
-    phase == CallPhase.Securing && connectingMedia -> R.string.connecting_media
-    phase == CallPhase.Securing -> R.string.secure_status
-    phase == CallPhase.Connected -> R.string.connected
-    phase == CallPhase.Leaving -> R.string.leaving
-    else -> R.string.room_not_joined
-})
 
 @Composable
 internal fun rememberPermission(
     activity: ComponentActivity,
     request: ChirpPermission,
+    onRetryableDenial: () -> Unit = {},
     onGranted: () -> Unit,
 ): () -> Unit {
     val operation = when (request) {
@@ -526,40 +460,91 @@ internal fun rememberPermission(
         ChirpPermission.LocalNetwork -> LogEvent.permissionNetwork
     }
     val permission = request.value
-    val granted by rememberUpdatedState(onGranted)
-    var prompt by remember(permission) { mutableStateOf<PermissionPrompt?>(null) }
+    var prompt by remember(activity, permission) { mutableStateOf<PermissionPrompt?>(null) }
+    // Never transfer a permission result to a new request, entry or restored activity.
+    // A grant may arrive while the system prompt still owns the foreground.
+    var pending by remember(activity, permission) { mutableStateOf<(() -> Unit)?>(null) }
+    var approved by remember(activity, permission) { mutableStateOf<(() -> Unit)?>(null) }
+    fun allowed() = ContextCompat.checkSelfPermission(activity, permission) == PackageManager.PERMISSION_GRANTED
+    approved?.let { run ->
+        LaunchedEffect(run) {
+            activity.lifecycle.withResumed {
+                approved = null
+                if (!activity.isFinishing && allowed()) run()
+            }
+        }
+    }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        val continuation = pending ?: return@rememberLauncherForActivityResult
+        pending = null
         operation.record(if (allowed) LogOutcome.succeeded else LogOutcome.cancelled)
-        if (allowed) granted()
+        if (allowed) approved = continuation
         else if (!activity.shouldShowRequestPermissionRationale(permission)) prompt = PermissionPrompt.Settings
+        else onRetryableDenial()
+    }
+    fun launch() {
+        val continuation = pending ?: return
+        if (allowed()) {
+            pending = null
+            return continuation()
+        }
+        operation.record(LogOutcome.started)
+        try { launcher.launch(permission) }
+        catch (_: Exception) {
+            pending = null
+            operation.record(LogOutcome.failed)
+            prompt = PermissionPrompt.Settings
+        }
     }
     val action: () -> Unit = {
         when {
-            ContextCompat.checkSelfPermission(activity, permission) == PackageManager.PERMISSION_GRANTED -> granted()
-            activity.shouldShowRequestPermissionRationale(permission) -> prompt = PermissionPrompt.Rationale
-            else -> { operation.record(LogOutcome.started); launcher.launch(permission) }
+            prompt != null || pending != null || approved != null -> Unit
+            allowed() -> onGranted()
+            else -> {
+                // Capture the original tap even if an explanation precedes the
+                // system dialog. Recomposition cannot replace its target.
+                pending = onGranted
+                if (activity.shouldShowRequestPermissionRationale(permission)) prompt = PermissionPrompt.Rationale
+                else launch()
+            }
         }
     }
-    if (prompt != null) {
-        val needsSettings = prompt == PermissionPrompt.Settings
-        ChirpDialog(
-            onDismissRequest = { prompt = null },
-            icon = request.icon,
-            title = { Text(stringResource(request.title)) },
-            text = { Text(stringResource(if (needsSettings) request.settingsHelp else request.rationale)) },
-            confirmButton = {
-                Button(onClick = {
-                    prompt = null
-                    if (needsSettings) {
-                        activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            "package:${activity.packageName}".toUri()))
-                    } else { operation.record(LogOutcome.started); launcher.launch(permission) }
-                }) { Text(stringResource(if (needsSettings) R.string.permission_settings else R.string.continue_label)) }
-            },
-            dismissButton = { TextButton(onClick = { prompt = null }) { Text(stringResource(R.string.cancel)) } },
-        )
+    prompt?.let { current ->
+        PermissionDialog(request, current, dismiss = { pending = null; prompt = null }) {
+            if (prompt != current) return@PermissionDialog
+            prompt = null
+            when (current) {
+                PermissionPrompt.Rationale -> launch()
+                PermissionPrompt.Settings -> if (!activity.openChirpSettings()) prompt = PermissionPrompt.Unavailable
+                PermissionPrompt.Unavailable -> Unit
+            }
+        }
     }
     return action
+}
+
+@Composable
+internal fun PermissionDialog(
+    request: ChirpPermission, prompt: PermissionPrompt, dismiss: () -> Unit, confirm: () -> Unit,
+) {
+    ChirpDialog(
+        onDismissRequest = dismiss,
+        icon = request.icon,
+        title = { Text(stringResource(if (prompt == PermissionPrompt.Unavailable) R.string.settings_unavailable else request.title)) },
+        text = { Text(stringResource(if (prompt == PermissionPrompt.Rationale) request.rationale else request.settingsHelp)) },
+        confirmButton = {
+            Button(onClick = confirm) {
+                Text(stringResource(when (prompt) {
+                    PermissionPrompt.Unavailable -> R.string.close
+                    PermissionPrompt.Settings -> R.string.permission_settings
+                    PermissionPrompt.Rationale -> R.string.continue_label
+                }))
+            }
+        },
+        dismissButton = {
+            if (prompt != PermissionPrompt.Unavailable) TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) }
+        },
+    )
 }
 
 internal enum class ChirpPermission(
@@ -577,4 +562,4 @@ internal enum class ChirpPermission(
         R.string.permission_network_purpose, R.string.permission_network_settings_detail),
 }
 
-private enum class PermissionPrompt { Rationale, Settings }
+internal enum class PermissionPrompt { Rationale, Settings, Unavailable }

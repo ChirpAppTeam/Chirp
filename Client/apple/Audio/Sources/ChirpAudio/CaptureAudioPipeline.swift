@@ -30,6 +30,12 @@ public final class CaptureAudioPipeline {
 
     public func resetGate() { gate.reset() }
 
+    /// Drop delayed PCM in the denoiser and resamplers when the audience changes.
+    public func resetCaptureHistory() -> Bool {
+        gate.reset()
+        return denoiser?.reset() ?? true
+    }
+
     /// No allocations, locks, or asynchronous work on the successful frame path.
     /// A failed stream stays silent until its owner creates a new pipeline.
     public func process(frames: Int, channels: Int, enabled: Bool, thresholdDBFS: Double,

@@ -1,73 +1,175 @@
 import AVFoundation
 import Foundation
 import LiveKit
+import ChirpVoiceAdapter
 import ChirpMLS
+import Synchronization
 
-/// One adapter owns one Room, its audio lifetime and all native key providers.
+/// One decoded microphone track. Keep only the time of audible PCM, on the
+/// same clock as VoiceSession. Silence and packet loss must both clear the UI.
+final class RemoteVoiceActivity: NSObject, AudioRenderer, @unchecked Sendable {
+    private let started = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+    private let audible = Atomic<UInt64>(0)
+
+    func render(pcmBuffer: AVAudioPCMBuffer) {
+        let frames = Int(pcmBuffer.frameLength), stride = pcmBuffer.stride
+        guard frames > 0 else { return }
+        for channel in 0..<Int(pcmBuffer.format.channelCount) {
+            var energy: Float = 0
+            if let samples = pcmBuffer.floatChannelData?[channel] {
+                for i in 0..<frames { let x = samples[i * stride]; energy += x * x }
+            } else if let samples = pcmBuffer.int16ChannelData?[channel] {
+                for i in 0..<frames { let x = Float(samples[i * stride]) / 32_768; energy += x * x }
+            }
+            // About -45 dBFS, matching the default microphone activity threshold.
+            if energy > Float(frames) * 0.00003162 {
+                audible.store(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), ordering: .relaxed)
+                return
+            }
+        }
+    }
+
+    func isActive(authenticated: UInt64?, now: UInt64 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) -> Bool {
+        guard let authenticated, authenticated >= started else { return false }
+        let signal = audible.load(ordering: .relaxed)
+        return signal >= started && signal <= now && authenticated <= now && now - min(authenticated, signal) < 350_000_000
+    }
+}
+
+/// One adapter owns one Room, its audio lifetime and its track bindings.
 @MainActor
 final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
-    private nonisolated static let listeningAttribute = "chirp.listening"
-    private let room: Room
-    private let event: @MainActor (CallMediaEvent) -> Void
+    let room: Room
+    var event: @MainActor (CallMediaEvent) -> Void
     private var preset: AudioPreset
     private var closed = false
-    private var mediaReady = false
-    private var keyLifetime: UInt64 = 0
-    private var changingMembership = false
-    private var identities = Set<String>()
-    private var gate = CallMediaGate()
-    private var contentGate = MediaContentGate()
-    private var pendingProvider: BaseKeyProvider?
-    private var stagedDeadline: ContinuousClock.Instant?
+    private var activityTask: Task<Void, Never>?
+    private final class RemoteMicrophone {
+        let publication: RemoteTrackPublication
+        var requested = false
+        var retryRequested = false
+        var track: RemoteAudioTrack?
+        var meter: RemoteVoiceActivity?
+        var gain: Double?
+        var playable = false
+
+        init(_ publication: RemoteTrackPublication) { self.publication = publication }
+
+        func observe(_ next: RemoteAudioTrack?) {
+            guard track !== next else { return }
+            if let meter { track?.remove(audioRenderer: meter) }
+            track = next
+            meter = next.map { track in
+                let meter = RemoteVoiceActivity()
+                track.add(audioRenderer: meter)
+                return meter
+            }
+            gain = nil
+            playable = false
+        }
+    }
+    private var microphones = [Track.Sid: RemoteMicrophone]()
+    private var lastParticipants = [CallMediaParticipant]()
+    private var mediaReady = false {
+        didSet {
+            guard oldValue != mediaReady else { return }
+            activityTask?.cancel()
+            lastParticipants.removeAll()
+            guard mediaReady else {
+                for path in microphones.values { path.retryRequested = false }
+                return
+            }
+            activityTask = Task { [weak self] in
+                while !Task.isCancelled, self != nil {
+                    self?.publishParticipants()
+                    do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                }
+            }
+        }
+    }
+    private var bindings = [String: Data]()
+    private var receptionStartedNS: UInt64 = 0
+    private var installedRound: String?
+    private var signal: RoomSignal?
+    private weak var api: APIClient?
+    private var updatingTracks: Task<Void, Never>?
+    private var tracksChanged = false
+    private let contentGate = MediaContentGate()
+    // LiveKit detaches its connection-scoped manager before awaiting teardown.
+    // Keep access to the native session until the call has been invalidated.
+    private let adapter: VoiceAdapter
+    private var ownsTransform: Bool {
+        room.e2eeManager?.options?.encodedAudio === adapter && !adapter.isRetired
+    }
+
+    func lastAuthenticatedVoiceNS(for identity: String) -> UInt64? {
+        guard ownsTransform else { return nil }
+        return adapter.session.chirpLastAuthenticatedVoiceNS(for: identity)
+    }
+
     private var microphoneRequested = false
     private var monitor: Task<Void, Never>?
     private var stopping: Task<Void, Never>?
     private var playback: RoomAudioPlayback?
+    private let makeOutputPlayer: (() throws -> any RoomAudioPlaying)?
+    #if os(macOS)
     private var outputDeviceID: String?
+
+    func setOutputDeviceID(_ id: String?) throws {
+        outputDeviceID = id
+        try playback?.setOutputDeviceID(id)
+    }
+    #endif
     private var captureProcessor: CaptureAudioProcessor?
     private var voiceActivation = VoiceActivationControl()
     private var changingAudio = false
     private var audioSuspended = false
-    private var listening = true
-    private var needsListeningUpdate = true
-    private var listeningUpdate: Task<Void, Never>?
-    private var volumes: [String: Double] = [:]
-    private var mixing: Task<Void, Never>?
-    private var encryption: [String: (state: CallTrackEncryption, lastSuccess: ContinuousClock.Instant?)] = [:]
-    private var failedSubscriptions = Set<String>()
+    private var mix = CallPlayback()
 
     var isConnected: Bool { !closed && room.connectionState == .connected }
-    var hasMicrophone: Bool {
-        room.localParticipant.trackPublications.values.contains { $0.source == .microphone }
+    var isMicrophoneEnabled: Bool { room.localParticipant.isMicrophoneEnabled() }
+    var isAudioReady: Bool {
+        guard mediaReady, playback?.player?.isPlaying == true, !audioSuspended else { return false }
+        return !mix.listening || remotePublications.allSatisfy { _, publication in
+            if publication.isMuted { return true }
+            return isPlayable(publication)
+        }
     }
 
     func setVoiceActivation(_ control: VoiceActivationControl) { voiceActivation = control }
 
-    init(preset: AudioPreset, event: @escaping @MainActor (CallMediaEvent) -> Void) {
+    init(preset: AudioPreset, makeOutputPlayer: (() throws -> any RoomAudioPlaying)? = nil,
+         event: @escaping @MainActor (CallMediaEvent) -> Void = { _ in }) {
         self.preset = preset; self.event = event
+        self.makeOutputPlayer = makeOutputPlayer
+        let gate = contentGate
+        adapter = VoiceAdapter(authorized: { [weak gate] in gate?.permitsReceiving() == true },
+                               captureRound: { [weak gate] in gate?.captureRound(at: $0) },
+                               onFailure: { [weak gate] in gate?.revoke() })
+        _ = adapter.session.takeVoiceStats(generation: ClientLog.shared.recordingGeneration)
         room = Room(roomOptions: RoomOptions(defaultAudioCaptureOptions: preset.captureOptions,
-            encryptionOptions: EncryptionOptions(keyProvider: Self.emptyKeyProvider(contentGate)), reportRemoteTrackStatistics: true))
+            defaultAudioPublishOptions: AudioPublishOptions(red: false),
+            encryptionOptions: EncryptionOptions(encodedAudio: adapter), reportRemoteTrackStatistics: true))
         super.init()
         room.add(delegate: self)
     }
 
-    func connect(url: URL, token: String) async throws {
+    func connect(api: APIClient, admission: RoomAdmission) async throws {
         try check()
         configureCaptureProcessing(preset)
         if !audioSuspended {
             #if os(iOS)
-            do { try startPlaybackIfNeeded() }
+            do { try await startPlaybackIfNeeded() }
             catch {
                 emit(.audioSystem(Self.audioInterruption(for: error) ?? .interrupted))
                 try check()
             }
             #else
-            try startPlaybackIfNeeded()
+            try await startPlaybackIfNeeded()
             #endif
         }
         do {
-            try await room.connect(url: url.absoluteString, token: token,
-                connectOptions: ConnectOptions(autoSubscribe: false, enableMicrophone: false))
+            try await connectSignal(api: api, admission: admission)
             try check()
             startMonitor()
         } catch {
@@ -78,43 +180,129 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         }
     }
 
-    func authorizeMedia(until deadline: ContinuousClock.Instant?, voiceKeyIndex: Int32?) -> Bool {
-        if deadline == nil { suspendSending(); return true }
-        guard contentGate.authorize(until: deadline) else {
-            suspendSending(); return false
+    func connectSignal(api: APIClient, admission: RoomAdmission) async throws {
+        try check()
+        self.api = api
+        let roomID = admission.roomID, entry = admission.entryID
+        try await room.connectChirp { [weak self] offer in
+            guard let self else { throw CancellationError() }
+            return try await self.openSignal(api: api, room: roomID, entry: entry, offer: offer)
         }
-        if let voiceKeyIndex {
-            (pendingProvider ?? room.e2eeManager?.keyProvider)?.chirpAuthorizeVoiceKeyIndex(voiceKeyIndex)
+        try check()
+        guard ownsTransform else { throw ClientFailure(.secureTransportMissing) }
+    }
+
+    private func openSignal(api: APIClient, room: String, entry: String, offer: Data?) throws -> ChirpSignal {
+        try check()
+        guard signal == nil, !adapter.isRetired else { throw ClientFailure(.secureTransportMissing) }
+        let retire: @Sendable () -> Void = { [contentGate, adapter] in
+            contentGate.revoke()
+            adapter.retire()
         }
-        return true
+        let stream = try api.openSignal(room: room, entry: entry, offer: offer, onEnd: retire)
+        signal = stream
+        let id = stream.id
+        return ChirpSignal(messages: stream.messages, send: { bytes in
+            try await api.sendSignal(id, data: bytes)
+        }, close: {
+            retire()
+            Task { @MainActor in api.closeSignal(id) }
+        })
     }
 
     func invalidate() {
-        collectVoiceTiming()
-        keyLifetime &+= 1
-        contentGate.revoke()
-        pendingProvider = nil
-        closed = true; mediaReady = false; identities = []
-        captureProcessor?.resetGate()
-        gate.revoke(); monitor?.cancel(); monitor = nil
+        guard !closed else { return }
+        closed = true
+        suspendSending()
+        adapter.retire()
+        if let signal { api?.closeSignal(signal.id) }
+        signal = nil
+        monitor?.cancel()
+        updatingTracks?.cancel()
+        mix = CallPlayback()
         playback?.suspend()
-        listeningUpdate?.cancel()
-        mixing?.cancel(); encryption = [:]; failedSubscriptions = []
     }
 
-    func suspendSending() {
-        mediaReady = false
+    private func suspendSending() {
         contentGate.revoke()
-        gate.revoke()
-        revokeMicrophone()
+        guard installedRound != nil else { return }
+        adapter.session.clear()
+        mediaReady = false
+        installedRound = nil
+        bindings.removeAll()
+        scheduleTrackUpdate()
+        captureProcessor?.resetGate()
+    }
+
+    func update(_ group: GroupSession) throws {
+        guard !closed else { return }
+        guard let round = group.active, ownsTransform else { suspendSending(); return }
+        guard !audioSuspended else {
+            adapter.session.restrict(microphone: false, listening: false)
+            contentGate.revoke()
+            mediaReady = false
+            captureProcessor?.resetGate()
+            return
+        }
+        if group.awaitingSwitch {
+            // Rust has permanently disabled this sender. Keep the bindings
+            // and only the still-authorized receive path until the decision.
+            contentGate.microphone(false)
+            let receive = group.graceUntil > .now
+            adapter.session.restrict(microphone: false, listening: receive && mix.listening)
+            if !receive { contentGate.revoke() }
+            mediaReady = false
+            return
+        }
+        let peers = group.activeMembers
+        let local = peers.first { $0.entry == group.admission.entry }?.alias
+        if let actual = room.localParticipant.identity?.stringValue, let local, actual != local {
+            throw ClientFailure(.groupIdentityInvalid)
+        }
+        // Aliases are allocated only when an admitted participant opens its
+        // signal stream. Never infer a binding from LiveKit display metadata.
+        let current = Dictionary(uniqueKeysWithValues: peers.compactMap { peer in
+            peer.alias.map { ($0, peer.entry) }
+        })
+        let bindingsChanged = installedRound == nil || current != bindings
+        if bindingsChanged {
+            guard let native = group.media else { throw ClientFailure(.secureTransportMissing) }
+            try adapter.session.update(native: native, entries: current)
+            bindings = current
+            scheduleTrackUpdate()
+        }
+        if installedRound != round {
+            contentGate.microphone(false)
+            if group.graceUntil <= .now { contentGate.revoke(); captureProcessor?.resetGate() }
+            mediaReady = false
+            installedRound = round
+        }
+        guard isConnected, let local, room.localParticipant.identity?.stringValue == local, group.permitted,
+              let deadline = group.lease, let hard = group.hardDeadline else {
+            adapter.session.restrict(microphone: false, listening: mix.listening && group.graceUntil > .now)
+            if group.graceUntil <= .now || mediaReady { contentGate.revoke() }
+            mediaReady = false
+            return
+        }
+        let activate = !mediaReady
+        if activate {
+            receptionStartedNS = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+            contentGate.install(round: try Data(hex: round, count: 32), keyDeadline: hard)
+        }
+        guard contentGate.authorize(until: deadline) else { throw ClientFailure(.groupLeaseExpired) }
+        let sending = microphoneRequested && isMicrophoneEnabled
+        adapter.session.restrict(microphone: sending, listening: mix.listening)
+        contentGate.microphone(sending)
+        mediaReady = true
+        if activate { scheduleTrackUpdate() }
     }
 
     func stop() async {
         if let stopping { await stopping.value; return }
         invalidate()
         let task = Task { @MainActor [self] in
-            if let manager = room.e2eeManager { await manager.chirpReplaceKeyProvider(Self.emptyKeyProvider(contentGate)) }
-            await mixing?.value
+            await updatingTracks?.value
+            microphones.removeAll()
             _ = try? await room.localParticipant.setMicrophone(enabled: false)
             await room.disconnect()
             CaptureAudioProcessor.remove(captureProcessor); captureProcessor = nil
@@ -125,168 +313,10 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         await task.value
     }
 
-    func pause() async throws {
-        try check()
-        keyLifetime &+= 1
-        suspendSending()
-        pendingProvider = nil; stagedDeadline = nil
-        // Retire cryptographic sending before any device/signaling operation
-        // that can fail or wait. Muting alone cannot be the security boundary.
-        guard let manager = room.e2eeManager else {
-            // Cleanup can pause an adapter before it has connected. There are
-            // no transport keys to retire until LiveKit creates a connection.
-            guard room.connectionState == .disconnected, !hasMicrophone else { throw ClientFailure(.secureConnectionNotReady) }
-            return
-        }
-        collectVoiceTiming()
-        await manager.chirpReplaceKeyProvider(Self.emptyKeyProvider(contentGate))
-        try check()
-        try await releaseMicrophone()
-    }
-
-    func installKeys(_ native: MLSClient, members: [MLSPeer], firstSlot: Int32) async throws {
-        try check()
-        keyLifetime &+= 1
-        let lifetime = keyLifetime
-        contentGate.revoke()
-        pendingProvider = nil
-        encryption = [:]
-        let started = ContinuousClock.now
-        let hardDeadline = started.advanced(by: .milliseconds(try await native.keyLifetimeMilliseconds()))
-        // Old capture callbacks and their DSP history remain bound to the revoked gate.
-        let nextGate = MediaContentGate()
-        let provider = Self.emptyKeyProvider(nextGate)
-        provider.setCurrentKeyIndex(firstSlot)
-        defer { if pendingProvider !== provider { provider.chirpRetireKeys() } }
-        for member in members {
-            var key = try await native.senderKey(for: member.identity)
-            defer { key.resetBytes(in: 0..<key.count) }
-            try check()
-            guard keyLifetime == lifetime else { throw CancellationError() }
-            provider.setKey(keyData: key, participantId: member.identity, index: firstSlot)
-        }
-        guard room.e2eeManager != nil, hardDeadline > .now else { throw ClientFailure(.secureConnectionNotReady) }
-        // The SDK retains existing subscriptions through rekey. Keep the new
-        // provider off their receivers until the first verified lease arrives.
-        pendingProvider = provider
-        contentGate = nextGate
-        gate.revoke(); gate = CallMediaGate()
-        identities = Set(members.map(\.identity))
-        contentGate.install(keyDeadline: hardDeadline) { provider.chirpRetireKeys() }
-    }
-
-    func activate(authorized: @escaping @MainActor () -> Bool) async throws {
-        try check()
-        let lifetime = keyLifetime
-        guard authorized(), contentGate.permitsReceiving(), isConnected, !audioSuspended,
-              let manager = room.e2eeManager else { throw CancellationError() }
-        if let provider = pendingProvider {
-            collectVoiceTiming()
-            await manager.chirpReplaceKeyProvider(provider)
-            guard !closed, !Task.isCancelled, lifetime == keyLifetime, pendingProvider === provider, authorized(),
-                  contentGate.permitsReceiving() else { provider.chirpRetireKeys(); throw CancellationError() }
-            pendingProvider = nil
-        }
-        mediaReady = true
-        for participant in room.remoteParticipants.values {
-            for publication in participant.trackPublications.values {
-                if let publication = publication as? RemoteTrackPublication { try await subscribe(publication, from: participant) }
-            }
-        }
-        try check()
-        guard authorized() else { throw CancellationError() }
-        for publication in room.localParticipant.trackPublications.values where publication.kind == .audio {
-            guard publication.encryptionType == .gcm else { throw ClientFailure(.localTrackUnencrypted) }
-        }
-        publishParticipants()
-    }
-
-    func prepareKeys(_ native: MLSClient, members: [MLSPeer], index: Int32) async throws {
-        try check()
-        guard mediaReady, let manager = room.e2eeManager, Set(members.map(\.identity)) == identities else { throw CancellationError() }
-        let lifetime = keyLifetime, provider = manager.keyProvider
-        let started = ContinuousClock.now
-        let deadline = started.advanced(by: .milliseconds(try await native.keyLifetimeMilliseconds(staged: true)))
-        var keys: [String: Data] = [:]
-        defer { for identity in Array(keys.keys) { keys[identity]?.resetBytes(in: 0..<32) } }
-        for member in members { keys[member.identity] = try await native.senderKey(for: member.identity, staged: true) }
-        try check()
-        guard mediaReady, keyLifetime == lifetime, manager.chirpStageKeys(keys, index: index, using: provider) else { throw CancellationError() }
-        stagedDeadline = deadline
-    }
-
-    func switchKeys(index: Int32) async throws {
-        try check()
-        guard mediaReady, let manager = room.e2eeManager else { throw CancellationError() }
-        let lifetime = keyLifetime, provider = manager.keyProvider
-        let previousIndex = provider.getCurrentKeyIndex()
-        let receiveDeadline = min(contentGate.leaseDeadline ?? .now, ContinuousClock.now.advanced(by: .seconds(1)))
-        // Close queued data authorization before the RTC executor changes the
-        // shared provider's sending index. Capture/playout do not use this gate.
-        gate.revoke()
-        guard await manager.chirpActivateKeyIndex(index, using: provider) else { throw CancellationError() }
-        try check()
-        guard mediaReady, keyLifetime == lifetime else { throw CancellationError() }
-        // Queued data messages retain the old gate and cannot silently migrate
-        // across the cutover. RTP cryptors and microphone state remain intact.
-        provider.chirpExpireKeyIndex(previousIndex, at: receiveDeadline)
-        gate = CallMediaGate()
-        guard let stagedDeadline, stagedDeadline > .now else { throw V5IdentityError.expired }
-        contentGate.install(keyDeadline: stagedDeadline) { provider.chirpRetireKeys() }
-        contentGate.microphone(microphoneRequested)
-        self.stagedDeadline = nil
-    }
-
-    func handoff(_ native: MLSClient, state: GroupSnapshot, deadline: ContinuousClock.Instant, authorized: @escaping @MainActor () -> Bool) async throws {
-        try check()
-        let next = Set(state.members.map(\.identity)), additional = next.subtracting(identities)
-        guard !changingMembership, !changingAudio, isConnected, identities.isSubset(of: next), additional.count == 1, let entrant = additional.first,
-              let manager = room.e2eeManager, mediaReady, authorized(), let oldLease = contentGate.leaseDeadline else { throw CancellationError() }
-        let provider = manager.keyProvider, previous = provider.getCurrentKeyIndex(), index = state.slot(for: 0)
-        guard index == (previous ^ 1) else { throw ClientFailure(.groupConfirmationMismatch) }
-        changingMembership = true
-        defer { changingMembership = false }
-        let began = ContinuousClock.now
-        let hard = began.advanced(by: .milliseconds(try await native.keyLifetimeMilliseconds()))
-        var keys: [String: Data] = [:]
-        defer { for id in Array(keys.keys) { keys[id]?.resetBytes(in: 0..<32) } }
-        for peer in state.members { keys[peer.identity] = try await native.senderKey(for: peer.identity) }
-        let publication = room.localParticipant.audioTracks.first as? LocalTrackPublication
-        let track = publication?.track as? LocalAudioTrack
-        let recording = microphoneRequested
-        do {
-            guard authorized(), contentGate.permitsReceiving() else { throw CancellationError() }
-            gate.revoke(); contentGate.microphone(false)
-            captureProcessor?.retire()
-            if recording {
-                guard track != nil, let captureProcessor else { throw CancellationError() }
-                try await captureProcessor.waitForRetiredCapture(until: min(oldLease, deadline))
-            }
-            if let track { try await track.chirpSetMembershipEncoding(false, recording: recording) }
-            guard authorized(), manager.chirpStageKeys(keys, index: index, using: provider, adding: entrant),
-                  await manager.chirpActivateKeyIndex(index, using: provider, replacing: publication) else { throw CancellationError() }
-            provider.chirpExpireKeyIndex(previous, at: min(oldLease, began.advanced(by: .seconds(1))))
-            guard authorized(), contentGate.handoff(keyDeadline: hard, lease: deadline) else { throw CancellationError() }
-            provider.chirpAuthorizeVoiceKeyIndex(index)
-            configureCaptureProcessing(preset)
-            if let track {
-                try await track.chirpSetMembershipEncoding(true, recording: microphoneRequested && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
-            }
-            guard authorized(), contentGate.permitsReceiving() else { throw CancellationError() }
-            identities = next; gate = CallMediaGate()
-            contentGate.microphone(microphoneRequested && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
-        } catch { suspendSending(); throw error }
-    }
-
-    func retireKeys(index: Int32) throws {
-        try check()
-        guard mediaReady, let manager = room.e2eeManager,
-              manager.chirpRetireKeyIndex(index, using: manager.keyProvider) else { throw CancellationError() }
-    }
-
     func revokeMicrophone() {
         microphoneRequested = false
         contentGate.microphone(false)
+        adapter.session.restrict(microphone: false, listening: !audioSuspended && mix.listening && contentGate.permitsReceiving())
         captureProcessor?.resetGate()
     }
 
@@ -298,18 +328,16 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
             publishParticipants()
             return
         }
-        let captureGate = contentGate
-        let canCapture: @MainActor () -> Bool = {
-            self.mediaReady && !self.changingMembership && !self.audioSuspended && captureGate === self.contentGate
-                && captureGate.permitsReceiving() && authorized()
+        let canPrepare: @MainActor () -> Bool = {
+            self.isConnected && self.ownsTransform && self.installedRound != nil && !self.audioSuspended && authorized()
         }
-        guard canCapture() else { throw CancellationError() }
-        if microphoneRequested && captureGate.permitsCapture() { return }
+        guard canPrepare() else { throw CancellationError() }
+        if microphoneRequested && room.localParticipant.isMicrophoneEnabled() { return }
         do {
-            try await enableMicrophone(authorized: canCapture)
+            try await enableMicrophone(authorized: canPrepare)
         } catch {
-            captureGate.microphone(false)
-            guard !Task.isCancelled, canCapture() else { throw CancellationError() }
+            revokeMicrophone()
+            guard !Task.isCancelled, canPrepare() else { throw CancellationError() }
             #if os(iOS)
             if let interruption = Self.audioInterruption(for: error) {
                 emit(.audioSystem(interruption))
@@ -339,7 +367,7 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         }
         do {
             try check()
-            guard publication.encryptionType == .gcm, let manager = room.e2eeManager,
+            guard ownsTransform, publication.encryptionType == .gcm, let manager = room.e2eeManager,
                   let identity = room.localParticipant.identity,
                   await manager.chirpPrepareLocalTrack(publication, identity: identity),
                   let track = publication.track as? LocalAudioTrack else {
@@ -347,16 +375,17 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
             }
             try await AudioPresetRuntime.apply(preset, to: track)
             try check()
-            guard mediaReady, authorized() else { throw CancellationError() }
+            guard authorized() else { throw CancellationError() }
+            guard !Self.microphoneAccessRevoked else { throw ClientFailure(.microphonePermissionRequired) }
             try await publication.unmute()
             try check()
-            guard mediaReady, authorized() else { throw CancellationError() }
-            try await AudioPresetRuntime.waitUntilApplied(preset)
+            guard authorized() else { throw CancellationError() }
+            try await AudioPresetRuntime.waitUntilApplied(preset, whileActive: authorized)
             try check()
-            guard mediaReady, authorized() else { throw CancellationError() }
-            microphoneRequested = true
-            contentGate.microphone(true)
-            emit(.audioStatus("已生效：\(preset.title)"))
+            guard authorized() else { throw CancellationError() }
+            guard !Self.microphoneAccessRevoked else { throw ClientFailure(.microphonePermissionRequired) }
+            try authorizePreparedMicrophone(publication)
+            emit(.audioStatus(preset, confirmed: true))
             publishParticipants()
         } catch {
             try? await publication.mute()
@@ -364,13 +393,24 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         }
     }
 
-    func releaseMicrophone() async throws {
-        try check()
-        // Muting alone retains the input track. Unpublishing also stops local capture.
-        if let publication = try await room.localParticipant.setMicrophone(enabled: false) {
-            try await room.localParticipant.unpublish(publication: publication)
+    // Also used by the isolated synthetic audio host after the same muted
+    // publish, native transform installation and explicit unmute.
+    func authorizePreparedMicrophone(_ publication: LocalTrackPublication) throws {
+        guard !closed, installedRound != nil, !audioSuspended, ownsTransform,
+              publication.source == .microphone, publication.encryptionType == .gcm, !publication.isMuted,
+              room.localParticipant.trackPublications[publication.sid] === publication else {
+            throw ClientFailure(.microphoneEncryptorNotReady)
         }
-        publishParticipants()
+        microphoneRequested = true
+        if mediaReady && contentGate.permitsReceiving() {
+            adapter.session.restrict(microphone: true, listening: mix.listening)
+            contentGate.microphone(true)
+        }
+    }
+
+    private static var microphoneAccessRevoked: Bool {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        return status == .denied || status == .restricted
     }
 
     func applyAudioPreset(_ next: AudioPreset, microphoneEnabled: Bool) async throws {
@@ -379,12 +419,21 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         defer { changingAudio = false }
         if let track = room.localParticipant.trackPublications.values
             .first(where: { $0.source == .microphone })?.track as? LocalAudioTrack {
-            try await AudioPresetRuntime.apply(next, to: track)
+            do { try await AudioPresetRuntime.apply(next, to: track) }
+            catch {
+                if !closed { configureCaptureProcessing(preset) }
+                throw error
+            }
             try check()
             configureCaptureProcessing(next)
             captureProcessor?.resetGate()
-            if microphoneEnabled { try await AudioPresetRuntime.waitUntilApplied(next) }
+            if microphoneEnabled {
+                try await AudioPresetRuntime.waitUntilApplied(next) {
+                    !closed && !audioSuspended && microphoneRequested && isMicrophoneEnabled
+                }
+            }
         } else {
+            guard !microphoneEnabled else { throw ClientFailure(.audioPresetUnconfirmed) }
             configureCaptureProcessing(next)
         }
         try check()
@@ -397,18 +446,12 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         }
     }
 
-    func encryptedSender(deadline: ContinuousClock.Instant, loginExpiresAt: Date) throws -> any CallEncryptedSender {
-        try check()
-        guard mediaReady, isConnected, let manager = room.e2eeManager,
-              manager.dataChannelEncryptionType == .gcm, gate.isValid else { throw ClientFailure(.chatNotReady) }
-        return LiveKitEncryptedSender(room: room, provider: manager.keyProvider, gate: gate,
-            deadline: deadline, loginExpiresAt: loginExpiresAt)
-    }
-
     func suspendAudio() {
+        adapter.session.restrict(microphone: false, listening: false)
         audioSuspended = true
         microphoneRequested = false
-        suspendSending()
+        contentGate.revoke()
+        mediaReady = false
         captureProcessor?.resetGate()
         playback?.suspend()
     }
@@ -420,10 +463,12 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
             guard try await AVAudioSession.sharedInstance().activate() else { throw ClientFailure(.voiceConnectionFailed) }
             try check()
             #endif
-            try startPlaybackIfNeeded()
+            try await startPlaybackIfNeeded()
+            try check()
             try playback?.resume()
             audioSuspended = false
         } catch {
+            try Task.checkCancellation()
             #if os(iOS)
             if case .takenOverByAnotherApp = Self.audioInterruption(for: error) {
                 emit(.audioSystem(.takenOverByAnotherApp))
@@ -455,75 +500,147 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     }
     #endif
 
-    private func startPlaybackIfNeeded() throws {
+    private func startPlaybackIfNeeded() async throws {
         guard playback == nil else { return }
-        let playback = RoomAudioPlayback()
+        let playback = RoomAudioPlayback(makePlayer: makeOutputPlayer)
+        #if os(macOS)
         try playback.setOutputDeviceID(outputDeviceID)
-        try playback.start {
-            let requirement = try AudioManager.shared.acquireSessionRequirement(.playbackOnly)
-            return { try? requirement.release() }
-        }
+        #endif
+        try await playback.start { try await CallAudioQueue.acquireSession(.playbackOnly) }
+        try check()
+        guard self.playback == nil else { return }
+        if audioSuspended { playback.suspend() }
+        #if os(macOS)
+        // The selected device may have changed while the output was opening.
+        try playback.setOutputDeviceID(outputDeviceID)
+        #endif
         self.playback = playback
     }
 
-    func setOutputDeviceID(_ id: String?) throws {
+    func setPlayback(_ playback: CallPlayback) {
         guard !closed else { return }
-        outputDeviceID = id
-        try playback?.setOutputDeviceID(id)
+        mix = playback
+        adapter.session.restrict(microphone: mediaReady && microphoneRequested && isMicrophoneEnabled,
+                                 listening: !audioSuspended && mix.listening)
+        scheduleTrackUpdate()
     }
 
-    func setPlayback(listening: Bool, volumes: [String: Double]) {
-        guard !closed else { return }
-        if self.listening != listening {
-            self.listening = listening
-            needsListeningUpdate = true
-            publishListeningIfNeeded()
+    private var remotePublications: [(String, RemoteTrackPublication)] {
+        room.remoteParticipants.flatMap { identity, participant -> [(String, RemoteTrackPublication)] in
+            let alias = identity.stringValue
+            guard bindings[alias] != nil else { return [] }
+            return participant.trackPublications.values.compactMap {
+                guard $0.kind == .audio, $0.source == .microphone,
+                      let publication = $0 as? RemoteTrackPublication else { return nil }
+                return (alias, publication)
+            }
         }
-        self.volumes = volumes
-        applyPlayback()
     }
 
-    private func publishListeningIfNeeded() {
-        guard needsListeningUpdate, listeningUpdate == nil, isConnected,
-              room.localParticipant.permissions.canUpdateMetadata else { return }
-        listeningUpdate = Task { @MainActor [weak self] in
+    private func isPlayable(_ publication: TrackPublication) -> Bool {
+        guard publication.isSubscribed, let path = microphones[publication.sid] else { return false }
+        return path.publication === publication && path.track === publication.track && path.playable
+    }
+
+    func retryAudio(for entries: Set<String>) {
+        guard !closed, mediaReady, mix.listening, contentGate.permitsReceiving() else { return }
+        for (alias, publication) in remotePublications {
+            guard let entry = bindings[alias], entries.contains(entry.hexString),
+                  !publication.isMuted, !isPlayable(publication) else { continue }
+            microphones[publication.sid]?.retryRequested = true
+        }
+        scheduleTrackUpdate()
+    }
+
+    // Serialize SDK writes. If another event arrives during an await, the next
+    // pass reads the latest roster, track objects and user settings together.
+    private func scheduleTrackUpdate() {
+        guard !closed else { return }
+        tracksChanged = true
+        guard updatingTracks == nil else { return }
+        updatingTracks = Task { [weak self] in
             guard let self else { return }
-            defer { listeningUpdate = nil }
-            // A toggle or reconnect during a send queues the latest value behind it.
-            while needsListeningUpdate, isConnected, !Task.isCancelled {
-                needsListeningUpdate = false
+            defer { updatingTracks = nil }
+            do {
+                repeat {
+                    tracksChanged = false
+                    let ready = isAudioReady
+                    try await updateRemoteTracks()
+                    if !ready && isAudioReady { emit(.audioReady) }
+                } while tracksChanged && !closed
+            } catch {
+                if !closed { emit(.failed(.capture(error, fallback: .voiceConnectionFailed))) }
+            }
+        }
+    }
+
+    private func updateRemoteTracks() async throws {
+        let publications = remotePublications
+        let current = Set(publications.map { ObjectIdentifier($0.1) })
+        for (sid, path) in microphones where !current.contains(ObjectIdentifier(path.publication)) {
+            microphones[sid] = nil
+            if let track = path.track { try await CallAudioQueue.perform { track.volume = 0 } }
+            path.observe(nil)
+        }
+        for (alias, publication) in publications {
+            let id = Participant.Identity(from: alias)
+            guard !closed, let entry = bindings[alias],
+                  room.remoteParticipants[id]?.trackPublications[publication.sid] === publication else { continue }
+            guard publication.encryptionType == .gcm else { throw ClientFailure(.remoteTrackUnencrypted) }
+            let path = microphones[publication.sid] ?? RemoteMicrophone(publication)
+            microphones[publication.sid] = path
+            func current() -> Bool {
+                !closed && bindings[alias] == entry && room.remoteParticipants[id]?.trackPublications[publication.sid] === publication
+            }
+            if mediaReady {
+                let retry = path.retryRequested
+                path.retryRequested = false
                 do {
-                    try await room.localParticipant.set(attributes: [Self.listeningAttribute: String(listening)])
+                    // The SDK deduplicates identical preferences. Reset only a
+                    // missing subscription on explicit retry, never a live track.
+                    if retry, path.requested, mix.listening, !publication.isMuted,
+                       publication.track == nil, !publication.isSubscribed, contentGate.permitsReceiving() {
+                        path.requested = false
+                        try await publication.set(subscribed: false)
+                        guard current(), mediaReady else { continue }
+                    }
+                    if !path.requested {
+                        path.requested = true
+                        try await publication.set(subscribed: true)
+                    }
                 } catch {
-                    needsListeningUpdate = true
-                    return  // The room monitor retries while connected.
+                    guard current(), !publication.isMuted, !publication.isSubscribed else { continue }
+                    // A single subscriber error must not drop the other peers.
+                    // Wait for recovery or another user request before retrying.
+                    path.requested = true
+                    publishTrackDiagnostics(subscriptionFailed: true)
+                    continue
+                }
+            }
+            guard current() else { continue }
+            path.observe(publication.track as? RemoteAudioTrack)
+            guard let track = path.track else { continue }
+            let gain = mix.gain(for: entry.hexString)
+            if path.gain != gain {
+                try await CallAudioQueue.perform { track.volume = gain }
+                path.gain = gain
+            }
+            if !path.playable, mediaReady, mix.listening {
+                do { path.playable = try await publication.refreshAudioPlayout() }
+                catch {
+                    guard current(), !publication.isMuted, path.track === publication.track else { continue }
+                    publishTrackDiagnostics(subscriptionFailed: true)
                 }
             }
         }
     }
 
-    private func applyPlayback() {
-        guard !closed else { return }
-        mixing?.cancel()
-        let tracks = room.remoteParticipants.values.flatMap { participant -> [(RemoteAudioTrack, Double)] in
-            guard let identity = participant.identity?.stringValue else { return [] }
-            let volume = listening ? volumes[identity] ?? 1 : 0
-            return participant.trackPublications.values.compactMap { publication in
-                guard let track = publication.track as? RemoteAudioTrack else { return nil }
-                return (track, volume)
-            }
-        }
-        mixing = Task { @MainActor in
-            guard !Task.isCancelled else { return }
-            try? await CallAudioQueue.perform { for (track, volume) in tracks { track.volume = volume } }
-        }
-    }
-
-    private func publishTrackDiagnostics() {
+    private func publishTrackDiagnostics(subscriptionFailed: Bool = false) {
         guard !closed else { return }
         var tracks: [CallTrackDiagnostic] = []
         for participant in room.remoteParticipants.values {
-            guard let identity = participant.identity?.stringValue, identities.contains(identity) else { continue }
+            guard let identity = participant.identity?.stringValue, let entry = bindings[identity] else { continue }
+            let lastVoice = lastAuthenticatedVoiceNS(for: identity)
             let quality: CallNetworkQuality
             switch participant.connectionQuality {
             case .excellent: quality = .excellent
@@ -532,22 +649,23 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
             case .lost: quality = .lost
             default: quality = .unknown
             }
-            for publication in participant.trackPublications.values where publication.source == .microphone && publication.kind == .audio {
-                let id = publication.sid.stringValue, state = encryption[id]
-                let stats = publication.track?.statistics, inbound = stats?.inboundRtpStream.first
-                let pair = stats?.iceCandidatePair.first { $0.id == stats?.transportStats?.selectedCandidatePairId }
-                tracks.append(CallTrackDiagnostic(id: id, identity: identity, muted: publication.isMuted,
-                    subscribed: publication.isSubscribed, encryption: state?.state ?? .waiting, quality: quality,
-                    lastDecryption: state?.lastSuccess,
-                    lastAuthenticatedVoiceNS: room.e2eeManager?.keyProvider.chirpLastAuthenticatedVoiceNS(for: identity),
-                    packetsReceived: inbound?.packetsReceived,
-                    packetsLost: inbound?.packetsLost, jitterMS: inbound?.jitter.map { $0 * 1_000 },
-                    roundTripMS: pair?.currentRoundTripTime.map { $0 * 1_000 }, subscriptionFailed: failedSubscriptions.contains(id)))
+            let publications = participant.trackPublications.values.filter { $0.source == .microphone && $0.kind == .audio }
+            for publication in publications {
+                let inbound = publication.track?.statistics?.inboundRtpStream.first
+                let last = lastVoice.flatMap { stamp in
+                    publications.count == 1 && publication.isSubscribed && stamp >= receptionStartedNS ? stamp : nil
+                }
+                tracks.append(CallTrackDiagnostic(id: publication.sid.stringValue, entryID: entry.hexString,
+                                                  muted: publication.isMuted, subscribed: publication.isSubscribed,
+                                                  playable: isPlayable(publication),
+                                                  quality: quality, jitterMS: CallTrackDiagnostic.milliseconds(inbound?.jitter),
+                                                  packetsReceived: inbound?.packetsReceived,
+                                                  packetsLost: inbound?.packetsLost.flatMap { $0 >= 0 ? $0 : nil },
+                                                  lastAuthenticatedNS: last))
             }
         }
-        let ids = Set(tracks.map(\.id)); encryption = encryption.filter { ids.contains($0.key) }
-        failedSubscriptions.formIntersection(ids)
-        emit(.trackDiagnostics(tracks))
+        let round = mediaReady && contentGate.permitsReceiving() ? installedRound : nil
+        emit(.trackDiagnostics(CallReceptionSample(round: round, tracks: tracks), subscriptionFailed: subscriptionFailed))
     }
 
     private func check() throws {
@@ -557,35 +675,47 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
 
     private func emit(_ value: CallMediaEvent) { if !closed { event(value) } }
 
-    private static func emptyKeyProvider(_ gate: MediaContentGate) -> BaseKeyProvider {
-        let provider = BaseKeyProvider(chirpAudioAuthorization: { [weak gate] in gate?.permitsReceiving() == true })
-        _ = provider.chirpTakeVoiceDecryptionTiming(generation: ClientLog.shared.recordingGeneration)
-        return provider
-    }
-
-    private func subscribe(_ publication: RemoteTrackPublication, from participant: RemoteParticipant) async throws {
-        guard !closed, mediaReady, publication.kind == .audio, publication.source == .microphone,
-              let identity = participant.identity, identities.contains(identity.stringValue),
-              room.remoteParticipants[identity] === participant, participant.trackPublications[publication.sid] === publication else { return }
-        guard publication.encryptionType == .gcm else { throw ClientFailure(.remoteTrackUnencrypted) }
-        try await publication.set(subscribed: true)
-    }
-
     private func publishParticipants() {
-        guard isConnected else { return }
-        let participants: [Participant] = [room.localParticipant] + Array(room.remoteParticipants.values)
-        emit(.participants(participants.compactMap { participant in
-            guard let identity = participant.identity?.stringValue else { return nil }
-            return CallMediaParticipant(identity: identity, microphoneEnabled: participant.isMicrophoneEnabled(),
-                speaking: participant.isSpeaking, listening: participant.attributes[Self.listeningAttribute].flatMap(Bool.init))
-        }))
+        guard isConnected, mediaReady else { return }
+        var next = [CallMediaParticipant]()
+        if contentGate.permitsReceiving() {
+            if let identity = room.localParticipant.identity?.stringValue {
+                let reading = voiceActivation.reading
+                let enabled = microphoneRequested && contentGate.permitsCapture()
+                let active = voiceActivation.settings.enabled ? reading.isOpen : reading.inputDBFS >= VoiceActivationSettings.defaultThreshold
+                next.append(.init(identity: identity, microphoneEnabled: enabled, speaking: enabled && active))
+            }
+            for participant in room.remoteParticipants.values {
+                guard let identity = participant.identity?.stringValue, bindings[identity] != nil,
+                      let publication = participant.trackPublications.values.first(where: { $0.source == .microphone }),
+                      publication.encryptionType == .gcm, publication.isSubscribed, !publication.isMuted,
+                      let path = microphones[publication.sid], path.track === publication.track else { continue }
+                let authenticated = lastAuthenticatedVoiceNS(for: identity)
+                next.append(.init(identity: identity, microphoneEnabled: true,
+                                  speaking: path.meter?.isActive(authenticated: authenticated) == true))
+            }
+        }
+        next.sort { $0.identity < $1.identity }
+        guard next != lastParticipants else { return }
+        lastParticipants = next
+        emit(.participants(next))
     }
 
     private func collectVoiceTiming() {
         let generation = ClientLog.shared.recordingGeneration
-        if let sample = room.e2eeManager?.keyProvider.chirpTakeVoiceDecryptionTiming(generation: generation) {
-            ClientLog.shared.record(.crypto, "voiceDecrypt", details: .decryption(frames: sample.frames,
-                totalNS: sample.totalNS, maxNS: sample.maxNS), generation: generation)
+        if ownsTransform, let sample = adapter.session.takeVoiceStats(generation: generation) {
+            if sample.frames > 0 {
+                ClientLog.shared.record(.crypto, "voiceDecrypt", details: .decryption(frames: sample.frames,
+                    totalNS: sample.totalNS, maxNS: sample.maxNS), generation: generation)
+            }
+            if sample.oversize > 0 {
+                ClientLog.shared.record(.crypto, "voicePayloadTooLarge", details: .voiceDrops(count: sample.oversize),
+                                        generation: generation)
+            }
+            if sample.switchDrops > 0 {
+                ClientLog.shared.record(.crypto, "voiceDropsWhileStaged", details: .voiceDrops(count: sample.switchDrops),
+                                        generation: generation)
+            }
         }
     }
 
@@ -594,6 +724,10 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         monitor = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self, !closed else { return }
+                if microphoneRequested && Self.microphoneAccessRevoked {
+                    revokeMicrophone()
+                    emit(.microphonePermissionRevoked)
+                }
                 do {
                     #if os(iOS)
                     try playback?.ensurePlaying(otherAudioHasPriority: AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint)
@@ -608,7 +742,9 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
                     emit(.failed(ClientFailure(.voiceDisconnected))); return
                     #endif
                 }
-                publishListeningIfNeeded()
+                if mediaReady, mix.listening, microphones.values.contains(where: { $0.track != nil && !$0.playable }) {
+                    scheduleTrackUpdate()
+                }
                 collectVoiceTiming()
                 publishTrackDiagnostics()
                 if !changingAudio, isConnected, mediaReady, room.localParticipant.isMicrophoneEnabled() {
@@ -616,7 +752,7 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
                     let observation = await AudioPresetRuntime.observation()
                     if !closed, !changingAudio, selected == preset,
                        room.localParticipant.isMicrophoneEnabled() {
-                        emit(.audioStatus(observation.matches(selected) ? "已生效：\(selected.title)" : "尚未确认预设生效；可离开房间后重新加入"))
+                        emit(.audioStatus(selected, confirmed: observation.matches(selected)))
                     }
                 }
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
@@ -628,8 +764,6 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.room === room, !closed else { return }
             if connectionState == .connected {
-                needsListeningUpdate = true
-                publishListeningIfNeeded()
                 emit(.connected); publishParticipants()
             }
         }
@@ -640,7 +774,7 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     nonisolated func room(_ room: Room, didStartReconnectWithMode reconnectMode: ReconnectMode) {
         Task { @MainActor [weak self] in
             guard let self, !closed else { return }
-            mediaReady = false; gate.revoke(); contentGate.revoke(); emit(.reconnecting)
+            suspendSending(); emit(.reconnecting)
         }
     }
     nonisolated func room(_ room: Room, didCompleteReconnectWithMode reconnectMode: ReconnectMode) {
@@ -649,113 +783,50 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     nonisolated func room(_ room: Room, participant: RemoteParticipant, didPublishTrack publication: RemoteTrackPublication) {
         Task { @MainActor [weak self] in
             guard let self, !closed else { return }
-            do { try await subscribe(publication, from: participant); publishParticipants() }
-            catch { emit(.failed(ClientFailure.capture(error, fallback: .voiceConnectionFailed))) }
+            scheduleTrackUpdate()
         }
     }
     nonisolated func room(_ room: Room, participantDidConnect participant: RemoteParticipant) {
-        Task { @MainActor [weak self] in self?.publishParticipants() }
+        Task { @MainActor [weak self] in self?.scheduleTrackUpdate(); self?.publishParticipants() }
     }
     nonisolated func room(_ room: Room, participantDidDisconnect participant: RemoteParticipant) {
-        Task { @MainActor [weak self] in self?.publishParticipants(); self?.publishTrackDiagnostics() }
-    }
-    nonisolated func room(_ room: Room, participant: Participant, didUpdateAttributes attributes: [String: String]) {
-        guard attributes[Self.listeningAttribute] != nil else { return }
-        Task { @MainActor [weak self] in self?.publishParticipants() }
+        Task { @MainActor [weak self] in self?.scheduleTrackUpdate(); self?.publishParticipants(); self?.publishTrackDiagnostics() }
     }
     nonisolated func room(_ room: Room, participant: RemoteParticipant, didUnpublishTrack publication: RemoteTrackPublication) {
-        Task { @MainActor [weak self] in self?.publishParticipants(); self?.publishTrackDiagnostics() }
-    }
-    nonisolated func room(_ room: Room, didUpdateSpeakingParticipants participants: [Participant]) {
-        Task { @MainActor [weak self] in self?.publishParticipants() }
+        Task { @MainActor [weak self] in self?.scheduleTrackUpdate(); self?.publishParticipants(); self?.publishTrackDiagnostics() }
     }
     nonisolated func room(_ room: Room, participant: Participant, trackPublication: TrackPublication, didUpdateIsMuted isMuted: Bool) {
         Task { @MainActor [weak self] in self?.publishParticipants(); self?.publishTrackDiagnostics() }
     }
     nonisolated func room(_ room: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
         Task { @MainActor [weak self] in
-            self?.failedSubscriptions.remove(publication.sid.stringValue)
-            self?.applyPlayback(); self?.publishTrackDiagnostics()
+            self?.scheduleTrackUpdate(); self?.publishParticipants(); self?.publishTrackDiagnostics()
         }
     }
     nonisolated func room(_ room: Room, participant: RemoteParticipant, didFailToSubscribeTrackWithSid trackSid: Track.Sid, error: LiveKitError) {
         Task { @MainActor [weak self] in
-            self?.failedSubscriptions.insert(trackSid.stringValue)
-            self?.publishTrackDiagnostics()
+            guard let self, !closed, let identity = participant.identity, bindings[identity.stringValue] != nil,
+                  room.remoteParticipants[identity] === participant,
+                  let publication = participant.trackPublications[trackSid], publication.source == .microphone,
+                  !publication.isSubscribed, !publication.isMuted else { return }
+            publishTrackDiagnostics(subscriptionFailed: true)
         }
     }
     nonisolated func room(_ room: Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
-        Task { @MainActor [weak self] in self?.publishTrackDiagnostics() }
+        Task { @MainActor [weak self] in self?.scheduleTrackUpdate(); self?.publishParticipants(); self?.publishTrackDiagnostics() }
     }
     nonisolated func room(_ room: Room, participant: Participant, didUpdateConnectionQuality quality: ConnectionQuality) {
         Task { @MainActor [weak self] in self?.publishTrackDiagnostics() }
     }
-    nonisolated func room(_ room: Room, participant: RemoteParticipant?, didReceiveData data: Data, forTopic topic: String, encryptionType: EncryptionType) {
-        guard topic == RoomChat.topic, data.count <= RoomChat.maxPacketBytes else { return }
-        let sender = participant?.identity?.stringValue
-        Task { @MainActor [weak self] in self?.emit(.data(data, sender: sender, encrypted: encryptionType == .gcm)) }
-    }
     nonisolated func room(_ room: Room, trackPublication: TrackPublication, didUpdateE2EEState state: E2EEState) {
         Task { @MainActor [weak self] in
             guard let self, !closed else { return }
-            let id = trackPublication.sid.stringValue
-            var stateValue = encryption[id] ?? (.waiting, nil)
             switch state {
-            case .ok: stateValue = (.verified, .now)
-            case .new, .key_ratcheted: stateValue.state = .waiting
-            case .missing_key: stateValue.state = .missingKey
-            case .decryption_failed: stateValue.state = .decryptionFailed
+            case .ok, .new, .key_ratcheted, .missing_key, .decryption_failed: break
             case .encryption_failed, .internal_error: emit(.failed(ClientFailure(.audioEncryptionFailed)))
             @unknown default: emit(.failed(ClientFailure(.audioEncryptionUnknown)))
             }
-            if trackPublication is RemoteTrackPublication { encryption[id] = stateValue; publishTrackDiagnostics() }
+            if trackPublication is RemoteTrackPublication { publishTrackDiagnostics() }
         }
     }
-}
-
-@MainActor
-private struct LiveKitEncryptedSender: CallEncryptedSender {
-    let room: Room
-    let provider: BaseKeyProvider
-    let gate: CallMediaGate
-    let deadline: ContinuousClock.Instant
-    let loginExpiresAt: Date
-
-    func send(_ data: Data, destinations: [String]) async throws {
-        let gate = gate, deadline = deadline, expiry = loginExpiresAt
-        try await room.localParticipant.chirpPublishEncrypted(data: data, topic: RoomChat.topic,
-            destinations: destinations.map { Participant.Identity(from: $0) }, keyProvider: provider,
-            authorization: { gate.isValid && deadline > .now && expiry > Date() })
-    }
-}
-
-extension CallDependencies {
-    static var liveKit: CallDependencies {
-        liveKit(identity: DeviceIdentityStore(persistence: KeychainIdentityPersistence()))
-    }
-
-    static func liveKit(identity: DeviceIdentityStore) -> CallDependencies {
-        return CallDependencies(identity: identity, validateRoomIdentity: { login, roomID in
-            let device = try identity.requireDevice()
-            guard login.deviceIdentity == device else { throw V5IdentityError.wrongDevice }
-            guard VoiceRooms.validID(roomID) else { throw ClientFailure(.invalidAdmission) }
-        }, prepare: {
-            guard Room.chirpNoExternalICEServers, Room.chirpLocalMicrophoneIntent else { throw ClientFailure(.secureTransportMissing) }
-            try Task.checkCancellation()
-        }, makeAPI: { APIClient(baseURL: $0.connection.apiURL, credential: $0.credential) },
-        makeMedia: { LiveKitCallMedia(preset: $0, event: $1) },
-        makeGroup: { login, admission, callbacks in
-            try GroupSession(login: login, admission: admission, identity: identity, callbacks: callbacks)
-        }, validateAudioPreset: { try await AudioPresetRuntime.validate($0) }, makeAudio: { LiveKitAudioHardware() },
-        requestMicrophoneAccess: { await MicrophoneAuthorization.request() },
-        microphoneAccessGranted: { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized })
-    }
-}
-
-extension CallController {
-    convenience init() { self.init(dependencies: .liveKit) }
-}
-
-extension ApplicationSession {
-    convenience init() { self.init(dependencies: .liveKit, loginVault: KeychainLoginVault()) }
 }

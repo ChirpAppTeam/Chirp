@@ -1,0 +1,56 @@
+--- a/internal/store/room_access.go
++++ b/internal/store/room_access.go
+@@ -13,6 +13,9 @@
+ 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
+ )
+ 
++// Shared monotonic origin in the disposable measurement image only.
++var JoinMeasurementOrigin = time.Now()
++
+ const MaxRoomMembers = 10
+ const RoomHeartbeat = 2 * time.Second
+ const RoomTimeout = 3 * RoomHeartbeat
+@@ -170,7 +173,11 @@
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	return entry, s.commitChange(tx, "member/"+m.ID)
++	err = s.commitChange(tx, "member/"+m.ID)
++	if err == nil {
++		println("Baseline reserve_us", time.Since(JoinMeasurementOrigin).Microseconds())
++	}
++	return entry, err
+ }
+ 
+ // AdmitRound is called after unanimous confirmation, even for the first
+--- a/internal/group/round.go
++++ b/internal/group/round.go
+@@ -262,6 +262,7 @@
+ 		if c.readyCount != n {
+ 			return nil, nil
+ 		}
++		println("Baseline all_ready_us", time.Since(store.JoinMeasurementOrigin).Microseconds(), "kind", c.kind, "members", n, "prepare_us", c.progress.Sub(c.start).Microseconds())
+ 		stage = readyStage
+ 	case "readies":
+ 		return c.inbox(e, true)
+--- a/internal/group/hub.go
++++ b/internal/group/hub.go
+@@ -716,6 +716,7 @@
+ 				return nil, err
+ 			}
+ 		}
++		beginWrite := time.Now()
+ 		if err := h.db.AdmitRound(ctx, q.Room, c.members, r.commitDeadline(c)); err != nil {
+ 			if errors.Is(err, store.ErrAdmissionChanged) {
+ 				// A newer SQL roster superseded this candidate during acceptance.
+@@ -723,7 +724,9 @@
+ 			}
+ 			return nil, err
+ 		}
+-		r.commit(c, time.Now())
++		committed := time.Now()
++		println("Baseline commit_us", committed.Sub(store.JoinMeasurementOrigin).Microseconds(), "kind", c.kind, "members", len(c.members), "transaction_us", committed.Sub(beginWrite).Microseconds())
++		r.commit(c, committed)
+ 		return out, nil
+ 	}
+ }

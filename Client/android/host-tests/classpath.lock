@@ -1,0 +1,16 @@
+# SHA-256  scope  Maven Central group:module:version
+ebc7aec252ed0c7d2d04c039d7f00e69f7b86b1f493c741d67b3ef31b986b054  test  org.jetbrains:annotations:26.1.0
+5d66b6a4a680755cb6ed7cb104fa7835ef644667586ff0737adeb977c39ecdbc  test  org.hamcrest:hamcrest:3.0
+8e495b634469d64fb8acfa3495a065cbacc8a0fff55ce1e31007be4c16dc57d3  test  junit:junit:4.13.2
+bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3  test  org.jetbrains.kotlin:kotlin-stdlib:2.4.21
+d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa  test  org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0
+d4f7ee71da708af4719dceb6d3200c8f9dc5146ea1a812cb628ed53c64196f96  test  org.jetbrains.kotlinx:kotlinx-coroutines-test-jvm:1.11.0
+db2eb98f585a408970ce726af9dfbaccbdfe5df498ccd9dba9918d208974302d  test  org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.13.0
+389b0dd9b4b952db889c160a2478b1cbe54680804f5315756108389dbe9df251  test  org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.13.0
+4039527bd1f2e40b66e20b0e52c689cf56074b938ea02678141495f5160f1047  test  com.squareup.okhttp3:okhttp-jvm:5.5.1
+681fed549d1d2c63710f42c9eab433d642c71af778babd67035c50f8c425aaff  test  com.squareup.okio:okio-jvm:3.18.2
+c5cd6a49bd072b529ae10809111c16a7aa0f92147e95d288354017fd65799461  tool  org.jetbrains.kotlin:kotlin-build-tools-api:2.4.21
+ef19419c765e7ac8404465fa026ca8fc4dbb8a822de0fc79aa53c8dce29f1d02  tool  org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.21
+7b3ef24674e5bcffcadfc4e43202ea314194939ecbcdd90a4770b2f1b04e0d07  tool  org.jetbrains.kotlin:kotlin-daemon-embeddable:2.4.21
+3277ac102ae17aad10a55abec75ff5696c8d109790396434b496e75087854203  tool  org.jetbrains.kotlin:kotlin-reflect:1.6.10
+a658cf5902a1525a06c264a5e42b437e97a6679ddeef8ca641246f270cf6a013  tool  org.jetbrains.kotlin:kotlin-script-runtime:2.4.21

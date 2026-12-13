@@ -1,41 +1,37 @@
 package cn.youzifeile.chirp.media
 
+import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.os.Build
 import android.os.IBinder
 import android.telecom.DisconnectCause
-import androidx.core.app.NotificationCompat
-import androidx.core.app.Person
 import androidx.core.app.ServiceCompat
 import androidx.core.telecom.CallAttributesCompat
 import androidx.core.telecom.CallControlResult
 import androidx.core.telecom.CallControlScope
 import androidx.core.telecom.CallEndpointCompat
 import androidx.core.telecom.CallException
-import androidx.core.telecom.CallsManager
 import cn.youzifeile.chirp.ChirpApplication
-import cn.youzifeile.chirp.MainActivity
 import cn.youzifeile.chirp.R
+import cn.youzifeile.chirp.data.ChirpException
 import cn.youzifeile.chirp.data.ClientFailure
 import cn.youzifeile.chirp.data.clientFailure
-import cn.youzifeile.chirp.data.ChirpException
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -44,19 +40,26 @@ class CallService : Service() {
     private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val calls get() = (application as ChirpApplication).calls
     private var control: CallControlScope? = null
+    private var monitor: RoomAudioMonitor? = null
+    private var telecomHeld = false
     private var routeJob: Job? = null
     private var worker: Job? = null
     private var currentEntry: String? = null
+    private var actionId: String? = null
     private var latestStartId = 0
     private var foreground = false
-    private var remoteEnd = false
+    private var usingMicrophone = false
+    private var lastNotice: CallNotice? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
-        if (intent?.action == HANG_UP) {
-            calls.leaveEntry(intent.identifier)
+        if (intent?.action == HANG_UP || intent?.action == MUTE_CALL) {
+            val entry = calls.entryForAction(intent.identifier)
+            if (entry != null) {
+                if (intent.action == HANG_UP) calls.leaveEntry(entry) else calls.microphone(entry, false)
+            }
             if (worker == null) stopSelfResult(startId)
             return START_NOT_STICKY
         }
@@ -65,31 +68,37 @@ class CallService : Service() {
             if (worker == null) stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        currentEntry = join.admission.entryID
-        remoteEnd = false
+        currentEntry = join.admission.entry
+        actionId = join.actionId
         val job = jobs.launch(start = CoroutineStart.LAZY) {
             var error: ClientFailure? = null
             try {
                 val audio = RoomAudioMonitor(this@CallService,
-                    playbackInterrupted = { calls.setHeld(true) },
-                    takenOver = { calls.audioTakenOver(join) })
+                    playbackInterrupted = { calls.interruptAudio(join) },
+                    takenOver = { calls.interruptAudio(join, AUDIO_TAKEN_OVER) },
+                    captureSilenced = { calls.captureSilenced(join) })
+                monitor = audio
                 audio.duringCall { openCall(join, audio) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: CallException) {
-                if (e.code == CallException.ERROR_CANNOT_HOLD_CURRENT_ACTIVE_CALL) {
-                    calls.audioTakenOver(join)
-                } else error = ClientFailure("CALL_SERVICE_UNAVAILABLE")
+                error = ClientFailure(if (e.code == CallException.ERROR_CANNOT_HOLD_CURRENT_ACTIVE_CALL)
+                    AUDIO_TAKEN_OVER else "CALL_SERVICE_UNAVAILABLE")
             } catch (e: Exception) {
                 error = e.clientFailure("CALL_SERVICE_UNAVAILABLE")
             } finally {
+                monitor = null
+                telecomHeld = false
+                retireNotification(join.admission.entry)
                 foreground = false
-                ServiceCompat.stopForeground(this@CallService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                usingMicrophone = false
+                lastNotice = null
                 routeJob?.cancel()
                 routeJob = null
                 calls.finish(join, error)
                 worker = null
                 currentEntry = null
+                actionId = null
                 stopSelfResult(latestStartId)
             }
         }
@@ -99,90 +108,87 @@ class CallService : Service() {
         return START_NOT_STICKY
     }
 
-    private suspend fun openCall(join: JoinRequest, audio: RoomAudioMonitor): Unit = coroutineScope {
-        val manager = CallsManager(applicationContext)
-        manager.registerAppWithTelecom(CallsManager.CAPABILITY_BASELINE)
-        // A missing starting route must not hold up admission. Telecom owns subsequent route changes.
-        val speaker = withTimeoutOrNull(500) {
-            manager.getAvailableStartingCallEndpoints().catch { emit(emptyList()) }.first()
-                .firstOrNull { it.type == CallEndpointCompat.TYPE_SPEAKER }
-        }
+    private suspend fun openCall(join: JoinRequest, audio: RoomAudioMonitor) {
+        val manager = (application as ChirpApplication).telecom
+        // Let Telecom keep the current route, especially for wired and Bluetooth headsets.
+        // The platform only needs an application address, never the room or admission ID.
         val attributes = CallAttributesCompat(
             getString(R.string.app_name),
-            Uri.fromParts("chirp", join.room.id, null),
+            Uri.fromParts("chirp", "voice", null),
             CallAttributesCompat.DIRECTION_OUTGOING,
             callCapabilities = CallAttributesCompat.SUPPORTS_SET_INACTIVE,
-            preferredStartingCallEndpoint = speaker,
-            isLogExcluded = true,
+            // Core-Telecom 1.1.0 reads SDK_INT_FULL when this argument is non-null.
+            isLogExcluded = if (Build.VERSION.SDK_INT >= 36 &&
+                Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1) true else null,
         )
-        val opened = CompletableDeferred<CallControlScope>()
-        val telecom = launch {
-            manager.addCall(
-                attributes,
-                onAnswer = {},
-                onDisconnect = {
-                    withContext(Dispatchers.Main.immediate) {
-                        if (currentEntry == join.admission.entryID) {
+        var remoteEnd = false
+        fun current() = currentEntry == join.admission.entry && !join.releasing
+        withTelecomCall<CallControlScope>(
+            cleanup = (application as ChirpApplication).taskCleanup,
+            register = { ready ->
+                manager.addCall(
+                    attributes,
+                    onAnswer = {},
+                    onDisconnect = {
+                        withContext(Dispatchers.Main.immediate) {
                             remoteEnd = true
-                            calls.leaveEntry(join.admission.entryID)
+                            if (current()) calls.leaveEntry(join.admission.entry)
+                        }
+                    },
+                    onSetActive = { withContext(Dispatchers.Main.immediate) {
+                        // System focus alone must not reopen local playback or the microphone.
+                        if (current()) telecomHeld = false
+                    } },
+                    onSetInactive = { withContext(Dispatchers.Main.immediate) {
+                        if (current()) {
+                            telecomHeld = true
+                            calls.interruptAudio(join, AUDIO_TAKEN_OVER)
+                        }
+                    } },
+                ) { ready(this) }
+            },
+            disconnected = { remoteEnd },
+            disconnect = { it.disconnect(DisconnectCause(DisconnectCause.LOCAL)) },
+        ) { active ->
+            if (!current() || remoteEnd) return@withTelecomCall
+            control = active
+            try {
+                startCallForeground(microphone = false)
+                foreground = true
+                val activation = withTimeoutOrNull(CALL_ACTION_TIMEOUT) { active.setActive() }
+                    ?: throw ChirpException("CALL_SERVICE_UNAVAILABLE")
+                if (activation is CallControlResult.Error) throw CallException(activation.errorCode)
+                if (!current() || remoteEnd) return@withTelecomCall
+                coroutineScope {
+                    launch { calls.audio.observeCallOutput() }
+                    launch { active.availableEndpoints.collect(calls::setEndpoints) }
+                    launch { active.currentCallEndpoint.collect(calls::setEndpoint) }
+                    launch { active.isMuted.collect(calls::setSystemMute) }
+                    launch {
+                        calls.state.map { it.notification() }.distinctUntilChanged().collect { notice ->
+                            if (current() && foreground && !remoteEnd && notice != lastNotice) updateNotification(notice)
                         }
                     }
-                },
-                onSetActive = { withContext(Dispatchers.Main.immediate) {
-                    if (currentEntry == join.admission.entryID) calls.setHeld(false)
-                } },
-                onSetInactive = { withContext(Dispatchers.Main.immediate) {
-                    // Revoke media immediately. Core-Telecom must acknowledge the hold before
-                    // disconnecting cancels the scope that delivers that acknowledgement.
-                    calls.audioTakenOver(join) { worker -> mainExecutor.execute { worker.cancel() } }
-                } },
-            ) { opened.complete(this) }
-            // Telecom owns the call lifetime. A closed system session must not leave MLS running.
-            if (!opened.isCompleted) throw ChirpException("CALL_SERVICE_UNAVAILABLE")
-            if (control != null) calls.leaveEntry(join.admission.entryID)
-        }
-        try {
-            val active = opened.await()
-            control = active
-            startCallForeground(microphone = false)
-            foreground = true
-            val activation = active.setActive()
-            if (activation is CallControlResult.Error) throw CallException(activation.errorCode)
-            launch {
-                var needsStartingRoute = speaker == null
-                active.availableEndpoints.collect { endpoints ->
-                    if (needsStartingRoute && endpoints.isNotEmpty()) {
-                        needsStartingRoute = false
-                        endpoints.firstOrNull { it.type == CallEndpointCompat.TYPE_SPEAKER }?.let(::route)
-                    }
-                    calls.setEndpoints(endpoints)
+                    calls.run(join, audio)
                 }
-            }
-            launch { active.currentCallEndpoint.collect(calls::setEndpoint) }
-            launch { active.isMuted.collect(calls::setSystemMute) }
-            calls.run(join, audio)
-        } finally {
-            val active = control
-            control = null
-            withContext(NonCancellable) {
-                if (active != null && !remoteEnd) withTimeoutOrNull(2_000) {
-                    runCatching { active.disconnect(DisconnectCause(DisconnectCause.LOCAL)) }
-                }
-                telecom.cancel()
+            } finally {
+                control = null
+                routeJob?.cancel()
             }
         }
     }
 
-    internal fun resumeHeldCall() {
-        val active = control ?: return
-        jobs.launch {
-            val result = try { active.setActive() } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { null }
-            if (control === active) {
-                if (result is CallControlResult.Success) calls.setHeld(false)
-                else calls.showError("AUDIO_RESUME_DECLINED")
-            }
+    internal fun audioAvailable(entry: String) = currentEntry == entry && control != null &&
+        monitor?.available() == true
+
+    internal suspend fun acquireAudio(entry: String): Boolean {
+        val active = control ?: return false
+        if (!audioAvailable(entry)) return false
+        if (telecomHeld) {
+            if (active.setActive() !is CallControlResult.Success || control !== active) return false
+            telecomHeld = false
         }
+        return audioAvailable(entry)
     }
 
     internal fun route(endpoint: CallEndpointCompat) {
@@ -192,45 +198,76 @@ class CallService : Service() {
         calls.setRouteChanging(entryID, true)
         routeJob = jobs.launch {
             try {
-                val result = active.requestEndpointChange(endpoint)
-                if (control === active && result !is CallControlResult.Success) calls.showError("AUDIO_ROUTE_UNAVAILABLE")
+                val switched = withTimeoutOrNull(CALL_ACTION_TIMEOUT) {
+                    if (active.requestEndpointChange(endpoint) !is CallControlResult.Success) return@withTimeoutOrNull false
+                    val state = calls.state.first { state ->
+                        state.entryID != entryID || state.phase == CallPhase.Leaving ||
+                            state.endpoint?.identifier == endpoint.identifier || state.resolveOutput(endpoint, null) == null
+                    }
+                    state.entryID == entryID && state.endpoint?.identifier == endpoint.identifier &&
+                        state.endpoint.type == endpoint.type
+                }
+                if (control === active && switched != true && calls.group != null) calls.showError("AUDIO_ROUTE_UNAVAILABLE")
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { if (control === active) calls.showError("AUDIO_ROUTE_UNAVAILABLE") }
+            catch (_: Exception) { if (control === active && calls.group != null) calls.showError("AUDIO_ROUTE_UNAVAILABLE") }
             finally { calls.setRouteChanging(entryID, false) }
         }
     }
 
     internal fun promoteMicrophone() {
         if (!foreground) throw ChirpException("CALL_SERVICE_UNAVAILABLE")
-        startCallForeground(microphone = true)
+        if (!usingMicrophone) startCallForeground(microphone = true)
     }
 
     internal fun demoteMicrophone() {
-        if (foreground) runCatching { startCallForeground(microphone = false) }
+        if (foreground && usingMicrophone) runCatching { startCallForeground(microphone = false) }
+    }
+
+    // The collector is cancelled with the worker. Remove its actions on the
+    // main thread as soon as the local media gate is closed, before slow
+    // Telecom or gateway cleanup can leave a stale microphone notice visible.
+    internal fun retireNotification(entry: String) {
+        if (currentEntry != entry || !foreground) return
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            foreground = false
+            usingMicrophone = false
+            lastNotice = null
+        } catch (_: RuntimeException) {
+            // Retry at final teardown. A system-service failure cannot block
+            // the room release or leave the worker bound to this admission.
+        }
     }
 
     private fun startCallForeground(microphone: Boolean) {
-        val notificationManager = getSystemService(NotificationManager::class.java)
-        notificationManager.createNotificationChannel(NotificationChannel(
-            CHANNEL, getString(R.string.call_channel), NotificationManager.IMPORTANCE_LOW,
-        ))
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        }, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val leave = PendingIntent.getService(this, 0, Intent(this, CallService::class.java).setAction(HANG_UP).setIdentifier(currentEntry),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val caller = Person.Builder().setName(getString(R.string.app_name)).setImportant(true).build()
-        val notification = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_chirp_mark)
-            .setContentTitle(getString(R.string.call_notification))
-            .setContentIntent(open)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setStyle(NotificationCompat.CallStyle.forOngoingCall(caller, leave))
-            .setOngoing(true)
-            .build()
+        if (!foreground) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(
+                CALL_CHANNEL, getString(R.string.call_channel), NotificationManager.IMPORTANCE_LOW,
+            ))
+        }
+        val notice = calls.state.value.notification()
+        val notification = notice.build(this, checkNotNull(actionId))
         val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
             (if (microphone) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
-        ServiceCompat.startForeground(this, 17, notification, type)
+        ServiceCompat.startForeground(this, CALL_NOTICE, notification, type)
+        lastNotice = notice
+        usingMicrophone = microphone
+    }
+
+    // Android exempts self-managed CallStyle notifications from POST_NOTIFICATIONS.
+    // This method only updates the foreground notification of an active Telecom call.
+    // https://developer.android.com/develop/ui/views/notifications/notification-permission#exemptions
+    @SuppressLint("NotificationPermission")
+    private fun updateNotification(notice: CallNotice) {
+        val id = actionId ?: return
+        // Update the existing self-managed CallStyle notification without changing
+        // the service's microphone type or requesting foreground access again.
+        try {
+            getSystemService(NotificationManager::class.java).notify(CALL_NOTICE, notice.build(this, id))
+            lastNotice = notice
+        } catch (_: SecurityException) {
+            // A notification policy change must not interrupt an ongoing call.
+        }
     }
 
     override fun onDestroy() {
@@ -241,10 +278,5 @@ class CallService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         (application as ChirpApplication).finishRemovedTask()
         super.onTaskRemoved(rootIntent)
-    }
-
-    private companion object {
-        const val CHANNEL = "chirp-voice"
-        const val HANG_UP = "cn.youzifeile.chirp.android.LEAVE"
     }
 }

@@ -1,36 +1,32 @@
+import ChirpMLS
 import Foundation
 import Testing
-import ChirpMLS
 
-@Test func nativeIdentityCannotBeTruncatedAtANulByte() throws {
-    for identity in ["", "member.login\0different", String(repeating: "a", count: 193), "成员.login"] {
-        #expect(throws: (any Error).self) { try MLSClient(identity: identity) }
+@Test func friendsRequireBothDirectionalTagsAndConsumeFailedExchanges() throws {
+    let a = try site(), b = try site(), (ak, ab) = try device(a), (bk, bb) = try device(b)
+    for wrong in [true, false] {
+        let first = try a.startSAS(own: ab, peer: bb, keys: ak)
+        let reply = try b.replySAS(own: bb, peer: ab, keys: bk, first: first)
+        let reveal = try a.receiveSAS(reply)
+        let ciphertexts = try b.receiveSAS(reveal)
+        #expect(try a.receiveSAS(ciphertexts).isEmpty)
+        let code = try a.sasCode()
+        #expect(try b.sasCode() == code)
+        #expect(code.split(separator: "-").allSatisfy { $0.count == 4 && (Int($0) ?? 9000) < 8192 })
+        let left = try a.confirmSAS(code), right = try b.confirmSAS(code)
+        if wrong {
+            #expect(throws: MLSError.self) { try a.finishSAS(left) }
+            #expect(throws: MLSError.self) { try a.finishSAS(right) }
+            b.cancelSAS()
+        } else {
+            #expect(try a.finishSAS(right) == a.verify(bb).fingerprint)
+            #expect(try b.finishSAS(left) == b.verify(ab).fingerprint)
+        }
     }
 }
-
-@Test func senderKeyLookupRequiresTheCompleteIdentity() async throws {
-    let client = try MLSClient(identity: "member.login")
-    let peer = try await V5TestIdentity.peers([client], groupID: "test/lookup")[0]
-    _ = try await client.create(groupID: "test/lookup", members: [peer])
-    #expect(try await client.senderKey(for: client.identity).count == 32)
-    await #expect(throws: (any Error).self) { try await client.senderKey(for: client.identity + "\0different") }
-    try await client.clear()
-}
-
-@Test func nativeBridgeKeepsKeysLocalAndRejectsInvalidAdmission() async throws {
-    let a = try MLSClient(identity: "a.login_a")
-    let b = try MLSClient(identity: "b.login_b")
-    let peers = try await V5TestIdentity.peers([a, b], groupID: "test-session/1")
-    let result = try await a.create(groupID: "test-session/1", members: peers)
-    let confirmation = try await b.join(groupID: "test-session/1", members: peers, welcome: result.welcome)
-    #expect(confirmation == result.confirmation)
-    let aKey = try await a.senderKey(for: a.identity)
-    let bReceivesA = try await b.senderKey(for: a.identity)
-    #expect(aKey == bReceivesA)
-    let bKey = try await b.senderKey(for: b.identity)
-    #expect(aKey != bKey)
-    try await a.clear()
-    await #expect(throws: (any Error).self) { try await a.senderKey(for: a.identity) }
-    _ = try await b.keyPackage()
-    await #expect(throws: (any Error).self) { try await b.join(groupID: "wrong-session/2", members: peers, welcome: result.welcome) }
+@Test func loginAndStatusRequireCompletedPinnedTLS() throws {
+    let n = try site(), (keys, b) = try device(n)
+    #expect(throws: MLSError.self) { try n.binding() }
+    #expect(throws: MLSError.self) { try n.loginMAC(bundle: b, keys: keys, challenge: Data(repeating: 0, count: 1568)) }
+    #expect(throws: MLSError.self) { try n.status(Data(), account: b.account, device: n.verify(b).id, root: b.root, nonce: MLSClient.randomID(), floor: 0) }
 }

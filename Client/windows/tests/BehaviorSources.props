@@ -1,0 +1,19 @@
+<Project>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/AudioMix.cs" Link="AudioMix.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/CallReception.cs" Link="CallReception.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/DesktopState.cs" Link="DesktopState.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/IdentityDirectory.cs" Link="IdentityDirectory.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)IdentityDirectoryChecks.cs" Link="IdentityDirectoryChecks.cs" Condition="'$(MSBuildProjectName)' == 'CoreChecks'" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/ProfileDraft.cs" Link="ProfileDraft.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/RotationPresentation.cs" Link="RotationPresentation.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/RoomDirectory.cs" Link="RoomDirectory.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/ProtocolClient.cs" Link="ProtocolClient.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/PngFrames.cs" Link="PngFrames.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/ChatTimeline.cs" Link="ChatTimeline.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/CaptureProcessing.cs" Link="CaptureProcessing.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/SharedCopy.cs" Link="SharedCopy.cs" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)../../apple/Shared/Resources/zh-Hans.lproj/Errors.strings" LogicalName="Chirp.Errors.zh" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)../../apple/Shared/Resources/en.lproj/Errors.strings" LogicalName="Chirp.Errors.en" />
+  </ItemGroup>
+</Project>

@@ -2,9 +2,8 @@ package cn.youzifeile.chirp.ui
 
 import android.graphics.Bitmap
 import android.util.LruCache
-import cn.youzifeile.chirp.data.ChirpException
+import cn.youzifeile.chirp.data.interruption
 import cn.youzifeile.chirp.data.Profile
-import cn.youzifeile.chirp.data.SessionRepository
 import cn.youzifeile.chirp.media.PreparedAvatar
 import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
@@ -20,14 +19,22 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /** Owned by one login. The main dispatcher serializes lookups, pruning and completion. */
-internal class ProfileImages(parent: CoroutineScope, private val session: SessionRepository) {
+internal class ProfileImages(
+    parent: CoroutineScope,
+    private val sessionOwner: String,
+    private val load: suspend (Profile) -> ByteArray,
+) {
     private data class Key(val member: String, val revision: String)
 
     private val scope = CoroutineScope(SupervisorJob(parent.coroutineContext[Job]) + Dispatchers.Main.immediate)
     private val pending = mutableMapOf<Key, Deferred<Bitmap?>>()
     private val fetched = mutableSetOf<Key>()
+    private val invalidImages = mutableSetOf<Key>()
+    private val slots = Semaphore(2)
     private val snapshot = MutableStateFlow(0L)
     private var preload: Job? = null
     private val images = object : LruCache<Key, Bitmap>(16 * 1024 * 1024) {
@@ -35,18 +42,21 @@ internal class ProfileImages(parent: CoroutineScope, private val session: Sessio
     }
 
     suspend fun get(profile: Profile): Bitmap? = withContext(Dispatchers.Main.immediate) {
-        val key = Key(profile.id, profile.avatar ?: return@withContext null)
+        val key = Key(profile.id, profile.avatarRevision ?: return@withContext null)
         images.get(key)?.let { return@withContext it }
+        if (key in invalidImages) return@withContext null
         val download = pending[key] ?: scope.async {
             suspend fun fetch(): Bitmap? {
-                val data = session.avatar(profile) ?: return null
-                return withContext(Dispatchers.Default) { PreparedAvatar.decodeStored(data) }
+                val data = slots.withPermit { load(profile) }
+                val bitmap = withContext(Dispatchers.Default) { PreparedAvatar.decodeStored(data) }
+                if (bitmap == null) invalidImages.add(key)
+                return bitmap
             }
             for (attempt in 1..2) {
                 try {
                     return@async fetch()?.also { images.put(key, it); fetched.add(key) }
                 } catch (e: IOException) {
-                    if (!transient(e)) throw e
+                    if (!e.interruption) throw e
                     delay(500L * attempt)
                 }
             }
@@ -58,14 +68,15 @@ internal class ProfileImages(parent: CoroutineScope, private val session: Sessio
         download.await()
     }
 
-    private fun transient(error: IOException) = error !is ChirpException || error.status >= 500
+    suspend fun forDisplay(profile: Profile): Bitmap? = forDisplay(profile) {}
 
-    suspend fun forDisplay(profile: Profile): Bitmap? {
+    suspend fun forDisplay(profile: Profile, retrying: () -> Unit): Bitmap? {
         while (scope.isActive) {
             val revision = snapshot.value
             try { return get(profile) }
             catch (e: IOException) {
-                if (!transient(e)) throw e
+                if (!e.interruption) throw e
+                retrying()
                 // The visible avatar retries after the next complete directory snapshot.
                 snapshot.first { it != revision }
             }
@@ -74,13 +85,17 @@ internal class ProfileImages(parent: CoroutineScope, private val session: Sessio
     }
 
     fun retain(profiles: List<Profile>) {
-        val keys = profiles.mapNotNull { p -> p.avatar?.let { Key(p.id, it) } }.toSet()
+        val keys = profiles.mapNotNull { p -> p.avatarRevision?.let { Key(p.id, it) } }.toSet()
         images.snapshot().keys.filterNot(keys::contains).forEach(images::remove)
         pending.keys.filterNot(keys::contains).forEach { pending.remove(it)?.cancel() }
         fetched.retainAll(keys)
+        invalidImages.retainAll(keys)
         snapshot.value++
         preload?.cancel()
-        val missing = profiles.filter { profile -> profile.avatar?.let { Key(profile.id, it) !in fetched } == true }
+        val missing = profiles.filter { profile -> profile.avatarRevision?.let {
+            val key = Key(profile.id, it)
+            key !in fetched && key !in invalidImages
+        } == true }.sortedByDescending { it.id == sessionOwner }
         if (missing.isEmpty()) return
         preload = scope.launch {
             val queue = missing.iterator()
@@ -100,5 +115,6 @@ internal class ProfileImages(parent: CoroutineScope, private val session: Sessio
         snapshot.value++
         images.evictAll()
         fetched.clear()
+        invalidImages.clear()
     }
 }

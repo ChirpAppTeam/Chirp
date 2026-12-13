@@ -119,6 +119,28 @@ func quietAudioIsSilencedButMeterSeesTheInput(rate: Int) throws {
     }
 }
 
+@Test(arguments: [16_000, 48_000])
+func captureWindowClearsDelayedPCM(rate: Int) throws {
+    func pipeline() throws -> CaptureAudioPipeline {
+        try #require(CaptureAudioPipeline(sampleRate: rate, channels: 1, usesRNNoise: true))
+    }
+    let reset = try pipeline(), uninterrupted = try pipeline(), fresh = try pipeline()
+    let count = rate / 100
+    for block in 0..<25 {
+        var tone = (0..<count).map { Float(8000 * sin(Double(block * count + $0) * 2 * .pi * 440 / Double(rate))) }
+        var control = tone
+        try #require(capture(&tone, using: reset, enabled: false) != nil)
+        try #require(capture(&control, using: uninterrupted, enabled: false) != nil)
+    }
+    try #require(reset.resetCaptureHistory())
+    var after = [Float](repeating: 0, count: count), clean = after, retained = after
+    try #require(capture(&after, using: reset, enabled: false) != nil)
+    try #require(capture(&clean, using: fresh, enabled: false) != nil)
+    try #require(capture(&retained, using: uninterrupted, enabled: false) != nil)
+    #expect(after == clean)
+    #expect(retained != clean)
+}
+
 @Test(arguments: [false, true])
 func invalidAudioFailsClosedUntilANewPipelineIsCreated(usesRNNoise: Bool) throws {
     let pipeline = try #require(CaptureAudioPipeline(sampleRate: 48_000, channels: 1, usesRNNoise: usesRNNoise))

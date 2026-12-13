@@ -6,12 +6,15 @@ using Windows.Storage.Streams;
 
 internal static class QrChecks
 {
-    private const string Value = "chirp-device-pair-v1:abcdef0123456789";
+    private const string Value = "chirp://pair?site=abc&device=abcdef0123456789";
 
     internal static async Task Run()
     {
         await Check("single pairing QR", BitmapEncoder.PngEncoderId, true, true, [Value]);
-        await Check("two different pairing QRs", BitmapEncoder.PngEncoderId, true, false, [Value, "chirp-device-pair-v1:1234567890abcdef"]);
+        await Check("connection QR", BitmapEncoder.PngEncoderId, true, true, ["chirp://connect?site=abc"]);
+        await Check("verification QR", BitmapEncoder.PngEncoderId, true, true, ["chirp://verify?site=abc"]);
+        await Check("wrong purpose", BitmapEncoder.PngEncoderId, true, false, ["chirp://transfer?site=abc"]);
+        await Check("two different pairing QRs", BitmapEncoder.PngEncoderId, true, false, [Value, "chirp://pair?site=abc&device=1234567890abcdef"]);
         await Check("two identical QRs", BitmapEncoder.PngEncoderId, true, false, [Value, Value]);
         await Check("mixed pairing and unrelated QRs", BitmapEncoder.PngEncoderId, true, false, [Value, "unrelated QR"]);
         await Check("unrelated QR", BitmapEncoder.PngEncoderId, true, false, ["unrelated QR"]);
@@ -53,7 +56,7 @@ internal static class QrChecks
             qr.Dispose();
         }
         using var frame = SoftwareBitmap.CreateCopyFromBuffer(pixels.AsBuffer(), BitmapPixelFormat.Bgra8, width, height);
-        var expectedFrame = values is [Value] ? Value : null;
+        var expectedFrame = values.Length == 1 && (accepted || frames > 1) ? values[0] : null;
         if (PairingImages.ReadFrame(frame) != expectedFrame) throw new InvalidOperationException("live frame: " + name);
         using var stream = new InMemoryRandomAccessStream();
         var encoder = await BitmapEncoder.CreateAsync(format, stream);
@@ -63,15 +66,15 @@ internal static class QrChecks
             encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore, (uint)width, (uint)height, 96, 96, pixels);
         }
         await encoder.FlushAsync();
-        await Verify(name, stream, imported, accepted);
+        await Verify(name, stream, imported, accepted, expectedFrame);
     }
 
-    private static async Task Verify(string name, IRandomAccessStream stream, bool imported, bool accepted)
+    private static async Task Verify(string name, IRandomAccessStream stream, bool imported, bool accepted, string? expected = null)
     {
         try
         {
             var value = imported ? await Import(stream) : await PairingImages.Read(stream, false);
-            if (!accepted || value != Value) throw new InvalidOperationException(name);
+            if (!accepted || value != expected) throw new InvalidOperationException(name);
         }
         catch (IOException ex) when (!accepted && ex.Message == "INVALID_PAIRING_IMAGE") { }
         Console.WriteLine("PASS " + name);

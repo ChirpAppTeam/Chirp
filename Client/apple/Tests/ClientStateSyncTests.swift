@@ -1,5 +1,5 @@
+import ChirpMLS
 import Foundation
-import Synchronization
 import Testing
 #if SWIFT_PACKAGE
 @testable import ChirpCore
@@ -7,251 +7,211 @@ import Testing
 @testable import Chirp
 #endif
 
-func setFixtureMaintenance(_ url: URL, path: String, revision: UInt64, minutes: Int) async throws -> MaintenanceWindow {
-    try #require(url.scheme == "http" && url.host == "localhost" && path.hasPrefix("test/maintenance/"))
-    var request = URLRequest(url: url.appendingPathComponent(path))
-    request.httpMethod = "POST"
-    request.httpBody = try JSONSerialization.data(withJSONObject: ["revision": Int(revision), "minutes": minutes])
-    let (data, response) = try await URLSession.shared.data(for: request)
-    try #require((response as? HTTPURLResponse)?.statusCode == 200)
-    let window = try JSONDecoder().decode(MaintenanceWindow.self, from: data)
-    try #require(window.isValid && window.active == (minutes > 0) && window.revision > revision)
-    return window
+private func maintenanceFields(revision: UInt64 = 0, active: Bool = false,
+                               start: UInt64 = 0, deadline: UInt64 = 0) -> CBOR {
+    .map(["revision": .uint(revision), "active": .bool(active), "started_at": .uint(start), "deadline_at": .uint(deadline)])
 }
 
-@MainActor private final class StateSnapshotGate {
-    var entered = false
-    private var continuation: CheckedContinuation<Void, Never>?
-    func wait() async { entered = true; await withCheckedContinuation { continuation = $0 } }
-    func release() { continuation?.resume(); continuation = nil }
-}
-
-private final class StateFeedFixture: Sendable {
-    struct Reply: Sendable { let snapshot: ClientStateSnapshot; var gate: StateSnapshotGate? }
-    struct State {
-        var replies: [Reply]
-        var snapshots = 0, connections = 0, sources = 0, closes = 0
-        var continuations: [AsyncThrowingStream<HTTPEvent, Error>.Continuation] = []
-    }
-    let state: Mutex<State>
-    init(_ replies: [Reply]) { state = Mutex(State(replies: replies)) }
-    func source(_ login: ClientSession) -> ClientStateSource {
-        state.withLock { $0.sources += 1 }
-        return ClientStateSource(snapshot: { [self] in
-            let reply = state.withLock { value in
-                value.snapshots += 1
-                return value.replies.count > 1 ? value.replies.removeFirst() : value.replies[0]
-            }
-            await reply.gate?.wait()
-            return reply.snapshot
-        }, connect: { [self] in
-            let pair = AsyncThrowingStream<HTTPEvent, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            state.withLock { $0.connections += 1; $0.continuations.append(pair.continuation) }
-            return ClientStateStream(events: pair.stream, cancel: { pair.continuation.finish() })
-        }, close: { [self] in state.withLock { $0.closes += 1 } })
-    }
-    func hint(_ revision: UInt64, server: String = "server-one") throws {
-        let data = try JSONSerialization.data(withJSONObject: ["server_id": server, "revision": revision])
-        state.withLock { $0.continuations.last }?.yield(HTTPEvent(name: "state", data: data))
-    }
-    func disconnect() { state.withLock { $0.continuations.last }?.finish(throwing: URLError(.networkConnectionLost)) }
-}
-
-private func stateLogin(_ marker: String = "a") throws -> ClientSession {
-    try ClientSession(data: JSONSerialization.data(withJSONObject: [
-        "device_identity": fixtureDeviceJSON(),
-        "member": ["id": "member_test", "display_name": "Member"],
-        "credential": "chirp_" + String(repeating: marker, count: 43),
-        "participant_identity": "member_test.login_" + marker, "expires_at": Date().timeIntervalSince1970 + 3600,
-    ]), connection: testServerConnection)
-}
-
-private func stateSnapshot(_ revision: UInt64, server: String = "server-one", name: String = "Room",
-                           time: Int64 = 1_800_000_000,
-                           window: MaintenanceWindow = .init(revision: 0, active: false, startedAt: 0, deadlineAt: 0)) -> ClientStateSnapshot {
-    ClientStateSnapshot(serverID: server, revision: revision, serverTime: time, maintenance: window,
-        rooms: [RoomOverview(roomID: "friends", displayName: name, description: "随时聊聊。", keyProtocol: VoiceRooms.keyProtocol, maxParticipants: 0,
-                             participants: [], mediaStatus: "available", passwordRequired: false, isDefault: true)],
-        members: [MemberProfile(id: "member_test", displayName: name, profileRevision: Int64(revision), avatarRevision: nil)])
-}
-
-@MainActor private func waitForState(_ predicate: () -> Bool) async throws {
-    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-    while !predicate() {
-        guard ContinuousClock.now < deadline else { throw NSError(domain: "state synchronization timeout", code: 1) }
-        try await Task.sleep(for: .milliseconds(5))
+@Test func lobbyMaintenanceUsesTheServerFlagEvenAfterTheScheduledEnd() throws {
+    let ended = try LobbyMaintenance(maintenanceFields(revision: 2))
+    let active = try LobbyMaintenance(maintenanceFields(revision: 1, active: true, start: 5, deadline: 65))
+    #expect(active.active && active.deadline == Date(timeIntervalSince1970: 65))
+    #expect(!ended.active && ended.deadline == nil && ended.revision > active.revision)
+    for invalid in [maintenanceFields(active: true), maintenanceFields(active: true, start: 3, deadline: 2),
+                    maintenanceFields(start: 1, deadline: 2), .map([:])] {
+        #expect(throws: MLSError.self) { try LobbyMaintenance(invalid) }
     }
 }
 
-@MainActor @Test func directoryResamplesWithoutReleasingMaintenanceAtTheDeadlineOrOnRollback() async throws {
-    let active = MaintenanceWindow(revision: 1, active: true, startedAt: 100, deadlineAt: 160)
-    let ended = MaintenanceWindow(revision: 2, active: false, startedAt: 0, deadlineAt: 0)
-    let fixture = StateFeedFixture([
-        .init(snapshot: stateSnapshot(2, time: 120, window: active)),
-        .init(snapshot: stateSnapshot(2, time: 180, window: active)),
-        .init(snapshot: stateSnapshot(1)),
-        .init(snapshot: stateSnapshot(3, time: 200, window: ended))
-    ])
-    let directory = RoomDirectory()
-    let sync = ClientStateSync(directory: directory, profiles: MemberProfiles(), makeSource: { fixture.source($0) }) { _ in
-        Issue.record("Invalidated a valid login")
+@Test func lobbyIncludesPendingInvitationsAndExplicitRemoval() throws {
+    let id = Data(repeating: 1, count: 32), account = Data(repeating: 2, count: 32)
+    let device = Data(repeating: 3, count: 32), fingerprint = Data(repeating: 4, count: 48)
+    let fields: [String: CBOR] = ["id": .bytes(id), "account": .bytes(account), "device": .bytes(device),
+                                  "fingerprint": .bytes(fingerprint)]
+    let offer = CBOR.map(fields)
+    let profile = CBOR.map(["account": .bytes(id), "display_name": .text("River"), "profile_revision": .uint(3)])
+    func snapshot(_ invitations: [CBOR]) throws -> LobbySnapshot {
+        try LobbySnapshot(.map(["profile": profile, "rooms": .array([]), "maintenance": maintenanceFields(),
+                                "invitations": .array(invitations)]))
     }
-    let feedback = ServiceFeedback()
-    sync.onSnapshot = feedback.updateDirectory
-    sync.reset(for: try stateLogin())
-    sync.setVisible(UUID(), true)
-    defer { sync.reset(for: nil) }
-    try await waitForState { feedback.clock?.seconds == 120 }
-    sync.refresh()
-    try await waitForState { feedback.clock?.seconds == 180 }
-    #expect(feedback.clock?.remaining(until: active.deadlineAt) == 0 && feedback.maintenanceDeadline == 160)
-    sync.refresh()
-    try await waitForState { !directory.isFresh }
-    #expect(feedback.maintenanceDeadline == 160)
-    try await waitForState { directory.isFresh && feedback.maintenanceDeadline == nil }
-    #expect(feedback.clock?.seconds == 200)
+    #expect(try snapshot([]).profile.revision == 3)
+    let incoming = try snapshot([offer]).invitations
+    #expect(incoming.count == 1 && incoming.first?.id == id && incoming.first?.account == account)
+    #expect(incoming.first?.sender.device == device && incoming.first?.sender.fingerprint == fingerprint)
+    for key in fields.keys {
+        var invalid = fields
+        invalid[key] = nil
+        #expect(throws: MLSError.self) { try snapshot([.map(invalid)]) }
+        invalid[key] = .bytes(Data(count: 12))
+        #expect(throws: MLSError.self) { try snapshot([.map(invalid)]) }
+    }
+    #expect(try snapshot([]).invitations.isEmpty)
+    #expect(throws: MLSError.self) { try snapshot([offer, offer]) }
+    #expect(throws: MLSError.self) { try snapshot([.map(["id": .bytes(id), "account": .bytes(Data())])]) }
+    #expect(throws: MLSError.self) { try LobbySnapshot(.map(["profile": profile, "rooms": .array([])])) }
 }
 
-private func diagnosticFixture(at start: ContinuousClock.Instant = .now, entry: String = "entry-a") throws -> DiagnosticReport {
-    let body: [String: Any] = [
-        "server_time": 100, "credential_expires_at": 1_900, "device_expires_at": 604_900,
-        "admission": ["room_id": "friends", "entry_id": entry, "admission_expires_at": 130,
-                      "attachment_stream": "grace", "uploads": 1, "paused_uploads": 2, "pending_downloads": 3]
+func lobbyRoomFields(admitted: Int, waiting: UInt64, mine: Bool) -> [String: CBOR] {
+    let members: [CBOR] = (0..<admitted).map { index in
+        .map(["entry_id": .text(Data(repeating: UInt8(index), count: 32).hexString),
+              "account": .bytes(Data(repeating: UInt8(index + 1), count: 32)), "display_name": .text("P")])
+    }
+    return [
+        "room_id": .text("r"), "display_name": .text("One"), "description": .text("Book club"),
+        "is_default": .bool(true), "max_members": .uint(10), "members": .array(members),
+        "password_required": .bool(true), "waiting_count": .uint(waiting), "has_place": .bool(mine),
     ]
-    let data = try JSONSerialization.data(withJSONObject: body)
-    return DiagnosticReport(diagnostics: try JSONDecoder().decode(PersonalDiagnostics.self, from: data),
-                            clock: ServerTimeSample(seconds: 100, sampledAt: start), requestID: entry)
 }
 
-@MainActor @Test func expiryRemindersFollowServerTimeAndDeduplicateByLoginDeviceDeadlineAndThreshold() async throws {
-    let suite = UUID().uuidString
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
-    let start = ContinuousClock.now, sample = try diagnosticFixture(at: start)
-    let login = try stateLogin()
-    let feedback = ServiceFeedback(defaults: defaults) { _ in sample }
-    feedback.reset(for: login)
-    try await waitForState { feedback.report != nil }
-    let notices = feedback.notices(at: start)
-    #expect(notices.map(\.threshold) == [1_800, 604_800])
-    for notice in notices { feedback.dismiss(notice) }
-    let restored = ServiceFeedback(defaults: defaults) { _ in sample }
-    restored.reset(for: login)
-    try await waitForState { restored.report != nil }
-    #expect(restored.notices(at: start).isEmpty)
-    #expect(restored.notices(at: start.advanced(by: .seconds(1_500))).map(\.threshold) == [300])
-    #expect(restored.notices(at: start.advanced(by: .seconds(518_400))).map(\.threshold) == [86_400])
-    #expect(restored.notices(at: start.advanced(by: .seconds(604_800))).isEmpty)
-    let changed = ExpiryNotice.due(.login, login: login, expiresAt: 1_901, remaining: 1_800)
-    #expect(changed?.id != notices.first?.id)
-    restored.reset(for: try stateLogin("b"))
-    try await waitForState { restored.report != nil }
-    #expect(restored.notices(at: start).map(\.subject) == [.login])
-    restored.reset(for: nil)
-    #expect(restored.notices(at: start).isEmpty)
-}
-
-@MainActor @Test func diagnosticsRejectRetiredLoginsUnmatchedEntriesFailedAndStaleSamples() async throws {
-    let old = try stateLogin(), new = try stateLogin("b"), gate = StateSnapshotGate()
-    let start = ContinuousClock.now
-    let first = try diagnosticFixture(at: start, entry: "retired"), current = try diagnosticFixture(at: start)
-    let fail = Mutex(false)
-    let feedback = ServiceFeedback { login in
-        if login.credential == old.credential { await gate.wait(); return first }
-        if fail.withLock({ $0 }) { throw URLError(.notConnectedToInternet) }
-        return current
+struct LobbyOccupancyTests {
+    private func snapshot(_ room: [String: CBOR], viewer: UInt8 = 11) throws -> LobbyRoom {
+        let profile = CBOR.map(["account": .bytes(Data(repeating: viewer, count: 32)),
+                                "display_name": .text("Viewer"), "profile_revision": .uint(1)])
+        return try LobbySnapshot(.map(["profile": profile, "rooms": .array([.map(room)]),
+                                       "maintenance": maintenanceFields(), "invitations": .array([])])).rooms[0]
     }
-    defer { gate.release(); feedback.reset(for: nil) }
-    feedback.reset(for: old)
-    try await waitForState { gate.entered }
-    feedback.reset(for: new)
-    feedback.setAdmission(RoomAdmission(roomID: "friends", entryID: "entry-a", identity: "a"))
-    try await waitForState { feedback.matchingAdmission(at: start) != nil }
-    gate.release()
-    await Task.yield()
-    #expect(feedback.report?.requestID == "entry-a")
-    #expect(feedback.matchingAdmission(at: start)?.attachmentStream == .grace)
-    #expect(feedback.matchingAdmission(at: start.advanced(by: .seconds(15))) == nil)
-    fail.withLock { $0 = true }
-    feedback.refresh()
-    try await waitForState { feedback.failed }
-    #expect(feedback.matchingAdmission(at: start) == nil)
-    fail.withLock { $0 = false }
-    feedback.setAdmission(RoomAdmission(roomID: "friends", entryID: "entry-b", identity: "b"))
-    try await waitForState { !feedback.failed }
-    #expect(feedback.matchingAdmission(at: start) == nil)
-    feedback.setAdmission(RoomAdmission(roomID: "other", entryID: "entry-a", identity: "a"))
-    #expect(feedback.matchingAdmission(at: start) == nil)
+
+    @Test func fullRoomAllowsOnlyTheExistingLoginToRetry() throws {
+        let outside = try snapshot(lobbyRoomFields(admitted: 8, waiting: 2, mine: false))
+        #expect(outside.isDefault && outside.passwordRequired && outside.description == "Book club")
+        #expect(outside.members.count == 8 && outside.occupiedCount == 10)
+        #expect(outside.isFull && !outside.canRequestPlace)
+        #expect(outside.occupancyDetails.localized(in: AppLanguage.simplifiedChinese.locale) == "8 人已加入 · 2 人候场")
+        #expect(outside.occupancyDetails.localized(in: AppLanguage.english.locale) == "8 joined · 2 waiting")
+        #expect(outside.occupancyLabel.localized(in: AppLanguage.english.locale) == "10 of 10 places occupied")
+
+        let mine = try snapshot(lobbyRoomFields(admitted: 8, waiting: 2, mine: true))
+        #expect(mine != outside && mine.members == outside.members)
+        #expect(mine.isFull && mine.canRequestPlace && mine.fullLabel != outside.fullLabel)
+        let admitted = try snapshot(lobbyRoomFields(admitted: 10, waiting: 0, mine: true), viewer: 1)
+        #expect(admitted.isFull && admitted.canRequestPlace && admitted.occupiedCount == mine.occupiedCount)
+        #expect(admitted.members.first?.account == Data(repeating: 1, count: 32))
+        let released = try snapshot(lobbyRoomFields(admitted: 8, waiting: 1, mine: false))
+        #expect(!released.isFull && released.canRequestPlace && released != outside)
+        let waitingOnly = try snapshot(lobbyRoomFields(admitted: 0, waiting: 10, mine: false))
+        #expect(waitingOnly.members.isEmpty && waitingOnly.isFull && !waitingOnly.canRequestPlace)
+    }
+
+    @Test func rejectsInvalidCountsAndInconsistentPersonalPlaces() throws {
+        let room = lobbyRoomFields(admitted: 8, waiting: 2, mine: false)
+        #expect(throws: MLSError.self) { try LobbyRoom.rooms(.map(["rooms": .array([.map(room), .map(room)])])) }
+        for key in ["waiting_count", "has_place", "description", "is_default"] {
+            var missing = room
+            missing[key] = nil
+            #expect(throws: MLSError.self) { try snapshot(missing) }
+        }
+        for (key, value) in [("waiting_count", CBOR.uint(.max)), ("waiting_count", .uint(3)),
+                             ("waiting_count", .bool(false)), ("has_place", .uint(1)), ("max_members", .uint(11))] {
+            var invalid = room
+            invalid[key] = value
+            #expect(throws: MLSError.self) { try snapshot(invalid) }
+        }
+        #expect(throws: MLSError.self) { try snapshot(lobbyRoomFields(admitted: 11, waiting: 0, mine: false)) }
+        #expect(throws: MLSError.self) { try snapshot(lobbyRoomFields(admitted: 1, waiting: 0, mine: true)) }
+        #expect(throws: MLSError.self) { try snapshot(room, viewer: 1) }
+    }
 }
 
-@MainActor @Test func foregroundWindowsShareOneFeedAndReconnectFromAFullSnapshot() async throws {
-    let login = try stateLogin(), directory = RoomDirectory(), profiles = MemberProfiles()
-    profiles.reset(credential: login.credential, server: login.connection.apiURL)
-    let fixture = StateFeedFixture([.init(snapshot: stateSnapshot(2)), .init(snapshot: stateSnapshot(4, name: "Updated")),
-                                    .init(snapshot: stateSnapshot(1, server: "server-restarted", name: "Restarted"))])
-    var invalid: ClientFailure?
-    let sync = ClientStateSync(directory: directory, profiles: profiles, makeSource: { fixture.source($0) }) { invalid = $0 }
-    let one = UUID(), two = UUID()
-    sync.reset(for: login); sync.setVisible(one, true); sync.setVisible(two, true)
-    defer { sync.reset(for: nil); profiles.reset(credential: nil, server: nil) }
-    try await waitForState { directory.isFresh }
-    #expect(fixture.state.withLock { $0.sources == 1 && $0.connections == 1 && $0.snapshots == 1 })
-    try fixture.hint(2); try fixture.hint(1)
-    try await Task.sleep(for: .milliseconds(30))
-    #expect(fixture.state.withLock { $0.snapshots } == 1)
-    try fixture.hint(4)
-    try await waitForState { directory.rooms.first?.displayName == "Updated" }
-    #expect(profiles.members["member_test"]?.displayName == "Updated")
-    try fixture.hint(3)
-    try await Task.sleep(for: .milliseconds(30))
-    #expect(fixture.state.withLock { $0.snapshots } == 2)
-    sync.setVisible(one, false)
-    #expect(fixture.state.withLock { $0.closes } == 0)
-    fixture.disconnect()
-    try await waitForState { !directory.isFresh }
-    try await waitForState { directory.rooms.first?.displayName == "Restarted" && directory.isFresh }
-    #expect(fixture.state.withLock { $0.connections == 2 && $0.snapshots == 3 })
-    #expect(invalid == nil)
-    sync.setVisible(two, false)
-    #expect(!directory.isFresh && fixture.state.withLock { $0.closes } == 1)
+@Test func avatarReferencesRequireAnAccountAndCanonicalDigest() throws {
+    let account = Data(repeating: 1, count: 32)
+    #expect(throws: MLSError.self) {
+        try LobbyRoom.Member(.map(["entry_id": .text(account.hexString), "display_name": .text("P"),
+                                   "account": .bytes(Data(count: 31))]))
+    }
+    for value in [CBOR.text(""), .text(String(repeating: "A", count: 96)), .bytes(Data(count: 48))] {
+        #expect(throws: MLSError.self) {
+            try MemberChoice(.map(["account": .bytes(account), "display_name": .text("P"),
+                                   "profile_revision": .uint(1), "avatar_revision": value]))
+        }
+    }
 }
 
-@MainActor @Test func lateSnapshotsFromRetiredLoginCannotOverwriteTheNewAccount() async throws {
-    let old = try stateLogin(), new = try stateLogin("b"), directory = RoomDirectory(), profiles = MemberProfiles(), gate = StateSnapshotGate()
-    profiles.reset(credential: old.credential, server: old.connection.apiURL)
-    let fixture = StateFeedFixture([.init(snapshot: stateSnapshot(9, name: "Retired"), gate: gate), .init(snapshot: stateSnapshot(1, name: "New login"))])
-    let sync = ClientStateSync(directory: directory, profiles: profiles, makeSource: { fixture.source($0) }) { _ in Issue.record("Unexpected invalidation") }
-    defer { sync.reset(for: nil); profiles.reset(credential: nil, server: nil) }
-    sync.setVisible(UUID(), true); sync.reset(for: old)
-    try await waitForState { gate.entered }
-    profiles.reset(credential: new.credential, server: new.connection.apiURL); sync.reset(for: new)
-    try await waitForState { directory.isFresh }
-    gate.release()
-    try await Task.sleep(for: .milliseconds(30))
-    #expect(directory.rooms.first?.displayName == "New login" && profiles.members["member_test"]?.displayName == "New login")
-    #expect(fixture.state.withLock { $0.sources == 2 && $0.closes == 1 })
+@Test func directorySearchFindsRoomsByMemberWithoutChangingServerOrder() throws {
+    func room(_ id: String, member: String) throws -> LobbyRoom {
+        try LobbyRoom(.map([
+            "room_id": .text(id), "display_name": .text(id), "description": .text("Reading"),
+            "is_default": .bool(false), "max_members": .uint(10), "password_required": .bool(false),
+            "waiting_count": .uint(0), "has_place": .bool(false),
+            "members": .array([.map(["entry_id": .text(Data(repeating: 1, count: 32).hexString),
+                                     "account": .bytes(Data(count: 32)), "display_name": .text(member)])]),
+        ]))
+    }
+    let rooms = try [room("Tea", member: "Élodie"), room("Book club", member: "小雨")]
+    #expect(LobbyRoom.matching("  elodie ", in: rooms) == [rooms[0]])
+    #expect(LobbyRoom.matching("小雨", in: rooms) == [rooms[1]])
+    #expect(LobbyRoom.matching("book", in: rooms) == [rooms[1]])
+    #expect(LobbyRoom.matching("reading", in: rooms) == rooms)
+    #expect(LobbyRoom.matching("  ", in: rooms) == rooms)
+    #expect(LobbyRoom.matching("missing", in: rooms).isEmpty)
 }
 
-@MainActor @Test func olderSnapshotsAreRejectedBeforeApplyingAndRevocationInvalidatesLogin() async throws {
-    let login = try stateLogin(), directory = RoomDirectory(), profiles = MemberProfiles()
-    profiles.reset(credential: login.credential, server: login.connection.apiURL)
-    let fixture = StateFeedFixture([.init(snapshot: stateSnapshot(5, name: "Current")), .init(snapshot: stateSnapshot(4, name: "Stale"))])
-    var invalid: ClientFailure?
-    let sync = ClientStateSync(directory: directory, profiles: profiles, makeSource: { fixture.source($0) }) { invalid = $0 }
-    defer { sync.reset(for: nil); profiles.reset(credential: nil, server: nil) }
-    sync.setVisible(UUID(), true); sync.reset(for: login)
-    try await waitForState { directory.isFresh }
-    try fixture.hint(6)
-    try await waitForState { !directory.isFresh }
-    #expect(directory.rooms.first?.displayName == "Current" && profiles.members["member_test"]?.displayName == "Current")
-    // Reconnect also preserves the minimum accepted version for this server.
-    try await waitForState { fixture.state.withLock { $0.connections >= 2 && $0.snapshots >= 3 } }
-    #expect(directory.rooms.first?.displayName == "Current")
-    sync.reset(for: nil)
-    fixture.state.withLock { $0.replies = [.init(snapshot: stateSnapshot(7))] }
-    sync.reset(for: login)
-    try await waitForState { directory.isFresh }
-    fixture.state.withLock { $0.continuations.last }?.yield(HTTPEvent(name: "revoked", data: Data("{}".utf8)))
-    try await waitForState { invalid != nil }
-    #expect(invalid?.code == "UNAUTHORIZED")
+@Test func nicknameInputTrimsAndCountsUnicodeScalars() {
+    #expect(NicknameInput.value("　小林 🍊 \n") == "小林 🍊")
+    #expect(NicknameInput.value("  ") == nil)
+    #expect(NicknameInput.value("a\u{2028}b") == nil)
+    #expect(NicknameInput.value("a\nb") == nil)
+    #expect(NicknameInput.value(String(repeating: "🍊", count: 80)) != nil)
+    #expect(NicknameInput.value(String(repeating: "e\u{301}", count: 41)) == nil)
 }
+
+@Test func directoryKeepsSavedNicknameAcrossDelayedRefreshAndReset() throws {
+    let account = Data(repeating: 1, count: 32)
+    func profile(_ name: String, _ revision: UInt64) throws -> MemberChoice {
+        try MemberChoice(.map(["account": .bytes(account), "display_name": .text(name), "profile_revision": .uint(revision)]))
+    }
+    let old = try profile("River", 0), assigned = try profile("FJ8QX2PA", 1), reset = try profile("QP6Z7MTR", 2)
+    var directory = MemberDirectory()
+    try directory.refresh([old], own: account)
+    directory.update(assigned)
+    try directory.refresh([old], own: account)
+    #expect(directory.members == [assigned])
+    try directory.refresh([reset], own: account)
+    directory.update(assigned)
+    #expect(directory.members == [reset])
+    #expect(throws: MLSError.self) { try directory.refresh([old, old], own: account) }
+    #expect(throws: MLSError.self) { try directory.refresh([], own: account) }
+}
+
+#if DEBUG
+@MainActor @Test func onlyAnEstablishedDirectoryToleratesTemporaryProfileFailures() async throws {
+    let account = Data(repeating: 1, count: 32)
+    func profile(_ name: String, _ revision: UInt64) -> CBOR {
+        .map(["account": .bytes(account), "display_name": .text(name), "profile_revision": .uint(revision)])
+    }
+    let next = profile("New", 2)
+    var reads = 0
+    let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { path, _, _ in
+        #expect(path == "/profiles")
+        reads += 1
+        switch reads {
+        case 1, 2: return (503, .text("INTERNAL"))
+        case 3: throw URLError(.timedOut)
+        case 4: return (200, .array([next]))
+        case 5: return (403, .text("DENIED"))
+        case 6: throw CancellationError()
+        default: return (200, .array([.null]))
+        }
+    }
+    defer { api.close() }
+    await #expect(throws: ClientFailure(.internalError, httpStatus: 503)) {
+        _ = try await ApplicationSession.readProfiles(api, hasSnapshot: false)
+    }
+    var directory = MemberDirectory()
+    let old = try MemberChoice(profile("Old", 1))
+    try directory.refresh([old], own: account)
+    for _ in 0..<2 {
+        let update = try await ApplicationSession.readProfiles(api, hasSnapshot: true)
+        #expect(update == nil)
+        if let update { try directory.refresh(update, own: account) }
+        #expect(directory.members == [old])
+    }
+    let recovered = try await ApplicationSession.readProfiles(api, hasSnapshot: true)
+    try directory.refresh(#require(recovered), own: account)
+    #expect(try directory.members == [MemberChoice(next)])
+    await #expect(throws: ClientFailure(.denied, httpStatus: 403)) {
+        _ = try await ApplicationSession.readProfiles(api, hasSnapshot: true)
+    }
+    await #expect(throws: CancellationError.self) { _ = try await ApplicationSession.readProfiles(api, hasSnapshot: true) }
+    await #expect(throws: MLSError.self) { _ = try await ApplicationSession.readProfiles(api, hasSnapshot: true) }
+}
+#endif

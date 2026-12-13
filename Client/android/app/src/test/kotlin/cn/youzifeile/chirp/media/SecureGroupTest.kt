@@ -1,322 +1,204 @@
 package cn.youzifeile.chirp.media
 
 import cn.youzifeile.chirp.data.*
-import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.test.*
-import kotlinx.serialization.json.*
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.*
 import org.junit.Test
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class SecureGroupTest {
-    private val room = RoomInfo("friends", "Friends", false, false, GROUP_PROTOCOL, 0, "available", emptyList())
-    private val entry = Admission(room, "entry", "self", 3600, "wss://example.test", MediaAccess("test", 3600))
-    private val position = GroupPosition("friends", "server", "session", 1UL)
-    private fun session(): SessionRepository {
-        val url = "https://example.test/".toHttpUrl()
-        val connection = ServerConnection(url, url, url, null, url, url, url, url, "friends", null)
-        return SessionRepository(connection, Login("test", "self", "Self", 3600), ChirpHttp())
+    private val switch by lazy { samples("switch") }
+
+    @Test fun aRoomLinkBindsTheEntireCertificateChainAndAccount() {
+        fun credential(vararg entries: Int, ref: DeviceRef = bob) =
+            Authorized(ref, DeviceBundle(ref.account, ref.root, entries.map { byteArrayOf(it.toByte()) }))
+        val pinned = credential(1, 2, 3)
+        assertTrue(pinned.sameCredential(credential(1, 2, 3)))
+        assertFalse(pinned.sameCredential(credential(1, 4, 3)))
+        assertFalse(pinned.sameCredential(credential(2, 3)))
+        assertFalse(pinned.sameCredential(credential(1, 2, 3, ref = alice)))
+        assertFalse(pinned.sameCredential(null))
+        val directory = Directory(mapOf(bob.id to pinned), 60_000)
+        val peer = RoomMember(hexId(23), bob.account, bob.id, false, null)
+        fun trust(saved: DeviceRef) = RoomTrust(fixture, directory, FriendList(1, listOf(Friend(saved, "Bob"))), { 0 })
+        assertSame(pinned, trust(bob).trusted(peer))
+        assertNull(trust(bob.copy(root = alice.root)).trusted(peer))
+        assertNull(trust(bob.copy(fingerprint = alice.fingerprint)).trusted(peer))
+        assertNull(trust(bob).trusted(peer.copy(account = alice.account)))
+        rejects("IDENTITY_CHANGED") { trust(bob).requireValid(fixture.copy(origin = "https://other.test:443"), bob, 0) }
     }
 
-    @Test fun delayedActivationKeepsRenewingTheAcknowledgedEpochWithoutReinstallingMedia() = delayedActivation(true)
-    @Test fun aChangedAudienceRequiresANewGenerationAndRevision() {
-        val original = GroupSnapshot(GroupStatus(position, 2UL, "ready", false), "self",
-            listOf(GroupMember("self", "Self", "public", "package")), "", "confirmation")
-        val larger = original.copy(members = original.members + GroupMember("peer", "Peer", "next", ""))
-        fun error(snapshot: GroupSnapshot) =
-            (runCatching { snapshot.validateSuccessorOf(original) }.exceptionOrNull() as? ChirpException)?.code
-        assertEquals("IDENTITY_CONFLICT", error(larger))
-        val next = larger.copy(status = original.status.copy(position = position.copy(generation = 2UL), revision = 3UL))
-        assertNull(error(next))
-        assertEquals("IDENTITY_CONFLICT", error(next.copy(status = next.status.copy(revision = 2UL))))
-        assertEquals("GROUP_CHANGED", (runCatching { original.validateSuccessorOf(next) }.exceptionOrNull() as ChirpException).code)
-    }
-    @Test fun anUnacknowledgedCutoverCannotRenewOrResurrectAnExpiredLease() = delayedActivation(false)
-
-    private fun delayedActivation(confirmedBeforeExpiry: Boolean) = runTest {
-        val native = FakeNative()
-        val service = FakeService(position)
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        var installations = 0
-        var paused = 0
-        var switched = 0
-        val retired = mutableListOf<Int>()
-        val gate = MediaGate(position.groupID, { testScheduler.currentTime }, { testScheduler.currentTime })
-        val media = object : GroupMedia {
-            override val gate = gate
-            override fun granted(index: Int) {}
-            override fun pause() { paused++; gate.revoke() }
-            override suspend fun prepareKeys(keys: Map<String, ByteArray>, index: Int) { assertEquals(1, index); assertEquals(setOf("self"), keys.keys) }
-            override suspend fun switchKeys(index: Int) { switched++; assertEquals(1, index) }
-            override fun retireKeys(index: Int) { retired += index }
-            override suspend fun handoff(source: String, next: GroupSnapshot, keys: Map<String, ByteArray>, permit: MediaPermit) = fail("Unexpected admission")
-        }
-        val worker = backgroundScope.launch(dispatcher) {
-            SecureGroup(session(), entry, { _, _ -> installations++; media }, {}, { native }, { _, _, _ -> service },
-                { testScheduler.currentTime }, { testScheduler.currentTime }, dispatcher).run()
-        }
-        runCurrent()
-        assertTrue(gate.remaining() > 0)
-        service.rotate()
-        advanceTimeBy(1600); runCurrent()
-        assertEquals(0, switched)
-        assertFalse(gate.maySend(1))
-        assertTrue(service.leases.size >= 2)
-        assertTrue(service.leases.all { it == 0UL })
-        assertTrue(gate.remaining() > 0)
-        // Go has applied this member's new epoch. Its activation response is still in flight.
-        service.rejectOldLease = true
-        advanceTimeBy(500); runCurrent()
-        assertEquals(1, service.rejectedLeases)
-        assertTrue(gate.remaining() > 0)
-        if (!confirmedBeforeExpiry) {
-            advanceTimeBy(1_950); runCurrent()
-            assertEquals(0L, gate.remaining())
-            assertTrue(paused > 0)
-            service.activation.complete(Unit)
-            runCurrent()
-            assertEquals(0L, gate.remaining())
-            assertFalse(service.leases.contains(1UL))
-            worker.cancelAndJoin()
-            return@runTest
-        }
-        service.nextLease = CompletableDeferred()
-        service.activation.complete(Unit)
-        runCurrent()
-        assertEquals(1UL, service.leases.last())
-        assertEquals(0, switched)
-        assertTrue(gate.maySend(0))
-        assertNull(gate.receiveEpoch(1))
-        service.nextLease!!.complete(Unit)
-        runCurrent()
-        assertEquals(1, switched)
-        assertTrue(gate.maySend(1))
-        assertFalse(gate.maySend(0))
-        advanceTimeBy(1600); runCurrent()
-        assertTrue(service.leases.contains(1UL)); assertEquals(listOf(0), retired)
-        assertEquals(1, installations); assertEquals(0, paused)
-        assertEquals(1, native.activations)
-        worker.cancelAndJoin()
-        assertEquals(0, gate.remaining())
+    @Test fun candidateVisibilityIsScopedToTheTwoSelectedSides() {
+        val adding = samples("adding")
+        val member = GroupSnapshot.parse(adding.getValue("member_state"), 0)
+        val selected = GroupSnapshot.parse(adding.getValue("selected_state"), 0)
+        val other = GroupSnapshot.parse(adding.getValue("other_state"), 0)
+        assertTrue(member.recipient(hexId(2)).admitted)
+        assertFalse(selected.recipient(hexId(1)).admitted)
+        assertFalse(other.recipient(hexId(3)).admitted)
+        assertEquals(member.candidate, selected.candidate)
+        assertEquals(RoundKind.add, member.kind)
+        assertEquals(listOf(hexId(1), hexId(2)), member.target.map { it.entry })
+        assertNull(selected.active)
+        assertNull(other.candidate)
+        assertNull(other.active)
+        assertTrue(other.target.isEmpty())
+        rejects { selected.recipient(hexId(3)) }
+        rejects { other.recipient(hexId(1)) }
+        val event = adding.getValue("pair_event")
+        assertEquals(member.candidate, event.id("round"))
+        assertEquals(hexId(1), event.id("from"))
+        assertArrayEquals(adding.getValue("pair_request").bin("data"), event.bin("data"))
     }
 
-    @Test fun aMediaLeaseCannotOutlastTheNativeMlsKeyEvenWhenTheServerGrantsLonger() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val service = FakeService(position)
-        val media = TestMedia(MediaGate(position.groupID, { testScheduler.currentTime }, { testScheduler.currentTime }))
-        val worker = backgroundScope.launch(dispatcher) {
-            SecureGroup(session(), entry, { _, _ -> media }, {}, { FakeNative(650) }, { _, _, _ -> service },
-                { testScheduler.currentTime }, { testScheduler.currentTime }, dispatcher).run()
+    @Test fun switchBindsRoundRevisionOrderedTargetAndTheOriginalRecipients() {
+        for (side in listOf("member", "selected")) {
+            val row = switch.getValue("${side}_state")
+            val before = GroupSnapshot.parse(row, 1000)
+            assertTrue(before.verifyReady)
+            val event = switch.getValue("${side}_switch")
+            val applied = before.switched(event)
+            val after = GroupSnapshot.parse(switch.getValue("${side}_after"), 1280)
+            assertEquals(before.revision + 1, applied.revision)
+            assertEquals(after.revision, applied.revision)
+            assertEquals(after.active, applied.active)
+            assertEquals(after.hash, applied.hash)
+            assertTrue(after.members.sameDevices(applied.members))
+            assertEquals(4, applied.members.size)
+            assertNull(after.switchGrace)
+            assertNotNull(applied.switchGrace)
+            if (side == "selected") assertEquals(0L, applied.switchGrace)
+            rejects { before.switched(event + ("round" to hexId(120))) }
+            rejects { before.switched(event + ("roster_revision" to before.revision)) }
+            rejects { before.switched(event + ("target" to event.items("target").reversed())) }
+            rejects { before.switched(event + ("old_receive_ms" to 1001L)) }
+            rejects { before.switched(event + ("session" to randomBytes())) }
+            rejects { GroupSnapshot.parse(row - "verify_ready", 0).switched(event) }
+            rejects { GroupSnapshot.parse(row + ("creator" to before.target.last().entry), 0) }
+            rejects { GroupSnapshot.parse(row + ("voice_profile" to "unknown"), 0) }
         }
-        runCurrent()
-        assertTrue(media.gate.remaining() in 1..650)
-        advanceTimeBy(400); runCurrent()
-        assertTrue(media.gate.remaining() in 1..250)
-        advanceTimeBy(251); runCurrent()
-        assertEquals(0L, media.gate.remaining())
-        worker.cancelAndJoin()
     }
 
-    @Test fun trustAndRevisionHintsWakeSetupButOnlyVerifiedReadyStateCanGrantMedia() = runTest {
-        val service = FakeService(position)
-        service.trustReady.value = false
-        service.state = service.state.copy(status = service.state.status.copy(phase = "collecting"))
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val gate = MediaGate(position.groupID, { testScheduler.currentTime }, { testScheduler.currentTime })
-        val worker = backgroundScope.launch(dispatcher) {
-            SecureGroup(session(), entry, { _, _ -> TestMedia(gate) }, {}, { FakeNative() }, { _, _, _ -> service },
-                { testScheduler.currentTime }, { testScheduler.currentTime }, dispatcher).run()
-        }
-        runCurrent()
-        advanceTimeBy(10)
-        service.trustReady.value = true
-        runCurrent()
-        assertTrue(service.verifiedSnapshots > 0)
-        assertTrue(service.leases.isEmpty())
-        advanceTimeBy(10)
-        service.state = service.state.copy(status = service.state.status.copy(revision = 2UL, phase = "ready"))
-        service.hints.value = 2UL to 0UL
-        runCurrent()
-        assertTrue(gate.remaining() > 0)
-        worker.cancelAndJoin()
+    @Test fun waitingReportsMatchTheDirectedGoRequestAndNeedAcknowledgement() = runTest {
+        val sample = samples("waiting")
+        val member = GroupSnapshot.parse(sample.getValue("member_state"), 0)
+        val waiting = GroupSnapshot.parse(sample.getValue("waiting_state"), 0)
+        val peer = waiting.recipient(hexId(4))
+        val me = member.recipient(hexId(1))
+        val request = member.requests.single()
+        assertTrue(request.pairs.single().needsVerification)
+        assertNull(request.pairs.single().waitingResult)
+        val ref = DeviceRef(peer.account, bob.root, peer.device, bob.fingerprint)
+        val directory = Directory(mapOf(ref.id to Authorized(ref, DeviceBundle(ref.account, ref.root, emptyList()))), 30_000)
+        val place = Admission(sample.getValue("report").text("room"), me.entry)
+        val posts = mutableListOf<Fields>()
+        val reports = WaitingReports(member, this, TestGateway { path, wire, _ ->
+            assertEquals("/room/group/report", path)
+            posts.add(Cbor.decode(wire).obj())
+            Reply(200, fields())
+        }, place, { 0 }, { throw it })
+        var wall = 50_000L
+        val expiring = RoomTrust(fixture, directory.copy(wallUntil = 60), FriendList(), { 0 }, { wall })
+        assertEquals(10_000L, expiring.until)
+        wall = 10_000L
+        assertEquals(10_000L, expiring.until)
+        wall = 60_000L
+        assertNull(expiring.authorized(peer))
+        wall = 50_000L
+        assertEquals(0L, expiring.until)
+        assertEquals(TrustResult.unavailable, expiring.result(peer, 0))
+        rejects("AUTHORIZATION_STALE") { expiring.requireValid(fixture, ref, 0) }
+        val trust = RoomTrust(fixture, directory, FriendList(), { 0 })
+        reports.update(request, trust, emptySet(), false)
+        reports.requireMissing(peer.entry)
+        assertArrayEquals(Cbor.encode(sample.getValue("report")), Cbor.encode(posts.single()))
+        val trusted = RoomTrust(fixture, directory, FriendList(1, listOf(Friend(ref, "Bob"))), { 0 })
+        reports.update(request, trusted, setOf(peer.entry), false)
+        reports.requireMissing(peer.entry)
+        assertEquals(1, posts.size)
+        reports.update(request, trusted, emptySet(), false)
+        rejects("GROUP_STATE_CHANGED") { reports.requireMissing(peer.entry) }
+        val result = posts.last().items("results").single().obj()
+        assertEquals("trusted", result.text("result"))
+        assertEquals(2L, result.long("seq"))
     }
 
-    @Test fun aLateLeaseReplyCannotReopenMediaAfterTheRosterChanges() = runTest {
-        val service = FakeService(position)
-        val requested = CompletableDeferred<Unit>()
-        val replyAllowed = CompletableDeferred<Unit>()
-        val transport = object : GroupServing by service {
-            override suspend fun pulse(state: GroupSnapshot, action: String, epoch: ULong): GroupPulse {
-                val reply = service.pulse(state, action, epoch)
-                if (action == "lease" && service.leases.size == 2) {
-                    requested.complete(Unit)
-                    withContext(NonCancellable) { replyAllowed.await() }
-                }
-                return reply
-            }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun changedWaitingDirectionsKeepTheirOwnSequencesAndIgnoreLateReplies() = runTest {
+        val snapshot = GroupSnapshot.parse(switch.getValue("selected_state"), 0)
+        val request = snapshot.requests.single()
+        val place = Admission("friends", request.id)
+        val devices = request.pairs.map { pair ->
+            val m = pair.member
+            val ref = DeviceRef(m.account, bob.root, m.device, bob.fingerprint)
+            Authorized(ref, DeviceBundle(ref.account, ref.root, emptyList()))
         }
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val media = TestMedia(MediaGate(position.groupID, { testScheduler.currentTime }, { testScheduler.currentTime }))
-        var installations = 0
-        val worker = backgroundScope.launch(dispatcher) {
-            SecureGroup(session(), entry, { _, _ -> installations++; media }, {}, { FakeNative() }, { _, _, _ -> transport },
-                { testScheduler.currentTime }, { testScheduler.currentTime }, dispatcher).run()
+        assertEquals(3, devices.size)
+        fun trust(missing: Int? = null, unavailable: Int? = null): RoomTrust {
+            val allowed = devices.filterIndexed { i, _ -> i != unavailable }.associateBy { it.ref.id }
+            val friends = devices.mapIndexedNotNull { i, d -> if (i == missing) null else Friend(d.ref, "Friend $i") }
+            return RoomTrust(fixture, Directory(allowed, 30_000), FriendList(1, friends), { 0 })
         }
-        runCurrent(); assertTrue(media.gate.remaining() > 0)
+        val delayed = CompletableDeferred<Reply>()
+        val posts = mutableListOf<List<Fields>>()
+        val alerts = mutableListOf<Exception>()
+        val reports = WaitingReports(snapshot, this, TestGateway { _, wire, _ ->
+            posts += Cbor.decode(wire).obj().items("results").map { it.obj() }
+            if (posts.size == 1) withContext(NonCancellable) { delayed.await() } else Reply(200, fields())
+        }, place, { 0 }, { alerts += it })
         try {
-            advanceTimeBy(1_001); runCurrent()
-            assertTrue(requested.isCompleted)
-            service.state = service.state.copy(status = service.state.status.copy(position = position.copy(generation = 2UL), revision = 2UL))
-            service.hints.value = 2UL to 0UL
+            reports.update(request, trust(), emptySet(), false)
             runCurrent()
-            assertEquals(0L, media.gate.remaining())
-        } finally { replyAllowed.complete(Unit) }
-        runCurrent()
-        assertEquals(0L, media.gate.remaining()); assertTrue(media.paused > 0); assertEquals(1, installations)
-        worker.cancelAndJoin()
-    }
-
-    @Test fun requiresTheCurrentCoordinatorCapabilities() {
-        val enabled = kotlinx.serialization.json.JsonPrimitive(true)
-        val flags = mapOf("smooth_join" to enabled, "smooth_rotation" to enabled)
-        requireGroupCapabilities(JsonObject(flags))
-        for (name in flags.keys) {
-            assertTrue(runCatching { requireGroupCapabilities(JsonObject(flags - name)) }.isFailure)
-            val disabled = flags + (name to kotlinx.serialization.json.JsonPrimitive(false))
-            assertTrue(runCatching { requireGroupCapabilities(JsonObject(disabled)) }.isFailure)
-        }
-    }
-
-    @Test fun stableRosterRenewsLeasesWithoutStagingNewKeys() = runTest {
-        val service = FakeService(position)
-        val native = FakeNative()
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val media = TestMedia(MediaGate(position.groupID, { testScheduler.currentTime }, { testScheduler.currentTime }))
-        val worker = backgroundScope.launch(dispatcher) {
-            SecureGroup(session(), entry, { _, _ -> media }, {}, { native }, { _, _, _ -> service },
-                { testScheduler.currentTime }, { testScheduler.currentTime }, dispatcher).run()
-        }
-        advanceTimeBy(4200); runCurrent()
-        assertTrue(media.gate.remaining() > 0); assertEquals(0, native.activations); assertEquals(0, media.paused)
-        assertTrue(service.leases.isNotEmpty()); assertTrue(service.leases.all { it == 0UL })
-        worker.cancelAndJoin()
-    }
-
-    @Test fun holdingRetainsMembershipWithoutLeasesAndResumesWithFreshMedia() = runTest {
-        val service = FakeService(position)
-        val held = MutableStateFlow(false)
-        val installed = mutableListOf<TestMedia>()
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val worker = backgroundScope.launch(dispatcher) {
-            SecureGroup(session(), entry.copy(deadline = 2), { _, _ ->
-                TestMedia(MediaGate(position.groupID, { testScheduler.currentTime }, { testScheduler.currentTime }))
-                    .also(installed::add)
-            }, {}, { FakeNative() }, { _, _, _ -> service },
-                { testScheduler.currentTime }, { testScheduler.currentTime }, dispatcher).run(held)
+            assertEquals(request.pairs.map { it.member.entry }, posts.single().map { it.id("peer") })
+            assertEquals(listOf(1L, 1L, 1L), posts.single().map { it.long("seq") })
+            reports.update(request, trust(missing = 0, unavailable = 1), emptySet(), false)
+            reports.requireMissing(request.pairs.first().member.entry)
+            assertEquals(listOf(2L, 2L, 1L), posts.last().map { it.long("seq") })
+            assertEquals(listOf("missing", "unavailable", "trusted"), posts.last().map { it.text("result") })
+        } finally {
+            delayed.complete(Reply(409, "LOGIN_EXPIRED"))
         }
         runCurrent()
-        val first = installed.single()
-        assertTrue(first.gate.remaining() > 0)
-        held.value = true
+        assertTrue(alerts.isEmpty())
+        reports.update(request, trust(unavailable = 1), emptySet(), false)
         runCurrent()
-        val leasesBeforeHold = service.leases.size
-        advanceTimeBy(31_000); runCurrent()
-        assertEquals(0L, first.gate.remaining())
-        assertTrue(service.heartbeats > 12)
-        assertEquals(leasesBeforeHold, service.leases.size)
-        held.value = false
+        assertEquals(3, posts.size)
+        assertEquals(request.pairs.first().member.entry, posts.last().single().id("peer"))
+        assertEquals(3L, posts.last().single().long("seq"))
+        reports.update(request, trust(), emptySet(), false)
         runCurrent()
-        assertEquals(2, installed.size)
-        assertTrue(installed.last().gate.remaining() > 0)
-        assertTrue(service.refreshes > 0)
-        worker.cancelAndJoin()
+        assertEquals(request.pairs[1].member.entry, posts.last().single().id("peer"))
+        assertEquals(3L, posts.last().single().long("seq"))
     }
 
-    private class TestMedia(override val gate: MediaGate) : GroupMedia {
-        var paused = 0
-        override fun granted(index: Int) {}
-        override fun pause() { paused++; gate.revoke() }
-        override suspend fun prepareKeys(keys: Map<String, ByteArray>, index: Int) { fail("Unexpected staged keys") }
-        override suspend fun switchKeys(index: Int) { fail("Unexpected key switch") }
-        override fun retireKeys(index: Int) { fail("Unexpected retirement") }
-        override suspend fun handoff(source: String, next: GroupSnapshot, keys: Map<String, ByteArray>, permit: MediaPermit) = fail("Unexpected admission")
-    }
-
-    private class FakeNative(private val lifetime: Long = 120_000) : MlsClient {
-        override fun keyLifetimeMillis(staged: Boolean) = lifetime
-        override fun authorize(room: MutualRoom) = Unit
-        override fun approve(group: String, members: List<GroupMember>, authority: String) = Unit
-        var activations = 0
-        override val publicKey = "public"
-        override fun sign(bytes: ByteArray) = "signature"
-        override fun keyPackage() = "package"
-        override fun clear() {}
-        override fun stagedKeyPackage() = "candidate"
-        override fun discardStaged() {}
-        override fun activateStaged(groupID: String) { activations++ }
-        override fun createStaged(groupID: String, members: List<GroupMember>) = buildJsonObject { put("welcome", "welcome"); put("confirmation", "confirmation") }
-        override fun joinStaged(groupID: String, members: List<GroupMember>, welcome: String) = "confirmation"
-        override fun create(group: GroupSnapshot) = createStaged("", group.members)
-        override fun join(group: GroupSnapshot) = "confirmation"
-        override fun key(identity: String, staged: Boolean) = ByteArray(32) { if (staged) 2 else 1 }
-        override fun close() {}
-    }
-
-    private class FakeService(val position: GroupPosition) : GroupServing {
-        override val admissions: SmoothJoinProtocol get() = error("No pending admission")
-        override val trustReady = MutableStateFlow(true)
-        var verifiedSnapshots = 0
-        override suspend fun approve(state: GroupSnapshot, rotation: GroupRotation?): Boolean {
-            if (trustReady.value) verifiedSnapshots++
-            return trustReady.value
-        }
-        override fun contentMillis(members: List<GroupMember>) = 60_000L
-        val peer = GroupMember("self", "Self", "public", "package")
-        var state = GroupSnapshot(GroupStatus(position, 1UL, "ready", false), "self", listOf(peer), "welcome", "confirmation")
-        val hints = MutableStateFlow(1UL to 0UL)
-        val leases = mutableListOf<ULong>()
-        val activation = CompletableDeferred<Unit>()
-        var nextLease: CompletableDeferred<Unit>? = null
-        var rejectOldLease = false
-        var rejectedLeases = 0
-        var heartbeats = 0
-        var refreshes = 0
-        override suspend fun config() = position
-        override fun watch(position: GroupPosition): Flow<GroupNotice> = hints.map { GroupNotice(it.first, it.second) }
-        fun rotate() {
-            state = state.copy(status = state.status.copy(rotationRevision = 1UL), rotation = GroupRotation(1UL, "collecting", listOf(peer), "", ""))
-            hints.value = 1UL to 1UL
-        }
-        override suspend fun snapshot(position: GroupPosition, action: String, fields: JsonObject): GroupSnapshot {
-            if (action == "refresh") refreshes++
-            val phase = when (action) {
-                "rotation_package" -> "welcoming"
-                "rotation_publish" -> "confirming"
-                "rotation_ack" -> "switching"
-                else -> null
-            }
-            if (phase != null) state = state.copy(rotation = state.rotation!!.copy(phase = phase, welcome = "welcome", confirmation = "confirmation"))
-            if (action == "rotation_activate") {
-                activation.await()
-                state = state.copy(status = state.status.copy(keyEpoch = 1UL, rotationRevision = 2UL), rotation = null)
-                hints.value = 1UL to 2UL
-            }
-            return state
-        }
-        override suspend fun pulse(state: GroupSnapshot, action: String, epoch: ULong): GroupPulse {
-            if (action == "heartbeat") heartbeats++
-            if (action == "lease") {
-                leases += epoch
-                if (rejectOldLease && epoch == 0UL) {
-                    rejectedLeases++
-                    throw ChirpException("GROUP_CHANGED", 409)
-                }
-                assertEquals(this.state.status.keyEpoch, epoch)
-                if (epoch == 1UL) nextLease?.await()
-            }
-            return GroupPulse(this.state.status, if (action == "lease") 3000 else 0)
-        }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aBusyWaitingReportRetriesIdenticalBytesOnlyBeforeExpiry() = runTest {
+        val snapshot = GroupSnapshot.parse(samples("waiting").getValue("member_state"), 0)
+        val request = snapshot.requests.single().copy(expires = 5_000)
+        var now = 0L
+        val trust = RoomTrust(fixture, Directory(emptyMap(), 30_000), FriendList(), { now })
+        val posts = mutableListOf<ByteArray>()
+        val reports = WaitingReports(snapshot, this, TestGateway { _, wire, _ ->
+            posts += wire.copyOf()
+            Reply(429, "BUSY")
+        }, Admission("friends", snapshot.members.single().entry), { now }, { throw it })
+        reports.update(request, trust, emptySet(), false)
+        runCurrent()
+        reports.update(request, trust, emptySet(), false)
+        runCurrent()
+        assertEquals(1, posts.size)
+        now = 2_000
+        reports.update(request, trust, emptySet(), true)
+        runCurrent()
+        assertEquals(2, posts.size)
+        assertArrayEquals(posts.first(), posts.last())
+        now = request.expires
+        reports.update(request, trust, emptySet(), true)
+        runCurrent()
+        assertEquals(2, posts.size)
     }
 }

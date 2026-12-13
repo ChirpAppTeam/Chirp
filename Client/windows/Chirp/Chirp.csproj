@@ -2,8 +2,9 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
-    <TargetPlatformMinVersion>10.0.26100.0</TargetPlatformMinVersion>
-    <Version>2026.12.6.1</Version>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <SupportedOSPlatformVersion>$(TargetPlatformMinVersion)</SupportedOSPlatformVersion>
+    <Version>2026.12.13.1</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
     <Platforms>x64</Platforms>
@@ -11,24 +12,18 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <UseWinUI>true</UseWinUI>
     <WinUISDKReferences>false</WinUISDKReferences>
-    <EnableMsixTooling>true</EnableMsixTooling>
-    <AppxPackageSigningEnabled>false</AppxPackageSigningEnabled>
+    <WindowsPackageType>None</WindowsPackageType>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PublishTrimmed>false</PublishTrimmed>
     <NativeOutput>$(MSBuildThisFileDirectory)..\..\..\.build\winui-native</NativeOutput>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <SelfContained>true</SelfContained>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(WindowsPackageType)' == 'None'">
-    <DefineConstants>$(DefineConstants);CHIRP_UNPACKAGED;DISABLE_XAML_GENERATED_MAIN</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" />
-    <PackageReference Include="Microsoft.Windows.SDK.BuildTools.WinApp" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools.WinUIAnalyzer" PrivateAssets="all" />
     <PackageReference Include="NAudio.Wasapi" />
     <PackageReference Include="Concentus" />
@@ -37,20 +32,26 @@
     <PackageReference Include="QRCoder" />
     <Manifest Include="$(ApplicationManifest)" />
     <PackageReference Include="ZXing.Net" />
-    <ProjectCapability Include="Msix" />
     <EmbeddedResource Include="..\..\apple\Shared\Resources\zh-Hans.lproj\Errors.strings" LogicalName="Chirp.Errors.zh" />
     <EmbeddedResource Include="..\..\apple\Shared\Resources\en.lproj\Errors.strings" LogicalName="Chirp.Errors.en" />
-    <EmbeddedResource Include="..\..\apple\Shared\Resources\zh-Hans.lproj\Localizable.strings" LogicalName="Chirp.Interface.zh" />
-    <EmbeddedResource Include="..\..\apple\Shared\Resources\en.lproj\Localizable.strings" LogicalName="Chirp.Interface.en" />
     <Content Include="Assets\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\apple\Shared\Brand.xcassets\ChirpTidePanorama.imageset\ChirpTidePanorama*.jpg" Link="Brand\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(NativeOutput)\Chirp.Protocol.exe;$(NativeOutput)\chirp_mls_native.dll;$(NativeOutput)\chirp_windows_audio.dll;$(NativeOutput)\Chirp.RNNoise.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="$(NativeOutput)\AuthorizationTrust.json" Link="AuthorizationTrust.json" CopyToOutputDirectory="Always" CopyToPublishDirectory="Always" />
     <Content Include="..\..\apple\Audio\Sources\ChirpAudio\RNNoise-LICENSE.txt" Link="Licenses\RNNoise.txt" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(NativeOutput)\mls-third-party.txt" Link="Licenses\Rust.txt" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(NativeOutput)\go-third-party.txt" Link="Licenses\Go.txt" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(NativeOutput)\dotnet-third-party.txt" Link="Licenses\DotNet.txt" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="..\..\apple\Shared\Resources\Sounds\*.mp3" Link="Sounds\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\apple\Shared\Resources\Sounds\*.mp3;..\..\apple\Shared\Resources\Sounds\*.m4a" Link="Sounds\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <!-- The unpackaged MRT target embeds the compiled XAML in Chirp.pri,
+       but does not add the application PRI to the .NET publish list. -->
+  <Target Name="PublishChirpResources" AfterTargets="ComputeFilesToPublish">
+    <Error Condition="!Exists('$(ProjectPriFullPath)')" Text="The Chirp WinUI resource index was not built." />
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(ProjectPriFullPath)" Exclude="@(ResolvedFileToPublish)"
+                             RelativePath="$(ProjectPriFileName)" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
   <Target Name="BuildChirpProtocol" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
     <Exec Command="pwsh -NoProfile -NonInteractive -File &quot;$(MSBuildThisFileDirectory)..\scripts\Build-Native.ps1&quot; -ProjectAssetsFile &quot;$(ProjectAssetsFile)&quot;" />
   </Target>

@@ -26,8 +26,13 @@ struct StandaloneAudioCaptureTests {
         func engineWillRelease(_ engine: AVAudioEngine) -> Int { engine.detach(source); return 0 }
         func engineWillConnectInput(_ engine: AVAudioEngine, src: AVAudioNode?, dst: AVAudioNode,
                                     format: AVAudioFormat, context: [AnyHashable: Any]) -> Int {
-            engine.connect(source, to: dst, format: self.format)
-            return 0
+            do {
+                try engine.connectNode(source, to: dst, format: self.format)
+                return 0
+            } catch {
+                Issue.record(error)
+                return -1
+            }
         }
     }
 

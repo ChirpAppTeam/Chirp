@@ -26,7 +26,7 @@ sh scripts/go.sh run ./cmd/chirp version
 sh scripts/test-sqlite.sh local
 ```
 
-第一条命令会编译 CLI 并打印版本。第二条用临时 SQLite 文件运行 Go 测试和竞态检测，再执行 `go vet`。需要启动本地 API 或验证 Compose 部署时，参见[服务端构建与测试](https://chirp.youzifeile.com/development/building)。
+第一条命令会编译 CLI 并打印版本。第二条运行完整测试、竞态检测和 `go vet`。Rust 互通和多人房间模拟需要 Rust 工具链，单个包的超时为 30 分钟。也可运行 `sh scripts/test-sqlite.sh docker`。发布镜像只运行 `go test -short ./...` 和 `go vet ./...`，无需编译 Rust。需要启动本地 API 或验证 Compose 部署时，参见[服务端构建与测试](https://chirp.youzifeile.com/development/building)。
 
 ## 按改动范围验证
 

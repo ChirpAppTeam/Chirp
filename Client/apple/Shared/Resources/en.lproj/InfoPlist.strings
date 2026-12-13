@@ -1,6 +1,5 @@
 "NSMicrophoneUsageDescription" = "Make encrypted voice calls with your friends.";
-"NSCameraUsageDescription" = "Use the camera only to scan device authorization QR codes. Frames are processed on this device and are never uploaded or sent. You can import a QR code image or use a recovery file.";
+"NSCameraUsageDescription" = "Scan server invitations and device verification codes. Camera frames stay on this device.";
 "NSLocalNetworkUsageDescription" = "Connect to your self-hosted voice server.";
-"NSPhotoLibraryAddUsageDescription" = "Save your device authorization QR code to Photos so you can import it on another device.";
 
 "NSFaceIDUsageDescription" = "Use Face ID to unlock Chirp when you return and to verify your identity before authorizing a new device.";

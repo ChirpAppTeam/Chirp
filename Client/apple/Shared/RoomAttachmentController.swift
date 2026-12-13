@@ -3,7 +3,17 @@ import Combine
 import CryptoKit
 import UniformTypeIdentifiers
 
-struct AttachmentAudience: Sendable, Equatable { let groupID: String; let identities: [String] }
+struct AttachmentAudience: Sendable, Equatable { let groupID: String; let context: RoomAudience }
+
+struct AttachmentSelection: Identifiable, Equatable {
+    let id = UUID()
+    let revision: UUID
+    let audience: RoomAudience
+
+    func isCurrent(revision: UUID, audience: RoomAudience?) -> Bool {
+        self.revision == revision && self.audience == audience
+    }
+}
 struct AttachmentPreview: Identifiable {
     let info: AttachmentInfo
     let image: AttachmentImage
@@ -13,44 +23,48 @@ struct AttachmentPreview: Identifiable {
 /// Work belongs to this admission, never to a row or preview's lifetime.
 @MainActor
 final class RoomAttachmentController: ObservableObject {
-    typealias TransportFactory = @Sendable (ClientSession, RoomAdmission, AttachmentBandwidth) -> any AttachmentServing
+    typealias TransportFactory = @MainActor @Sendable (APIClient, RoomAdmission, AttachmentBandwidth) -> any AttachmentServing
+    // Fetch the key synchronously only when the chat can seal this file.
+    // A returned task owns the sealed request until its receipt arrives.
+    typealias Announce = @MainActor (@MainActor () throws -> AttachmentDescriptor) async throws -> Task<Void, Error>
     private struct Outgoing {
+        enum Publication { case preparing, reserving, reserved, sealed, confirmed }
         let info: AttachmentInfo
-        let audience: AttachmentAudience
         var thumbnail: Data?
-        var reservationAttempted = false
-        var publicationAttempted = false
-        var announced = false
+        var publication = Publication.preparing
         var cancellationRequested = false
+        var reservationAttempted: Bool { publication != .preparing }
+        var unpublished: Bool { publication != .sealed && publication != .confirmed }
     }
     private struct Download {
         let id: UUID
+        let automatic: Bool
         let task: Task<Void, Error>
     }
     private let cache: AttachmentCache
+    private let log: ClientLog
     private let makeTransport: TransportFactory
-    init(cache: AttachmentCache = .shared, makeTransport: @escaping TransportFactory = {
-        AttachmentTransport(baseURL: $0.connection.apiURL, credential: $0.credential, admission: $1, bandwidth: $2)
-    }) { self.cache = cache; self.makeTransport = makeTransport }
+    init(cache: AttachmentCache = .shared, log: ClientLog = .shared, makeTransport: @escaping TransportFactory = {
+        AttachmentTransport(api: $0, admission: $1, bandwidth: $2)
+    }) { self.cache = cache; self.log = log; self.makeTransport = makeTransport }
 
     @Published private(set) var states: [String: AttachmentTransferState] = [:]
     @Published private(set) var isSending = false
     @Published private(set) var error: ClientFailure?
     @Published private(set) var revision = UUID()
     @Published private(set) var selectionRevision = UUID()
-    @Published var serverTime: ServerTimeSample?
     @Published private(set) var maintenanceActive = false
-    var onServiceFailure: ((ClientFailure) -> Void)?
     @Published private(set) var networkPolicy: AttachmentNetworkPolicy = .normal
     @Published var preview: AttachmentPreview?
-    private var login: ClientSession?
+    func dismissError() { error = nil }
+    private var login: APIClient?
     private var lease: AttachmentLease?
     private var admission: RoomAdmission?
     private var transport: (any AttachmentServing)?
     private var bandwidth = AttachmentBandwidth()
     private var authorize: (@Sendable () async throws -> Void)?
     private var audience: (@MainActor () throws -> AttachmentAudience)?
-    private var announce: (@MainActor (AttachmentDescriptor, String) async throws -> Void)?
+    private var announce: Announce?
     private var infos: [String: AttachmentInfo] = [:]
     private var outgoing: [String: Outgoing] = [:]
     private var sending: Task<Void, Never>?
@@ -62,39 +76,37 @@ final class RoomAttachmentController: ObservableObject {
     private var subscription: AttachmentEventSubscription?
     private var refresh: Task<Void, Never>?
     private var refreshRequested = false
-    private var lastCatalog: (server: String, revision: UInt64, started: ContinuousClock.Instant)?
+    private var lastCatalog: (revision: UInt64, started: ContinuousClock.Instant)?
     private var hiddenSince: [String: ContinuousClock.Instant] = [:]
-    private var automaticDownloads: Task<Void, Never>?
-    private var downloadQueue: [String] = []
     private var receipts: [String: Task<Void, Never>] = [:]
     private var acknowledged: Set<String> = []
 
     var unpublished: [AttachmentInfo] {
-        outgoing.values.filter { !$0.publicationAttempted }.map(\.info).sorted { $0.id < $1.id }
+        outgoing.values.filter(\.unpublished).map(\.info).sorted { $0.id < $1.id }
     }
 
     func setMaintenance(_ active: Bool) {
-        guard maintenanceActive != active else { return }
+        guard active != maintenanceActive else { return }
         maintenanceActive = active
         if active {
             selectionRevision = UUID()
-            // Do not let an open picker, encryption job or blocked authorization
-            // create a new reservation after the window closes.
+            // A reservation already submitted may have succeeded. Continue with
+            // that exact file, including publishing its descriptor or retrying it.
             if isSending, sendingID.flatMap({ outgoing[$0] })?.reservationAttempted != true {
-                cancelPreparation()
+                cancelActiveSend()
             }
             for record in outgoing.values where !record.reservationAttempted {
                 discardUnpublished(record.info)
             }
-        } else if error?.code == ClientErrorCode.maintenanceActive.rawValue {
+        } else if error?.code == ClientErrorCode.maintenance.rawValue {
             error = nil
         }
     }
 
-    func begin(login: ClientSession, admission: RoomAdmission,
+    func begin(login: APIClient, admission: RoomAdmission,
                authorize: @escaping @Sendable () async throws -> Void,
                audience: @escaping @MainActor () throws -> AttachmentAudience,
-               announce: @escaping @MainActor (AttachmentDescriptor, String) async throws -> Void) {
+               announce: @escaping Announce) {
         end()
         self.login = login; self.admission = admission
         self.authorize = authorize; self.audience = audience; self.announce = announce
@@ -121,7 +133,6 @@ final class RoomAttachmentController: ObservableObject {
         watcher?.cancel(); watcher = nil; subscription?.cancel(); subscription = nil
         refresh?.cancel(); refresh = nil; refreshRequested = false
         lastCatalog = nil; hiddenSince.removeAll()
-        automaticDownloads?.cancel(); automaticDownloads = nil; downloadQueue.removeAll()
         for receipt in receipts.values { receipt.cancel() }; receipts.removeAll(); acknowledged.removeAll()
         infos.removeAll(); outgoing.removeAll(); states.removeAll()
         preview = nil; isSending = false; error = nil; revision = UUID(); selectionRevision = UUID()
@@ -145,39 +156,35 @@ final class RoomAttachmentController: ObservableObject {
 
     func available(_ info: AttachmentInfo) -> Bool { lease?.contains(info.id) == true }
 
-    func receive(_ descriptor: AttachmentDescriptor) -> Bool {
-        guard descriptor.isValid, let lease, descriptor.info.roomID == admission?.roomID,
-              infos[descriptor.info.id] == nil, infos.count < RoomChat.maxMessages else { return false }
-        var registered = false
-        do {
-            try lease.register(descriptor.info, key: descriptor.key); registered = true
-            if let thumbnail = descriptor.thumbnail {
-                let url = try lease.url(descriptor.info.id, thumbnail: true)
-                try lease.withKey(descriptor.info.id) { _ in try thumbnail.write(to: url, options: .atomic) }
-            }
-            infos[descriptor.info.id] = descriptor.info
-            states[descriptor.info.id] = AttachmentTransferState()
-            startEvents(); requestSnapshot()
-            return true
-        } catch {
-            if registered { lease.discard(descriptor.info) }
-            self.error = ClientFailure.capture(error, fallback: .attachmentInvalid); return false
+    /// False means the authenticated file could not be kept locally. Protocol errors throw.
+    func receive(_ descriptor: AttachmentDescriptor) throws -> Bool {
+        let info = descriptor.info
+        guard let admission, info.roomID == admission.roomID, info.sender != admission.entryID else {
+            throw ClientFailure(.attachmentInvalid)
         }
+        if let failure = try AttachmentLease.receive(descriptor, in: lease, existing: infos) {
+            error = ClientFailure(failure)
+            return false
+        }
+        infos[info.id] = info
+        states[info.id] = AttachmentTransferState()
+        startEvents(); requestSnapshot()
+        return true
     }
 
-    func send(source: URL) {
-        ClientLog.shared.record(.attachment, "selectFile")
-        send { lease, admission in
-            try await attachmentWork { try Self.prepareFile(source: source, lease: lease, admission: admission) }
+    @discardableResult func send(source: URL, selection: AttachmentSelection) -> Bool {
+        log.record(.attachment, "selectFile")
+        return send(selection) { lease, admission, context in
+            try await attachmentWork { try Self.prepareFile(source: source, lease: lease, admission: admission, context: context) }
         }
     }
-    func send(photo: AttachmentPhotoSource) {
-        ClientLog.shared.record(.attachment, "selectPhoto")
-        send { lease, admission in try await photo.prepare(lease: lease, admission: admission) }
+    @discardableResult func send(photo: AttachmentPhotoSource, selection: AttachmentSelection) -> Bool {
+        log.record(.attachment, "selectPhoto")
+        return send(selection) { lease, admission, context in try await photo.prepare(lease: lease, admission: admission, context: context) }
     }
 
     /// Consume provider files synchronously: their URLs expire when the callback returns.
-    nonisolated static func prepareFile(source: URL, lease: AttachmentLease, admission: RoomAdmission,
+    nonisolated static func prepareFile(source: URL, lease: AttachmentLease, admission: RoomAdmission, context: RoomAudience,
                                         contentType: UTType? = nil, name: String? = nil) throws -> AttachmentDescriptor {
         try lease.check()
         let scoped = source.startAccessingSecurityScopedResource()
@@ -193,8 +200,8 @@ final class RoomAttachmentController: ObservableObject {
             mime = "application/octet-stream"
         }
         let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        var metadata = AttachmentInfo(version: 1, id: id, roomID: admission.roomID, sender: admission.identity,
-            name: name ?? source.lastPathComponent, mimeType: mime, size: size, digest: String(repeating: "0", count: 64),
+        var metadata = AttachmentInfo(audience: context, id: id, roomID: admission.roomID, sender: admission.entryID,
+            name: name ?? source.lastPathComponent, mimeType: mime, size: size, digest: String(repeating: "0", count: 96),
             hasThumbnail: AttachmentInfo.previewImageTypes.contains(mime))
         guard metadata.isValid else { throw ClientFailure(.attachmentInvalid) }
         var key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
@@ -207,32 +214,44 @@ final class RoomAttachmentController: ObservableObject {
         if metadata.hasThumbnail {
             var plaintext = try AttachmentImages.thumbnail(source: source)
             defer { plaintext.resetBytes(in: 0..<plaintext.count) }
-            thumbnail = try AttachmentCrypto.thumbnail(plaintext, info: metadata, lease: lease, decrypt: false)
+            let encrypted = try AttachmentCrypto.thumbnail(plaintext, info: metadata, lease: lease, decrypt: false)
             let url = try lease.url(id, thumbnail: true)
-            try lease.withKey(id) { _ in try thumbnail!.write(to: url, options: .atomic) }
+            try lease.withKey(id) { _ in try encrypted.write(to: url, options: .atomic) }
+            thumbnail = encrypted
         }
         prepared = true
         return AttachmentDescriptor(info: metadata, key: key, thumbnail: thumbnail)
     }
 
-    private func send(prepare: @escaping @Sendable (AttachmentLease, RoomAdmission) async throws -> AttachmentDescriptor) {
-        guard !maintenanceActive, !isSending, outgoing.count < 16, infos.count < RoomChat.maxMessages,
-              let lease, let admission, let audience, let authorize else { return }
+    private func send(_ selection: AttachmentSelection,
+                      prepare: @escaping @Sendable (AttachmentLease, RoomAdmission, RoomAudience) async throws -> AttachmentDescriptor) -> Bool {
+        guard !maintenanceActive else { error = ClientFailure(.maintenance); return false }
+        guard !isSending, outgoing.count < 16 else { error = ClientFailure(.attachmentBusy); return false }
+        guard infos.count < RoomChat.maxMessages else { error = ClientFailure(.attachmentQuota); return false }
+        guard let lease, let admission, let audience else {
+            error = ClientFailure(.attachmentUnavailable)
+            return false
+        }
+        do {
+            guard selection.isCurrent(revision: selectionRevision, audience: try audience().context) else {
+                throw ClientFailure(.recipientsChanged)
+            }
+        } catch { self.error = .capture(error); return false }
         let token = revision, job = UUID()
         sendingJob = job; isSending = true; error = nil
         sending = Task { [weak self] in
             guard let self else { return }
             defer { finishSending(job) }
             do {
-                var descriptor = try await prepare(lease, admission)
-                defer { descriptor.key.resetBytes(in: 0..<descriptor.key.count) }
+                var descriptor = try await prepare(lease, admission, selection.audience)
+                // The lease already owns the key. No copy is needed to reserve
+                // a file or to wait behind another message.
+                descriptor.clearKey()
                 var retained = false
                 defer { if !retained { lease.discard(descriptor.info) } }
                 try check(token, job: job); try lease.check()
-                try await authorize(); try check(token, job: job)
-                let captured = try audience()
                 infos[descriptor.info.id] = descriptor.info
-                outgoing[descriptor.info.id] = Outgoing(info: descriptor.info, audience: captured, thumbnail: descriptor.thumbnail)
+                outgoing[descriptor.info.id] = Outgoing(info: descriptor.info, thumbnail: descriptor.thumbnail)
                 states[descriptor.info.id] = AttachmentTransferState(phase: .reserving, cached: true, outgoing: true)
                 sendingID = descriptor.info.id; retained = true
                 startEvents()
@@ -243,40 +262,44 @@ final class RoomAttachmentController: ObservableObject {
                 else if !(error is CancellationError) { self.error = ClientFailure.capture(error, fallback: .attachmentTransferFailed) }
             }
         }
+        return true
     }
 
     private func sendPrepared(_ id: String, token: UUID, job: UUID) async throws {
         guard let lease, let transport, let authorize, let audience, let announce, let record = outgoing[id],
               !record.cancellationRequested else { throw CancellationError() }
         try await authorize(); try check(token, job: job); try lease.check()
-        if !record.announced {
+        if record.unpublished {
             let beforePublish = try audience()
-            guard beforePublish.groupID == record.audience.groupID, Set(beforePublish.identities) == Set(record.audience.identities) else {
-                throw ClientFailure(.groupStateChanged)
+            guard beforePublish.context == record.info.audience else {
+                throw ClientFailure(.recipientsChanged)
             }
-            let remote: RemoteAttachment
-            if maintenanceActive {
-                guard record.reservationAttempted else { throw ClientFailure(.maintenanceActive) }
-                remote = try await transport.status(record.info)
-            } else {
-                outgoing[id]?.reservationAttempted = true
-                remote = try await transport.create(record.info, recipients: record.audience.identities)
-            }
+            outgoing[id]?.publication = .reserving
+            let remote = try await transport.create(record.info, round: beforePublish.groupID)
             try check(token, job: job); try lease.check(); try apply(remote)
             requestSnapshot()
             try remote.requireActive()
+            outgoing[id]?.publication = .reserved
+            // Reservation may straddle a rotation. Wait out a permit gap, then
+            // check the exact original devices before releasing the file key.
+            try await authorize(); try check(token, job: job); try lease.check()
             let current = try audience()
-            guard current.groupID == record.audience.groupID, Set(current.identities) == Set(record.audience.identities) else {
-                throw ClientFailure(.groupStateChanged)
+            guard current.context == record.info.audience else {
+                throw ClientFailure(.recipientsChanged)
             }
-            var key = try lease.withKey(id) { $0.withUnsafeBytes { Data($0) } }
-            defer { key.resetBytes(in: 0..<key.count) }
-            // A failed publish can have reached some peers. Never redistribute
-            // this key or replay its descriptor through a later generation.
-            outgoing[id]?.publicationAttempted = true
-            try await announce(AttachmentDescriptor(info: record.info, key: key, thumbnail: record.thumbnail), record.audience.groupID)
-            try check(token, job: job)
-            outgoing[id]?.announced = true; outgoing[id]?.thumbnail = nil
+            let submission = try await announce {
+                try lease.withKey(id) { key in
+                    AttachmentDescriptor(info: record.info, key: key.withUnsafeBytes { Data($0) }, thumbnail: record.thumbnail)
+                }
+            }
+            // The chat row now owns the controls. A failed submission may
+            // have reached some peers and must never republish this key.
+            objectWillChange.send()
+            outgoing[id]?.publication = .sealed
+            outgoing[id]?.thumbnail = nil
+            try await submission.value
+            try check(token, job: job); try lease.check()
+            outgoing[id]?.publication = .confirmed
         }
         states[id]?.phase = .uploading
         let remote = try await transport.upload(record.info, lease: lease, authorize: authorize) { [weak self] progress in
@@ -285,33 +308,30 @@ final class RoomAttachmentController: ObservableObject {
         try check(token, job: job); try lease.check(); try apply(remote)
         requestSnapshot()
         guard remote.state.isUploaded else { throw ClientFailure(.attachmentInvalid) }
-        ClientLog.shared.record(.attachment, "upload", outcome: .succeeded)
+        log.record(.attachment, "upload", outcome: .succeeded)
         states[id]?.phase = .completed; states[id]?.progress = 1
         outgoing[id] = nil
     }
 
     private func failSending(_ id: String, error: Error, token: UUID) async {
-        ClientLog.shared.record(.attachment, "upload", outcome: .failed, failure: ClientFailure.capture(error))
+        log.record(.attachment, "upload", outcome: .failed, failure: ClientFailure.capture(error))
         guard let record = outgoing[id], revision == token else { return }
         if states[id]?.remoteState?.isTerminal == true { return }
         let failure = ClientFailure.capture(error, fallback: .attachmentTransferFailed)
         self.error = failure
-        onServiceFailure?(failure)
-        if !record.publicationAttempted,
-           failure.code == ClientErrorCode.maintenanceActive.rawValue || failure.httpStatus == 404 {
+        if !record.reservationAttempted || (record.unpublished &&
+            (failure.code == ClientErrorCode.maintenance.rawValue || failure.httpStatus == 404)) {
             discardUnpublished(record.info)
             return
         }
         // Only a known unpublished reservation or an announced immutable file
         // may retry. An ambiguous key publication always resolves via cancel.
-        if (record.publicationAttempted && !record.announced) || !AttachmentTransport.retryable(error) {
+        if record.publication == .sealed || !AttachmentTransport.retryable(error) {
             states[id]?.phase = .failed
             cancelUpload(record.info)
         } else {
             states[id]?.phase = .retryableFailure
-            if record.reservationAttempted, let transport {
-                Task { await transport.pause(id) }
-            }
+            if let transport { Task { await transport.pause(id) } }
         }
     }
 
@@ -343,12 +363,14 @@ final class RoomAttachmentController: ObservableObject {
         return outgoing[info.id] != nil ? !isSending : downloads[info.id] == nil
     }
     func retry(_ info: AttachmentInfo) {
-        ClientLog.shared.record(.attachment, "retryUpload")
         guard canRetry(info) else { return }
         error = nil
         guard outgoing[info.id] != nil else {
-            Task { _ = await prepareExport(info) }; return
+            log.record(.attachment, "retryDownload")
+            Task { await download(info) }
+            return
         }
+        log.record(.attachment, "retryUpload")
         let token = revision, job = UUID()
         sendingJob = job; sendingID = info.id; isSending = true; states[info.id]?.phase = .reserving
         sending = Task { [weak self] in
@@ -362,7 +384,7 @@ final class RoomAttachmentController: ObservableObject {
     }
 
     func cancelPreparation() {
-        ClientLog.shared.record(.attachment, "cancelPreparation")
+        log.record(.attachment, "cancelPreparation")
         if let sendingID, let info = infos[sendingID] { cancelUpload(info); return }
         sendingJob = UUID(); sending?.cancel(); sending = nil; isSending = false
     }
@@ -372,15 +394,15 @@ final class RoomAttachmentController: ObservableObject {
         return cancellations[info.id] == nil
     }
     func cancelUpload(_ info: AttachmentInfo) {
-        ClientLog.shared.record(.attachment, "cancelUpload")
-        guard canCancel(info), let transport, let lease, let record = outgoing[info.id] else { return }
-        let token = revision, oldTask = sendingID == info.id ? sending : nil
+        guard canCancel(info), let transport, let record = outgoing[info.id] else { return }
+        log.record(.attachment, "cancelUpload")
+        // A reserved, unsealed file may be waiting for an unrelated text
+        // receipt. Its cancelled job cannot seal, so cancel the reservation now.
+        let token = revision, oldTask = sendingID == info.id && record.publication != .reserved ? sending : nil
         if sendingID == info.id { cancelActiveSend() }
-        outgoing[info.id]?.cancellationRequested = true; states[info.id]?.phase = .cancelling
-        if !record.reservationAttempted {
-            lease.discard(info); states[info.id]?.phase = .cancelled; states[info.id]?.cached = false
-            outgoing[info.id] = nil; return
-        }
+        if !record.reservationAttempted { discardUnpublished(info); return }
+        outgoing[info.id]?.cancellationRequested = true
+        states[info.id]?.phase = .cancelling
         cancellations[info.id] = Task { [weak self] in
             guard let self else { return }
             defer { if revision == token { cancellations[info.id] = nil } }
@@ -396,7 +418,14 @@ final class RoomAttachmentController: ObservableObject {
                 outgoing[info.id] = nil
             } catch {
                 guard revision == token, !(error is CancellationError) else { return }
-                self.error = ClientFailure.capture(error, fallback: .attachmentTransferFailed)
+                let failure = ClientFailure.capture(error, fallback: .attachmentTransferFailed)
+                // A stale round may have lost the race before reserve wrote
+                // anything. There is no unpublished upload left to cancel.
+                if record.unpublished && failure.httpStatus == 404 {
+                    discardUnpublished(info)
+                    return
+                }
+                self.error = failure
                 // A lost cancel response is unknown, never permission to upload.
                 states[info.id]?.phase = .cancelling
             }
@@ -406,8 +435,8 @@ final class RoomAttachmentController: ObservableObject {
         sendingJob = UUID(); sending?.cancel(); sending = nil; sendingID = nil; isSending = false
     }
     func pauseDownload(_ info: AttachmentInfo) {
-        ClientLog.shared.record(.attachment, "pauseDownload")
         guard let download = downloads[info.id] else { return }
+        log.record(.attachment, "pauseDownload")
         download.task.cancel()
         states[info.id]?.phase = .downloadPaused
     }
@@ -429,27 +458,39 @@ final class RoomAttachmentController: ObservableObject {
         guard outgoing[info.id] == nil else { throw ClientFailure(.attachmentPending) }
         if let pending = downloads[info.id] { try await pending.task.value; return }
         guard downloads.count < 2 else { throw ClientFailure(.attachmentBusy) }
+        try await startDownload(info, automatic: false, lease: lease, transport: transport, authorize: authorize).value
+    }
+
+    private func startDownload(_ info: AttachmentInfo, automatic: Bool, lease: AttachmentLease,
+                               transport: any AttachmentServing,
+                               authorize: @escaping @Sendable () async throws -> Void) -> Task<Void, Error> {
         let token = revision, job = UUID()
         states[info.id]?.phase = states[info.id]?.remoteState == .completed ? .downloading : .waitingForUpload
         let task = Task { [weak self] in
             guard let self else { throw CancellationError() }
-            let span = ClientLog.shared.begin()
-            ClientLog.shared.record(.attachment, "download", outcome: .started)
+            defer {
+                if revision == token {
+                    if downloads[info.id]?.id == job { downloads[info.id] = nil }
+                    scheduleAutomaticDownloads()
+                }
+            }
+            let span = log.begin()
+            log.record(.attachment, "download", outcome: .started)
             do {
+                try check(token); try lease.check()
                 try await transport.download(info, lease: lease, authorize: authorize) { [weak self] progress in
                     await self?.update(info.id, progress: progress, token: token, job: job, upload: false)
                 }
                 try lease.check(); try check(token)
                 guard downloads[info.id]?.id == job else { throw CancellationError() }
                 states[info.id]?.phase = .completed; states[info.id]?.cached = true; states[info.id]?.progress = 1
-                downloads[info.id] = nil
                 sendReceipt(info)
-                ClientLog.shared.finish(span, .attachment, "download")
+                log.finish(span, .attachment, "download")
             } catch {
-                ClientLog.shared.finish(span, .attachment, "download", error: error)
+                log.finish(span, .attachment, "download", error: error)
                 if revision == token, downloads[info.id]?.id == job {
-                    downloads[info.id] = nil
-                    states[info.id]?.phase = error is CancellationError ? .downloadPaused : AttachmentTransport.retryable(error) ? .retryableFailure : .failed
+                    states[info.id]?.phase = Task.isCancelled || error is CancellationError ? .downloadPaused
+                        : AttachmentTransport.retryable(error) ? .retryableFailure : .failed
                     let failure = ClientFailure.capture(error, fallback: .attachmentTransferFailed)
                     if failure.code == ClientErrorCode.attachmentCancelled.rawValue { states[info.id]?.phase = .cancelled; lease.discard(info) }
                     if failure.code == ClientErrorCode.attachmentExpired.rawValue { states[info.id]?.phase = .expired; lease.discard(info) }
@@ -457,8 +498,8 @@ final class RoomAttachmentController: ObservableObject {
                 throw error
             }
         }
-        downloads[info.id] = Download(id: job, task: task)
-        try await task.value
+        downloads[info.id] = Download(id: job, automatic: automatic, task: task)
+        return task
     }
 
     private enum ResponseSource { case write, catalog, detail }
@@ -472,16 +513,12 @@ final class RoomAttachmentController: ObservableObject {
         if state.remoteState == .delivered, remote.state != .delivered { return }
         if state.remoteState == .completed, !remote.state.isUploaded && remote.state != .expired { return }
         // Write replies omit sender statistics. A same-revision write cannot
-        // erase a newer read, and the catalog never reports disk cleanup.
+        // erase a newer read.
         if remote.revision > state.remoteRevision {
             state.delivery = nil
-            state.serverCopy = nil
         }
         if source != .write {
-            state.delivery = state.outgoing && info.sender == admission?.identity ? remote.delivery : nil
-            if source == .detail || state.delivery == nil {
-                state.serverCopy = state.delivery == nil ? nil : remote.server_copy
-            }
+            state.delivery = state.outgoing && info.sender == admission?.entryID ? remote.delivery : nil
         }
         state.expiresAt = remote.expires_at
         state.remoteState = remote.state; state.remoteRevision = remote.revision; state.completedAt = remote.completed_at
@@ -490,6 +527,9 @@ final class RoomAttachmentController: ObservableObject {
             state.phase = remote.state == .cancelled ? .cancelled : .expired
             state.cached = false
             if sendingID == info.id { cancelActiveSend() }
+            // Without a chat row, a terminal record would occupy the local
+            // attachment limit but have no visible use.
+            if outgoing[info.id]?.unpublished == true { discardUnpublished(info); return }
             downloads.removeValue(forKey: info.id)?.task.cancel()
             lease?.discard(info); outgoing[info.id] = nil
             if preview?.id == info.id { preview = nil }
@@ -504,14 +544,13 @@ final class RoomAttachmentController: ObservableObject {
     private func forgetReport(_ id: String) {
         hiddenSince[id] = .now
         states[id]?.delivery = nil
-        states[id]?.serverCopy = nil
         states[id]?.expiresAt = nil
     }
 
     /// Owned by the expanded row. The disk cleanup result can change without
-    /// a revision or SSE event. The SwiftUI task cancels the request on exit.
+    /// a revision or file event. The SwiftUI task cancels the request on exit.
     func watchDelivery(_ info: AttachmentInfo) async {
-        guard let transport, info.sender == admission?.identity, infos[info.id] == info else { return }
+        guard let transport, info.sender == admission?.entryID, infos[info.id] == info else { return }
         let token = revision
         while !Task.isCancelled, revision == token, states[info.id]?.delivery != nil,
               states[info.id]?.remoteState?.distributionEnded == true {
@@ -523,15 +562,14 @@ final class RoomAttachmentController: ObservableObject {
                 if let hidden = hiddenSince[info.id], started < hidden { return }
                 try apply(detail, source: .detail)
                 if detail.delivery == nil { forgetReport(info.id); return }
-                if detail.server_copy == .removed { return }
+                if detail.state.distributionEnded { return }
             } catch {
                 guard !Task.isCancelled, revision == token else { return }
                 let failure = ClientFailure.capture(error)
-                if [401, 403, 404, 410].contains(failure.httpStatus) || failure.code == ClientErrorCode.admissionChanged.rawValue {
+                if [401, 403, 404, 410].contains(failure.httpStatus) || failure.code == ClientErrorCode.conflict.rawValue {
                     forgetReport(info.id)
                     return
                 }
-                if states[info.id]?.delivery != nil { states[info.id]?.serverCopy = .unknown }
             }
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
         }
@@ -544,11 +582,11 @@ final class RoomAttachmentController: ObservableObject {
         try check(token)
         guard let admission else { throw CancellationError() }
         try catalog.validate(room: admission.roomID)
-        if let last = lastCatalog, last.server == catalog.server_id,
+        if let last = lastCatalog,
            catalog.revision < last.revision || (catalog.revision == last.revision && started < last.started) {
             return catalog
         }
-        lastCatalog = (catalog.server_id, catalog.revision, started)
+        lastCatalog = (catalog.revision, started)
         // A slow list must not restore counts after a newer detail denied access,
         // or expire a file created while this request was in flight.
         for remote in catalog.attachments where infos[remote.id] != nil {
@@ -569,33 +607,23 @@ final class RoomAttachmentController: ObservableObject {
         return catalog
     }
 
+    // Reconsider the current catalog whenever a slot opens. No queued intent
+    // can outlive a manual pause. Keep one of the two slots for user actions.
     private func scheduleAutomaticDownloads() {
-        for info in infos.values.sorted(by: { $0.id < $1.id }) {
-            guard let state = states[info.id], !state.outgoing, !state.cached, state.phase == .waiting,
-                  state.remoteState == .completed, available(info), !downloadQueue.contains(info.id) else { continue }
-            downloadQueue.append(info.id)
-        }
-        guard automaticDownloads == nil, !downloadQueue.isEmpty else { return }
-        let token = revision
-        automaticDownloads = Task { [weak self] in
-            guard let self else { return }
-            defer { if revision == token { automaticDownloads = nil } }
-            while !Task.isCancelled, revision == token, !downloadQueue.isEmpty {
-                let id = downloadQueue.removeFirst()
-                guard let info = infos[id], states[id]?.remoteState == .completed,
-                      states[id]?.phase == .waiting, available(info) else { continue }
-                while downloads.count >= 2 {
-                    do { try await Task.sleep(for: .milliseconds(50)); try check(token) }
-                    catch { return }
-                }
-                do { try await ensureDownloaded(info) }
-                catch { /* The transfer state owns retry and failure presentation. */ }
-            }
+        guard downloads.count < 2, !downloads.values.contains(where: \.automatic),
+              let lease, let transport, let authorize else { return }
+        let next = infos.values.filter { info in
+            guard let state = states[info.id] else { return false }
+            return !state.outgoing && !state.cached && state.phase == .waiting
+                && state.remoteState == .completed && available(info)
+        }.min { $0.id < $1.id }
+        if let next {
+            _ = startDownload(next, automatic: true, lease: lease, transport: transport, authorize: authorize)
         }
     }
 
     private func sendReceipt(_ info: AttachmentInfo) {
-        guard info.sender != admission?.identity, states[info.id]?.cached == true,
+        guard info.sender != admission?.entryID, states[info.id]?.cached == true,
               !acknowledged.contains(info.id), receipts[info.id] == nil, let transport, let lease else { return }
         let token = revision
         receipts[info.id] = Task { [weak self] in
@@ -635,7 +663,7 @@ final class RoomAttachmentController: ObservableObject {
         }
     }
     private func startEvents() {
-        guard watcher == nil, let transport, let admission else { return }
+        guard watcher == nil, let transport, admission != nil else { return }
         let token = revision
         watcher = Task { [weak self] in
             guard let self else { return }
@@ -646,14 +674,9 @@ final class RoomAttachmentController: ObservableObject {
                     var catalog = try await readCatalog(transport, token: token)
                     for try await event in stream.events {
                         try check(token)
-                        if event.name == "revoked" { end(); return }
-                        guard event.name == "state" else { throw URLError(.networkConnectionLost) }
-                        struct Hint: Decodable { let server_id: String; let room_id: String; let revision: UInt64 }
-                        let hint = try JSONDecoder().decode(Hint.self, from: event.data)
-                        guard hint.room_id == admission.roomID, !hint.server_id.isEmpty, hint.server_id.utf8.count <= 128,
-                              hint.revision > 0 else { throw ClientFailure(.attachmentInvalid) }
+                        guard event > 0 else { throw ClientFailure(.attachmentInvalid) }
                         failures = 0
-                        if hint.server_id != catalog.server_id || hint.revision > catalog.revision {
+                        if event > catalog.revision {
                             catalog = try await readCatalog(transport, token: token)
                         }
                     }
@@ -662,8 +685,6 @@ final class RoomAttachmentController: ObservableObject {
                     stream.cancel()
                     guard !Task.isCancelled, revision == token else { return }
                     subscription = nil
-                    if case APIError.unauthorized = error { end(); return }
-                    if case APIError.disabled = error { end(); return }
                     if let failure = error as? ClientFailure, [401, 403].contains(failure.httpStatus) { end(); return }
                     for id in infos.keys { forgetReport(id) }
                     failures = min(4, failures + 1)
@@ -688,7 +709,7 @@ final class RoomAttachmentController: ObservableObject {
     }
 
     func showPreview(_ info: AttachmentInfo) async {
-        ClientLog.shared.record(.attachment, "previewAttachment")
+        log.record(.attachment, "previewAttachment")
         let token = revision
         do {
             guard info.isImage else { return }; try await ensureDownloaded(info)
@@ -713,15 +734,21 @@ final class RoomAttachmentController: ObservableObject {
     }
 
     func prepareExport(_ info: AttachmentInfo) async -> Bool {
-        ClientLog.shared.record(.attachment, "prepareExport")
+        guard available(info) else { return false }
+        log.record(.attachment, "prepareExport")
+        return await download(info)
+    }
+
+    @discardableResult func download(_ info: AttachmentInfo) async -> Bool {
         let token = revision
         do { try await ensureDownloaded(info); return available(info) }
         catch { if revision == token, !(error is CancellationError) { self.error = ClientFailure.capture(error, fallback: .attachmentTransferFailed) }; return false }
     }
 
-    func export(_ info: AttachmentInfo, to directory: URL) async {
-        ClientLog.shared.record(.attachment, "exportAttachment")
-        guard let lease, available(info) else { return }
+    @discardableResult
+    func export(_ info: AttachmentInfo, to directory: URL) async -> Bool {
+        log.record(.attachment, "exportAttachment")
+        guard let lease, available(info) else { return false }
         let token = revision
         do {
             try await attachmentWork {
@@ -739,39 +766,13 @@ final class RoomAttachmentController: ObservableObject {
                 try AttachmentCrypto.decrypt(info: info, lease: lease) { data in try output.write(contentsOf: data) }
                 try lease.check(); try output.synchronize(); succeeded = true
             }
-        } catch { if revision == token, !(error is CancellationError) { self.error = ClientFailure.capture(error, fallback: .attachmentTransferFailed) } }
+            return revision == token
+        } catch {
+            if revision == token, !(error is CancellationError) {
+                self.error = ClientFailure.capture(error, fallback: .attachmentTransferFailed)
+            }
+            return false
+        }
     }
 
-    #if DEBUG
-    /// Static presentation fixtures: no login, sockets, microphone or user files.
-    static func transferReference() -> (RoomAttachmentController, [AttachmentInfo]) {
-        let controller = RoomAttachmentController(cache: AttachmentCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
-        controller.lease = try? controller.cache.begin()
-        let now: Int64 = 1_800_000_000
-        controller.serverTime = ServerTimeSample(seconds: now, sampledAt: .now)
-        let samples: [(AttachmentTransferPhase, Bool, RemoteAttachmentState)] = [
-            (.completed, true, .delivered),
-            (.uploading, true, .uploading), (.retryableFailure, true, .paused),
-            (.downloadPaused, false, .completed), (.cancelling, true, .uploading),
-            (.cancelled, false, .cancelled), (.expired, false, .expired), (.completed, false, .completed)]
-        let infos = samples.enumerated().map { index, sample in
-            let info = AttachmentInfo(version: 1, id: String(format: "%032x", index + 1), roomID: "friends", sender: "sample.login.entry",
-                name: "weekend-plan-\(index + 1).pdf", mimeType: "application/pdf", size: 2_048_000,
-                digest: String(repeating: "0", count: 64), hasThumbnail: false)
-            controller.infos[info.id] = info
-            if !sample.2.isTerminal { try? controller.lease?.register(info, key: Data(repeating: 7, count: 32)) }
-            if sample.1 && !sample.2.distributionEnded {
-                controller.outgoing[info.id] = Outgoing(info: info, audience: AttachmentAudience(groupID: "friends/preview/1", identities: [info.sender]),
-                    publicationAttempted: true, announced: true)
-            }
-            let ended = sample.2 == .delivered
-            let delivery = AttachmentDelivery(pending: ended ? 0 : 2, received: ended ? 2 : 0, skipped: 1)
-            controller.states[info.id] = AttachmentTransferState(phase: sample.0, progress: ended ? 1 : 0.42,
-                cached: ended, remoteState: sample.2, expiresAt: now + 900, delivery: sample.1 ? delivery : nil,
-                serverCopy: ended ? .removed : nil, outgoing: sample.1)
-            return info
-        }
-        return (controller, infos)
-    }
-    #endif
 }

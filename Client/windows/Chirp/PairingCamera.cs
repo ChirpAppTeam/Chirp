@@ -1,3 +1,4 @@
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Windows.Graphics.Imaging;
 using Windows.Media.Capture;
@@ -11,61 +12,124 @@ namespace Chirp;
 
 public sealed partial class MainPage
 {
-    private sealed record PairingInput(string Code, bool Imported);
-    private async Task<PairingInput?> PairingCode()
+    private async Task<string?> ImageCode()
     {
-        var title = T("读取新设备配对码", "Read the new device's pairing code");
-        var entry = new TextBox { Header = T("也可以粘贴配对码", "Or paste a pairing code"), MaxLength = 4096 };
-        var camera = false;
-        var panel = Stack(Secondary(L("仅批准您本人持有的新设备。图片在本机识别，不上传服务器；导入图片必须核对新设备当前显示的安全码。")), entry);
-        var chooser = Dialogs.Box(XamlRoot, title, panel, T("取消", "Cancel"), T("使用配对码", "Use code"));
-        chooser.IsPrimaryButtonEnabled = false;
-        entry.TextChanged += (_, _) => chooser.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(entry.Text);
-        chooser.SecondaryButtonText = T("导入二维码图片", "Open QR image");
-        panel.Children.Insert(1, ActionButton(T("用摄像头扫描", "Scan with camera"), () => { camera = true; chooser.Hide(); return Task.CompletedTask; }, glyph: "\uE722"));
-        var action = await chooser.ShowAsync();
-        if (camera)
+        var owner = sessionNumber;
+        var path = await Dialogs.Open(Owner, ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".heic");
+        RequireSession(owner);
+        if (path == null) return null;
+        var code = await PairingImages.ReadFile(path);
+        RequireSession(owner);
+        return code;
+    }
+
+    private async Task<string?> CameraCode()
+    {
+        var owner = sessionNumber;
+        try
         {
-            using var screen = LogScreen("pairingCamera");
-            using var capture = new MediaCapture();
-            try { await capture.InitializeAsync(new MediaCaptureInitializationSettings { StreamingCaptureMode = StreamingCaptureMode.Video, MemoryPreference = MediaCaptureMemoryPreference.Cpu }); }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
-            { throw new IOException("CAMERA_UNAVAILABLE", ex); }
-            var source = capture.FrameSources.Values.FirstOrDefault(x => x.Info.SourceKind == MediaFrameSourceKind.Color && x.Info.MediaStreamType == MediaStreamType.VideoPreview)
-                ?? capture.FrameSources.Values.FirstOrDefault(x => x.Info.SourceKind == MediaFrameSourceKind.Color);
-            if (source is null) throw new IOException("CAMERA_UNAVAILABLE");
-            using var video = MediaSource.CreateFromMediaFrameSource(source);
-            using var player = new MediaPlayer { Source = video, AutoPlay = true };
-            var preview = new MediaPlayerElement { AreTransportControlsEnabled = false, Height = 240 }; preview.SetMediaPlayer(player);
-            var previewFrame = new Microsoft.UI.Xaml.Controls.Border
-            {
-                CornerRadius = new Microsoft.UI.Xaml.CornerRadius(8),
-                BorderBrush = ThemeBrush("EdgeBrush"),
-                BorderThickness = new Microsoft.UI.Xaml.Thickness(1),
-                Child = preview
-            };
-            var reader = Dialogs.Box(XamlRoot, title, Stack(previewFrame, Secondary(L("请扫描您本人新设备当前显示的 Chirp 设备授权二维码。扫描后仍需核对安全码并确认批准。"))), T("取消", "Cancel"), T("手动读取", "Read manually"));
-            using var stop = new CancellationTokenSource();
-            string? scanned = null;
-            reader.Closing += (_, _) => stop.Cancel();
-            try
-            {
-                var showing = reader.ShowAsync();
-                var scanning = ScanFrames(capture, source, stop.Token, value => { scanned = value; reader.Hide(); });
-                ContentDialogResult choice;
-                try { choice = await showing; }
-                finally { stop.Cancel(); await scanning; }
-                if (scanned is not null) return new(scanned, false);
-                if (choice != ContentDialogResult.Primary) return null;
-                using var stream = new InMemoryRandomAccessStream();
-                await capture.CapturePhotoToStreamAsync(ImageEncodingProperties.CreateJpeg(), stream);
-                return new(await PairingImages.Read(stream, false), false);
-            }
-            finally { preview.SetMediaPlayer(null); }
+            // Dispose the preview and camera before showing a picker or a permission prompt.
+            var result = await ScanWithCamera(owner);
+            RequireSession(owner);
+            if (!result.Import) return result.Code;
         }
-        if (action == ContentDialogResult.Primary) return new(entry.Text.Trim(), true);
-        if (action != ContentDialogResult.Secondary || await LogPicker("selectPairingImage", () => Dialogs.Open(Owner, "*")) is not { } path) return null;
-        return new(await PairingImages.ReadFile(path), true);
+        catch (Exception e) when (e is UnauthorizedAccessException or System.Runtime.InteropServices.COMException
+            or IOException { Message: "CAMERA_UNAVAILABLE" })
+        {
+            RequireSession(owner);
+            if (!await OfferCameraImport()) return null;
+            RequireSession(owner);
+        }
+        return await ImageCode();
+    }
+
+    private async Task<bool> OfferCameraImport()
+    {
+        var settings = Identify(new HyperlinkButton
+        {
+            Content = T("打开摄像头隐私设置", "Open camera privacy settings"),
+            NavigateUri = new Uri("ms-settings:privacy-webcam")
+        }, "OpenCameraSettings");
+        var box = Dialogs.Box(XamlRoot, T("摄像头不可用", "Camera unavailable"),
+            Stack(Line(Text(T("请检查摄像头连接和访问权限，也可以从本机导入二维码图片。", "Check the camera connection and permissions, or open a QR image on this PC.")), Tile("\uE722", Tone.Amber)), settings),
+            T("取消", "Cancel"), T("从图片导入", "Open image"));
+        return await Dialogs.Show(box) == ContentDialogResult.Primary;
+    }
+
+    private ContentDialog CameraReader(Microsoft.UI.Xaml.FrameworkElement preview)
+    {
+        var frame = new Grid { Children = { preview } };
+        var guide = new Grid { Width = 190, Height = 190, IsHitTestVisible = false };
+        foreach (var (left, top) in new[] { (true, true), (false, true), (true, false), (false, false) })
+        {
+            var edge = new Border
+            {
+                Width = 34, Height = 34,
+                HorizontalAlignment = left ? HorizontalAlignment.Left : HorizontalAlignment.Right,
+                VerticalAlignment = top ? VerticalAlignment.Top : VerticalAlignment.Bottom,
+                BorderBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.White),
+                BorderThickness = new Thickness(left ? 3 : 0, top ? 3 : 0, left ? 0 : 3, top ? 0 : 3),
+                CornerRadius = new CornerRadius(left && top ? 9 : 0, !left && top ? 9 : 0,
+                    !left && !top ? 9 : 0, left && !top ? 9 : 0)
+            };
+            guide.Children.Add(edge);
+        }
+        frame.Children.Add(guide);
+        FitToViewport(frame, height =>
+        {
+            preview.Height = Math.Clamp(Math.Floor(height - 8), 100, 240);
+            guide.Width = guide.Height = Math.Min(190, preview.Height - 28);
+        });
+        var reader = Dialogs.Box(XamlRoot, T("扫描 Chirp 二维码", "Scan a Chirp QR code"),
+            Stack(frame, Secondary(T("请将一个二维码放在取景框内。图像只在本机识别。", "Place one code inside the frame. Images are processed locally."))),
+            T("取消", "Cancel"), T("手动读取", "Scan now"));
+        reader.SecondaryButtonText = T("导入图片", "Open image");
+        return reader;
+    }
+
+    private async Task<(string? Code, bool Import)> ScanWithCamera(int owner)
+    {
+        using var capture = new MediaCapture();
+        await capture.InitializeAsync(new MediaCaptureInitializationSettings
+        {
+            StreamingCaptureMode = StreamingCaptureMode.Video,
+            MemoryPreference = MediaCaptureMemoryPreference.Cpu
+        });
+        RequireSession(owner);
+        var source = capture.FrameSources.Values.FirstOrDefault(x => x.Info.SourceKind == MediaFrameSourceKind.Color && x.Info.MediaStreamType == MediaStreamType.VideoPreview)
+            ?? capture.FrameSources.Values.FirstOrDefault(x => x.Info.SourceKind == MediaFrameSourceKind.Color);
+        if (source is null) throw new IOException("CAMERA_UNAVAILABLE");
+        using var video = MediaSource.CreateFromMediaFrameSource(source);
+        using var player = new MediaPlayer { Source = video, AutoPlay = true };
+        var preview = new MediaPlayerElement { AreTransportControlsEnabled = false }; preview.SetMediaPlayer(player);
+        var previewFrame = new Microsoft.UI.Xaml.Controls.Border
+        {
+            CornerRadius = new Microsoft.UI.Xaml.CornerRadius(8),
+            BorderThickness = new Microsoft.UI.Xaml.Thickness(1),
+            Height = 240, Child = preview
+        };
+        var reader = CameraReader(previewFrame);
+        using var stop = new CancellationTokenSource();
+        string? scanned = null;
+        reader.Closing += (_, _) => stop.Cancel();
+        try
+        {
+            var showing = Dialogs.Show(reader);
+            var scanning = ScanFrames(capture, source, stop.Token, value => { scanned = value; reader.Hide(); });
+            ContentDialogResult choice;
+            try { choice = await showing; }
+            finally { stop.Cancel(); await scanning; }
+            RequireSession(owner);
+            if (choice == ContentDialogResult.Secondary) return (null, true);
+            if (scanned is not null) return (scanned, false);
+            if (choice != ContentDialogResult.Primary) return (null, false);
+            using var stream = new InMemoryRandomAccessStream();
+            await capture.CapturePhotoToStreamAsync(ImageEncodingProperties.CreateJpeg(), stream);
+            var code = await PairingImages.Read(stream, false);
+            RequireSession(owner);
+            return (code, false);
+        }
+        finally { preview.SetMediaPlayer(null); }
     }
 
     private static async Task ScanFrames(MediaCapture capture, MediaFrameSource source, CancellationToken stop, Action<string> found)

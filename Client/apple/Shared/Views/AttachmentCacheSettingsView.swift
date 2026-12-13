@@ -3,66 +3,115 @@ import SwiftUI
 struct AttachmentCacheSettingsView: View {
     private let cache: AttachmentCache
     init(cache: AttachmentCache = .shared) { self.cache = cache }
-    @Environment(\.dismiss) private var dismiss
-    @State private var bytes: Int64 = 0
+    @State private var bytes: Int64?
     @State private var busy = false
+    @State private var confirmingClear = false
     @State private var didClear = false
     @State private var error: ClientFailure?
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    LabeledContent { Text(verbatim: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) }
-                        label: { MessageText("附件缓存占用") }
-                    Button(action: clear) {
-                        HStack {
-                            MessageLabel("清空全部附件缓存", systemImage: "trash")
-                            if busy { ProgressView().controlSize(.small) }
-                        }
-                    }
-                    .disabled(busy)
-                    .accessibilityIdentifier("clear-attachment-cache")
-                    if didClear { MessageLabel("附件缓存已清空", systemImage: "checkmark.circle").foregroundStyle(ChirpTheme.accent) }
-                    if let error { FailureText(error).foregroundStyle(ChirpTheme.warning) }
-                } footer: {
-                    MessageText("清理此设备上全部房间的附件缓存并取消传输。当前聊天中的附件将失效，语音和文字消息保留。你保存到其他文件夹的文件不会被删除。")
-                }
-                Section {
-                    MessageText("离房时自动清理附件缓存；如果应用意外退出，下次启动时也会自动清理。")
-                        .foregroundStyle(ChirpTheme.secondary)
-                }
+        ChirpForm {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    #if os(macOS)
+                    MacPageHeading(title: "附件缓存占用", symbol: "internaldrive")
+                    #else
+                    Label("附件缓存占用", systemImage: "internaldrive")
+                        .labelStyle(PhoneSectionIcon(colors: ChirpTheme.sand))
+                    #endif
+                    if let bytes {
+                        #if os(macOS)
+                        Text(bytes, format: .byteCount(style: .file, spellsOutZero: false))
+                            .font(.system(.largeTitle, design: .rounded, weight: .semibold)).monospacedDigit()
+                            .foregroundStyle(ChirpTheme.ink).padding(.leading, 36)
+                        #else
+                        Text(bytes, format: .byteCount(style: .file, spellsOutZero: false))
+                            .font(.system(.largeTitle, design: .rounded, weight: .semibold)).monospacedDigit()
+                            .foregroundStyle(ChirpTheme.ink)
+                            .padding(.leading, 2)
+                        #endif
+                    } else { ProgressView() }
+                }.padding(.vertical, 8).accessibilityElement(children: .combine)
+            } footer: {
+                #if os(iOS)
+                MessageText("离开房间时会清空缓存。如果应用意外退出，缓存会在下次打开时清空。")
+                    .foregroundStyle(ChirpTheme.secondary)
+                #else
+                MessageText("离房时自动清理附件缓存；如果应用意外退出，下次启动时也会自动清理。").foregroundStyle(ChirpTheme.secondary)
+                #endif
             }
-            .logScreen("attachmentCache")
-            .formStyle(.grouped)
-            .messageNavigationTitle("存储与缓存")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-            .task { bytes = await Task.detached(priority: .utility) { [cache] in cache.size() }.value }
+            Section {
+                Label("清理会停止传输，当前聊天中的附件将无法再打开。另存的文件会保留。", systemImage: "info.circle")
+                    .foregroundStyle(ChirpTheme.secondary).fixedSize(horizontal: false, vertical: true)
+                    #if os(macOS)
+                    .lineSpacing(3).padding(.vertical, 4)
+                    #else
+                    .font(.callout).padding(.vertical, 6)
+                    #endif
+                Button(role: .destructive) { confirmingClear = true } label: {
+                    MessageLabel("清空全部附件缓存", systemImage: "trash")
+                        #if os(iOS)
+                        .phoneDestructiveLabel()
+                        #endif
+                }
+                #if os(macOS)
+                .macDestructiveAction()
+                #endif
+                .disabled(busy || bytes == nil)
+                .accessibilityIdentifier("clear-attachment-cache")
+                .chirpConfirmation("清空所有房间的附件缓存？", isPresented: $confirmingClear) {
+                    Button("清空全部附件缓存", role: .destructive, action: clear)
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("这会取消传输，当前聊天中的附件也将无法打开。语音、文字消息和另存的文件会保留。")
+                }
+                if busy { ProgressView("正在清理附件") }
+                if didClear {
+                    MessageLabel("附件缓存已清空", systemImage: "checkmark.circle").foregroundStyle(ChirpTheme.success.foreground)
+                        .accessibilityIdentifier("attachment-cache-cleared")
+                }
+                if let error { ChirpFailureNotice(error) }
+            }
         }
-        #if os(macOS)
-        .frame(width: 480, height: 380)
+        .messageNavigationTitle("附件缓存")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
         #endif
+        .task {
+            ClientLog.shared.record(.navigation, "attachmentCache")
+            await measure()
+        }
+    }
+
+    private func measure() async {
+        bytes = await Task.detached(priority: .utility) { [cache] in cache.size() }.value
     }
 
     private func clear() {
-        guard !busy else { return }; busy = true; didClear = false; error = nil
+        // Even an empty disk cache can have transfers in progress.
+        guard !busy else { return }
+        busy = true
+        didClear = false
+        error = nil
         Task {
             do {
                 try await Task.detached(priority: .utility) { [cache] in try cache.clearAll() }.value
-                NotificationCenter.default.post(name: AttachmentCache.didClear, object: nil)
                 ClientLog.shared.record(.settings, "clearAttachmentCache", outcome: .succeeded)
-                bytes = cache.size(); didClear = true
+                didClear = true
             } catch {
-                // Leases are revoked even when deleting a file fails.
-                NotificationCenter.default.post(name: AttachmentCache.didClear, object: nil)
                 ClientLog.shared.record(.settings, "clearAttachmentCache", outcome: .failed, failure: ClientFailure(.attachmentCacheFailed))
                 self.error = ClientFailure(.attachmentCacheFailed)
             }
+            // Leases are revoked even when deleting a file fails.
+            NotificationCenter.default.post(name: AttachmentCache.didClear, object: nil)
+            await measure()
             busy = false
         }
     }
 }
 
-#Preview("存储与缓存") {
-    AttachmentCacheSettingsView(cache: AttachmentCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+#Preview("附件缓存") {
+    NavigationStack {
+        AttachmentCacheSettingsView(cache: AttachmentCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+    }
 }

@@ -25,44 +25,46 @@ import androidx.compose.ui.unit.dp
 private const val SegmentBreakId = "chirp_settings_segment_break"
 
 @Composable
-internal fun SettingsGroup(
+private fun SettingsHeading(title: String?) {
+    if (title != null) Text(
+        title,
+        Modifier.padding(start = 14.dp, top = 10.dp, bottom = 2.dp).semantics { heading() },
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.primary,
+    )
+}
+
+@Composable
+internal fun SettingsCard(
+    modifier: Modifier = Modifier,
     title: String? = null,
-    inset: Boolean = false,
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    if (title != null) {
-        Text(
-            title,
-            Modifier.padding(start = 14.dp, top = 10.dp, bottom = 2.dp).semantics { heading() },
-            style = MaterialTheme.typography.titleSmall,
-            color = colors.primary,
-        )
-    }
-    if (inset) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
-            color = containerColor,
-            contentColor = colors.onSurface,
-        ) {
-            Column(
-                modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                ProvideTextStyle(MaterialTheme.typography.bodyMedium) { content() }
-            }
+    SettingsHeading(title)
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = containerColor,
+        contentColor = contentColorFor(containerColor),
+    ) {
+        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ProvideTextStyle(MaterialTheme.typography.bodyMedium) { content() }
         }
-        return
     }
+}
 
+@Composable
+internal fun SettingsGroup(title: String? = null, content: @Composable () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val containerColor = colors.surfaceContainerLow
+    SettingsHeading(title)
     var segments by remember { mutableStateOf<List<IntRange>>(emptyList()) }
     val outerShape = RoundedCornerShape(24.dp)
     CompositionLocalProvider(LocalContentColor provides colors.onSurface) {
         ProvideTextStyle(MaterialTheme.typography.bodyMedium) {
             Layout(
-                content = { ColumnScopeInstance.content() },
+                content = content,
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(outerShape)
@@ -123,13 +125,6 @@ internal fun SettingsGroup(
             }
         }
     }
-}
-
-private object ColumnScopeInstance : ColumnScope {
-    override fun Modifier.weight(weight: Float, fill: Boolean): Modifier = this
-    override fun Modifier.align(alignment: androidx.compose.ui.Alignment.Horizontal): Modifier = this
-    override fun Modifier.alignBy(alignmentLineBlock: (androidx.compose.ui.layout.Measured) -> Int): Modifier = this
-    override fun Modifier.alignBy(alignmentLine: androidx.compose.ui.layout.VerticalAlignmentLine): Modifier = this
 }
 
 @Composable

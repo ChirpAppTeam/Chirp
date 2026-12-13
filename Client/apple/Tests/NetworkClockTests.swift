@@ -102,7 +102,7 @@ private func ntpReply(nonce: Data) -> Data {
         #expect(fixture.attempts == 4 && clock.isReadyNow())
     }
 
-    @Test func multipleWindowsShareAnInFlightQuery() async {
+    @Test func cancelledLoginCannotProceedWhenAnotherWindowFinishesChecking() async throws {
         let fixture = ClockFixture()
         let (replies, sender) = AsyncStream<[NetworkTimeSample]>.makeStream()
         let clock = NetworkClock(wallNow: { fixture.wall }, instant: { fixture.now }, query: {
@@ -110,13 +110,15 @@ private func ntpReply(nonce: Data) -> Data {
             var iterator = replies.makeAsyncIterator()
             return await iterator.next() ?? []
         })
-        let first = Task.immediate { await clock.check() }
+        let first = Task.immediate { try await clock.verify() }
         let second = Task.immediate { await clock.check(manual: true) }
         #expect(clock.status == .checking && !clock.canRetry)
+        first.cancel()
         sender.yield([fixture.sample()])
         sender.finish()
-        await first.value
+        await #expect(throws: CancellationError.self) { try await first.value }
         await second.value
+        try await clock.verify()
         #expect(fixture.attempts == 1 && clock.isReadyNow())
     }
 

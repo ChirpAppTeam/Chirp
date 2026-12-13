@@ -30,6 +30,19 @@ internal static class CaptureHandoffChecks
                 lastOld = frame.At;
             }
             var next = $"group-{revision}";
+            if (revision == 4)
+            {
+                // A valid switch can arrive before the new send grant.
+                if (!audio.Renew(entry, next, 0, revision, group, AudioService.Now + 1000) ||
+                    !audio.Capturing(next) || audio.Permitted(entry, next))
+                    throw new InvalidOperationException("Receive-only handoff opened the sender or lost the recorder");
+                await Task.Delay(120, timeout.Token);
+                while (frames.Reader.TryRead(out var held))
+                {
+                    if (held.Group != group) throw new InvalidOperationException("Recorded in the permit gap");
+                    lastOld = held.At;
+                }
+            }
             if (!audio.Renew(entry, next, AudioService.Now + 3000, revision, group) || !audio.Capturing(next))
                 throw new InvalidOperationException("Recorder did not rebind to the prepared group");
             while (true)

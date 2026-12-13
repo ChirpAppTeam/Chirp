@@ -1,310 +1,200 @@
-import Foundation
-import CryptoKit
 import ChirpMLS
+import Foundation
 
-struct GroupConfiguration: Decodable, Sendable {
-    let roomID: String
-    let protocolName: String
-    let serverID: String
-    let heartbeatMS: Int
-    let leaseRefreshMS: Int
-    let maxLeaseMS: Int
-    let smoothRotation: Bool
-    let smoothJoin: Bool
-    let identityPolicy: V5RoomPolicy
-    func validate(roomID requested: String, passkeyOrigin: URL) throws {
-        guard roomID == requested, protocolName == VoiceRooms.keyProtocol, !serverID.isEmpty,
-              heartbeatMS == 2_000, maxLeaseMS == 3_000, leaseRefreshMS == 1_000,
-              smoothRotation, smoothJoin,
-              identityPolicy == .mutual(origin: ServerAddress.identityOrigin(passkeyOrigin), roomID: requested) else {
-            throw ClientFailure(.groupProtocolMismatch)
+extension ClientFailure {
+    // A denial or identity failure always wins, even with an unexpected
+    // HTTP status. Only these request-local failures can spare a live round.
+    var isTransientRoomFailure: Bool {
+        let transient = httpStatus == 409 || httpStatus == 429 || httpStatus == 503
+        switch ClientErrorCode(rawValue: code) {
+        case .tunnelBusy, .networkTimeout, .networkFailure, .networkUnavailable: return httpStatus == nil || transient
+        case .conflict, .maintenance, .httpFailure, .internalError: return transient
+        default: return false
         }
     }
 
-    enum CodingKeys: String, CodingKey {
-        case roomID = "room_id", protocolName = "protocol", serverID = "server_id", heartbeatMS = "heartbeat_ms", maxLeaseMS = "max_lease_ms", leaseRefreshMS = "lease_refresh_ms", smoothRotation = "smooth_rotation", smoothJoin = "smooth_join", identityPolicy = "identity_policy"
+    var canRetryPermit: Bool {
+        if httpStatus != nil { return self == ClientFailure(.tunnelBusy, httpStatus: 429) }
+        switch ClientErrorCode(rawValue: code) {
+        case .networkTimeout, .networkFailure, .networkUnavailable, .tunnelBusy, .groupLeaseExpired: return true
+        default: return false
+        }
     }
 }
 
-struct GroupSnapshot: Decodable, Sendable {
-    let roomID: String
-    let protocolName: String
-    let serverID: String
-    let sessionID: String
-    let generation: UInt64
-    let phase: String
-    let leader: String
-    let members: [MLSPeer]
-    let welcome: String
-    let confirmation: String
+struct RoundReplacement: Error {
+    let round: String
+    let hash: Data
+}
+
+struct MediaPermit {
+    static let refreshMS: UInt64 = 1_000
+    static let maximumMS: UInt64 = 3_000
+
+    let deadline: ContinuousClock.Instant
+    let boxes: CBOR
+    let ttl: UInt64
+    let rotation: RoomRotation
+
+    init(_ response: CBOR, round: String, peerCount: Int, requested: ContinuousClock.Instant,
+         now: ContinuousClock.Instant = .now) throws {
+        guard case .map(let fields) = response, fields["round"] == .text(round), fields["refresh_ms"] == .uint(Self.refreshMS),
+              case .uint(let ms) = fields["ttl_ms"], case .array(let reports) = fields["audio_boxes"],
+              (0..<10).contains(peerCount), reports.count == peerCount,
+              reports.allSatisfy({ $0 == .null || (try? $0.blob.count) == 37 }),
+              let details = fields["rotation"] else {
+            throw ClientFailure(.invalidMediaLease)
+        }
+        deadline = try mediaDeadline(requestStartedAt: requested, milliseconds: ms, now: now)
+        do {
+            rotation = try RoomRotation(details, round: round, requested: requested, expires: deadline)
+        } catch {
+            throw ClientFailure(.invalidMediaLease)
+        }
+        boxes = .array(reports)
+        ttl = ms
+    }
+}
+
+extension APIClient {
+    func sendPair(_ admission: RoomAdmission, session: Data, round: String, peer: Data, flight: Int, data: Data) async throws {
+        _ = try await group(admission, "pair", round: round, fields: [
+            "session": .bytes(session), "peer": .text(peer.hexString), "flight": .uint(UInt64(flight)), "data": .bytes(data)
+        ])
+    }
+
+    func group(_ admission: RoomAdmission, _ op: String, round: String? = nil,
+               fields: [String: CBOR] = [:]) async throws -> CBOR {
+        var q = admission.fields
+        if let round { q["round"] = .text(round) }
+        // Empty creator packages and singleton tags are omitted on the wire.
+        for (key, value) in fields where value != .bytes(Data()) { q[key] = value }
+        return try await post("/room/group/" + op, q)
+    }
+
+    func permit(_ admission: RoomAdmission, session: Data, round: String, boxes: CBOR,
+                requested: ContinuousClock.Instant = .now) async throws -> MediaPermit {
+        var fields = admission.fields
+        fields["session"] = .bytes(session)
+        fields["round"] = .text(round)
+        fields["audio_boxes"] = boxes
+        let peerCount = try boxes.items.count
+        let (status, response) = try await request("/room/group/permit", .map(fields),
+                                                   deadline: requested + .milliseconds(MediaPermit.maximumMS))
+        if status == 409, case .map(let reply) = response, reply["code"] == .text("ROUND_REPLACED") {
+            guard Set(reply.keys) == ["code", "session", "entry_id", "round", "replacement", "hash"],
+                  reply["session"] == .bytes(session), reply["entry_id"] == .text(admission.entryID),
+                  reply["round"] == .text(round), case .text(let next) = reply["replacement"], next != round,
+                  (try? Data(hex: next, count: 32)) != nil, case .bytes(let hash) = reply["hash"], hash.count == 48
+            else { throw ClientFailure(.invalidMediaLease) }
+            throw RoundReplacement(round: next, hash: hash)
+        }
+        guard status == 200 else { throw failure(status, response) }
+        guard case .map(let reply) = response, reply["session"] == .bytes(session),
+              reply["entry_id"] == .text(admission.entryID) else { throw ClientFailure(.invalidMediaLease) }
+        return try MediaPermit(response, round: round, peerCount: peerCount, requested: requested)
+    }
+}
+
+enum ReleasedPlace: String { case reservation, admission, absent }
+
+extension APIClient {
+    func leaveRoom(_ admission: RoomAdmission) async throws -> ReleasedPlace {
+        // A lost reply can be checked by repeating this exact idempotent
+        // withdrawal. "absent" confirms release but says nothing about order.
+        let reply: CBOR
+        do { reply = try await post("/room/leave", admission.fields) }
+        catch {
+            let failure = ClientFailure.capture(error)
+            guard isOpen, failure.isTransientRoomFailure else { throw error }
+            reply = try await post("/room/leave", admission.fields)
+        }
+        guard try reply.field("entry_id").string == admission.entryID,
+              let released = try ReleasedPlace(rawValue: reply.field("released").string)
+        else { throw ClientFailure(.invalidResponse) }
+        return released
+    }
+}
+
+/// One sender per visible request and roster revision. Sequence numbers belong
+/// to a direction of one pair. Assign them before suspending for any HTTP I/O.
+@MainActor final class WaitingReports {
+    private struct Answer {
+        let peer: RoomMember
+        let result: TrustResult
+        let sequence: UInt64
+        var acknowledged = false
+
+        var wire: CBOR {
+            .map(["peer": .text(peer.entry.hexString), "device": .bytes(peer.device),
+                  "seq": .uint(sequence), "result": .text(result.rawValue)])
+        }
+    }
+
+    let session: Data
     let revision: UInt64
-    let suspended: Bool
-    var keyEpoch: UInt64?
-    var rotationRevision: UInt64?
-    var joinCandidate: JoinCandidate?
-    var joinSource: UInt64?
-    var firstSlot: Int32?
-    func slot(for epoch: UInt64) -> Int32 { (firstSlot ?? 0) ^ Int32(epoch % 2) }
-    var rotation: GroupRotation?
-    let identityPolicy: V5RoomPolicy
-    var groupID: String { "\(roomID)/\(serverID)/\(sessionID)/\(generation)" }
-    let roomInformation: GroupRoomInformation
-    var requestStartedAt: ContinuousClock.Instant?
-    var rosterBindings: Set<String> { Set(members.compactMap { $0.binding?.digest }) }
+    private var answers = [Data: Answer]()
+    private var sending: Task<Void, Never>?
 
-    func isStale(comparedTo previous: GroupSnapshot) throws -> Bool {
-        guard sessionID == previous.sessionID else { throw ClientFailure(.groupMembershipLost) }
-        let stale = revision < previous.revision || (revision == previous.revision && (rotationRevision ?? 0) < (previous.rotationRevision ?? 0))
-        if generation == previous.generation {
-            let phases = ["collecting", "welcoming", "confirming", "ready"]
-            guard (firstSlot ?? 0) == (previous.firstSlot ?? 0), (joinSource ?? 0) == (previous.joinSource ?? 0),
-                  leader == previous.leader, rosterBindings == previous.rosterBindings,
-                  revision != previous.revision || (phase == previous.phase && suspended == previous.suspended),
-                  let stage = phases.firstIndex(of: phase), let priorStage = phases.firstIndex(of: previous.phase),
-                  stale || stage >= priorStage,
-                  stale || previous.confirmation.isEmpty || confirmation == previous.confirmation else {
-                throw ClientFailure(.groupMembershipLost)
-            }
-        } else {
-            guard generation < previous.generation ? revision < previous.revision : revision > previous.revision else {
-                throw ClientFailure(.groupMembershipLost)
-            }
-        }
-        return stale
+    init(_ snapshot: GroupSnapshot) {
+        session = snapshot.session
+        revision = snapshot.revision
     }
-    enum CodingKeys: String, CodingKey {
-        case generation, phase, leader, members, welcome, confirmation
-        case roomID = "room_id", protocolName = "protocol", serverID = "server_id", sessionID = "session_id", revision, suspended
-        case keyEpoch = "key_epoch", rotationRevision = "rotation_revision", rotation
-        case joinCandidate = "join_candidate", firstSlot = "first_slot", joinSource = "join_source"
-        case identityPolicy = "identity_policy"
-        case roomInformation = "room_information"
+
+    func cancel() {
+        sending?.cancel()
+        sending = nil
     }
-}
 
-struct GroupRotation: Decodable, Sendable {
-    let epoch: UInt64
-    let phase: String
-    let members: [MLSPeer]
-    let welcome: String
-    let confirmation: String
-    func groupID(in snapshot: GroupSnapshot) -> String { "\(snapshot.groupID)/key/\(epoch)" }
-
-}
-
-struct GroupRequest: Encodable {
-    var roomID: String
-    var entryID: String
-    var serverID: String
-    var sessionID = ""
-    var generation: UInt64 = 0
-    var operation: String
-    var keyPackage: String?
-    var welcome: String?
-    var confirmation: String?
-    var revision: UInt64?
-    var smoothRotation: Bool?
-    var smoothJoin: Bool?
-    var joinGeneration: UInt64?
-    var consent: JoinConsent?
-    var keyEpoch: UInt64?
-    var binding: V5EntryBinding?
-    var offer: V5RoundProof?
-    var ready: V5ReadyProof?
-    var logOperation: StaticString {
-        switch operation {
-        case "join": "groupJoin"
-        case "leave": "groupLeave"
-        case "refresh": "groupRefresh"
-        case "snapshot": "groupSnapshot"
-        case "heartbeat": "groupHeartbeat"
-        case "lease": "mediaLease"
-        case "watch": "groupEvents"
-        case "package": "groupKeyPackage"
-        case "publish": "groupPublish"
-        case "ack": "groupAcknowledge"
-        case "rotation_package": "rotationPackage"
-        case "rotation_publish": "rotationPublish"
-        case "rotation_ack": "rotationAcknowledge"
-        case "rotation_activate": "rotationActivate"
-        default: "groupAction"
+    // Wait only on the friend task. Never block the event stream or permit renewal.
+    func requireMissing(_ entry: Data) async throws {
+        if answers[entry]?.acknowledged != true { await sending?.value }
+        guard let answer = answers[entry], answer.result == .missing, answer.acknowledged else {
+            throw ClientFailure(.groupStateChanged)
         }
     }
 
-    enum CodingKeys: String, CodingKey {
-        case generation, operation, welcome, confirmation, revision, binding, offer, ready
-        case roomID = "room_id", entryID = "entry_id", serverID = "server_id", sessionID = "session_id", keyPackage = "key_package"
-        case smoothJoin = "smooth_join", joinGeneration = "join_generation", consent = "join_consent"
-        case smoothRotation = "smooth_rotation", keyEpoch = "key_epoch"
-    }
-}
-
-enum GroupRequestError: LocalizedError, ClientFailureProviding {
-    case conflict(String), unavailable, throttled(Int)
-    var temporarilyUnavailable: Bool { if case .unavailable = self { true } else { false } }
-    var clientFailure: ClientFailure {
-        switch self {
-        case .conflict("ADMISSION_EXPIRED"): ClientFailure(.admissionExpired, httpStatus: 409)
-        case .conflict: ClientFailure(.groupStateChanged)
-        case .unavailable: ClientFailure(.groupUnavailable)
-        case let .throttled(seconds): ClientFailure(.groupRequestRejected, retryAfter: seconds)
+    func update(_ request: WaitingRequest, api: APIClient, admission: RoomAdmission, trust: RoomTrust,
+                pendingSaves: Set<Data> = [], retryPending: Bool, failed: @escaping (Error) -> Void) throws {
+        let peers = request.id == admission.entry ? request.pairs.map(\.member) : [request.applicant]
+        var changed = false
+        for peer in peers {
+            var result = trust.result(for: peer)
+            if result == .trusted && pendingSaves.contains(peer.entry) { result = .missing }
+            let old = answers[peer.entry]
+            guard old?.result != result else { continue }
+            let previous = old?.sequence ?? 0
+            guard previous < UInt64.max else { throw MLSError.invalid }
+            answers[peer.entry] = Answer(peer: peer, result: result, sequence: previous + 1)
+            changed = true
         }
-    }
-    var errorDescription: String? { clientFailure.errorDescription }
-}
-
-struct GroupTransport: Sendable {
-    let baseURL: URL
-    let credential: String
-    let identity: String
-    let admission: RoomAdmission
-    let native: MLSClient
-    let publicKey: String
-    private let session: HTTPDataSession
-
-    init(baseURL: URL, login: ClientSession, admission: RoomAdmission, native: MLSClient, publicKey: String) {
-        self.baseURL = baseURL; credential = login.credential; identity = admission.identity; self.admission = admission
-        self.native = native; self.publicKey = publicKey
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 2
-        configuration.timeoutIntervalForResource = 3
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil; configuration.urlCache = nil
-        session = HTTPDataSession(configuration: configuration)
-    }
-
-    func configuration() async throws -> GroupConfiguration {
-        var request = URLRequest(url: baseURL.appendingPathComponent("rooms/\(admission.roomID)/config"))
-        request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
-        return try JSONDecoder().decode(GroupConfiguration.self, from: await response(request))
-    }
-
-    func snapshot(_ action: GroupRequest) async throws -> GroupSnapshot {
-        let request = try await signedRequest(action, endpoint: "action")
-        let started = ContinuousClock.now
-        var result = try JSONDecoder().decode(GroupSnapshot.self, from: await response(request, operation: action.logOperation))
-        result.requestStartedAt = started
-        return result
-    }
-
-    func admissionAction(_ action: GroupRequest, until deadline: ContinuousClock.Instant) async throws -> JoinReply {
-        guard deadline > .now else { throw ClientFailure(.joinWaitExpired) }
-        return try await withThrowingTaskGroup(of: JoinReply.self) { group in
-            defer { group.cancelAll() }
-            group.addTask { try await admissionAction(action) }
-            group.addTask {
-                try await Task.sleep(until: deadline)
-                throw ClientFailure(.joinWaitExpired)
-            }
-            guard let result = try await group.next() else { throw CancellationError() }
-            return result
-        }
-    }
-
-    func admissionAction(_ action: GroupRequest) async throws -> JoinReply {
-        try Task.checkCancellation()
-        let request = try await signedRequest(action, endpoint: "action")
-        try Task.checkCancellation()
-        let data = try await response(request, operation: action.logOperation)
-        let reply = try JSONDecoder().decode(JoinReply.self, from: data)
-        guard reply.roomID == admission.roomID, reply.protocolName == VoiceRooms.keyProtocol,
-              reply.serverID == action.serverID else { throw ClientFailure(.invalidGroupResponse) }
-        return reply
-    }
-
-    func pulse(_ action: GroupRequest) async throws -> (GroupPulse, ContinuousClock.Instant) {
-        let request = try await signedRequest(action, endpoint: "action")
-        let started = ContinuousClock.now
-        return (try JSONDecoder().decode(GroupPulse.self, from: await response(request, operation: action.logOperation)), started)
-    }
-
-    func events(_ action: GroupRequest) async throws -> HTTPEventConnection {
-        var request = try await signedRequest(action, endpoint: "events")
-        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        request.timeoutInterval = 15
-        try Task.checkCancellation()
-        return HTTPEventConnection(request: request, operation: action.logOperation)
-    }
-
-    private func signedRequest(_ action: GroupRequest, endpoint: String) async throws -> URLRequest {
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-        let body = try encoder.encode(action)
-        let timestamp = String(Int64(Date().timeIntervalSince1970)), nonce = UUID().uuidString
-        let hash = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
-        let proof = Data("Chirp group request v5\n\(identity)\nPOST\n/v1/group/rooms/\(admission.roomID)/\(endpoint)\n\(timestamp)\n\(nonce)\n\(hash)".utf8)
-        var request = URLRequest(url: baseURL.appendingPathComponent("rooms/\(admission.roomID)/\(endpoint)"))
-        request.httpMethod = "POST"; request.httpBody = body
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
-        request.setValue(timestamp, forHTTPHeaderField: "X-Chirp-Time")
-        request.setValue(nonce, forHTTPHeaderField: "X-Chirp-Nonce")
-        request.setValue(publicKey, forHTTPHeaderField: "X-Chirp-Key")
-        request.setValue(try await native.sign(proof), forHTTPHeaderField: "X-Chirp-Signature")
-        return request
-    }
-
-    func close() { session.close() }
-
-    private func response(_ request: URLRequest, operation: StaticString = #function) async throws -> Data {
-        let (data, result) = try await session.data(for: request, maxBytes: 256 * 1024, operation: operation)
-        guard let response = result as? HTTPURLResponse, data.count <= 256 * 1024 else { throw ClientFailure(.invalidGroupResponse) }
-        if response.statusCode == 401 { throw APIError.unauthorized }
-        if response.statusCode == 403 { throw ClientFailure(.groupIdentityInvalid) }
-        if response.statusCode == 503 || response.statusCode == 429 {
-            let failure = ClientFailure.response(data: data, status: response.statusCode,
-                                                 retryAfter: response.value(forHTTPHeaderField: "Retry-After"))
-            if failure.code == ClientErrorCode.maintenanceActive.rawValue || failure.code == ClientErrorCode.joinQueueFull.rawValue {
-                throw failure
+        if changed { cancel() }
+        guard sending == nil, changed || retryPending else { return }
+        let pending = peers.compactMap { answers[$0.entry] }.filter { !$0.acknowledged }
+        guard !pending.isEmpty else { return }
+        let fields: [String: CBOR] = [
+            "session": .bytes(session), "roster_revision": .uint(revision), "request_id": .text(request.id.hexString),
+            "results": .array(pending.map(\.wire))
+        ]
+        let deadline = min(request.expires, trust.expires)
+        sending = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            guard deadline > .now else { self?.sending = nil; return }
+            do {
+                let reply = try await api.group(admission, "report", fields: fields)
+                guard !Task.isCancelled, let self else { return }
+                guard reply == .map([:]) else { throw ClientFailure(.invalidResponse) }
+                for answer in pending { answers[answer.peer.entry]?.acknowledged = true }
+                sending = nil
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                sending = nil
+                // A withdrawal or roster change can overtake this request.
+                // Only the room stream/heartbeat decides our own membership.
+                let failure = ClientFailure.capture(error)
+                if failure.isTransientRoomFailure || (failure.httpStatus == 403 && failure.code == ClientErrorCode.denied.rawValue) { return }
+                failed(error)
             }
         }
-        if response.statusCode == 409 {
-            struct Failure: Decodable { struct Detail: Decodable { let code: String }; let error: Detail }
-            let code = (try? JSONDecoder().decode(Failure.self, from: data).error.code) ?? "GROUP_CONFLICT"
-            throw GroupRequestError.conflict(code)
-        }
-        if response.statusCode >= 500 { throw GroupRequestError.unavailable }
-        if response.statusCode == 429 {
-            throw GroupRequestError.throttled(min(3, max(1, Int(response.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 1)))
-        }
-        guard response.statusCode == 200 else { throw ClientFailure(.groupRequestRejected) }
-        return data
-    }
-}
-
-
-struct GroupPulse: Decodable, Sendable {
-    let roomID: String
-    let protocolName: String
-    let serverID: String
-    let sessionID: String
-    let generation: UInt64
-    let revision: UInt64
-    let phase: String
-    let suspended: Bool
-    let leaseMS: Int
-    var keyEpoch: UInt64?
-    var rotationRevision: UInt64?
-    var joinSource: UInt64?
-    let roomInformation: GroupRoomInformation
-    var groupID: String { "\(roomID)/\(serverID)/\(sessionID)/\(generation)" }
-    enum CodingKeys: String, CodingKey {
-        case generation, revision, phase, suspended
-        case roomID = "room_id", protocolName = "protocol", serverID = "server_id", sessionID = "session_id", leaseMS = "lease_ms"
-        case keyEpoch = "key_epoch", rotationRevision = "rotation_revision"
-        case joinSource = "join_source", roomInformation = "room_information"
-    }
-
-    func validate(expected: GroupSnapshot, grantingLease: Bool, expectedKeyEpoch: UInt64 = 0) throws {
-        guard roomID == expected.roomID, protocolName == VoiceRooms.keyProtocol, serverID == expected.serverID,
-              sessionID == expected.sessionID, generation >= expected.generation, revision >= expected.revision,
-              generation == expected.generation || revision > expected.revision,
-              (0...3_000).contains(leaseMS), ["collecting", "welcoming", "confirming", "ready"].contains(phase),
-              phase == "ready" || leaseMS == 0, !suspended || leaseMS == 0 else { throw ClientFailure(.invalidGroupResponse) }
-        if grantingLease {
-            guard (joinSource ?? 0) == (expected.joinSource ?? 0), groupID == expected.groupID, revision == expected.revision, phase == "ready", !suspended, leaseMS > 0,
-                  (keyEpoch ?? 0) == expectedKeyEpoch else {
-                throw ClientFailure(.invalidMediaLease)
-            }
-        } else if leaseMS != 0 { throw ClientFailure(.invalidMediaLease) }
     }
 }

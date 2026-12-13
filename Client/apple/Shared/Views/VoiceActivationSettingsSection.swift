@@ -1,85 +1,115 @@
 import SwiftUI
 
 struct VoiceActivationSettingsSection: View {
-    @ObservedObject private var call: CallController
-    @ObservedObject private var audio: CallAudioController
-    @ObservedObject private var activation: VoiceActivationController
-
-    init(call: CallController) {
-        self.call = call; audio = call.audio; activation = call.voiceActivation
-    }
-
-    private var hasInput: Bool {
-        activation.reading.isProcessing &&
-            (audio.testPhase == .measuring || (call.isConnected && !call.isMuted))
-    }
+    @ObservedObject var activation: VoiceActivationController
+    let capturing: Bool
+    let muted: Bool
+    var testing = false
 
     private var status: LocalizedMessage {
-        if call.hasSession && call.isMuted { return "麦克风已静音" }
-        if !hasInput { return "开启麦克风或开始本机测试以查看电平" }
+        if muted { return "麦克风已静音" }
+        if !capturing || !activation.reading.isProcessing { return "等待麦克风输入" }
         if !activation.settings.enabled { return "语音激活已关闭" }
         return activation.reading.isOpen ? "已激活" : "等待声音超过阈值"
     }
 
     var body: some View {
-        Section("语音激活") {
+        Section {
             Toggle(isOn: Binding(get: { activation.settings.enabled }, set: activation.setEnabled)) {
+                #if os(iOS)
+                MessageLabel("启用语音激活", systemImage: "waveform")
+                    .labelStyle(PhoneSectionIcon(colors: ChirpTheme.teal))
+                #else
                 MessageText("启用语音激活")
+                #endif
             }
             .accessibilityIdentifier("voice-activation-enabled")
-            LabeledContent {
-                Text("\(Int(activation.settings.thresholdDBFS)) dBFS").monospacedDigit()
-            } label: { MessageText("激活阈值") }
-            Slider(value: Binding(get: { activation.settings.thresholdDBFS }, set: activation.setThreshold),
-                   in: VoiceActivationSettings.thresholdRange, step: 1) {
-                MessageText("激活阈值")
-            } onEditingChanged: { editing in
-                if !editing { ClientLog.shared.record(.audio, "changeActivationThreshold") }
-            }
-            .disabled(!activation.settings.enabled)
-            .accessibilityIdentifier("voice-activation-threshold")
-            HStack {
-                MessageText("更灵敏")
-                Spacer()
-                MessageText("更安静")
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    MessageText("输入电平")
-                    Spacer()
-                    if hasInput {
-                        Text("\(Int(activation.reading.inputDBFS.rounded())) dBFS").monospacedDigit()
-                    } else { Text("—") }
+            if activation.settings.enabled {
+                VStack(spacing: 8) {
+                    LabeledContent("激活阈值") {
+                        Text(verbatim: "\(Int(activation.settings.thresholdDBFS)) dBFS").monospacedDigit()
+                            .foregroundStyle(ChirpTheme.secondary)
+                    }
+                    Slider(value: Binding(get: { activation.settings.thresholdDBFS }, set: activation.setThreshold),
+                           in: VoiceActivationSettings.thresholdRange, step: 1) {
+                        MessageText("激活阈值")
+                    } onEditingChanged: { editing in
+                        if !editing { ClientLog.shared.record(.audio, "changeActivationThreshold") }
+                    }
+                    .labelsHidden()
+                    #if os(iOS)
+                    .frame(minHeight: 44)
+                    #endif
+                    .accessibilityValue(Text(verbatim: "\(Int(activation.settings.thresholdDBFS)) dBFS"))
+                    .accessibilityIdentifier("voice-activation-threshold")
+                    HStack {
+                        MessageText("更灵敏")
+                        Spacer()
+                        MessageText("更不易触发")
+                    }
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
                 }
-                .font(.caption).foregroundStyle(.secondary)
-                AudioInputLevelMeter(level: hasInput ? activation.reading.level : 0,
-                    isOpen: activation.settings.enabled && activation.reading.isOpen,
-                    thresholdDBFS: activation.settings.enabled ? activation.settings.thresholdDBFS : nil)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("输入电平")
-                .accessibilityValue(hasInput ? "\(Int(activation.reading.inputDBFS.rounded())) dBFS" : "—")
-                .accessibilityIdentifier("voice-activation-level")
-                MessageText(status).font(.caption)
+                Text("轻声说话时声音断续，就向左调。环境声容易触发时，向右调。调整会立即生效并保存在本机。")
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
+            }
+            if !testing {
+                VoiceInputMeter(activation: activation, capturing: capturing, identifier: "voice-activation-level")
+            }
+            if !testing || activation.settings.enabled {
+                let active = !muted && capturing && activation.settings.enabled
+                    && activation.reading.isProcessing && activation.reading.isOpen
+                MessageLabel(status, systemImage: muted ? "mic.slash.fill" : active ? "waveform" : "mic")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(active ? ChirpTheme.success.foreground : ChirpTheme.secondary)
                     .accessibilityIdentifier("voice-activation-status")
             }
-            MessageText("适用于所有音频预设，调整后立即生效并保存在本机。提高阈值可减少底噪触发；轻声说话被截断时，请降低阈值。")
-                .font(.caption).foregroundStyle(.secondary)
-            MessageText("等待激活时麦克风仍在采集。手动静音始终优先；说话时的背景噪音仍由音频预设处理。")
-                .font(.caption).foregroundStyle(.secondary)
+        } footer: {
+            #if os(iOS)
+            Text("声音超过阈值时才会激活。等待时麦克风仍在采集，如需静音，请手动关闭麦克风。")
+                .foregroundStyle(ChirpTheme.secondary)
+            #else
+            Text("开启后，声音超过阈值才会激活。等待时麦克风仍在采集。通话中要确保对方听不到声音，请手动静音。").foregroundStyle(ChirpTheme.secondary)
+            #endif
         }
+    }
+}
+
+struct VoiceInputMeter: View {
+    @ObservedObject var activation: VoiceActivationController
+    let capturing: Bool
+    let identifier: String
+
+    var body: some View {
+        let reading = activation.reading
+        let hasInput = capturing && reading.isProcessing
+        let value = hasInput ? "\(Int(reading.inputDBFS.rounded())) dBFS" : "—"
+        VStack(spacing: 8) {
+            LabeledContent("输入音量") { Text(verbatim: value).monospacedDigit().foregroundStyle(ChirpTheme.secondary) }
+            AudioInputLevelMeter(level: hasInput ? reading.level : 0,
+                                 isOpen: hasInput && activation.settings.enabled && reading.isOpen,
+                                 thresholdDBFS: activation.settings.enabled ? activation.settings.thresholdDBFS : nil)
+        }
+        #if os(iOS)
+        .font(.subheadline.weight(.medium)).foregroundStyle(ChirpTheme.ink)
+        .padding(.vertical, 3)
+        #endif
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("输入音量")
+        .accessibilityValue(Text(verbatim: value))
+        .accessibilityIdentifier(identifier)
     }
 }
 
 /// Both settings meters use the same sampled reading, scale and animation.
 struct AudioInputLevelMeter: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let level: Double
     var isOpen = false
     var thresholdDBFS: Double?
 
     private var fillStyle: Color {
         if thresholdDBFS != nil && !isOpen {
-            return ChirpTheme.secondary.opacity(0.48)
+            return ChirpTheme.border
         }
         return ChirpTheme.accent
     }
@@ -91,7 +121,7 @@ struct AudioInputLevelMeter: View {
                     .fill(ChirpTheme.surfaceSubtle)
                     .overlay {
                         Capsule()
-                            .strokeBorder(ChirpTheme.border.opacity(0.65), lineWidth: 0.5)
+                            .strokeBorder(ChirpTheme.separator, lineWidth: 0.5)
                             .allowsHitTesting(false)
                     }
                     .frame(height: 10)
@@ -100,14 +130,15 @@ struct AudioInputLevelMeter: View {
                     .frame(width: max(0, geometry.size.width * level), height: 10)
                 if let thresholdDBFS {
                     Capsule()
-                        .fill(ChirpTheme.ink.opacity(0.78))
+                        .fill(ChirpTheme.ink)
                         .frame(width: 2.5, height: 14)
+                        .background { Capsule().inset(by: -1.5).fill(ChirpTheme.surface) }
                         .offset(x: max(0, (geometry.size.width - 2.5) * (thresholdDBFS + 80) / 80))
                 }
             }
             .frame(maxHeight: .infinity)
         }
         .frame(height: 14)
-        .animation(.linear(duration: 0.1), value: level)
+        .animation(reduceMotion ? nil : .linear(duration: 0.1), value: level)
     }
 }
