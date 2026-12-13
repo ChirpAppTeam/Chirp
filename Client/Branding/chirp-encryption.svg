@@ -1,0 +1,216 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1120" height="528" viewBox="0 0 1120 528" role="img" aria-labelledby="title desc">
+  <title id="title">Chirp V6 · OpenMLS E2EE and post-quantum TLS tunnels</title>
+  <desc id="desc">Alice and Bob derive chat and voice keys on their devices. Each has a separate
+    post-quantum TLS tunnel to the Chirp server for signaling and encrypted messages.
+    LiveKit forwards encrypted voice frames over a separate WebRTC connection.</desc>
+  <style>
+    svg { max-width: 100%; height: auto }
+    text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; text-anchor: middle; fill: #f3fbff }
+    .name { font-size: 27px; font-weight: 680 }
+    .protocol { font-size: 22px; font-weight: 550 }
+    .channel { font-size: 21px; font-weight: 580 }
+    .tunnel { fill: #7df3ed }
+    .voice { fill: #ffdc9c }
+    @media (max-width: 640px) {
+      .detail { display: none }
+      .name { font-size: 34px }
+      .channel, .protocol { font-size: 32px }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .stream { animation: flow 3s linear infinite }
+      .audio { animation: flow 2.1s linear infinite }
+      #bars path { animation: level 2.4s ease-in-out infinite }
+      #bars path + path { animation-delay: -.8s }
+      .glint { animation: shimmer 3s ease-in-out infinite }
+      @keyframes flow { to { stroke-dashoffset: -120 } }
+      @keyframes level {
+        20%, 75% { transform: scaleY(.64) }
+        40%, 90% { transform: scaleY(1.08) }
+        55% { transform: scaleY(.84) }
+      }
+      @keyframes shimmer { 50% { opacity: .34 } }
+    }
+  </style>
+  <defs>
+    <linearGradient id="sea" x2=".3" y2="1">
+      <stop stop-color="#061d35"/>
+      <stop offset=".56" stop-color="#063653"/>
+      <stop offset="1" stop-color="#041a32"/>
+    </linearGradient>
+    <radialGradient id="aura">
+      <stop stop-color="#16bce1" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#127fbd" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="light">
+      <stop stop-color="#fff5d9" stop-opacity=".9"/>
+      <stop offset=".3" stop-color="#ffc96a" stop-opacity=".34"/>
+      <stop offset="1" stop-color="#ffac38" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="glass" x2="0" y2="1">
+      <stop stop-color="#33ecf7" stop-opacity=".55"/>
+      <stop offset=".18" stop-color="#28bacd" stop-opacity=".1"/>
+      <stop offset=".55" stop-color="#57eeff" stop-opacity=".24"/>
+      <stop offset=".88" stop-color="#149bbd" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#88fff3" stop-opacity=".6"/>
+    </linearGradient>
+    <linearGradient id="metal" x1=".2" y1="0" x2=".65" y2="1">
+      <stop stop-color="#f4ffff"/>
+      <stop offset=".28" stop-color="#83b7d0"/>
+      <stop offset=".68" stop-color="#42637c"/>
+      <stop offset="1" stop-color="#c7edf6"/>
+    </linearGradient>
+    <linearGradient id="screen" x2=".35" y2="1">
+      <stop stop-color="#126695"/>
+      <stop offset=".55" stop-color="#073661"/>
+      <stop offset="1" stop-color="#085578"/>
+    </linearGradient>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2=".7">
+      <stop stop-color="#395a82"/>
+      <stop offset=".45" stop-color="#183853"/>
+      <stop offset="1" stop-color="#102b48"/>
+    </linearGradient>
+    <pattern id="dots" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="14" cy="14" r="1.1" fill="#85daff" opacity=".15"/>
+    </pattern>
+    <path id="swell" d="M-42 452Q18 382 119 435T337 503T523 555" fill="none" stroke="#5adeec"/>
+    <g id="tide" opacity=".18">
+      <use xlink:href="#swell"/>
+      <use xlink:href="#swell" y="9"/>
+      <use xlink:href="#swell" y="18"/>
+      <use xlink:href="#swell" y="27"/>
+      <use xlink:href="#swell" y="36"/>
+      <use xlink:href="#swell" y="45"/>
+      <use xlink:href="#swell" y="54"/>
+      <use xlink:href="#swell" y="63"/>
+      <use xlink:href="#swell" y="72"/>
+    </g>
+    <path id="star" d="M0 -9Q1 -1 7 0Q1 1 0 9Q-1 1 -7 0Q-1 -1 0 -9" fill="#fff6d8"/>
+    <clipPath id="frame"><rect width="1120" height="528" rx="19"/></clipPath>
+
+    <!-- Each phone holds a room key. The top bracket is the end-to-end relationship. -->
+    <g id="lock">
+      <path d="M-8 -2v-6a8 8 0 0 1 16 0v6" fill="none" stroke="#ffe1a6" stroke-width="4.3"/>
+      <rect x="-13" y="-4" width="26" height="21" rx="5" fill="#ffe1a6"/>
+      <path d="M0 4v5" stroke="#4a3d2c" stroke-width="4.5" stroke-linecap="round"/>
+    </g>
+    <g id="handset">
+      <rect x="-64" y="167" width="128" height="251" rx="26" fill="#021423" opacity=".65"/>
+      <rect x="-63" y="160" width="126" height="249" rx="25" stroke="url(#metal)" stroke-width="3" fill="#061629"/>
+      <rect x="-56" y="167" width="112" height="235" rx="19" fill="url(#screen)"/>
+      <rect x="-17" y="173" width="34" height="8" rx="4" fill="#031528"/>
+      <rect x="-18" y="393" width="36" height="3" rx="1.5" fill="#f6fbff"/>
+      <path d="M-56 310q28 -21 56 -5t56 -9v84q0 22 -20 22h-72q-20 0 -20 -22Z" fill="url(#glass)" opacity=".65"/>
+      <path d="M-56 320q25 -19 56 -5t56 -10" stroke="#70ecf0" opacity=".6" fill="none"/>
+      <path d="M-23 354v6m9 -13v20m9 -28v36m10 -28v20m9 -24v28m9 -19v10"
+            stroke="#ffdc9c" stroke-width="5" stroke-linecap="round" fill="none"/>
+      <path d="M0 160V80Q0 56 24 56H180" stroke="#f9db9a" stroke-width="2" fill="none"/>
+      <circle cy="117" r="41" fill="url(#light)" opacity=".58"/>
+      <circle cy="117" r="25" fill="#132e45" stroke="#f3ce8b" stroke-width="2"/>
+      <g transform="translate(0 117) rotate(-41)" stroke="#ffdc9c" stroke-width="4" stroke-linecap="round" fill="none">
+        <circle cx="-8" r="6.5"/><path d="M-1 0h16m-3 1v6M5 1v4"/>
+      </g>
+      <!-- Salt gull -->
+      <g transform="translate(0 252)">
+        <rect x="-37" y="-37" width="74" height="74" rx="16" fill="#c3e4ec"/>
+        <path d="M-37 18Q-23 9 -21 -7Q-20 -13 -15 -18Q-21 -19 -22 -23L-14 -22Q-19 -24 -19 -27Q-14 -24 -7 -26Q13 -29 18 -13L17 -8Q3 -4 9 6Q20 21 18 37H-13Z" fill="#fffdf5"/>
+        <path d="M-37 18Q-11 2 -2 14Q3 24 -12 37H-21Q-37 37 -37 21Z" fill="#687f8d"/>
+        <circle cx="5" cy="-15" r="2.4" fill="#223843"/>
+        <path d="M17 -14Q19 -12 25 -12Q32 -11 32 -6Q27 -9 16 -8L10 -10Q17 -11 17 -14" fill="#f5a833"/>
+      </g>
+    </g>
+
+    <!-- Each relay sits between two separate transport connections. -->
+    <g id="layer" stroke-linejoin="round">
+      <path d="M-55 -3v12q0 5 7 8L-8 33q8 3 16 0l40 -16q7 -3 7 -8V-3Z" fill="#041a2d" stroke="currentColor" stroke-width="1.5"/>
+      <path d="M-51 -7l43 -17q8 -3 16 0L51 -7q9 4 0 8L8 18q-8 3 -16 0L-51 1q-9 -4 0 -8Z" fill="url(#tile)" stroke="currentColor" stroke-width="2"/>
+      <path d="M-40 12l10 4m5 2 2 1" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/>
+    </g>
+    <g id="relay">
+      <ellipse cy="15" rx="84" ry="62" fill="url(#aura)"/>
+      <ellipse cy="34" rx="72" ry="26" fill="none" stroke="currentColor" opacity=".18"/>
+      <use xlink:href="#layer" y="14"/>
+      <use xlink:href="#layer" y="-10"/>
+    </g>
+    <g id="arrow" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-8 -6l6 6 -6 6" opacity=".55"/>
+      <path d="M0 -6l6 6 -6 6"/>
+    </g>
+    <g id="ring" fill="none" stroke="#8bfff7" stroke-width="1.6">
+      <ellipse rx="11" ry="35"/>
+      <ellipse rx="11" ry="35" cx="7" opacity=".43"/>
+    </g>
+    <g id="pq" color="#9efff2">
+      <path d="M-153 0h306" stroke="#4ceadc" stroke-width="2" opacity=".56"/>
+      <ellipse rx="158" ry="72" fill="url(#aura)"/>
+      <path d="M-121 -35h242a11 35 0 0 1 0 70h-242a11 35 0 0 1 0 -70Z" fill="url(#glass)" stroke="#53cdd7" stroke-width="1.5"/>
+      <path d="M-121 -23h242m-242 46h242" stroke="#7bfef5" opacity=".32" fill="none"/>
+      <use xlink:href="#ring" x="-121"/>
+      <use xlink:href="#ring" x="-76" opacity=".32"/>
+      <use xlink:href="#ring" x="69" opacity=".32"/>
+      <use xlink:href="#ring" x="114"/>
+      <path class="stream" d="M-121 -15h242M-105 15h211" stroke="#acfff9" stroke-width="3" stroke-dasharray="18 102" stroke-linecap="round"/>
+      <use xlink:href="#arrow" x="-50"/>
+      <use xlink:href="#arrow" x="50"/>
+      <path d="M-15 -22h30q10 0 10 10v20q0 10 -10 10H-4l-13 10V18q-8 0 -8 -10v-20q0 -10 10 -10Z" fill="#082d45" stroke="#a9fff6" stroke-width="2.5" stroke-linejoin="round"/>
+      <use xlink:href="#lock" transform="translate(0 -3) scale(.8)"/>
+      <text class="channel tunnel" y="80"><tspan class="detail">WSS </tspan>/v6/tunnel</text>
+    </g>
+
+    <!-- Each Opus payload remains encrypted while the SFU forwards it. -->
+    <g id="bars" fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round">
+      <path d="M-131 -6v12M-113 -8v16M-95 -34v68M-77 -9v18M-59 -29v58M-41 -8v16"/>
+      <path d="M-122 -12v24M-104 -24v48M-86 -16v32M-68 -20v40M-50 -18v36"/>
+    </g>
+    <g id="media" color="#ffcf84">
+      <ellipse rx="151" ry="48" fill="url(#light)" opacity=".28"/>
+      <path d="M-153 0h306" stroke="#ffb854" stroke-width="2" opacity=".52"/>
+      <path d="M-153 0h306" class="audio" stroke="#fff5d7" stroke-width="4" stroke-dasharray="6 114" stroke-linecap="round"/>
+      <use xlink:href="#bars"/>
+      <use xlink:href="#bars" transform="scale(-1 .83)"/>
+      <circle r="29" fill="#313842" stroke="#ffcd79" stroke-width="2"/>
+      <use xlink:href="#lock"/>
+      <use xlink:href="#arrow" x="145"/>
+      <text class="channel voice" y="80">WebRTC<tspan class="detail"> · 7882/UDP</tspan></text>
+    </g>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1120" height="528" fill="url(#sea)"/>
+    <rect width="1120" height="528" fill="url(#dots)"/>
+    <ellipse cx="560" cy="234" rx="602" ry="180" fill="url(#aura)"/>
+    <use xlink:href="#tide"/>
+    <use xlink:href="#tide" transform="translate(1120 0) scale(-1 1)"/>
+    <g class="glint">
+      <use xlink:href="#star" x="50" y="65"/>
+      <use xlink:href="#star" x="845" y="99"/>
+      <use xlink:href="#star" x="196" y="491"/>
+      <use xlink:href="#star" x="1070" y="346"/>
+    </g>
+  </g>
+  <use xlink:href="#handset" x="126"/>
+  <use xlink:href="#handset" transform="translate(994 0) scale(-1 1)"/>
+  <text class="name" x="126" y="457">Alice</text>
+  <text class="name" x="994" y="457">Bob</text>
+  <use xlink:href="#lock" transform="translate(357 55) scale(1.17)"/>
+  <text x="438" y="68" font-size="37" font-weight="750">E2EE</text>
+  <circle cx="513" cy="56" r="3.5" fill="#ffdc9c"/>
+  <text x="666" y="66" font-size="29" font-weight="560">OpenMLS 0x0022</text>
+
+  <text class="protocol tunnel" x="560" y="134">PQ TLS 1.3<tspan class="detail">  ·  ML-KEM-1024 + ML-DSA-87</tspan></text>
+  <use xlink:href="#pq" x="343" y="214"/>
+  <use xlink:href="#pq" x="777" y="214"/>
+  <g transform="translate(560 214)" color="#70f6ed">
+    <use xlink:href="#relay"/>
+    <path d="M-26 -13Q-13 -18 0 -9Q12 -19 26 -15Q13 -13 0 -3Q-10 -10 -26 -13Z" fill="#d2fffb"/>
+    <text class="name" y="80">Chirp</text>
+  </g>
+
+  <use xlink:href="#media" x="343" y="376"/>
+  <use xlink:href="#media" x="777" y="376"/>
+  <g transform="translate(560 376)" color="#ffd494">
+    <use xlink:href="#relay"/>
+    <path d="M-21 -14v2m7 -6v10m7 -18v26m7 -20v14m7 -12v10m7 -14v18m7 -11v4" stroke="#ffe9c9" stroke-width="4.5" stroke-linecap="round"/>
+    <text class="name" y="80">LiveKit</text>
+  </g>
+  <text class="protocol voice" x="560" y="498">Opus  ·  AES-256-GCM</text>
+</svg>
