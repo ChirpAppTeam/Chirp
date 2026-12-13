@@ -1,8 +1,8 @@
 <resources>
-    <color name="chirp_canvas_light">#F4F6F2</color>
-    <color name="chirp_canvas_dark">#101B17</color>
-    <color name="chirp_accent_light">#246448</color>
-    <color name="chirp_accent_dark">#A9DAB5</color>
-    <color name="unlock_emblem_ink">@color/chirp_accent_light</color>
-    <color name="unlock_emblem_paper">@color/chirp_canvas_light</color>
+    <color name="chirp_canvas_light">#F6FAFA</color>
+    <color name="chirp_canvas_dark">#0F1B22</color>
+    <color name="chirp_accent_light">#165F7A</color>
+    <color name="chirp_accent_dark">#94D2ED</color>
+    <color name="chirp_welcome_sky">#D9EFF7</color>
+    <color name="chirp_welcome_surface">@color/chirp_canvas_light</color>
 </resources>

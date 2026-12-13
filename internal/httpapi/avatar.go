@@ -5,19 +5,18 @@ import (
 	"context"
 	"errors"
 	"image"
-	_ "image/jpeg"
+	"image/draw"
 	"image/png"
 	"time"
 
-	"golang.org/x/image/draw"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
-const avatarSize = 512
-const maxAvatarPixels = 4 * 1024 * 1024
-const maxAvatarDimension = 8192
+// 240 pixels cover the 78 pt preview at 3×. Even random RGBA pixels fit
+// the control tunnel without a second resize.
+const avatarSize = 240
 
 var errInvalidAvatar = errors.New("invalid avatar image")
-var errAvatarDimensions = errors.New("avatar dimensions exceed limits")
 var errAvatarBusy = errors.New("avatar processor unavailable")
 
 func (s *Server) processAvatar(ctx context.Context, data []byte) ([]byte, error) {
@@ -46,43 +45,40 @@ func (r avatarReader) Read(p []byte) (int, error) {
 	return r.src.Read(p)
 }
 
-// Re-encode only decoded pixels, including for already square native uploads.
+// Only the client crops and scales. Rebuild the PNG from visible 8-bit
+// pixels so uploaded metadata and hidden RGB under zero alpha are discarded.
 func normalizeAvatar(ctx context.Context, data []byte) ([]byte, error) {
+	if len(data) == 0 || len(data) > store.MaxAvatarBytes {
+		return nil, errInvalidAvatar
+	}
 	input := avatarReader{ctx: ctx, src: bytes.NewReader(data)}
 	cfg, format, err := image.DecodeConfig(input)
 	if deadlineErr := ctx.Err(); deadlineErr != nil {
 		return nil, deadlineErr
 	}
-	if err != nil || (format != "jpeg" && format != "png") {
+	if err != nil || format != "png" || cfg.Width != avatarSize || cfg.Height != avatarSize {
 		return nil, errInvalidAvatar
-	}
-	if cfg.Width < 1 || cfg.Height < 1 || cfg.Width > maxAvatarDimension || cfg.Height > maxAvatarDimension || int64(cfg.Width)*int64(cfg.Height) > maxAvatarPixels {
-		return nil, errAvatarDimensions
 	}
 
 	input.src.Reset(data)
-	src, decodedFormat, err := image.Decode(input)
+	src, err := png.Decode(input)
 	if deadlineErr := ctx.Err(); deadlineErr != nil {
 		return nil, deadlineErr
 	}
-	if err != nil || decodedFormat != format || src.Bounds().Dx() != cfg.Width || src.Bounds().Dy() != cfg.Height {
+	if err != nil || src.Bounds() != image.Rect(0, 0, avatarSize, avatarSize) {
 		return nil, errInvalidAvatar
 	}
-	bounds := src.Bounds()
-	side := min(bounds.Dx(), bounds.Dy())
-	topLeft := bounds.Min.Add(image.Pt((bounds.Dx()-side)/2, (bounds.Dy()-side)/2))
-	crop := image.Rect(0, 0, side, side).Add(topLeft)
-	dst := image.NewRGBA(image.Rect(0, 0, avatarSize, avatarSize))
-	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), src, crop, draw.Src, nil)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+	dst := image.NewRGBA(src.Bounds())
+	draw.Draw(dst, dst.Bounds(), src, image.Point{}, draw.Src)
 	var output bytes.Buffer
 	if err := png.Encode(&output, dst); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if output.Len() > store.MaxAvatarBytes {
+		return nil, errInvalidAvatar
 	}
 	return output.Bytes(), nil
 }

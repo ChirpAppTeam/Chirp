@@ -13,12 +13,12 @@ func setDatabaseEnv(t *testing.T) {
 
 func TestSharedDatabaseConfiguration(t *testing.T) {
 	setDatabaseEnv(t)
-	api, err := Load()
+	path0, err := DatabasePath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !filepath.IsAbs(api.DatabasePath) || filepath.Base(api.DatabasePath) != "shared SQLite #?.db" {
-		t.Fatal("database path was not preserved", api.DatabasePath)
+	if !filepath.IsAbs(path0) || filepath.Base(path0) != "shared SQLite #?.db" {
+		t.Fatal("database path was not preserved", path0)
 	}
 	t.Setenv("CHIRP_DATABASE_PATH", "")
 	path, err := DatabasePath()

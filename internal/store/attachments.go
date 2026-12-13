@@ -1,22 +1,22 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"slices"
 	"time"
 )
 
 // Network requests are independent of the 256 KiB authenticated encryption records.
-const AttachmentProtocol = 3
 const AttachmentChunkBytes int64 = 1024 * 1024
-const MaxAttachmentBytes int64 = 100*1024*1024 + 8192
+
+// Each of the 400 AES-GCM records for 100 MiB of plaintext adds one 16-byte tag.
+const MaxAttachmentBytes int64 = 100<<20 + 400*16
 const AttachmentRoomQuota int64 = 512 * 1024 * 1024
 const AttachmentTotalQuota int64 = 4 * 1024 * 1024 * 1024
-const AttachmentUploadTTL = 15 * time.Minute
-const AttachmentDeliveryTTL = 15 * time.Minute
+const AttachmentTransferTTL = 15 * time.Minute
 const AttachmentTerminalRetention = 5 * time.Minute
 
 var ErrAttachmentInvalid = errors.New("invalid attachment")
@@ -42,49 +42,50 @@ func (s AttachmentState) Terminal() bool {
 // Only randomized ciphertext hashes are stored, never plaintext hashes, file
 // names, content types, decryption keys or recoverable key wrappers.
 type Attachment struct {
-	ID       string          `json:"id"`
-	RoomID   string          `json:"room_id"`
-	Owner    string          `json:"-"`
-	Size     int64           `json:"ciphertext_size"`
-	Uploaded int64           `json:"uploaded_chunks"`
-	Digest   string          `json:"ciphertext_sha256"`
-	State    AttachmentState `json:"state"`
-	Revision uint64          `json:"revision"`
+	TransferID string           `cbor:"transfer_id"`
+	ID         string           `cbor:"id"`
+	RoomID     string           `cbor:"room_id"`
+	Owner      string           `cbor:"-"`
+	Size       int64            `cbor:"ciphertext_size"`
+	Uploaded   int64            `cbor:"uploaded_chunks"`
+	Digest     string           `cbor:"ciphertext_sha384"`
+	State      AttachmentState  `cbor:"state"`
+	Revision   uint64           `cbor:"revision"`
+	Delivery   *DeliverySummary `cbor:"delivery,omitempty"`
 
-	UpdatedAt   int64 `json:"updated_at"`
-	CompletedAt int64 `json:"completed_at"`
-	TerminalAt  int64 `json:"-"`
-	ExpiresAt   int64 `json:"expires_at"`
+	UpdatedAt   int64 `cbor:"updated_at"`
+	CompletedAt int64 `cbor:"completed_at"`
+	TerminalAt  int64 `cbor:"-"`
+	ExpiresAt   int64 `cbor:"expires_at"`
 }
 
-const attachmentColumns = "f.id,f.room_id,f.owner_identity,f.ciphertext_size,f.uploaded_chunks,f.ciphertext_sha256,f.state,f.revision,f.updated_at,f.completed_at,f.terminal_at,f.expires_at"
+const attachmentColumns = "f.id,f.transfer_id,f.room_id,f.owner_identity,f.ciphertext_size,f.uploaded_chunks,f.ciphertext_sha384,f.state,f.revision,f.updated_at,f.completed_at,f.terminal_at,f.expires_at"
 
 type attachmentScanner interface{ Scan(...any) error }
 
 func scanAttachment(row attachmentScanner, extra ...any) (Attachment, error) {
 	var a Attachment
-	dest := []any{&a.ID, &a.RoomID, &a.Owner, &a.Size, &a.Uploaded, &a.Digest, &a.State, &a.Revision, &a.UpdatedAt, &a.CompletedAt, &a.TerminalAt, &a.ExpiresAt}
+	dest := []any{&a.ID, &a.TransferID, &a.RoomID, &a.Owner, &a.Size, &a.Uploaded, &a.Digest, &a.State, &a.Revision, &a.UpdatedAt, &a.CompletedAt, &a.TerminalAt, &a.ExpiresAt}
 	err := row.Scan(append(dest, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
 	return a, err
 }
-func validHex(value string, bytes int) bool {
-	data, err := hex.DecodeString(value)
-	return err == nil && len(data) == bytes && hex.EncodeToString(data) == value
-}
+
 func ValidAttachmentID(id string) bool         { return validHex(id, 16) }
-func ValidCiphertextDigest(digest string) bool { return validHex(digest, 32) }
+func ValidCiphertextDigest(digest string) bool { return validHex(digest, 48) }
 func (a Attachment) ChunkCount() int64 {
 	return (a.Size + AttachmentChunkBytes - 1) / AttachmentChunkBytes
 }
+
 func (a Attachment) ChunkSize(index int64) int64 {
 	if index < 0 || index >= a.ChunkCount() {
 		return 0
 	}
 	return min(AttachmentChunkBytes, a.Size-index*AttachmentChunkBytes)
 }
+
 func (a Attachment) PublicState(now time.Time) Attachment {
 	if a.ExpiresAt <= now.Unix() && !a.State.Terminal() {
 		a.State = AttachmentExpired
@@ -94,8 +95,8 @@ func (a Attachment) PublicState(now time.Time) Attachment {
 
 const attachmentOwnerAllowed = `EXISTS(SELECT 1 FROM room_admissions a JOIN members m ON m.id=a.member_id
     JOIN room_settings r ON r.room_id=a.room_id WHERE a.member_id||'.'||a.login_id||'.'||a.entry_id=f.owner_identity
-    AND a.room_id=f.room_id AND a.expires_at>? AND m.login_id=a.login_id AND m.enabled=1
-    AND m.credential_expires_at>? AND r.deleted=0)`
+    AND a.room_id=f.room_id AND a.expires_at>unixepoch() AND ` + liveMember + `
+    AND r.deleted=0)`
 
 func admissionInTx(ctx context.Context, tx *sql.Tx, roomID, identity string) (bool, error) {
 	member, login, entry, ok := SplitAdmissionIdentity(identity)
@@ -105,12 +106,22 @@ func admissionInTx(ctx context.Context, tx *sql.Tx, roomID, identity string) (bo
 	var allowed bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM room_admissions a JOIN members m ON m.id=a.member_id
         JOIN room_settings r ON r.room_id=a.room_id WHERE a.member_id=? AND a.login_id=? AND a.entry_id=? AND a.room_id=?
-        AND a.expires_at>? AND m.login_id=a.login_id AND m.enabled=1 AND m.credential_expires_at>? AND r.deleted=0)`, member, login, entry, roomID, time.Now().Unix(), time.Now().Unix()).Scan(&allowed)
+        AND a.expires_at>? AND `+liveMember+` AND r.deleted=0)`, member, login, entry, roomID, time.Now().Unix()).Scan(&allowed)
 	return allowed, err
 }
 
-func (s *Store) CreateAttachment(ctx context.Context, member Member, roomID, entryID, id string, size int64, digest string, recipients []string, online map[string]bool) (Attachment, error) {
-	if !ValidAttachmentID(id) || !ValidRoomID(roomID) || !ValidEntryID(entryID) || !ValidCiphertextDigest(digest) || size < 16 || size > MaxAttachmentBytes || len(recipients) > 256 {
+// AttachmentRecipient pins the device seen by the active round. The map key
+// fixes the account, login and entry. Online only determines delivery state.
+type AttachmentRecipient struct {
+	Device []byte
+	Online bool
+}
+
+func (s *Store) CreateAttachment(
+	ctx context.Context, member Member, roomID, entryID, id string,
+	size int64, digest string, recipients map[string]AttachmentRecipient, roundEnd time.Time,
+) (Attachment, error) {
+	if !ValidAttachmentID(id) || !ValidRoomID(roomID) || !ValidEntryID(entryID) || !ValidCiphertextDigest(digest) || size < 16 || size > MaxAttachmentBytes || len(recipients) >= MaxRoomMembers {
 		return Attachment{}, ErrAttachmentInvalid
 	}
 	tx, err := s.beginWrite(ctx)
@@ -119,19 +130,28 @@ func (s *Store) CreateAttachment(ctx context.Context, member Member, roomID, ent
 	}
 	defer tx.Rollback()
 	owner := AdmissionIdentity(member, entryID)
-	allowed, err := admissionInTx(ctx, tx, roomID, owner)
+	// Recheck every formal identity under the writer lock, including on
+	// retry. Unrelated reservations neither receive the file nor block it.
+	roster, err := scanPlaces(tx.QueryContext(ctx, selectPlaces+" WHERE admitted", roomID, roomID))
 	if err != nil {
 		return Attachment{}, err
 	}
-	if !allowed {
+	if !time.Now().Before(roundEnd) || len(roster) != len(recipients)+1 {
 		return Attachment{}, ErrAdmissionChanged
 	}
 	seen := map[string]bool{owner: true}
-	for _, id := range recipients {
+	for id := range recipients {
 		seen[id] = true
 	}
-	if len(seen) > 256 {
-		return Attachment{}, ErrAttachmentInvalid
+	for _, p := range roster {
+		id := p.AdmissionIdentity()
+		device := recipients[id].Device
+		if id == owner {
+			device = member.Device
+		}
+		if !seen[id] || !bytes.Equal(p.Device, device) {
+			return Attachment{}, ErrAdmissionChanged
+		}
 	}
 	existing, err := scanAttachment(tx.QueryRowContext(ctx, "SELECT "+attachmentColumns+" FROM room_attachments f WHERE f.id=?", id))
 	if err == nil {
@@ -183,18 +203,9 @@ func (s *Store) CreateAttachment(ctx context.Context, member Member, roomID, ent
 	if total+size > AttachmentTotalQuota || roomSize+size > AttachmentRoomQuota || count >= 256 || totalCount >= 4096 {
 		return Attachment{}, ErrAttachmentQuota
 	}
-	for id := range seen {
-		ok, err := admissionInTx(ctx, tx, roomID, id)
-		if err != nil {
-			return Attachment{}, err
-		}
-		if !ok {
-			return Attachment{}, ErrAdmissionChanged
-		}
-	}
 	now := time.Now().Unix()
-	a := Attachment{ID: id, RoomID: roomID, Owner: owner, Size: size, Digest: digest, State: AttachmentReserved, Revision: 1, UpdatedAt: now, ExpiresAt: time.Now().Add(AttachmentUploadTTL).Unix()}
-	_, err = tx.ExecContext(ctx, `INSERT INTO room_attachments(id,room_id,owner_identity,ciphertext_size,ciphertext_sha256,state,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?)`, id, roomID, owner, size, digest, a.State, now, a.ExpiresAt)
+	a := Attachment{ID: id, TransferID: randomEntry(), RoomID: roomID, Owner: owner, Size: size, Digest: digest, State: AttachmentReserved, Revision: 1, UpdatedAt: now, ExpiresAt: now + int64(AttachmentTransferTTL/time.Second)}
+	_, err = tx.ExecContext(ctx, `INSERT INTO room_attachments(id,transfer_id,room_id,owner_identity,ciphertext_size,ciphertext_sha384,state,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)`, id, a.TransferID, roomID, owner, size, digest, a.State, now, a.ExpiresAt)
 	if err != nil {
 		return Attachment{}, err
 	}
@@ -207,7 +218,7 @@ func (s *Store) CreateAttachment(ctx context.Context, member Member, roomID, ent
 		state := "pending"
 		if id == owner {
 			state = "received" // The sender already owns the authenticated local copy.
-		} else if !online[id] {
+		} else if !recipients[id].Online {
 			state = "skipped"
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO attachment_recipients(attachment_id,identity,state) VALUES(?,?,?)`, a.ID, id, state); err != nil {
@@ -233,40 +244,35 @@ func (s *Store) Attachment(ctx context.Context, member Member, roomID, entryID, 
 const attachmentAudience = ` FROM room_attachments f JOIN attachment_recipients p ON p.attachment_id=f.id
         JOIN room_admissions a ON a.entry_id=? AND a.member_id=? AND a.login_id=? AND a.room_id=f.room_id
         JOIN members m ON m.id=a.member_id JOIN room_settings r ON r.room_id=f.room_id
-        WHERE f.room_id=? AND p.identity=? AND p.state!='skipped' AND a.expires_at>unixepoch() AND m.login_id=a.login_id AND m.enabled=1
-        AND m.credential_expires_at>unixepoch() AND r.deleted=0`
+        WHERE f.room_id=? AND p.identity=? AND p.state!='skipped' AND a.expires_at>unixepoch() AND ` + liveMember + `
+        AND r.deleted=0`
 
 // AttachmentDownloadAllowed checks the original bearer, entry and delivery in
 // a fresh SQLite read before each network write, including external revocations.
-func (s *Store) AttachmentDownloadAllowed(ctx context.Context, member Member, roomID, entryID, id, token string) (bool, error) {
+func (s *Store) AttachmentDownloadAllowed(ctx context.Context, member Member, roomID, entryID, id string) (bool, error) {
 	var allowed bool
 	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+attachmentAudience+
-		" AND f.id=? AND f.state='completed' AND f.expires_at>unixepoch() AND m.credential_hash=?)",
-		entryID, member.ID, member.LoginID, roomID, AdmissionIdentity(member, entryID), id, tokenHash(token)).Scan(&allowed)
+		" AND f.id=? AND f.state='completed' AND f.expires_at>unixepoch())",
+		entryID, member.ID, member.LoginID, roomID, AdmissionIdentity(member, entryID), id).Scan(&allowed)
 	return allowed, err
 }
 
 type DeliverySummary struct {
-	Pending  int `json:"pending"`
-	Received int `json:"received"`
-	Skipped  int `json:"skipped"`
-}
-
-type AttachmentReport struct {
-	Attachment
-	Delivery *DeliverySummary
+	Pending  int `cbor:"pending"`
+	Received int `cbor:"received"`
+	Skipped  int `cbor:"skipped"`
 }
 
 // AttachmentCatalog reads the current revision and receipt totals together.
 // Only the original sender entry can see counts. Chunk IO uses Attachment
 // directly and never scans the audience for totals.
-func (s *Store) AttachmentCatalog(ctx context.Context, token string, member Member, roomID, entryID, id string) ([]AttachmentReport, error) {
+func (s *Store) AttachmentCatalog(ctx context.Context, member Member, roomID, entryID, id string) ([]Attachment, error) {
 	if !ValidRoomID(roomID) || !ValidEntryID(entryID) || (id != "" && !ValidAttachmentID(id)) {
 		return nil, ErrNotFound
 	}
 	viewer := AdmissionIdentity(member, entryID)
-	visible := "SELECT " + attachmentColumns + attachmentAudience + " AND m.credential_hash=?"
-	args := []any{entryID, member.ID, member.LoginID, roomID, viewer, tokenHash(token)}
+	visible := "SELECT " + attachmentColumns + attachmentAudience
+	args := []any{entryID, member.ID, member.LoginID, roomID, viewer}
 	if id != "" {
 		visible += " AND f.id=?"
 		args = append(args, id)
@@ -283,7 +289,7 @@ func (s *Store) AttachmentCatalog(ctx context.Context, token string, member Memb
 		return nil, err
 	}
 	defer rows.Close()
-	list := []AttachmentReport{}
+	list := []Attachment{}
 	now := time.Now()
 	for rows.Next() {
 		var counts DeliverySummary
@@ -291,7 +297,7 @@ func (s *Store) AttachmentCatalog(ctx context.Context, token string, member Memb
 		if err != nil {
 			return nil, err
 		}
-		report := AttachmentReport{Attachment: a.PublicState(now)}
+		report := a.PublicState(now)
 		if a.Owner == viewer {
 			// Cancellation and timeout close pending deliveries without needing
 			// to rewrite each recipient's immutable audience record.
@@ -313,7 +319,7 @@ func (s *Store) AttachmentCatalog(ctx context.Context, token string, member Memb
 		return list, nil
 	}
 	// Reject a stale entry even when its catalog is empty.
-	if _, err := s.StreamAdmission(ctx, token, member, roomID, entryID); err != nil {
+	if _, err := s.StreamAdmission(ctx, member, roomID, entryID); err != nil {
 		return nil, err
 	}
 	return list, nil
@@ -322,11 +328,11 @@ func (s *Store) AttachmentCatalog(ctx context.Context, token string, member Memb
 // A detail read also consults the chunk table and the filesystem. Check the
 // same object and viewer again before returning, including a concurrent skip,
 // login resumption or recreation of an expired ID.
-func (s *Store) CheckAttachmentReport(ctx context.Context, token string, member Member, entryID string, a Attachment) error {
+func (s *Store) CheckAttachmentReport(ctx context.Context, member Member, entryID string, a Attachment) error {
 	var visible bool
 	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+attachmentAudience+
-		" AND m.credential_hash=? AND f.id=? AND f.owner_identity=? AND f.ciphertext_sha256=? AND f.ciphertext_size=?)",
-		entryID, member.ID, member.LoginID, a.RoomID, AdmissionIdentity(member, entryID), tokenHash(token),
+		" AND f.id=? AND f.owner_identity=? AND f.ciphertext_sha384=? AND f.ciphertext_size=?)",
+		entryID, member.ID, member.LoginID, a.RoomID, AdmissionIdentity(member, entryID),
 		a.ID, a.Owner, a.Digest, a.Size).Scan(&visible)
 	if err != nil {
 		return err
@@ -338,8 +344,8 @@ func (s *Store) CheckAttachmentReport(ctx context.Context, token string, member 
 }
 
 func (s *Store) AttachmentDigests(ctx context.Context, a Attachment) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT c.chunk_index,c.sha256 FROM attachment_chunks c JOIN room_attachments f ON f.id=c.attachment_id
-        WHERE c.attachment_id=? AND c.chunk_index<? AND f.room_id=? AND f.owner_identity=? AND f.ciphertext_sha256=? AND f.ciphertext_size=?
+	rows, err := s.db.QueryContext(ctx, `SELECT c.chunk_index,c.sha384 FROM attachment_chunks c JOIN room_attachments f ON f.id=c.attachment_id
+        WHERE c.attachment_id=? AND c.chunk_index<? AND f.room_id=? AND f.owner_identity=? AND f.ciphertext_sha384=? AND f.ciphertext_size=?
         ORDER BY c.chunk_index`, a.ID, a.Uploaded, a.RoomID, a.Owner, a.Digest, a.Size)
 	if err != nil {
 		return nil, err
@@ -365,28 +371,41 @@ func (s *Store) AttachmentDigests(ctx context.Context, a Attachment) ([]string, 
 	}
 	return result, nil
 }
-func (s *Store) AdvanceAttachment(ctx context.Context, a Attachment, digest string) error {
+
+// AdvanceAttachment reports whether this commit changes the public upload
+// state. A pause can commit while the caller is still reading the chunk.
+func (s *Store) AdvanceAttachment(ctx context.Context, a Attachment, digest string) (bool, error) {
 	if !ValidCiphertextDigest(digest) || a.Uploaded >= a.ChunkCount() {
-		return ErrAttachmentInvalid
+		return false, ErrAttachmentInvalid
 	}
 	tx, err := s.beginWrite(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
-	now := time.Now().Unix()
-	result, err := tx.ExecContext(ctx, `UPDATE room_attachments AS f SET uploaded_chunks=uploaded_chunks+1,state='uploading',revision=revision+1,updated_at=?
-        WHERE id=? AND uploaded_chunks=? AND expires_at>? AND state IN ('reserved','uploading','paused') AND `+attachmentOwnerAllowed, now, a.ID, a.Uploaded, now, now, now)
+	var previous AttachmentState
+	err = tx.QueryRowContext(ctx, "SELECT state FROM room_attachments WHERE id=? AND transfer_id=?", a.ID, a.TransferID).Scan(&previous)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrAttachmentConflict
+	}
 	if err != nil {
-		return err
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE room_attachments AS f SET uploaded_chunks=uploaded_chunks+1,state='uploading',revision=revision+1,updated_at=unixepoch()
+        WHERE id=? AND uploaded_chunks=? AND expires_at>unixepoch() AND state IN ('reserved','uploading','paused') AND `+attachmentOwnerAllowed, a.ID, a.Uploaded)
+	if err != nil {
+		return false, err
 	}
 	if n, err := result.RowsAffected(); err != nil {
-		return err
+		return false, err
 	} else if n != 1 {
-		return ErrAttachmentConflict
+		return false, ErrAttachmentConflict
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO attachment_chunks(attachment_id,chunk_index,sha256) VALUES(?,?,?)`, a.ID, a.Uploaded, digest); err != nil {
-		return err
+	if _, err = tx.ExecContext(ctx, `INSERT INTO attachment_chunks(attachment_id,chunk_index,sha384) VALUES(?,?,?)`, a.ID, a.Uploaded, digest); err != nil {
+		return false, err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return previous != AttachmentUploading, nil
 }

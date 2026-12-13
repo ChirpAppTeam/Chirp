@@ -108,9 +108,45 @@ final class AttachmentLease: @unchecked Sendable {
     func register(_ info: AttachmentInfo, key: Data) throws {
         lock.lock(); defer { lock.unlock() }
         guard active, !Task.isCancelled else { throw CancellationError() }
-        guard info.isValid, key.count == 32, keys[info.id] == nil else { throw ClientFailure(.attachmentInvalid) }
-        guard keys.count < RoomChat.maxMessages, reserved + info.ciphertextSize <= Self.maxBytes else { throw ClientFailure(.attachmentQuota) }
-        keys[info.id] = SymmetricKey(data: key)
+        guard info.isValid, key.count == 32 else { throw ClientFailure(.attachmentInvalid) }
+        guard try canRegisterLocked(info) else { throw ClientFailure(.attachmentQuota) }
+        retainLocked(info, key: SymmetricKey(data: key))
+    }
+
+    // Return only local storage failures. Protocol and authentication errors throw.
+    static func receive(_ descriptor: AttachmentDescriptor, in lease: AttachmentLease?,
+                        existing: [String: AttachmentInfo]) throws -> ClientErrorCode? {
+        let info = descriptor.info
+        guard existing[info.id] == nil else { throw ClientFailure(.attachmentInvalid) }
+        let key = try descriptor.keyAfterCheckingThumbnail()
+        guard let lease else {
+            try Task.checkCancellation()
+            return .attachmentMissedCache
+        }
+        lease.lock.lock(); defer { lease.lock.unlock() }
+        try Task.checkCancellation()
+        // A cache clear can revoke this lease before the main actor gets its notification.
+        guard lease.active else { return .attachmentMissedCache }
+        guard try lease.canRegisterLocked(info), existing.count < RoomChat.maxMessages else {
+            return .attachmentMissedQuota
+        }
+        // Commit the key and quota only after the encrypted thumbnail is on disk.
+        if let thumbnail = descriptor.thumbnail {
+            let url = lease.directory.appendingPathComponent(info.id + ".thumb")
+            do { try thumbnail.write(to: url, options: .atomic) }
+            catch { return .attachmentMissedCache }
+        }
+        lease.retainLocked(info, key: key)
+        return nil
+    }
+
+    private func canRegisterLocked(_ info: AttachmentInfo) throws -> Bool {
+        guard keys[info.id] == nil else { throw ClientFailure(.attachmentInvalid) }
+        return keys.count < RoomChat.maxMessages && reserved + info.ciphertextSize <= Self.maxBytes
+    }
+
+    private func retainLocked(_ info: AttachmentInfo, key: SymmetricKey) {
+        keys[info.id] = key
         reserved += info.ciphertextSize
     }
 

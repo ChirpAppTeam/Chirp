@@ -5,7 +5,6 @@ namespace Chirp;
 internal static class SharedCopy
 {
     private static readonly Dictionary<string, string> ChineseErrors = Read("Errors.zh"), EnglishErrors = Read("Errors.en");
-    private static readonly Dictionary<string, string> ChineseInterface = Read("Interface.zh"), EnglishInterface = Read("Interface.en");
 
     private static Dictionary<string, string> Read(string catalog)
     {
@@ -21,8 +20,6 @@ internal static class SharedCopy
         }
         return messages;
     }
-
-    internal static string Text(string key, bool english) => (english ? EnglishInterface : ChineseInterface)[key];
 
     internal static string Error(string code, bool english)
     {

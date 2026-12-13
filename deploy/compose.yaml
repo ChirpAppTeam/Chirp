@@ -1,4 +1,4 @@
-# 源码构建与已有部署脚本使用此文件。Docker Hub 成品镜像的一键启动文件在仓库根目录 compose.yaml。
+# 源码部署在本目录执行 sh start.sh。预构建镜像请使用仓库根目录的 compose.yaml。
 name: chirp
 services:
   app:
@@ -10,23 +10,11 @@ services:
       target: app
     environment:
       CHIRP_DATABASE_PATH: /data/chirp.db
-      CHIRP_ATTACHMENT_PATH: /data/attachments
-      CHIRP_AUTHORIZATION_DATABASE_PATH: /authorization/authorization.db
-      CHIRP_AUTHORIZATION_KEY_FILE: /run/secrets/authorization-key
       CHIRP_LISTEN_ADDR: 0.0.0.0:18115
-      CHIRP_PUBLIC_ORIGIN: ${CHIRP_PUBLIC_ORIGIN:-https://chirp.youzifeile.cn}
+      CHIRP_PUBLIC_ORIGIN: ${CHIRP_PUBLIC_ORIGIN:-https://chirp.example.org}
       CHIRP_LOG_LEVEL: ${CHIRP_LOG_LEVEL:-info}
-      CHIRP_LOG_SERVER_ENABLED: ${CHIRP_LOG_SERVER_ENABLED:-false}
-      CHIRP_LOG_SERVER_URL: ${CHIRP_LOG_SERVER_URL:-}
-      CHIRP_TOKEN_TTL: ${CHIRP_TOKEN_TTL:-5m}
-      CHIRP_GROUP_ROTATION: ${CHIRP_GROUP_ROTATION:-60s}
-      LIVEKIT_HTTP_URL: http://livekit:7880
-      LIVEKIT_METRICS_URL: http://livekit:6789/metrics
-      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-chirp}
-      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?请填写 LiveKit 签名凭据}
-    secrets:
-      - source: authorization-key
-        target: authorization-key
+      CHIRP_ROOM_WAIT_IDLE: ${CHIRP_ROOM_WAIT_IDLE:-5m}
+      CHIRP_ROOM_WAIT_BUILD: ${CHIRP_ROOM_WAIT_BUILD:-3m}
     volumes:
       - type: bind
         source: ./data
@@ -38,12 +26,10 @@ services:
         target: /app/log
         bind:
           create_host_path: false
-      - type: bind
-        source: ./authorization-data
-        target: /authorization
-        bind:
-          create_host_path: false
-    # 同机原生 Nginx 使用回环上游。异机或容器反代请查阅知识库网站的《接入已有 Nginx》。
+      - attachments:/data/attachments
+      - ./data/keys:/data/keys:ro
+    # 如使用内存盘，移除上面的 attachments 挂载，并在下方 tmpfs 中启用 /data/attachments。
+    # 同机原生 Nginx 使用回环上游；异机/容器 Nginx 的接入方式见 README。
     ports:
       - "${CHIRP_HTTP_PUBLISH_IP:-127.0.0.1}:18115:18115/tcp"
     restart: unless-stopped
@@ -53,6 +39,7 @@ services:
     pids_limit: 256
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+      # - /data/attachments:rw,noexec,nosuid,nodev,size=2g,uid=65532,gid=65532,mode=0700
     stop_grace_period: 20s
     healthcheck:
       test: ["CMD", "/usr/local/bin/chirp", "healthcheck"]
@@ -61,23 +48,20 @@ services:
       retries: 3
       start_period: 5s
     logging:
-      # 应用自行管理日期日志或直送 VictoriaLogs，Docker 不再重复落盘。
+      # 应用按天写入本地日志，Docker 不再重复落盘。
       driver: none
 
   livekit:
     image: ${CHIRP_LIVEKIT_IMAGE:-livekit/livekit-server:v1.13.11}
     platform: linux/amd64
-    user: "65534:65534"
-    # LiveKit 1.13.11 的 LIVEKIT_KEYS 接收 YAML key: secret；与 app 使用同一来源。
-    environment:
-      LIVEKIT_WEBHOOK_API_KEY: ${LIVEKIT_API_KEY:-chirp}
-      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-chirp}: ${LIVEKIT_API_SECRET:?请填写 LiveKit 签名凭据}"
+    # chirp init 创建的 livekit.keys 权限为 0600，两端以同一非特权 UID 只读加载。
+    user: "65532:65532"
     ports:
-      - "${CHIRP_HTTP_PUBLISH_IP:-127.0.0.1}:7880:7880/tcp"
       - "0.0.0.0:7882:7882/udp"
     command: ["--config", "/etc/livekit.yaml"]
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
+      - ./data/keys/livekit.keys:/etc/livekit.keys:ro
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -86,11 +70,8 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
     logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+      # LiveKit 的错误也可能带房间、媒体别名和 SDP。
+      driver: none
 
-secrets:
-  authorization-key:
-    file: ./secrets/authorization-key
+volumes:
+  attachments:

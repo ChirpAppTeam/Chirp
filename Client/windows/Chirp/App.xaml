@@ -1,496 +1,374 @@
 <Application x:Class="Chirp.App"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:local="using:Chirp"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <Application.Resources>
-  <ResourceDictionary>
-    <ResourceDictionary.MergedDictionaries>
-      <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls"/>
-    </ResourceDictionary.MergedDictionaries>
-    <ResourceDictionary.ThemeDictionaries>
-      <ResourceDictionary x:Key="Light">
-        <Color x:Key="SystemAccentColor">#246448</Color>
-        <Color x:Key="SystemAccentColorDark1">#246448</Color>
-        <Color x:Key="SystemAccentColorDark2">#1E553D</Color>
-        <Color x:Key="SystemAccentColorDark3">#184430</Color>
-        <Color x:Key="SystemAccentColorLight1">#357A5B</Color>
-        <Color x:Key="SystemAccentColorLight2">#4A8E6E</Color>
-        <Color x:Key="SystemAccentColorLight3">#A9DAB5</Color>
-        <SolidColorBrush x:Key="AccentFillColorSelectedTextBackgroundBrush" Color="#246448"/>
-        <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#246448"/>
-        <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#246448" Opacity="0.9"/>
-        <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" Color="#246448" Opacity="0.8"/>
-        <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" Color="#246448"/>
-        <SolidColorBrush x:Key="AccentTextFillColorSecondaryBrush" Color="#1E553D"/>
-        <SolidColorBrush x:Key="AccentTextFillColorTertiaryBrush" Color="#357A5B"/>
-        <SolidColorBrush x:Key="TextOnAccentFillColorPrimaryBrush" Color="#FFFFFF"/>
-        <SolidColorBrush x:Key="TextOnAccentFillColorSecondaryBrush" Color="#E6FFFFFF"/>
-        <SolidColorBrush x:Key="TextOnAccentFillColorSelectedTextBrush" Color="#FFFFFF"/>
-        <LinearGradientBrush x:Key="TextControlElevationBorderFocusedBrush" MappingMode="Absolute" StartPoint="0,0" EndPoint="0,2">
-          <LinearGradientBrush.RelativeTransform>
-            <ScaleTransform ScaleY="-1" CenterY="0.5"/>
-          </LinearGradientBrush.RelativeTransform>
-          <LinearGradientBrush.GradientStops>
-            <GradientStop Offset="1.0" Color="#246448"/>
-            <GradientStop Offset="1.0" Color="#0F000000"/>
-          </LinearGradientBrush.GradientStops>
-        </LinearGradientBrush>
-        <StaticResource x:Key="TextControlBorderBrushFocused" ResourceKey="TextControlElevationBorderFocusedBrush"/>
-        <StaticResource x:Key="AccentButtonBackground" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="AccentButtonBackgroundPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="AccentButtonBackgroundPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="AccentButtonForeground" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="AccentButtonForegroundPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="AccentButtonForegroundPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="ToggleButtonBackgroundChecked" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="ToggleButtonBackgroundCheckedPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="ToggleButtonBackgroundCheckedPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="ToggleButtonForegroundChecked" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="ToggleButtonForegroundCheckedPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="ToggleButtonForegroundCheckedPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="HyperlinkButtonForeground" ResourceKey="AccentTextFillColorPrimaryBrush"/>
-        <StaticResource x:Key="HyperlinkButtonForegroundPointerOver" ResourceKey="AccentTextFillColorSecondaryBrush"/>
-        <StaticResource x:Key="HyperlinkButtonForegroundPressed" ResourceKey="AccentTextFillColorTertiaryBrush"/>
-        <StaticResource x:Key="NavigationViewSelectionIndicatorForeground" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="SliderTrackValueFill" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="SliderTrackValueFillPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="SliderTrackValueFillPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="SliderThumbBackground" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="SliderThumbBackgroundPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="SliderThumbBackgroundPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="CheckBoxCheckBackgroundFillChecked" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="CheckBoxCheckBackgroundFillCheckedPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="CheckBoxCheckBackgroundFillCheckedPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="CheckBoxCheckGlyphForegroundChecked" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="ToggleSwitchFillOn" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="ToggleSwitchFillOnPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="ToggleSwitchFillOnPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="ToggleSwitchKnobFillOn" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="ToggleSwitchKnobFillOnPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="ToggleSwitchKnobFillOnPressed" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="InfoBadgeBackground" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="ProgressBarForeground" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="ProgressRingForegroundThemeBrush" ResourceKey="AccentFillColorDefaultBrush"/>
-        <LinearGradientBrush x:Key="CoverRibbonBrush" StartPoint="0,0.2" EndPoint="1,0.7">
-          <GradientStop Color="#477C5C"/><GradientStop Color="#246448" Offset="0.48"/>
-          <GradientStop Color="#5C8D6B" Offset="1"/>
-        </LinearGradientBrush>
-        <SolidColorBrush x:Key="PageBrush" Color="#F4F6F2"/>
-        <SolidColorBrush x:Key="WorkspaceLayerBrush" Color="#F2F4F6F2"/>
-        <SolidColorBrush x:Key="PanelBrush" Color="#FFFFFF"/>
-        <SolidColorBrush x:Key="SubtleBrush" Color="#E8F0E7"/>
-        <SolidColorBrush x:Key="ChatCanvasBrush" Color="#EDF3ED"/>
-        <SolidColorBrush x:Key="ChatInputBrush" Color="#FFFFFF"/>
-        <SolidColorBrush x:Key="IncomingMessageBrush" Color="#FFFFFF"/>
-        <SolidColorBrush x:Key="EdgeBrush" Color="#D5DED3"/>
-        <LinearGradientBrush x:Key="CardStrokeBrush" StartPoint="0,0" EndPoint="0,1">
-          <GradientStop Color="#CCD5DED3" Offset="0"/>
-          <GradientStop Color="#FFD2DCD0" Offset="1"/>
-        </LinearGradientBrush>
-        <SolidColorBrush x:Key="InkBrush" Color="#1C3028"/>
-        <SolidColorBrush x:Key="QuietBrush" Color="#5C6D62"/>
-        <SolidColorBrush x:Key="OwnMessageBrush" Color="#DAEADA"/>
-        <SolidColorBrush x:Key="SpeakingInkBrush" Color="#246448"/>
-        <SolidColorBrush x:Key="SpeakingSurfaceBrush" Color="#E2EEE2"/>
-        <SolidColorBrush x:Key="WarningBrush" Color="#805820"/>
-        <SolidColorBrush x:Key="WarningSurfaceBrush" Color="#FCF4E4"/>
-        <SolidColorBrush x:Key="DangerSurfaceBrush" Color="#FDF2F1"/>
-        <SolidColorBrush x:Key="DangerEdgeBrush" Color="#E3B6B3"/>
-        <SolidColorBrush x:Key="RoomVerificationCanvasBrush" Color="#FBEDEA"/>
-        <SolidColorBrush x:Key="RoomVerificationSurfaceBrush" Color="#FBE1DD"/>
-        <SolidColorBrush x:Key="RoomVerificationEdgeBrush" Color="#AA5852"/>
-        <LinearGradientBrush x:Key="RoomCoverBrush" StartPoint="0,0" EndPoint="1,0.8">
-          <GradientStop Color="#E2EEE2"/><GradientStop Color="#EBF2EA" Offset="0.58"/><GradientStop Color="#F4F6F2" Offset="1"/>
-        </LinearGradientBrush>
-        <LinearGradientBrush x:Key="RoomRibbonBrush" StartPoint="0,0" EndPoint="1,0.3">
-          <GradientStop Color="#477C5C"/><GradientStop Color="#246448" Offset="0.56"/><GradientStop Color="#74946E" Offset="1"/>
-        </LinearGradientBrush>
-        <SolidColorBrush x:Key="BrandBrush" Color="#246448"/>
-        <SolidColorBrush x:Key="DangerBrush" Color="#AF403D"/>
-        <SolidColorBrush x:Key="SignInTextBrush" Color="#1C3028"/>
-        <SolidColorBrush x:Key="SignInSecondaryBrush" Color="#526459"/>
-        <SolidColorBrush x:Key="Avatar0Fill" Color="#E4EBDE"/>
-        <SolidColorBrush x:Key="Avatar0Ink" Color="#47603E"/>
-        <SolidColorBrush x:Key="Avatar1Fill" Color="#EBE5DD"/>
-        <SolidColorBrush x:Key="Avatar1Ink" Color="#77604A"/>
-        <SolidColorBrush x:Key="Avatar2Fill" Color="#E5E7ED"/>
-        <SolidColorBrush x:Key="Avatar2Ink" Color="#56617B"/>
-        <SolidColorBrush x:Key="Avatar3Fill" Color="#ECE3E2"/>
-        <SolidColorBrush x:Key="Avatar3Ink" Color="#815A55"/>
-        <LinearGradientBrush x:Key="SignInBackdropBrush" StartPoint="0,0" EndPoint="1,1">
-          <GradientStop Color="#E2EEE2"/><GradientStop Color="#E8F0E7" Offset="0.54"/><GradientStop Color="#DCE9DC" Offset="1"/>
-        </LinearGradientBrush>
-        <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent"/>
-        <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent"/>
-      </ResourceDictionary>
-      <ResourceDictionary x:Key="Dark">
-        <Color x:Key="SystemAccentColor">#246448</Color>
-        <Color x:Key="SystemAccentColorDark1">#246448</Color>
-        <Color x:Key="SystemAccentColorDark2">#1E553D</Color>
-        <Color x:Key="SystemAccentColorDark3">#184430</Color>
-        <Color x:Key="SystemAccentColorLight1">#6BA87E</Color>
-        <Color x:Key="SystemAccentColorLight2">#A9DAB5</Color>
-        <Color x:Key="SystemAccentColorLight3">#A9DAB5</Color>
-        <SolidColorBrush x:Key="AccentFillColorSelectedTextBackgroundBrush" Color="#246448"/>
-        <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#A9DAB5"/>
-        <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#A9DAB5" Opacity="0.9"/>
-        <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" Color="#A9DAB5" Opacity="0.8"/>
-        <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" Color="#A9DAB5"/>
-        <SolidColorBrush x:Key="AccentTextFillColorSecondaryBrush" Color="#BBE4C5"/>
-        <SolidColorBrush x:Key="AccentTextFillColorTertiaryBrush" Color="#8EC79C"/>
-        <SolidColorBrush x:Key="TextOnAccentFillColorPrimaryBrush" Color="#123721"/>
-        <SolidColorBrush x:Key="TextOnAccentFillColorSecondaryBrush" Color="#CC123721"/>
-        <SolidColorBrush x:Key="TextOnAccentFillColorSelectedTextBrush" Color="#FFFFFF"/>
-        <LinearGradientBrush x:Key="TextControlElevationBorderFocusedBrush" MappingMode="Absolute" StartPoint="0,0" EndPoint="0,2">
-          <LinearGradientBrush.RelativeTransform>
-            <ScaleTransform ScaleY="-1" CenterY="0.5"/>
-          </LinearGradientBrush.RelativeTransform>
-          <LinearGradientBrush.GradientStops>
-            <GradientStop Offset="1.0" Color="#A9DAB5"/>
-            <GradientStop Offset="1.0" Color="#12FFFFFF"/>
-          </LinearGradientBrush.GradientStops>
-        </LinearGradientBrush>
-        <StaticResource x:Key="TextControlBorderBrushFocused" ResourceKey="TextControlElevationBorderFocusedBrush"/>
-        <StaticResource x:Key="AccentButtonBackground" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="AccentButtonBackgroundPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="AccentButtonBackgroundPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="AccentButtonForeground" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="AccentButtonForegroundPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="AccentButtonForegroundPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="ToggleButtonBackgroundChecked" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="ToggleButtonBackgroundCheckedPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="ToggleButtonBackgroundCheckedPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="ToggleButtonForegroundChecked" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="ToggleButtonForegroundCheckedPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="ToggleButtonForegroundCheckedPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="HyperlinkButtonForeground" ResourceKey="AccentTextFillColorPrimaryBrush"/>
-        <StaticResource x:Key="HyperlinkButtonForegroundPointerOver" ResourceKey="AccentTextFillColorSecondaryBrush"/>
-        <StaticResource x:Key="HyperlinkButtonForegroundPressed" ResourceKey="AccentTextFillColorTertiaryBrush"/>
-        <StaticResource x:Key="NavigationViewSelectionIndicatorForeground" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="SliderTrackValueFill" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="SliderTrackValueFillPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="SliderTrackValueFillPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="SliderThumbBackground" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="SliderThumbBackgroundPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="SliderThumbBackgroundPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="CheckBoxCheckBackgroundFillChecked" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="CheckBoxCheckBackgroundFillCheckedPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="CheckBoxCheckBackgroundFillCheckedPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="CheckBoxCheckGlyphForegroundChecked" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="CheckBoxCheckGlyphForegroundCheckedPressed" ResourceKey="TextOnAccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="ToggleSwitchFillOn" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="ToggleSwitchFillOnPointerOver" ResourceKey="AccentFillColorSecondaryBrush"/>
-        <StaticResource x:Key="ToggleSwitchFillOnPressed" ResourceKey="AccentFillColorTertiaryBrush"/>
-        <StaticResource x:Key="ToggleSwitchKnobFillOn" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="ToggleSwitchKnobFillOnPointerOver" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="ToggleSwitchKnobFillOnPressed" ResourceKey="TextOnAccentFillColorPrimaryBrush"/>
-        <StaticResource x:Key="InfoBadgeBackground" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="ProgressBarForeground" ResourceKey="AccentFillColorDefaultBrush"/>
-        <StaticResource x:Key="ProgressRingForegroundThemeBrush" ResourceKey="AccentFillColorDefaultBrush"/>
-        <LinearGradientBrush x:Key="CoverRibbonBrush" StartPoint="0,0.2" EndPoint="1,0.7">
-          <GradientStop Color="#5F9974"/><GradientStop Color="#A9DAB5" Offset="0.45"/>
-          <GradientStop Color="#88B894" Offset="0.75"/><GradientStop Color="#BDD0B2" Offset="1"/>
-        </LinearGradientBrush>
-        <SolidColorBrush x:Key="PageBrush" Color="#101B17"/>
-        <SolidColorBrush x:Key="WorkspaceLayerBrush" Color="#EE101B17"/>
-        <SolidColorBrush x:Key="PanelBrush" Color="#192A23"/>
-        <SolidColorBrush x:Key="SubtleBrush" Color="#223A2E"/>
-        <SolidColorBrush x:Key="ChatCanvasBrush" Color="#14231D"/>
-        <SolidColorBrush x:Key="ChatInputBrush" Color="#1D3128"/>
-        <SolidColorBrush x:Key="IncomingMessageBrush" Color="#1D3128"/>
-        <SolidColorBrush x:Key="EdgeBrush" Color="#365044"/>
-        <LinearGradientBrush x:Key="CardStrokeBrush" StartPoint="0,0" EndPoint="0,1">
-          <GradientStop Color="#22FFFFFF" Offset="0"/>
-          <GradientStop Color="#AA365044" Offset="1"/>
-        </LinearGradientBrush>
-        <SolidColorBrush x:Key="InkBrush" Color="#EDF4EB"/>
-        <SolidColorBrush x:Key="QuietBrush" Color="#AEC2B4"/>
-        <SolidColorBrush x:Key="OwnMessageBrush" Color="#2A4B3A"/>
-        <SolidColorBrush x:Key="SpeakingInkBrush" Color="#A9DAB5"/>
-        <SolidColorBrush x:Key="SpeakingSurfaceBrush" Color="#213C2D"/>
-        <SolidColorBrush x:Key="WarningBrush" Color="#E3C08C"/>
-        <SolidColorBrush x:Key="WarningSurfaceBrush" Color="#332818"/>
-        <SolidColorBrush x:Key="DangerSurfaceBrush" Color="#362020"/>
-        <SolidColorBrush x:Key="DangerEdgeBrush" Color="#753E3B"/>
-        <SolidColorBrush x:Key="RoomVerificationCanvasBrush" Color="#291F20"/>
-        <SolidColorBrush x:Key="RoomVerificationSurfaceBrush" Color="#42282B"/>
-        <SolidColorBrush x:Key="RoomVerificationEdgeBrush" Color="#E29B92"/>
-        <LinearGradientBrush x:Key="RoomCoverBrush" StartPoint="0,0" EndPoint="1,0.8">
-          <GradientStop Color="#213C2D"/><GradientStop Color="#1C3226" Offset="0.58"/><GradientStop Color="#192A23" Offset="1"/>
-        </LinearGradientBrush>
-        <StaticResource x:Key="RoomRibbonBrush" ResourceKey="CoverRibbonBrush"/>
-        <SolidColorBrush x:Key="BrandBrush" Color="#A9DAB5"/>
-        <SolidColorBrush x:Key="DangerBrush" Color="#FFB4A8"/>
-        <SolidColorBrush x:Key="SignInTextBrush" Color="#EDF4EB"/>
-        <SolidColorBrush x:Key="SignInSecondaryBrush" Color="#AEC2B4"/>
-        <SolidColorBrush x:Key="Avatar0Fill" Color="#334530"/>
-        <SolidColorBrush x:Key="Avatar0Ink" Color="#BDD0B2"/>
-        <SolidColorBrush x:Key="Avatar1Fill" Color="#463C31"/>
-        <SolidColorBrush x:Key="Avatar1Ink" Color="#D6C2AA"/>
-        <SolidColorBrush x:Key="Avatar2Fill" Color="#363B4B"/>
-        <SolidColorBrush x:Key="Avatar2Ink" Color="#BDC6DE"/>
-        <SolidColorBrush x:Key="Avatar3Fill" Color="#4A3534"/>
-        <SolidColorBrush x:Key="Avatar3Ink" Color="#DCBDB7"/>
-        <LinearGradientBrush x:Key="SignInBackdropBrush" StartPoint="0,0" EndPoint="1,1">
-          <GradientStop Color="#213C2D"/><GradientStop Color="#1C3427" Offset="0.54"/><GradientStop Color="#16291F" Offset="1"/>
-        </LinearGradientBrush>
-        <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent"/>
-        <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent"/>
-      </ResourceDictionary>
-      <ResourceDictionary x:Key="HighContrast">
-        <StaticResource x:Key="PageBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="WorkspaceLayerBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="PanelBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="SubtleBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="ChatCanvasBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="ChatInputBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="IncomingMessageBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="EdgeBrush" ResourceKey="SystemColorWindowTextBrush"/>
-        <StaticResource x:Key="CardStrokeBrush" ResourceKey="SystemColorWindowTextBrush"/>
-        <StaticResource x:Key="InkBrush" ResourceKey="SystemColorWindowTextBrush"/>
-        <StaticResource x:Key="QuietBrush" ResourceKey="SystemColorWindowTextBrush"/>
-        <StaticResource x:Key="BrandBrush" ResourceKey="SystemColorHotlightBrush"/>
-        <StaticResource x:Key="DangerBrush" ResourceKey="SystemColorButtonTextBrush"/>
-        <StaticResource x:Key="WarningBrush" ResourceKey="SystemColorHotlightBrush"/>
-        <StaticResource x:Key="WarningSurfaceBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="DangerSurfaceBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="DangerEdgeBrush" ResourceKey="SystemColorButtonTextBrush"/>
-        <StaticResource x:Key="SignInBackdropBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="OwnMessageBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="SpeakingInkBrush" ResourceKey="SystemColorHotlightBrush"/>
-        <StaticResource x:Key="SpeakingSurfaceBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="RoomVerificationCanvasBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="RoomVerificationSurfaceBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="RoomVerificationEdgeBrush" ResourceKey="SystemColorWindowTextBrush"/>
-        <StaticResource x:Key="RoomCoverBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="RoomRibbonBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="CoverRibbonBrush" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="SignInTextBrush" ResourceKey="SystemColorWindowTextBrush"/>
-        <StaticResource x:Key="SignInSecondaryBrush" ResourceKey="SystemColorWindowTextBrush"/>
-        <StaticResource x:Key="Avatar0Fill" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="Avatar0Ink" ResourceKey="SystemColorWindowTextBrush"/>
-        <StaticResource x:Key="Avatar1Fill" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="Avatar1Ink" ResourceKey="SystemColorWindowTextBrush"/>
-        <StaticResource x:Key="Avatar2Fill" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="Avatar2Ink" ResourceKey="SystemColorWindowTextBrush"/>
-        <StaticResource x:Key="Avatar3Fill" ResourceKey="SystemColorWindowBrush"/>
-        <StaticResource x:Key="Avatar3Ink" ResourceKey="SystemColorWindowTextBrush"/>
-        <StaticResource x:Key="NavigationViewContentBackground" ResourceKey="SystemColorWindowBrush"/>
-      </ResourceDictionary>
-    </ResourceDictionary.ThemeDictionaries>
-
-    <ControlTemplate x:Key="VoiceRibbon" TargetType="ContentControl">
-      <Viewbox Stretch="Uniform">
-        <Canvas Width="480" Height="200">
-          <Path Fill="{TemplateBinding Foreground}" Opacity="0.09" Data="M0,130 C54,132 78,98 111,98 158,98 179,170 221,151 269,129 274,48 330,44 378,41 420,139 480,119 C404,74 357,149 302,147 259,146 251,62 208,49 160,36 165,113 117,130 81,141 60,133 0,130 Z"/>
-          <Path Stroke="{TemplateBinding Foreground}" StrokeThickness="1.05" Opacity="0.88"
-                Data="M0,130 C54,132 78,98 111,98 158,98 179,170 221,151 269,129 274,48 330,44 378,41 420,139 480,119
-                  M0,130 C55,132 78,102 112,101 159,100 177,157 220,141 267,122 273,58 327,54 376,52 418,133 480,119
-                  M0,130 C55,132 79,107 112,104 159,101 175,143 218,131 265,116 271,68 324,65 374,63 417,126 480,119
-                  M0,130 C56,132 79,111 113,108 160,103 173,130 217,120 264,109 270,77 322,75 372,73 415,120 480,119
-                  M0,130 C56,132 79,115 113,111 161,104 171,116 216,110 262,102 268,87 319,85 370,84 414,113 480,119
-                  M0,130 C57,133 80,120 114,114 162,106 170,103 215,100 260,96 267,97 316,96 368,95 412,107 480,119
-                  M0,130 C58,133 80,124 115,117 162,107 168,90 213,90 258,89 265,107 313,106 365,106 410,100 480,119
-                  M0,130 C58,133 80,128 115,120 163,109 166,76 212,80 256,82 264,117 310,116 363,117 409,94 480,119
-                  M0,130 C59,133 80,132 116,124 164,110 164,63 211,69 255,75 262,126 308,126 361,127 407,87 480,119
-                  M0,130 C59,133 81,137 116,127 164,112 162,49 209,59 253,69 261,136 305,137 359,138 406,81 480,119
-                  M0,130 C60,133 81,141 117,130 165,113 160,36 208,49 251,62 259,146 302,147 357,149 404,74 480,119"/>
-        </Canvas>
-      </Viewbox>
-    </ControlTemplate>
-    <Style x:Key="ChirpRibbon" TargetType="ContentControl">
-      <Setter Property="Template" Value="{StaticResource VoiceRibbon}"/>
-      <Setter Property="IsTabStop" Value="False"/>
-      <Setter Property="IsHitTestVisible" Value="False"/>
-      <Setter Property="AutomationProperties.AccessibilityView" Value="Raw"/>
-    </Style>
-    <Style x:Key="ChirpBody" TargetType="TextBlock">
-      <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"/>
-      <Setter Property="Foreground" Value="{ThemeResource InkBrush}"/>
-      <Setter Property="TextWrapping" Value="Wrap"/>
-    </Style>
-    <Style x:Key="ChirpSecondary" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
-      <Setter Property="Foreground" Value="{ThemeResource QuietBrush}"/>
-    </Style>
-    <Style x:Key="ChirpHeading" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
-      <Setter Property="FontFamily" Value="Segoe UI Variable Display, Segoe UI, Microsoft YaHei UI"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="FontSize" Value="20"/>
-    </Style>
-    <Style x:Key="ChirpCard" TargetType="Border">
-      <Setter Property="Background" Value="{ThemeResource PanelBrush}"/>
-      <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeBrush}"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Padding" Value="16"/>
-      <Setter Property="CornerRadius" Value="8"/>
-    </Style>
-    <Style x:Key="ChirpSettingsCard" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
-      <Setter Property="Padding" Value="12,11,14,11"/>
-      <Setter Property="MinHeight" Value="62"/>
-    </Style>
-    <Style x:Key="ChirpInset" TargetType="Border">
-      <Setter Property="Background" Value="{ThemeResource SubtleBrush}"/>
-      <Setter Property="CornerRadius" Value="8"/>
-    </Style>
-    <Style x:Key="ChirpActiveInset" TargetType="Border" BasedOn="{StaticResource ChirpInset}">
-      <Setter Property="Background" Value="{ThemeResource SpeakingSurfaceBrush}"/>
-    </Style>
-    <Style x:Key="DiagnosticsSummary" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
-      <Setter Property="Background" Value="{ThemeResource RoomCoverBrush}"/>
-      <Setter Property="Padding" Value="16,12"/>
-    </Style>
-    <Style x:Key="DiagnosticsRibbon" TargetType="ContentControl" BasedOn="{StaticResource ChirpRibbon}">
-      <Setter Property="Foreground" Value="{ThemeResource RoomRibbonBrush}"/>
-    </Style>
-    <Style x:Key="DiagnosticsActive" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
-      <Setter Property="Foreground" Value="{ThemeResource SpeakingInkBrush}"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-    </Style>
-    <Style x:Key="DiagnosticsWarning" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
-      <Setter Property="Foreground" Value="{ThemeResource WarningBrush}"/>
-    </Style>
-    <Style x:Key="DiagnosticsWarningSurface" TargetType="Border" BasedOn="{StaticResource ChirpInset}">
-      <Setter Property="Background" Value="{ThemeResource WarningSurfaceBrush}"/>
-    </Style>
-    <Style x:Key="ChirpDivider" TargetType="Border">
-      <Setter Property="Background" Value="{ThemeResource EdgeBrush}"/>
-      <Setter Property="Opacity" Value="0.65"/>
-      <Setter Property="Height" Value="1"/>
-    </Style>
-    <Style x:Key="ChirpMessage" TargetType="Border">
-      <Setter Property="Padding" Value="12,8"/>
-      <Setter Property="Background" Value="{ThemeResource IncomingMessageBrush}"/>
-      <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeBrush}"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="2,8,8,8"/>
-      <Setter Property="HorizontalAlignment" Value="Left"/>
-    </Style>
-    <Style x:Key="ChirpOwnMessage" TargetType="Border">
-      <Setter Property="Padding" Value="12,8"/>
-      <Setter Property="Background" Value="{ThemeResource OwnMessageBrush}"/>
-      <Setter Property="BorderBrush" Value="{ThemeResource EdgeBrush}"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="8,2,8,8"/>
-      <Setter Property="HorizontalAlignment" Value="Right"/>
-    </Style>
-    <Style x:Key="ChirpButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
-      <Setter Property="MinHeight" Value="38"/>
-      <Setter Property="Padding" Value="12,6"/>
-      <Setter Property="CornerRadius" Value="6"/>
-    </Style>
-    <Style x:Key="ChirpPrimary" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
-      <Setter Property="MinHeight" Value="38"/>
-      <Setter Property="Padding" Value="14,6"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-    </Style>
-    <Style x:Key="ChirpActiveButton" TargetType="Button" BasedOn="{StaticResource ChirpButton}">
-      <Setter Property="Background" Value="{ThemeResource SpeakingSurfaceBrush}"/>
-      <Setter Property="BorderBrush" Value="{ThemeResource SpeakingInkBrush}"/>
-      <Setter Property="Foreground" Value="{ThemeResource SpeakingInkBrush}"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-    </Style>
-    <Style x:Key="ChirpToolbarButton" TargetType="Button" BasedOn="{StaticResource ChirpButton}">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="Padding" Value="8,6"/>
-    </Style>
-    <Style x:Key="ChirpLeaveButton" TargetType="Button" BasedOn="{StaticResource ChirpButton}">
-      <Setter Property="Background" Value="{ThemeResource DangerSurfaceBrush}"/>
-      <Setter Property="BorderBrush" Value="{ThemeResource DangerEdgeBrush}"/>
-      <Setter Property="Foreground" Value="{ThemeResource DangerBrush}"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-    </Style>
-    <Style x:Key="ChirpRowButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="HorizontalAlignment" Value="Stretch"/>
-      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-      <Setter Property="Padding" Value="12,9"/>
-      <Setter Property="MinHeight" Value="40"/>
-    </Style>
-    <Style x:Key="ChirpSurfaceButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
-      <Setter Property="HorizontalAlignment" Value="Stretch"/>
-      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-      <Setter Property="VerticalAlignment" Value="Stretch"/>
-      <Setter Property="Background" Value="{ThemeResource PanelBrush}"/>
-      <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeBrush}"/>
-      <Setter Property="CornerRadius" Value="8"/>
-      <Setter Property="Padding" Value="14"/>
-    </Style>
-    <Style x:Key="ChirpSettingsButton" TargetType="Button" BasedOn="{StaticResource ChirpSurfaceButton}">
-      <Setter Property="Padding" Value="12,11,14,11"/>
-      <Setter Property="MinHeight" Value="62"/>
-    </Style>
-    <Style x:Key="ChirpSpeakingTile" TargetType="Button" BasedOn="{StaticResource ChirpSurfaceButton}">
-      <Setter Property="Background" Value="{ThemeResource SpeakingSurfaceBrush}"/>
-      <Setter Property="BorderBrush" Value="{ThemeResource SpeakingInkBrush}"/>
-      <Setter Property="BorderThickness" Value="2"/>
-      <Setter Property="Padding" Value="13"/>
-    </Style>
-    <Style x:Key="ChirpBrandIcon" TargetType="FontIcon">
-      <Setter Property="Foreground" Value="{ThemeResource BrandBrush}"/>
-    </Style>
-    <DataTemplate x:Key="CallWaveIcon">
-      <PathIcon Width="18" Height="18" Foreground="{ThemeResource BrandBrush}"
-                AutomationProperties.AccessibilityView="Raw"
-                Data="M0,7 H2 V11 H0 Z M4,4 H6 V14 H4 Z M8,1 H10 V17 H8 Z M12,5 H14 V13 H12 Z M16,7 H18 V11 H16 Z"/>
-    </DataTemplate>
-    <!-- GitHub Invertocat, shared artwork with the Apple and Android clients. -->
-    <!-- Each settings render needs its own Path and Geometry. -->
-    <DataTemplate x:Key="GitHubMark">
-      <Path Width="20" Height="20" Stretch="Uniform" Fill="{ThemeResource BrandBrush}"
-            AutomationProperties.AccessibilityView="Raw"
-            Data="M41.4395 69.3848
-          C28.8066 67.8535 19.9062 58.7617 19.9062 46.9902
-          C19.9062 42.2051 21.6289 37.0371 24.5 33.5918
-          C23.2559 30.4336 23.4473 23.7344 24.8828 20.959
-          C28.7109 20.4805 33.8789 22.4902 36.9414 25.2656
-          C40.5781 24.1172 44.4062 23.543 49.0957 23.543
-          C53.7852 23.543 57.6133 24.1172 61.0586 25.1699
-          C64.0254 22.4902 69.2891 20.4805 73.1172 20.959
-          C74.457 23.543 74.6484 30.2422 73.4043 33.4961
-          C76.4668 37.1328 78.0937 42.0137 78.0937 46.9902
-          C78.0937 58.7617 69.1934 67.6621 56.3691 69.2891
-          C59.623 71.3945 61.8242 75.9883 61.8242 81.252
-          L61.8242 91.2051
-          C61.8242 94.0762 64.2168 95.7031 67.0879 94.5547
-          C84.4102 87.9512 98 70.6289 98 49.1914
-          C98 22.1074 75.9883 6.69539e-07 48.9043 4.309e-07
-          C21.8203 1.92261e-07 -1.9479e-07 22.1074 -4.3343e-07 49.1914
-          C-6.20631e-07 70.4375 13.4941 88.0469 31.6777 94.6504
-          C34.2617 95.6074 36.75 93.8848 36.75 91.3008
-          L36.75 83.6445
-          C35.4102 84.2188 33.6875 84.6016 32.1562 84.6016
-          C25.8398 84.6016 22.1074 81.1563 19.4277 74.7441
-          C18.375 72.1602 17.2266 70.6289 15.0254 70.3418
-          C13.877 70.2461 13.4941 69.7676 13.4941 69.1934
-          C13.4941 68.0449 15.4082 67.1836 17.3223 67.1836
-          C20.0977 67.1836 22.4902 68.9063 24.9785 72.4473
-          C26.8926 75.2227 28.9023 76.4668 31.2949 76.4668
-          C33.6875 76.4668 35.2187 75.6055 37.4199 73.4043
-          C39.0469 71.7773 40.291 70.3418 41.4395 69.3848
-          Z"/>
-    </DataTemplate>
-    <Style x:Key="ChirpAvatar0" TargetType="PersonPicture">
-      <Setter Property="Background" Value="{ThemeResource Avatar0Fill}"/>
-      <Setter Property="Foreground" Value="{ThemeResource Avatar0Ink}"/>
-    </Style>
-    <Style x:Key="ChirpAvatar1" TargetType="PersonPicture">
-      <Setter Property="Background" Value="{ThemeResource Avatar1Fill}"/>
-      <Setter Property="Foreground" Value="{ThemeResource Avatar1Ink}"/>
-    </Style>
-    <Style x:Key="ChirpAvatar2" TargetType="PersonPicture">
-      <Setter Property="Background" Value="{ThemeResource Avatar2Fill}"/>
-      <Setter Property="Foreground" Value="{ThemeResource Avatar2Ink}"/>
-    </Style>
-    <Style x:Key="ChirpAvatar3" TargetType="PersonPicture">
-      <Setter Property="Background" Value="{ThemeResource Avatar3Fill}"/>
-      <Setter Property="Foreground" Value="{ThemeResource Avatar3Ink}"/>
-    </Style>
-  </ResourceDictionary>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls"/>
+        <ResourceDictionary Source="Fluent.xaml"/>
+      </ResourceDictionary.MergedDictionaries>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Light">
+          <BitmapImage x:Key="ChirpTide" UriSource="ms-appx:///Brand/ChirpTidePanorama.jpg" />
+          <BitmapImage x:Key="ChirpContrastTide"/>
+          <Thickness x:Key="ChirpContrastEdge">0</Thickness>
+          <LinearGradientBrush x:Key="ChirpTideShade" StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#ED06182E" Offset="0"/>
+            <GradientStop Color="#7006182E" Offset="0.17"/>
+            <GradientStop Color="#0006182E" Offset="0.32"/>
+            <GradientStop Color="#0006182E" Offset="0.56"/>
+            <GradientStop Color="#C406182E" Offset="0.79"/>
+            <GradientStop Color="#FA06182E" Offset="1"/>
+          </LinearGradientBrush>
+          <LinearGradientBrush x:Key="ChirpCoverShade" StartPoint="0,0.5" EndPoint="1,0.5">
+            <GradientStop Color="#EB081E40" Offset="0"/>
+            <GradientStop Color="#BA092449" Offset="0.50"/>
+            <GradientStop Color="#120B2340" Offset="0.78"/>
+            <GradientStop Color="#000B2340" Offset="1"/>
+          </LinearGradientBrush>
+          <LinearGradientBrush x:Key="ChirpNarrowShade" StartPoint="0,0.5" EndPoint="1,0.5">
+            <GradientStop Color="#EB081E40" Offset="0"/>
+            <GradientStop Color="#BA092449" Offset="0.72"/>
+            <GradientStop Color="#800B2340" Offset="1"/>
+          </LinearGradientBrush>
+          <SolidColorBrush x:Key="ChirpChromeBrush" Color="#CFF1F5FC"/>
+          <SolidColorBrush x:Key="ChirpGlassRimBrush" Color="#48FFFFFF"/>
+          <SolidColorBrush x:Key="ChirpInkBrush" Color="#142942" />
+          <SolidColorBrush x:Key="ChirpQuietBrush" Color="#536780" />
+          <SolidColorBrush x:Key="ChirpRuleBrush" Color="#1D254974" />
+          <SolidColorBrush x:Key="ChirpPaperBrush" Color="#F4F7FC" />
+          <SolidColorBrush x:Key="ChirpSurfaceBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="ChirpSoftBrush" Color="#EDF3FB" />
+          <SolidColorBrush x:Key="ChirpSeaBrush" Color="#195EB0" />
+          <SolidColorBrush x:Key="ChirpTintBrush" Color="#E5F0FF" />
+          <SolidColorBrush x:Key="ChirpOwnChatBrush" Color="#155EB2" />
+          <SolidColorBrush x:Key="ChirpSkyBrush" Color="#DAEAFD" />
+          <SolidColorBrush x:Key="ChirpSeaCloseBrush" Color="#0C3057" />
+          <SolidColorBrush x:Key="ChirpDangerBrush" Color="#AE2D45" />
+          <SolidColorBrush x:Key="ChirpCautionBrush" Color="#FFF0F2" />
+          <SolidColorBrush x:Key="ChirpIrisBrush" Color="#EAE7FF" />
+          <SolidColorBrush x:Key="ChirpIrisInkBrush" Color="#58449B" />
+          <SolidColorBrush x:Key="ChirpAmberBrush" Color="#FFF0D6" />
+          <SolidColorBrush x:Key="ChirpAmberInkBrush" Color="#824715" />
+          <SolidColorBrush x:Key="ChirpMintBrush" Color="#D9F5EB" />
+          <SolidColorBrush x:Key="ChirpMintInkBrush" Color="#0C7057" />
+          <SolidColorBrush x:Key="ChirpRoseBrush" Color="#FFE5EC" />
+          <SolidColorBrush x:Key="ChirpRoseInkBrush" Color="#9A3759" />
+          <SolidColorBrush x:Key="ChirpSunBrush" Color="#D88316" />
+          <SolidColorBrush x:Key="ChirpBrandInkBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="ChirpGlassBrush" Color="#27FFFFFF" />
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Dark">
+          <BitmapImage x:Key="ChirpTide" UriSource="ms-appx:///Brand/ChirpTidePanorama-dark.jpg" />
+          <BitmapImage x:Key="ChirpContrastTide"/>
+          <Thickness x:Key="ChirpContrastEdge">0</Thickness>
+          <LinearGradientBrush x:Key="ChirpTideShade" StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#A006182E" Offset="0"/>
+            <GradientStop Color="#7006182E" Offset="0.17"/>
+            <GradientStop Color="#0006182E" Offset="0.32"/>
+            <GradientStop Color="#0006182E" Offset="0.56"/>
+            <GradientStop Color="#C406182E" Offset="0.79"/>
+            <GradientStop Color="#DD06182E" Offset="1"/>
+          </LinearGradientBrush>
+          <LinearGradientBrush x:Key="ChirpCoverShade" StartPoint="0,0.5" EndPoint="1,0.5">
+            <GradientStop Color="#EB081E40" Offset="0"/>
+            <GradientStop Color="#BA092449" Offset="0.50"/>
+            <GradientStop Color="#120B2340" Offset="0.78"/>
+            <GradientStop Color="#000B2340" Offset="1"/>
+          </LinearGradientBrush>
+          <LinearGradientBrush x:Key="ChirpNarrowShade" StartPoint="0,0.5" EndPoint="1,0.5">
+            <GradientStop Color="#EB081E40" Offset="0"/>
+            <GradientStop Color="#BA092449" Offset="0.72"/>
+            <GradientStop Color="#800B2340" Offset="1"/>
+          </LinearGradientBrush>
+          <SolidColorBrush x:Key="ChirpChromeBrush" Color="#D9101B2B"/>
+          <SolidColorBrush x:Key="ChirpGlassRimBrush" Color="#48FFFFFF"/>
+          <SolidColorBrush x:Key="ChirpInkBrush" Color="#EEF5FF" />
+          <SolidColorBrush x:Key="ChirpQuietBrush" Color="#B3C4D9" />
+          <SolidColorBrush x:Key="ChirpRuleBrush" Color="#32A1C5EE" />
+          <SolidColorBrush x:Key="ChirpPaperBrush" Color="#101A29" />
+          <SolidColorBrush x:Key="ChirpSurfaceBrush" Color="#1A2739" />
+          <SolidColorBrush x:Key="ChirpSoftBrush" Color="#22334A" />
+          <SolidColorBrush x:Key="ChirpSeaBrush" Color="#98CAFF" />
+          <SolidColorBrush x:Key="ChirpTintBrush" Color="#213D60" />
+          <SolidColorBrush x:Key="ChirpOwnChatBrush" Color="#23538F" />
+          <SolidColorBrush x:Key="ChirpSkyBrush" Color="#223954" />
+          <SolidColorBrush x:Key="ChirpSeaCloseBrush" Color="#0A2039" />
+          <SolidColorBrush x:Key="ChirpDangerBrush" Color="#FFACBE" />
+          <SolidColorBrush x:Key="ChirpCautionBrush" Color="#422332" />
+          <SolidColorBrush x:Key="ChirpIrisBrush" Color="#39375F" />
+          <SolidColorBrush x:Key="ChirpIrisInkBrush" Color="#DDD4FF" />
+          <SolidColorBrush x:Key="ChirpAmberBrush" Color="#4A3829" />
+          <SolidColorBrush x:Key="ChirpAmberInkBrush" Color="#FFD498" />
+          <SolidColorBrush x:Key="ChirpMintBrush" Color="#143B38" />
+          <SolidColorBrush x:Key="ChirpMintInkBrush" Color="#81E2C5" />
+          <SolidColorBrush x:Key="ChirpRoseBrush" Color="#512B40" />
+          <SolidColorBrush x:Key="ChirpRoseInkBrush" Color="#FFC3D9" />
+          <SolidColorBrush x:Key="ChirpSunBrush" Color="#FFC774" />
+          <SolidColorBrush x:Key="ChirpBrandInkBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="ChirpGlassBrush" Color="#27FFFFFF" />
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="HighContrast">
+          <BitmapImage x:Key="ChirpTide" UriSource="ms-appx:///Brand/ChirpTidePanorama.jpg"/>
+          <BitmapImage x:Key="ChirpContrastTide" UriSource="ms-appx:///Brand/ChirpTidePanorama.jpg"/>
+          <Thickness x:Key="ChirpContrastEdge">1</Thickness>
+          <SolidColorBrush x:Key="ChirpTideShade" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpCoverShade" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpNarrowShade" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpChromeBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+          <SolidColorBrush x:Key="ChirpGlassRimBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+          <SolidColorBrush x:Key="ChirpInkBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <SolidColorBrush x:Key="ChirpQuietBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <SolidColorBrush x:Key="ChirpRuleBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <SolidColorBrush x:Key="ChirpPaperBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpSoftBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpSeaBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <SolidColorBrush x:Key="ChirpTintBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpOwnChatBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpSkyBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpSeaCloseBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpDangerBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <SolidColorBrush x:Key="ChirpCautionBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpIrisBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpIrisInkBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <SolidColorBrush x:Key="ChirpAmberBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpAmberInkBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <SolidColorBrush x:Key="ChirpMintBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpMintInkBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <SolidColorBrush x:Key="ChirpRoseBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpRoseInkBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <SolidColorBrush x:Key="ChirpSunBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+          <SolidColorBrush x:Key="ChirpBrandInkBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <SolidColorBrush x:Key="ChirpGlassBrush" Color="{ThemeResource SystemColorWindowColor}" />
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+      <Style x:Key="ChirpPanorama" TargetType="Image">
+        <Setter Property="Source" Value="{ThemeResource ChirpTide}"/>
+      </Style>
+      <DataTemplate x:Key="ChirpMessage">
+        <local:MessageCell IsTabStop="False" HorizontalContentAlignment="Stretch"/>
+      </DataTemplate>
+      <Style x:Key="ChirpBody" TargetType="TextBlock">
+        <Setter Property="TextWrapping" Value="Wrap"/>
+        <Setter Property="Foreground" Value="{ThemeResource ChirpInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpHeading" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
+        <Setter Property="FontWeight" Value="Bold"/>
+      </Style>
+      <Style x:Key="ChirpSecondary" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpQuietBrush}"/>
+      </Style>
+      <Style x:Key="ChirpAccent" TargetType="TextBlock" BasedOn="{StaticResource ChirpHeading}">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpSeaBrush}"/>
+      </Style>
+      <Style x:Key="ChirpDanger" TargetType="TextBlock" BasedOn="{StaticResource ChirpHeading}">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpDangerBrush}"/>
+      </Style>
+      <Style x:Key="ChirpAvatar" TargetType="PersonPicture">
+        <Setter Property="Background" Value="{ThemeResource ChirpTintBrush}"/>
+        <Setter Property="Foreground" Value="{ThemeResource ChirpSeaBrush}"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+      </Style>
+      <Style x:Key="ChirpAvatarIris" TargetType="PersonPicture" BasedOn="{StaticResource ChirpAvatar}">
+        <Setter Property="Background" Value="{ThemeResource ChirpIrisBrush}"/>
+        <Setter Property="Foreground" Value="{ThemeResource ChirpIrisInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpAvatarAmber" TargetType="PersonPicture" BasedOn="{StaticResource ChirpAvatar}">
+        <Setter Property="Background" Value="{ThemeResource ChirpAmberBrush}"/>
+        <Setter Property="Foreground" Value="{ThemeResource ChirpAmberInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpAvatarMint" TargetType="PersonPicture" BasedOn="{StaticResource ChirpAvatar}">
+        <Setter Property="Background" Value="{ThemeResource ChirpMintBrush}"/>
+        <Setter Property="Foreground" Value="{ThemeResource ChirpMintInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpAvatarRose" TargetType="PersonPicture" BasedOn="{StaticResource ChirpAvatar}">
+        <Setter Property="Background" Value="{ThemeResource ChirpRoseBrush}"/>
+        <Setter Property="Foreground" Value="{ThemeResource ChirpRoseInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+        <Setter Property="Padding" Value="15,7"/>
+        <Setter Property="MinHeight" Value="38"/>
+        <Setter Property="CornerRadius" Value="10"/>
+      </Style>
+      <Style x:Key="ChirpPrimary" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Padding" Value="17,7"/>
+        <Setter Property="MinHeight" Value="38"/>
+        <Setter Property="CornerRadius" Value="10"/>
+      </Style>
+      <Style x:Key="ChirpDestructiveButton" TargetType="Button" BasedOn="{StaticResource ChirpButton}">
+        <Setter Property="local:ActionPalette.IsDestructive" Value="True"/>
+        <Setter Property="Foreground" Value="{ThemeResource ChirpDangerBrush}"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpCautionBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpCautionBrush}"/>
+      </Style>
+      <!-- Dialog action columns narrow to a third of the window. Let localized captions wrap. -->
+      <DataTemplate x:Key="ChirpDialogCaption">
+        <TextBlock Text="{Binding}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center"/>
+      </DataTemplate>
+      <Style x:Key="ChirpDialogButton" TargetType="Button" BasedOn="{StaticResource ChirpButton}">
+        <Setter Property="ContentTemplate" Value="{StaticResource ChirpDialogCaption}"/>
+        <Setter Property="Padding" Value="8,7"/>
+      </Style>
+      <Style x:Key="ChirpDialogPrimary" TargetType="Button" BasedOn="{StaticResource ChirpPrimary}">
+        <Setter Property="ContentTemplate" Value="{StaticResource ChirpDialogCaption}"/>
+        <Setter Property="Padding" Value="8,7"/>
+      </Style>
+      <Style x:Key="ChirpDialogDestructive" TargetType="Button" BasedOn="{StaticResource ChirpDestructiveButton}">
+        <Setter Property="ContentTemplate" Value="{StaticResource ChirpDialogCaption}"/>
+        <Setter Property="Padding" Value="8,7"/>
+      </Style>
+      <Style x:Key="ChirpQuietButton" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpQuietBrush}"/>
+        <Setter Property="MinHeight" Value="36"/>
+        <Setter Property="CornerRadius" Value="9"/>
+        <Setter Property="Padding" Value="10,6"/>
+      </Style>
+      <Style x:Key="ChirpTool" TargetType="Button" BasedOn="{StaticResource ChirpQuietButton}">
+        <Setter Property="Width" Value="36"/>
+        <Setter Property="Height" Value="36"/>
+        <Setter Property="Padding" Value="0"/>
+      </Style>
+      <Style x:Key="ChirpToolIcon" TargetType="FontIcon">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpSeaBrush}"/>
+      </Style>
+      <Style x:Key="ChirpMeterThreshold" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource ChirpInkBrush}"/>
+        <Setter Property="Width" Value="3"/>
+        <Setter Property="Height" Value="14"/>
+        <Setter Property="CornerRadius" Value="1.5"/>
+      </Style>
+      <Style x:Key="ChirpVoiceRing" TargetType="Border">
+        <Setter Property="CornerRadius" Value="30"/>
+        <Setter Property="BorderThickness" Value="2.5"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpMintInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpCard" TargetType="Border">
+        <Setter Property="Padding" Value="20,18"/>
+        <Setter Property="CornerRadius" Value="16"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpRuleBrush}"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpSurfaceBrush}"/>
+      </Style>
+      <Style x:Key="ChirpPill" TargetType="Border">
+        <Setter Property="CornerRadius" Value="16"/>
+        <Setter Property="Padding" Value="10,4"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpTintBrush}"/>
+        <Setter Property="HorizontalAlignment" Value="Left"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+      </Style>
+      <Style x:Key="ChirpPanel" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
+        <Setter Property="Padding" Value="0"/>
+      </Style>
+      <Style x:Key="ChirpInset" TargetType="Border">
+        <Setter Property="BorderThickness" Value="{ThemeResource ChirpContrastEdge}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpRuleBrush}"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpSoftBrush}"/>
+        <Setter Property="Padding" Value="14,12"/>
+        <Setter Property="CornerRadius" Value="10"/>
+      </Style>
+      <Style x:Key="ChirpRule" TargetType="Border">
+        <Setter Property="Height" Value="1"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpRuleBrush}"/>
+      </Style>
+      <Style x:Key="ChirpCover" TargetType="Grid">
+        <Setter Property="Background" Value="{ThemeResource ChirpCoverShade}"/>
+      </Style>
+      <Style x:Key="ChirpNarrowCover" TargetType="Grid">
+        <Setter Property="Background" Value="{ThemeResource ChirpNarrowShade}"/>
+      </Style>
+      <Style x:Key="ChirpOnCover" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpBrandInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpCoverTag" TargetType="Border" BasedOn="{StaticResource ChirpPill}">
+        <Setter Property="Background" Value="{ThemeResource ChirpGlassBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpGlassRimBrush}"/>
+      </Style>
+      <Style x:Key="ChirpPortraitFrame" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource ChirpGlassBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpGlassRimBrush}"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="4"/>
+        <Setter Property="CornerRadius" Value="48"/>
+      </Style>
+      <Style x:Key="ChirpMintTile" TargetType="Border" BasedOn="{StaticResource ChirpPill}">
+        <Setter Property="Background" Value="{ThemeResource ChirpMintBrush}"/>
+      </Style>
+      <Style x:Key="ChirpMintText" TargetType="TextBlock" BasedOn="{StaticResource ChirpHeading}">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpMintInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpMintIcon" TargetType="FontIcon">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpMintInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpAmberTile" TargetType="Border" BasedOn="{StaticResource ChirpPill}">
+        <Setter Property="Background" Value="{ThemeResource ChirpAmberBrush}"/>
+      </Style>
+      <Style x:Key="ChirpAmberText" TargetType="TextBlock" BasedOn="{StaticResource ChirpHeading}">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpAmberInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpAmberIcon" TargetType="FontIcon">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpAmberInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpIrisTile" TargetType="Border" BasedOn="{StaticResource ChirpPill}">
+        <Setter Property="Background" Value="{ThemeResource ChirpIrisBrush}"/>
+      </Style>
+      <Style x:Key="ChirpIrisText" TargetType="TextBlock" BasedOn="{StaticResource ChirpHeading}">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpIrisInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpIrisIcon" TargetType="FontIcon">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpIrisInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpRoseTile" TargetType="Border" BasedOn="{StaticResource ChirpPill}">
+        <Setter Property="Background" Value="{ThemeResource ChirpRoseBrush}"/>
+      </Style>
+      <Style x:Key="ChirpRoseText" TargetType="TextBlock" BasedOn="{StaticResource ChirpHeading}">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpRoseInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpRoseIcon" TargetType="FontIcon">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpRoseInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpSeatFree" TargetType="Border">
+        <Setter Property="Height" Value="6"/>
+        <Setter Property="CornerRadius" Value="3"/>
+        <Setter Property="BorderThickness" Value="{ThemeResource ChirpContrastEdge}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpRuleBrush}"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpSkyBrush}"/>
+      </Style>
+      <Style x:Key="ChirpSeatMember" TargetType="Border" BasedOn="{StaticResource ChirpSeatFree}">
+        <Setter Property="Background" Value="{ThemeResource ChirpSeaBrush}"/>
+      </Style>
+      <Style x:Key="ChirpSeatWaiting" TargetType="Border" BasedOn="{StaticResource ChirpSeatFree}">
+        <Setter Property="Background" Value="{ThemeResource ChirpSunBrush}"/>
+        <Setter Property="CornerRadius" Value="0"/>
+        <Setter Property="Height" Value="5"/>
+      </Style>
+      <Style x:Key="ChirpVoiceActive" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
+        <Setter Property="Background" Value="{ThemeResource ChirpMintBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpMintInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpWaiting" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
+        <Setter Property="Background" Value="{ThemeResource ChirpAmberBrush}"/>
+      </Style>
+      <Style x:Key="ChirpIncoming" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
+        <Setter Property="BorderThickness" Value="{ThemeResource ChirpContrastEdge}"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpSoftBrush}"/>
+        <Setter Property="CornerRadius" Value="5,16,16,16"/>
+        <Setter Property="Padding" Value="14,10"/>
+      </Style>
+      <Style x:Key="ChirpOutgoing" TargetType="Border" BasedOn="{StaticResource ChirpIncoming}">
+        <Setter Property="CornerRadius" Value="16,5,16,16"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpOwnChatBrush}"/>
+      </Style>
+      <Style x:Key="ChirpListItem" TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="Padding" Value="4"/>
+        <Setter Property="Margin" Value="0,3"/>
+      </Style>
+    </ResourceDictionary>
   </Application.Resources>
 </Application>

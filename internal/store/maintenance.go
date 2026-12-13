@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -12,7 +13,32 @@ import (
 const expiryBatchSize = 128
 const walRetentionBytes = 16 << 20
 
+// Expiry removes delivery data only. A device may already have saved its
+// keys and can log in later. Retry failed writes on the next maintenance pass.
+func (s *Store) prunePairings(ctx context.Context, now time.Time) error {
+	var err error
+	s.pairUntil.Range(func(key, value any) bool {
+		if now.Before(value.(time.Time)) {
+			return true
+		}
+		digest := key.([48]byte)
+		_, err = s.write(ctx, "UPDATE devices SET claim=NULL,pair_box=NULL WHERE claim=?", digest[:])
+		if err != nil {
+			return false
+		}
+		s.pairUntil.Delete(digest)
+		return true
+	})
+	return err
+}
+
 func (s *Store) pruneExpired(ctx context.Context) (bool, error) {
+	var expired bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM room_admissions WHERE expires_at<=unixepoch())
+	OR EXISTS(SELECT 1 FROM room_join_reservations WHERE expires_at<=unixepoch())`).Scan(&expired)
+	if err != nil || !expired {
+		return false, err
+	}
 	tx, err := s.beginWrite(ctx)
 	if err != nil {
 		return false, err
@@ -20,12 +46,7 @@ func (s *Store) pruneExpired(ctx context.Context) (bool, error) {
 	defer tx.Rollback()
 	cutoff := time.Now().Unix()
 	var more bool
-	// Only these tables expire as entire rows. Resumption challenges, attachment
-	// files and authorization history each have their own lifecycle.
-	for _, table := range [...]string{
-		"passkey_ceremonies", "passkey_sessions", "client_authorizations",
-		"identity_setups", "identity_signals", "room_admissions", "admin_operations",
-	} {
+	for _, table := range [...]string{"room_admissions", "room_join_reservations"} {
 		query := "DELETE FROM " + table + " WHERE rowid IN (SELECT rowid FROM " + table + " WHERE expires_at <= ? ORDER BY expires_at LIMIT ?)"
 		result, err := tx.ExecContext(ctx, query, cutoff, expiryBatchSize)
 		if err != nil {
@@ -37,18 +58,18 @@ func (s *Store) pruneExpired(ctx context.Context) (bool, error) {
 		}
 		more = more || n == expiryBatchSize
 	}
-	return more, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	s.changes.mu.Lock()
+	invalidate(&s.changes.state)
+	invalidate(&s.changes.admissions)
+	s.changes.mu.Unlock()
+	return more, nil
 }
 
 type walCheckpoint struct {
 	busy, frames, checkpointed int
-}
-
-// Report only the last scheduled attempt. Dashboard reads must never run a
-// checkpoint or mistake unavailable WAL counters for an empty backlog.
-type CheckpointStats struct {
-	CheckedAt     int64 `json:"checked_at"`
-	PendingFrames *int  `json:"pending_frames"`
 }
 
 func (s *Store) maintainSQLite(ctx context.Context) (walCheckpoint, error) {
@@ -78,23 +99,18 @@ func (s *Store) MonitorMaintenance(ctx context.Context, logger *slog.Logger) {
 		case <-cleanup.C:
 			work, cancel := context.WithTimeout(ctx, 3*time.Second)
 			more, err := s.pruneExpired(work)
+			err = errors.Join(err, s.prunePairings(work, time.Now()))
 			cancel()
 			prune.Observe(ctx, err)
-			delay := 5 * time.Minute
+			delay := RoomHeartbeat
 			if err == nil && more {
-				delay = 5 * time.Second
+				delay = 0
 			}
 			cleanup.Reset(delay)
 		case <-checkpoint.C:
 			work, cancel := context.WithTimeout(ctx, 3*time.Second)
 			wal, err := s.maintainSQLite(work)
 			cancel()
-			sample := &CheckpointStats{CheckedAt: time.Now().Unix()}
-			if err == nil && wal.busy == 0 && wal.frames >= wal.checkpointed && wal.checkpointed >= 0 {
-				pending := wal.frames - wal.checkpointed
-				sample.PendingFrames = &pending
-			}
-			s.checkpoint.Store(sample)
 			upkeep.Observe(ctx, err)
 			if err == nil && (wal.busy != 0 || wal.frames > wal.checkpointed) {
 				logger.InfoContext(ctx, "SQLite checkpoint deferred remaining frames", "event", "database.checkpoint_pending",

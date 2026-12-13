@@ -1,0 +1,130 @@
+//go:build windows || (darwin && cgo && chirp_native)
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"image/png"
+	"strings"
+
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpapi"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+)
+
+func profileView(v store.MemberProfile) obj {
+	return obj{"account": hx(v.ID), "name": v.DisplayName, "revision": v.ProfileRevision, "avatar": v.AvatarRevision}
+}
+func roomConfig(v store.RoomConfig) obj {
+	return obj{"room": v.RoomID, "name": v.DisplayName, "description": v.Description, "password": v.PasswordRequired, "default": v.IsDefault}
+}
+func requestView(v store.Request) obj {
+	return obj{"request": v.ID, "kind": v.Kind, "account": hx(v.Account), "name": v.Name, "fingerprint": v.Fingerprint, "state": v.State}
+}
+func windowView(w store.MaintenanceWindow) obj {
+	return obj{"active": w.Active, "revision": w.Revision, "start": w.StartedAt, "end": w.DeadlineAt}
+}
+func (l *login) invitationView(v httpapi.FriendInvitation) obj {
+	return obj{"id": hx(v.ID), "account": hx(v.Account), "device": hx(v.Device), "fingerprint": hx(v.Fingerprint), "name": l.profile(hx(v.Account)).DisplayName}
+}
+func (l *login) lobbyView() obj {
+	state := l.lobby.Load()
+	invitations := []obj{}
+	for _, v := range state.Invitations {
+		invitations = append(invitations, l.invitationView(v))
+	}
+	rooms := []obj{}
+	for _, room := range state.Rooms {
+		item := roomConfig(room.RoomConfig)
+		item["waiting"] = room.WaitingCount
+		item["capacity"] = room.MaxMembers
+		item["hasPlace"] = room.HasPlace
+		people := []obj{}
+		for _, p := range room.Members {
+			account := hx(p.Account)
+			people = append(people, obj{"entry": p.EntryID, "account": account, "name": p.DisplayName, "avatar": l.profile(account).AvatarRevision})
+		}
+		item["members"] = people
+		rooms = append(rooms, item)
+	}
+	return obj{"sequence": state.sequence, "rooms": rooms, "invitations": invitations, "maintenance": windowView(state.Maintenance), "profile": profileView(l.profile(hx(l.own.Account)))}
+}
+func (l *login) identityView() obj {
+	row := l.own.summary()
+	row["name"] = l.profile(hx(l.own.Account)).DisplayName
+	row["admin"] = l.user.Admin
+	if l.user.Admin {
+		row["expiry"] = l.t.expiry
+	}
+	if entry := l.v.snapshot().Accounts[l.t.site.slot(l.own.Account)]; entry != nil {
+		row["reviews"] = entry.Review
+	}
+	return row
+}
+func validAvatar(b []byte) bool {
+	if len(b) == 0 || len(b) > store.MaxAvatarBytes {
+		return false
+	}
+	cfg, e := png.DecodeConfig(bytes.NewReader(b))
+	if e != nil || cfg.Width != 240 || cfg.Height != 240 {
+		return false
+	}
+	_, e = png.Decode(bytes.NewReader(b))
+	return e == nil
+}
+func (l *login) avatar(ctx context.Context, account, revision string) (obj, error) {
+	if key(account) == nil || unhex(revision, 48) == nil || l.profile(account).AvatarRevision != revision {
+		return nil, changed
+	}
+	var b []byte
+	if e := l.t.post(ctx, "/profile/avatar", obj{"account": key(account), "revision": revision}, &b); e != nil {
+		return nil, e
+	}
+	if hx(digest(b)) != revision || !validAvatar(b) || l.profile(account).AvatarRevision != revision {
+		return nil, invalid
+	}
+	return obj{"data": b}, nil
+}
+func (l *login) editProfile(ctx context.Context, op, name string, image []byte) (obj, error) {
+	var v store.MemberProfile
+	var data obj
+	switch op {
+	case "name":
+		name = strings.TrimSpace(name)
+		if !validName(name) {
+			return nil, failure("INVALID_NAME")
+		}
+		data = obj{"name": name}
+	case "avatar/set":
+		if !validAvatar(image) {
+			return nil, failure("INVALID_AVATAR")
+		}
+		data = obj{"image": image}
+	case "avatar/delete":
+		data = obj{}
+	default:
+		return nil, invalid
+	}
+	if e := l.t.post(ctx, "/profile/"+op, data, &v); e != nil {
+		return nil, e
+	}
+	if !bytes.Equal(v.ID, l.own.Account) || v.ProfileRevision < 0 || !validName(v.DisplayName) ||
+		v.AvatarRevision != "" && unhex(v.AvatarRevision, 48) == nil || op == "avatar/set" && v.AvatarRevision == "" || op == "avatar/delete" && v.AvatarRevision != "" {
+		return nil, changed
+	}
+	l.mergeProfiles([]store.MemberProfile{v}, false)
+	if e := l.v.update(func(db *database) error {
+		a := db.slot(l.t.site, v.ID)
+		if a.Active == nil || !bytes.Equal(a.Active.ID, l.own.ID) {
+			return changed
+		}
+		if a.Active.Name == v.DisplayName {
+			return unchanged
+		}
+		a.Active.Name = v.DisplayName
+		return nil
+	}); e != nil {
+		return nil, e
+	}
+	return profileView(v), nil
+}

@@ -7,29 +7,6 @@ internal static class LoginResumptionChecks
 {
     [DllImport("kernel32.dll")] private static extern nint GetConsoleWindow();
 
-    public static void CheckLock()
-    {
-        var state = new LoginLock();
-        var wrapped = new byte[256];
-        if (state.Begin(manual: false, 99) is not null || state.Begin(manual: true, 99) is not null)
-            throw new Exception("a first launch offered Windows Hello");
-        state.Load(100, wrapped, 99);
-        var first = state.Begin(manual: false, 99) ?? throw new Exception("missing cold launch prompt");
-        if (state.Begin(manual: false, 99) is not null) throw new Exception("second window duplicated the prompt");
-        state.Interrupt();
-        if (state.Current(first, 99) || state.Begin(manual: false, 99) is not null)
-            throw new Exception("background/cancel allowed automatic retry");
-        var retry = state.Begin(manual: true, 99) ?? throw new Exception("manual retry was refused");
-        if (!state.Current(retry, 99) || state.Current(first, 99) || state.Current(retry, 100))
-            throw new Exception("attempt or deadline mismatch");
-        state.Clear();
-        if (state.Locked || state.Current(retry, 99) || state.Begin(manual: true, 99) is not null)
-            throw new Exception("logout retained the locked login");
-        state.Load(100, wrapped, 100);
-        if (state.Locked) throw new Exception("expired login offered Hello");
-        Console.WriteLine("PASS cold launch, concurrent windows, manual retry, late response and absolute expiry");
-    }
-
     public static void CheckKeyDeletion()
     {
         var storage = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));

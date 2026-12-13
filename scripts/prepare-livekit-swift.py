@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch the locked release and apply transport and group rekey patches."""
+"""Prepare the locked LiveKit release with V6 voice, audio device and signaling patches."""
 
 import hashlib
 import io
@@ -11,11 +11,11 @@ import tarfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "2.20.1"
-SHA256 = "0e4589aec9b4e7923ef464986e397895eccb8aa41751cdb2be8e887f4a0178eb"
+VERSION = "2.21.0"
+SHA256 = "3678dce99a4474e98bccbb7e4ee43dff86d7cfe20c2af028ebd95fbcaab32485"
 
-# C++ interfaces of LiveKitWebRTC 150.7871.09 and its Chromium Abseil revision.
-WEBRTC = ("webrtc-sdk/webrtc", "bcc1cac333ec91dde4fbc7ae5bc92008ed76c85e", "bf033edabf378b68d06e5f0817ab4d3ccbcccc0f18568ea232d48b4a64cd67f8")
+# C++ interfaces of LiveKitWebRTC 150.7871.10 and its Chromium Abseil revision.
+WEBRTC = ("webrtc-sdk/webrtc", "45da21b2e48019b9b7c4ef158e73aad7cfb7793e", "08a525f170e97b114d9fce4620594a7dad1ab1bfeee3db88316534b6afb66d8b")
 ABSEIL = ("abseil/abseil-cpp", "8fb4507d10a24a1204e98f77ad19c27c291e13e9", "e06bcb6dd3520e17087d4c7d403543d74fb741cc682dfd7ab1a3962e6ea02dc0")
 
 
@@ -24,7 +24,11 @@ def prepare_voice(sdk, cache):
     target = sdk / "Sources/ChirpVoiceReceiver"
     shutil.copytree(voice / "include", target / "include", dirs_exist_ok=True)
     shutil.copy2(voice / "ChirpVoiceReceiver.mm", target)
-    shutil.copy2(voice / "ChirpVoiceKeys.swift", sdk / "Sources/LiveKit/E2EE")
+    # These generated files would otherwise survive a repeat extraction.
+    for stale in ("E2EE/ChirpVoiceKeys.swift", "Core/Room+ChirpMicrophoneIntent.swift"):
+        (sdk / "Sources/LiveKit" / stale).unlink(missing_ok=True)
+    for name in ("AdmittedSignal.swift", "EncodedAudio.swift"):
+        shutil.copy2(ROOT / "Client/apple/LiveKitSupport" / name, sdk / "Sources/LiveKit" / name)
     headers = target / "webrtc-headers"
     for name, (repo, revision, digest) in (("webrtc", WEBRTC), ("abseil", ABSEIL)):
         archive = cache / f"{name}-{revision[:8]}.tar.gz"
@@ -67,17 +71,11 @@ def main():
         source.extractall(vendor, filter="data")
     sdk = vendor / f"client-sdk-swift-{VERSION}"
     for name in (
-        "livekit-no-external-ice",
-        "livekit-group-key-provider",
-        "livekit-ephemeral-chat",
         "livekit-audio-devices",
-        "livekit-smooth-rotation",
         "livekit-native-dependencies",
-        "livekit-local-microphone-intent",
-        "livekit-v5-expiry",
-        "livekit-voice-receiver",
-        "livekit-smooth-join",
         "livekit-nanopb-runtime",
+        "livekit-voice-receiver",
+        "livekit-admitted-signal",
     ):
         patch = ROOT / f"Client/apple/Patches/{name}.patch"
         # Extracting the upstream archive overwrites original files but leaves

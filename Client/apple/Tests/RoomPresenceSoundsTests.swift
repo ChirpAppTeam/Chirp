@@ -8,19 +8,27 @@ import Testing
 #endif
 
 @MainActor
-private final class TestRoomSoundPlayer: RoomSoundPlaying {
+final class TestRoomSoundPlayer: RoomSoundPlaying {
     var isPlaying = false
     var canPlay = true
     var outputDeviceID: String?
     var stops = 0
-    func play() -> Bool { isPlaying = canPlay; return canPlay }
+    var finishesImmediately = false
+    private(set) var starts = [ContinuousClock.Instant]()
+    func playFromStart() -> Bool {
+        starts.append(.now)
+        isPlaying = canPlay && !finishesImmediately
+        return canPlay
+    }
     func stop() { stops += 1; isPlaying = false }
     func setOutputDeviceID(_ id: String?) { outputDeviceID = id }
 }
 
+private var expiry: ContinuousClock.Instant { .now + .seconds(60) }
+
 @MainActor
-private func soundEventually(_ predicate: () -> Bool) async throws {
-    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+private func soundEventually(timeout: Duration = .seconds(3), _ predicate: () -> Bool) async throws {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
     while !predicate() {
         guard ContinuousClock.now < deadline else { throw NSError(domain: "Room sound condition timed out", code: 1) }
         try await Task.sleep(for: .milliseconds(5))
@@ -45,6 +53,114 @@ private func soundEventually(_ predicate: () -> Bool) async throws {
     #expect(tracker.confirm(["self", "b", "c"], localIdentity: "self") == [.joined])
     #expect(tracker.confirm([], localIdentity: "self").isEmpty)
     #expect(tracker.confirm(["self", "b", "c"], localIdentity: "self").isEmpty)
+}
+
+@Test @MainActor func verificationRepeatsFiveSecondsAfterCompletionAndReusesThePlayer() async throws {
+    let d = Data([1]), player = TestRoomSoundPlayer()
+    var created = 0
+    let audio = RoomPresenceSounds(makePlayer: { sound in
+        #expect(sound == .verification)
+        created += 1
+        return player
+    })
+    defer { audio.stop() }
+    audio.updateVerification(first: [d], active: [d: expiry], repeating: [d])
+    try await soundEventually { player.isPlaying }
+    try await Task.sleep(for: .milliseconds(150))
+    let end = ContinuousClock.now
+    player.isPlaying = false
+    try await soundEventually(timeout: .seconds(7)) { player.starts.count == 2 }
+    #expect(created == 1 && player.isPlaying)
+    #expect(end.duration(to: player.starts[1]) >= .seconds(5))
+    audio.updateVerification(first: [], active: [d: expiry], repeating: [])
+    #expect(!player.isPlaying)
+}
+
+@Test @MainActor func verificationMergesOverlapsWithoutLosingMembershipCues() async throws {
+    let d = Data([1]), e = Data([2])
+    var requested: [RoomPresenceSound] = [], players: [TestRoomSoundPlayer] = []
+    let audio = RoomPresenceSounds(makePlayer: { sound in
+        requested.append(sound)
+        let player = TestRoomSoundPlayer(); players.append(player); return player
+    })
+    defer { audio.stop() }
+    audio.updateVerification(first: [d], active: [d: expiry], repeating: [d])
+    try await soundEventually { players.count == 1 }
+    audio.enqueue(.joined)
+    // E's one-off overlaps D's loop. Removing D must let E finish.
+    audio.updateVerification(first: [e], active: [d: expiry, e: expiry], repeating: [d])
+    audio.updateVerification(first: [], active: [e: expiry], repeating: [])
+    #expect(players[0].isPlaying && players[0].starts.count == 1)
+    players[0].isPlaying = false
+    try await soundEventually { players.count == 2 }
+    // A withdrawn request waiting behind the arrival must never play.
+    audio.updateVerification(first: [d], active: [d: expiry], repeating: [d])
+    audio.updateVerification(first: [], active: [:], repeating: [])
+    #expect(players[1].isPlaying)
+    audio.enqueue(.left)
+    players[1].isPlaying = false
+    try await soundEventually { players.count == 3 }
+    #expect(requested == [.verification, .joined, .left])
+}
+
+@Test @MainActor func verificationTracksTheSelectedOutputAndCancelsOldSleeps() async throws {
+    let d = Data([1]), e = Data([2])
+    var players = [TestRoomSoundPlayer]()
+    let audio = RoomPresenceSounds(makePlayer: { _ in
+        let player = TestRoomSoundPlayer(); players.append(player); return player
+    }, repeatInterval: .milliseconds(60))
+    defer { audio.stop() }
+    audio.setOutputDeviceID("usb-test")
+    audio.updateVerification(first: [d], active: [d: expiry], repeating: [d])
+    try await soundEventually { players.count == 1 }
+    #expect(players[0].outputDeviceID == "usb-test")
+    audio.setOutputDeviceID(nil)
+    #expect(!players[0].isPlaying)
+    try await soundEventually { players.count == 2 }
+    #expect(players[1].outputDeviceID == nil)
+    players[1].isPlaying = false
+    try await soundEventually { players[1].stops > 0 }
+    audio.stop()
+    audio.updateVerification(first: [e], active: [e: expiry], repeating: [])
+    try await soundEventually { players.count == 3 }
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(players[2].isPlaying && players[2].starts.count == 1)
+    audio.setOutputDeviceID("headphones-test")
+    #expect(!players[2].isPlaying)
+    try await Task.sleep(for: .milliseconds(120))
+    #expect(players.count == 3)
+}
+
+@Test @MainActor func verificationArrivingJustAfterPlaybackStillGetsItsFirstCue() async throws {
+    let d = Data([1]), e = Data([2]), player = TestRoomSoundPlayer()
+    let audio = RoomPresenceSounds(makePlayer: { _ in player })
+    defer { audio.stop() }
+    audio.updateVerification(first: [d], active: [d: expiry], repeating: [])
+    try await soundEventually { player.isPlaying }
+    player.isPlaying = false
+    audio.updateVerification(first: [e], active: [d: expiry, e: expiry], repeating: [])
+    try await soundEventually { player.starts.count == 2 }
+    audio.updateVerification(first: [], active: [d: expiry], repeating: [])
+    #expect(!player.isPlaying)
+}
+
+@Test @MainActor func verificationChecksExpiryAgainWhenDequeuing() async throws {
+    let d = Data([1]), e = Data([2]), player = TestRoomSoundPlayer()
+    var instant = ContinuousClock.now
+    var requested = [RoomPresenceSound]()
+    let audio = RoomPresenceSounds(makePlayer: { sound in
+        requested.append(sound)
+        return player
+    }, now: { instant })
+    defer { audio.stop() }
+    audio.enqueue(.joined)
+    try await soundEventually { player.isPlaying }
+    let deadline = instant + .seconds(1)
+    audio.updateVerification(first: [d, e], active: [d: deadline, e: deadline], repeating: [e])
+    instant = deadline
+    player.isPlaying = false
+    try await soundEventually { player.stops > 0 }
+    #expect(requested == [.joined])
 }
 
 @Test @MainActor func roomSoundsPlaySeriallyAndCoalescePendingDuplicates() async throws {
@@ -177,6 +293,25 @@ private func soundEventually(_ predicate: () -> Bool) async throws {
     }
 }
 
+@Test func verificationSoundHasTwoGroupsOfThreeShortTones() throws {
+    let file = try AVAudioFile(forReading: #require(RoomPresenceSound.verification.resourceURL))
+    let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
+    try file.read(into: buffer)
+    let samples = try #require(buffer.floatChannelData)[0]
+    let window = Int(file.processingFormat.sampleRate / 100)
+    var starts: [Int] = []
+    var audible = false
+    for frame in stride(from: 0, to: Int(buffer.frameLength) - window, by: window) {
+        let loud = (frame..<(frame + window)).contains { abs(samples[$0]) > 0.05 }
+        if loud && !audible { starts.append(frame / window) }
+        audible = loud
+    }
+    try #require(starts.count == 6)
+    let gaps = zip(starts.dropFirst(), starts).map { $0 - $1 }
+    #expect(gaps[2] > 45)
+    #expect([gaps[0], gaps[1], gaps[3], gaps[4]].allSatisfy { (18...30).contains($0) })
+}
+
 @MainActor
 private final class RoomSoundCompletion: NSObject, AVAudioPlayerDelegate {
     var completed: [Bool] = []
@@ -189,9 +324,55 @@ private final class RoomSoundCompletion: NSObject, AVAudioPlayerDelegate {
 /// device, microphone permission, room, login, or network transport is involved.
 @Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["CHIRP_ROOM_SOUND_PLAYBACK_CHECK"] == "1"))
 @MainActor struct RoomPresencePlaybackHardwareTests {
+    // Opening output and playing a cue must leave time to renew the three-second grant.
+    private func monitorMainActor() -> () -> Void {
+        var last = ContinuousClock.now
+        var longest = Duration.zero
+        let ticks = Task {
+            while !Task.isCancelled {
+                try await Task.sleep(for: .milliseconds(20))
+                let now = ContinuousClock.now
+                longest = max(longest, last.duration(to: now))
+                last = now
+            }
+        }
+        return {
+            ticks.cancel()
+            let gap = max(longest, last.duration(to: .now))
+            print("Longest main actor interval", gap)
+            #expect(gap < .seconds(3))
+        }
+    }
+
+    @Test func mutedPlayerCompletesTwoVerificationCues() async throws {
+        let completion = RoomSoundCompletion(), d = Data([1])
+        // The controller only enables cues after the room has opened output.
+        let playback = RoomAudioPlayback()
+        let check = monitorMainActor()
+        defer { check() }
+        let start = ContinuousClock.now
+        try await playback.start { {} }
+        print("Room output opened in", start.duration(to: .now))
+        defer { playback.stop() }
+        let silence = try #require(playback.player)
+        try #require(silence.isPlaying)
+        var created = 0
+        let cues = RoomPresenceSounds(makePlayer: { sound in
+            let player = try AVAudioPlayer(contentsOf: #require(sound.resourceURL))
+            player.volume = 0
+            player.delegate = completion
+            created += 1
+            return player
+        })
+        defer { cues.stop() }
+        cues.updateVerification(first: [d], active: [d: expiry], repeating: [d])
+        try await soundEventually(timeout: .seconds(16)) { completion.completed.count == 2 }
+        cues.updateVerification(first: [], active: [:], repeating: [])
+        #expect(created == 1 && completion.completed.allSatisfy { $0 } && silence.isPlaying)
+    }
+
     @Test func coldListeningKeepsOutputRunningBetweenCompleteRoomCues() async throws {
-        let silence = try AVAudioPlayer(data: RoomAudioPlayback.silence)
-        let playback = RoomAudioPlayback(makePlayer: { silence })
+        let playback = RoomAudioPlayback()
         let completion = RoomSoundCompletion()
         let cues = RoomPresenceSounds(makePlayer: { sound in
             let player = try AVAudioPlayer(contentsOf: #require(sound.resourceURL))
@@ -200,13 +381,22 @@ private final class RoomSoundCompletion: NSObject, AVAudioPlayerDelegate {
             return player
         })
         defer { cues.stop(); playback.stop() }
-        try playback.start { {} }
+        #if os(macOS)
+        let check = monitorMainActor()
+        defer { check() }
+        #endif
+        try await playback.start { {} }
+        let silence = try #require(playback.player)
         for (index, sound) in RoomPresenceSound.allCases.enumerated() {
             // Let the output advance without a microphone or remote audio,
             // including an idle gap longer than the silence buffer itself.
             try await Task.sleep(for: .milliseconds(1_200))
             #expect(silence.isPlaying && silence.numberOfLoops == -1)
-            cues.enqueue(sound)
+            if sound == .verification {
+                cues.updateVerification(first: [Data([1])], active: [Data([1]): expiry], repeating: [])
+            } else {
+                cues.enqueue(sound)
+            }
             try await soundEventually { completion.completed.count == index + 1 }
             #expect(completion.completed.allSatisfy { $0 } && silence.isPlaying)
         }

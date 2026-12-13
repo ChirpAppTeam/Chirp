@@ -1,681 +1,863 @@
-// Package group coordinates public MLS material. It never generates or accepts
-// group secrets, client private keys, or media keys.
+// Package group coordinates one ephemeral MLS group per room. The relay never
+// has a pair secret, an MLS exporter or a chat decryption key.
 package group
 
 import (
-	"crypto/ed25519"
+	"bytes"
+	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"errors"
-	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
-	v5 "gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
+	"golang.org/x/time/rate"
 )
 
-const Protocol = v5.Protocol
+var ErrBusy = errors.New("room stream busy")
 
-var (
-	ErrStale    = errors.New("group state changed; rejoin or synchronize")
-	ErrBinding  = errors.New("client identity is already bound to another signing key")
-	ErrConflict = errors.New("group operation is not valid in the current phase")
-	ErrReplay   = errors.New("request was already consumed")
-	ErrBudget   = errors.New("member request budget exhausted")
-)
-
-type Policy struct {
-	Lease             time.Duration
-	HeartbeatTimeout  time.Duration
-	TransitionTimeout time.Duration
-	Rotation          time.Duration
-}
-
-func DefaultPolicy() Policy {
-	return Policy{Lease: 3 * time.Second, HeartbeatTimeout: 6 * time.Second, TransitionTimeout: 12 * time.Second, Rotation: time.Minute}
-}
-
-type Member struct {
-	Identity   string           `json:"identity"`
-	Name       string           `json:"name"`
-	PublicKey  string           `json:"public_key"`
-	KeyPackage string           `json:"key_package"`
-	Binding    *v5.EntryBinding `json:"binding,omitempty"`
-	Offer      *v5.RoundProof   `json:"offer,omitempty"`
-	Ready      *v5.ReadyProof   `json:"ready,omitempty"`
-}
-
-type participant struct {
-	Member
-	lastSeen     time.Time
-	confirmation string
-	keyEpoch     uint64
-}
+const VoiceProfile = "chirp-voice-tree-v1"
+const Rotate = 60 * time.Second
+const prepareAhead = 12 * time.Second
+const recoverAfter = 90 * time.Second
+const hardStop = 120 * time.Second
 
 type Request struct {
-	RoomID         string           `json:"room_id"`
-	EntryID        string           `json:"entry_id"`
-	ServerID       string           `json:"server_id"`
-	SessionID      string           `json:"session_id"`
-	Generation     uint64           `json:"generation"`
-	Operation      string           `json:"operation"`
-	KeyPackage     string           `json:"key_package,omitempty"`
-	Welcome        string           `json:"welcome,omitempty"`
-	Confirmation   string           `json:"confirmation,omitempty"`
-	Revision       uint64           `json:"revision,omitempty"`
-	SmoothJoin     bool             `json:"smooth_join,omitempty"`
-	JoinGeneration uint64           `json:"join_generation,omitempty"`
-	Consent        *JoinConsent     `json:"join_consent,omitempty"`
-	SmoothRotation bool             `json:"smooth_rotation,omitempty"`
-	KeyEpoch       uint64           `json:"key_epoch,omitempty"`
-	Binding        *v5.EntryBinding `json:"binding,omitempty"`
-	Offer          *v5.RoundProof   `json:"offer,omitempty"`
-	Ready          *v5.ReadyProof   `json:"ready,omitempty"`
+	Room       string    `cbor:"room"`
+	Entry      string    `cbor:"entry_id"`
+	Session    []byte    `cbor:"session,omitempty"`
+	Round      string    `cbor:"round,omitempty"`
+	Peer       string    `cbor:"peer,omitempty"`
+	Flight     int       `cbor:"flight,omitempty"`
+	Data       []byte    `cbor:"data,omitempty"`
+	Package    []byte    `cbor:"package,omitempty"`
+	Hash       []byte    `cbor:"hash,omitempty"`
+	AudioBoxes *[][]byte `cbor:"audio_boxes,omitempty"`
 }
 
-type Snapshot struct {
-	RoomID           string            `json:"room_id"`
-	Protocol         string            `json:"protocol"`
-	ServerID         string            `json:"server_id"`
-	SessionID        string            `json:"session_id"`
-	Generation       uint64            `json:"generation"`
-	Revision         uint64            `json:"revision"`
-	Suspended        bool              `json:"suspended"`
-	Phase            string            `json:"phase"`
-	Leader           string            `json:"leader"`
-	Members          []Member          `json:"members"`
-	Welcome          string            `json:"welcome"`
-	Confirmation     string            `json:"confirmation"`
-	KeyEpoch         uint64            `json:"key_epoch,omitempty"`
-	RotationRevision uint64            `json:"rotation_revision,omitempty"`
-	Rotation         *RotationSnapshot `json:"rotation,omitempty"`
-	IdentityPolicy   *v5.RoomPolicy    `json:"identity_policy,omitempty"`
-	RoomInformation  *RoomInformation  `json:"room_information,omitempty"`
-	Join             *JoinCandidate    `json:"join_candidate,omitempty"`
-	JoinStatus       string            `json:"join_status,omitempty"`
-	QueuePosition    int               `json:"queue_position,omitempty"`
-	RetryAfterMS     int64             `json:"retry_after_ms,omitempty"`
-	QueueIdleMS      int64             `json:"queue_idle_ms,omitempty"`
-	JoinSource       uint64            `json:"join_source,omitempty"`
-	FirstSlot        byte              `json:"first_slot,omitempty"`
-	// Internal barrier result only. Full snapshots never issue a media lease.
-	LeaseMS int64 `json:"-"`
+// Only the endpoints interpret these packets. Route a different fixed-size
+// ciphertext to each peer and discard the entire mailbox on round cutover.
+type audioReport struct {
+	boxes map[string][]byte
+	until time.Time
 }
 
-type roomHub struct {
-	// Server.mu protects request references across config, actions and SSE.
-	requests          int
-	lastRequest       time.Time
-	presenceChanged   func()
-	mu                sync.Mutex
-	roomID            string
-	serverID          string
-	sessionID         string
-	generation        uint64
-	generationCounter uint64
-	pending           *pendingJoin
-	queue             []*queuedJoin
-	totals            *runtimeTotals
-	joinSource        uint64
-	firstSlot         byte
-	phase             string
-	leader            string
-	members           map[string]*participant
-	used              map[string]map[string]time.Time
-	usedCount         int
-	lastPruned        time.Time
-	revision          uint64
-	changed           chan struct{}
-	streams           map[string]chan struct{}
-	welcome           string
-	confirmation      string
-	started           time.Time
-	readyAt           time.Time
-	establishedAt     time.Time
-	lastRotationAt    time.Time
-	updateReason      string
-	keyEpoch          uint64
-	rotationRevision  uint64
-	rotation          *rotationRound
-	policy            Policy
-	identityPolicy    *v5.RoomPolicy
-	now               func() time.Time
-	suspended         bool
-	logger            *slog.Logger
+func (a *active) expireAudio(now time.Time) {
+	for id, report := range a.audio {
+		if !now.Before(report.until) {
+			delete(a.audio, id)
+		}
+	}
 }
 
-func randomID() string {
-	var id [24]byte
-	rand.Read(id[:])
-	return base64.RawURLEncoding.EncodeToString(id[:])
-}
-
-func newHub(roomID string, policy Policy, origin string, logger *slog.Logger) *roomHub {
-	identityPolicy := v5.MutualRoom(origin, roomID)
-	h := &roomHub{
-		roomID: roomID, serverID: randomID(), policy: policy, identityPolicy: &identityPolicy,
-		members: make(map[string]*participant), used: make(map[string]map[string]time.Time),
-		now: time.Now, phase: "empty", revision: 1, changed: make(chan struct{}), streams: make(map[string]chan struct{}),
-		totals: &runtimeTotals{},
-	}
-	if logger != nil {
-		h.logger = logger.With("room_id", roomID, "group_server_id", h.serverID)
-	}
-	return h
-}
-
-// apply consumes a signed request nonce even if its operation subsequently fails.
-// The HTTP layer authenticates the current login and verifies proof of possession.
-func (h *roomHub) apply(m store.Member, key ed25519.PublicKey, nonce string, r Request) (Snapshot, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	now := h.now()
-	h.expireLocked(now)
-	if r.ServerID != h.serverID || r.RoomID != h.roomID || !store.ValidEntryID(r.EntryID) {
-		return Snapshot{}, ErrStale
-	}
-	if err := h.consumeNonceLocked(m.ID, nonce, now); err != nil {
-		return Snapshot{}, err
-	}
-	identity := store.AdmissionIdentity(m, r.EntryID)
-	public := base64.StdEncoding.EncodeToString(key)
-	p := h.members[identity]
-	if p != nil && p.PublicKey != public {
-		return Snapshot{}, ErrBinding
-	}
-	if r.Operation == "join" {
-		if p == nil {
-			// A new login cannot retain the old login's place in the crypto group.
-			for id := range h.members {
-				if id != identity && memberID(id) == m.ID {
-					delete(h.members, id)
-				}
-			}
-
-			if h.sessionID == "" {
-				h.sessionID = randomID()
-			}
-			p = &participant{Identity: identity, Name: m.DisplayName, PublicKey: public, Binding: r.Binding, lastSeen: now}
-			h.members[identity] = p
-			h.rosterChangedLocked(now, "member_joined")
-		}
-		p.lastSeen = now
-		return h.snapshotLocked(identity, now), nil
-	}
-	if p == nil || r.SessionID != h.sessionID {
-		return Snapshot{}, ErrStale
-	}
-	if r.Operation == "leave" {
-		delete(h.members, identity)
-		h.rosterChangedLocked(now, "member_left")
-		return h.snapshotLocked(identity, now), nil
-	}
-	if r.Operation == "heartbeat" {
-		p.lastSeen = now
-		return h.summaryLocked(now), nil
-	}
-	if r.Operation == "watch" {
-		// The stream reads the latest revision and wake channel together.
-		return Snapshot{}, nil
-	}
-	if r.Operation == "snapshot" {
-		return h.snapshotLocked(identity, now), nil
-	}
-	if r.Operation == "lease" && h.joinSource != 0 && r.Generation == h.joinSource {
-		return h.summaryLocked(now), nil
-	}
-	if r.Generation != h.generation {
-		return Snapshot{}, ErrStale
-	}
-	if strings.HasPrefix(r.Operation, "rotation_") {
-		if err := h.applyRotationLocked(identity, r, now); err != nil {
-			return Snapshot{}, err
-		}
-		return h.snapshotLocked(identity, now), nil
-	}
-	switch r.Operation {
-	case "lease":
-		if r.Revision != h.revision || r.Confirmation != h.confirmation {
-			return Snapshot{}, ErrStale
-		}
-		if r.KeyEpoch != p.keyEpoch {
-			return Snapshot{}, ErrStale
-		}
-		s := h.summaryLocked(now)
-		s.LeaseMS = h.leaseLocked(p, now)
-		return s, nil
-	case "refresh":
-		h.restartLocked(now, "client_refresh")
-	default:
-		if err := h.applyMLSLocked(identity, p, r, now); err != nil {
-			return Snapshot{}, err
-		}
-	}
-	return h.snapshotLocked(identity, now), nil
-}
-
-func (h *roomHub) applyMLSLocked(identity string, p *participant, r Request, now time.Time) error {
-	switch r.Operation {
-	case "package":
-		if h.phase != "collecting" || !validBase64(r.KeyPackage, 32, 16384) {
-			return ErrConflict
-		}
-		if p.KeyPackage != "" && p.KeyPackage != r.KeyPackage {
-			return ErrConflict
-		}
-		changed := p.KeyPackage != r.KeyPackage
-		p.KeyPackage = r.KeyPackage
-		p.Offer = r.Offer
-		complete := true
-		for _, peer := range h.members {
-			complete = complete && peer.KeyPackage != ""
-		}
-		if complete {
-			h.phase = "welcoming"
-			// Human identity verification may precede package collection.
-			// Start the mutual room's MLS timer once every peer is ready.
-			h.started = now
-		}
-		if changed {
-			h.changedLocked()
-		}
-		if complete {
-			h.logState("packages_collected")
-		}
-	case "publish":
-		if identity != h.leader || h.phase != "welcoming" || !validBase64(r.Confirmation, 32, 32) {
-			return ErrConflict
-		}
-		if len(h.members) > 1 && !validBase64(r.Welcome, 32, 131072) {
-			return ErrConflict
-		}
-		if len(h.members) == 1 && r.Welcome != "" {
-			return ErrConflict
-		}
-		h.welcome, h.confirmation = r.Welcome, r.Confirmation
-		h.phase = "confirming"
-		h.changedLocked()
-		h.logState("welcome_published")
-	case "ack":
-		if (h.phase != "confirming" && h.phase != "ready") || r.Confirmation != h.confirmation {
-			return ErrConflict
-		}
-		changed := p.confirmation != r.Confirmation
-		p.confirmation = r.Confirmation
-		p.Ready = r.Ready
-		if changed {
-			h.changedLocked()
-		}
-		h.maybeReadyLocked(now)
-	default:
-		return ErrConflict
-	}
-	return nil
-}
-
-func compareMembers(a, b Member) int {
-	return strings.Compare(a.Identity, b.Identity)
-}
-
-func memberID(identity string) string {
-	member, _, _ := strings.Cut(identity, ".")
-	return member
-}
-
-func validBase64(s string, min, max int) bool {
-	if len(s) > (max+2)/3*4 {
+func validBoxes(boxes *[][]byte, count int) bool {
+	if boxes == nil || *boxes == nil || len(*boxes) != count {
 		return false
 	}
-	b, err := base64.StdEncoding.Strict().DecodeString(s)
-	return err == nil && len(b) >= min && len(b) <= max
+	bootstrap := count == 0 || (*boxes)[0] == nil
+	for _, box := range *boxes {
+		if (bootstrap && box != nil) || (!bootstrap && len(box) != 37) {
+			return false
+		}
+	}
+	return true
 }
 
-func (h *roomHub) rosterChangedLocked(now time.Time, reason string) {
-	h.restartLocked(now, reason)
-	if h.presenceChanged != nil {
-		h.presenceChanged()
+func (a *active) audioSnapshot(entry string, boxes *[][]byte, now time.Time, ttl time.Duration) ([][]byte, error) {
+	if !validBoxes(boxes, len(a.entries)-1) || !slices.Contains(a.entries, entry) {
+		return nil, store.ErrInvalid
+	}
+	a.expireAudio(now)
+	out := make([][]byte, 0, len(*boxes))
+	packets := make(map[string][]byte, len(*boxes))
+	for _, peer := range a.entries {
+		if peer == entry {
+			continue
+		}
+		p := (*boxes)[len(out)]
+		if p != nil {
+			packets[peer] = p
+		}
+		out = append(out, a.audio[peer].boxes[entry])
+	}
+	if len(packets) != 0 {
+		if a.audio == nil {
+			a.audio = make(map[string]audioReport)
+		}
+		a.audio[entry] = audioReport{packets, now.Add(ttl)}
+	}
+	// A retried bootstrap carries no report. Never renew a previous mailbox with it.
+	return out, nil
+}
+
+// RoundReplaced stops an obsolete renewal without authorizing activation.
+// The member must still receive the matching switch on its own stream.
+type RoundReplaced struct {
+	Code        string `cbor:"code"`
+	Session     []byte `cbor:"session"`
+	Entry       string `cbor:"entry_id"`
+	Round       string `cbor:"round"`
+	Replacement string `cbor:"replacement"`
+	Hash        []byte `cbor:"hash"`
+}
+
+func (e *RoundReplaced) Error() string { return e.Code }
+
+func (r *room) permit(q Request, now time.Time) (any, error) {
+	a := r.current()
+	if a == nil || !slices.Contains(a.entries, q.Entry) || !now.Before(a.start.Add(hardStop)) {
+		return nil, store.ErrDenied
+	}
+	replaced := a.base != "" && q.Round == a.base && q.Entry != a.joining
+	if q.Round != a.id && !replaced {
+		return nil, store.ErrDenied
+	}
+	if len(q.Session) != 32 || !q.validFields("permit") {
+		return nil, store.ErrInvalid
+	}
+	if !bytes.Equal(q.Session, r.session) {
+		return nil, store.ErrConflict
+	}
+	if replaced {
+		count := len(a.entries) - 1
+		if a.joining != "" {
+			count--
+		}
+		if !validBoxes(q.AudioBoxes, count) {
+			return nil, store.ErrInvalid
+		}
+		return nil, &RoundReplaced{Code: "ROUND_REPLACED", Session: r.session, Entry: q.Entry,
+			Round: q.Round, Replacement: a.id, Hash: a.hash}
+	}
+	ttl := min(3*time.Second, a.start.Add(hardStop).Sub(now)).Truncate(time.Millisecond)
+	if ttl <= 0 {
+		return nil, store.ErrDenied
+	}
+	audio, err := a.audioSnapshot(q.Entry, q.AudioBoxes, now, ttl)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"session": r.session, "entry_id": q.Entry, "round": a.id, "refresh_ms": 1000,
+		"ttl_ms": ttl.Milliseconds(), "audio_boxes": audio, "rotation": r.rotationInfo(a, now),
+	}, nil
+}
+
+type Event struct {
+	State   *State `cbor:"state,omitempty"`
+	Kind    string `cbor:"kind"`
+	From    string `cbor:"from,omitempty"`
+	Session []byte `cbor:"session,omitempty"`
+	Round   string `cbor:"round,omitempty"`
+	Flight  int    `cbor:"flight,omitempty"`
+	Data    []byte `cbor:"data,omitempty"`
+	// Only a switch carries the committed identities and confirmation.
+	Revision      uint64        `cbor:"roster_revision,omitempty"`
+	CandidateKind string        `cbor:"candidate_kind,omitempty"`
+	Target        []string      `cbor:"target,omitempty"`
+	Members       []store.Place `cbor:"members,omitempty"`
+	Hash          []byte        `cbor:"hash,omitempty"`
+	Base          string        `cbor:"base,omitempty"`
+	OldReceiveMS  int64         `cbor:"old_receive_ms,omitempty"`
+}
+type Stream struct {
+	room, entry string
+	queue       []Event
+	changed     bool
+	beforeState int // Number of queued events ahead of the coalesced snapshot.
+	wake        chan struct{}
+	done        chan struct{}
+	limit       *rate.Limiter
+}
+
+const queueLimit = 32
+
+func (s *Stream) notify() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
 	}
 }
 
-func (h *roomHub) restartLocked(now time.Time, reason string) {
-	defer h.logState(reason)
-	h.updateReason = publicUpdateReason(reason, h.phase == "empty")
-	h.establishedAt, h.lastRotationAt = time.Time{}, time.Time{}
-	h.changedLocked()
-	h.rotation = nil
-	h.keyEpoch = 0
-	h.rotationRevision++
-	h.pending = nil
-	h.joinSource = 0
-	h.firstSlot = 0
-	h.generation = h.allocateGeneration()
-	h.welcome, h.confirmation, h.leader = "", "", ""
-	h.started, h.readyAt = now, time.Time{}
-	if len(h.members) == 0 {
-		h.sessionID, h.phase = "", "empty"
+// State is a view for one entry. Only the ordered stream can convey cutover.
+type State struct {
+	VoiceProfile  string         `cbor:"voice_profile"`
+	Session       []byte         `cbor:"session"`
+	Revision      uint64         `cbor:"roster_revision"`
+	Members       []store.Place  `cbor:"members"`
+	Waiting       []WaitingEntry `cbor:"waiting"`
+	Candidate     string         `cbor:"candidate,omitempty"`
+	CandidateKind string         `cbor:"candidate_kind,omitempty"`
+	Target        []string       `cbor:"target,omitempty"`
+	Creator       string         `cbor:"creator,omitempty"`
+	Base          string         `cbor:"base,omitempty"`
+	VerifyReady   bool           `cbor:"verify_ready,omitempty"`
+	Active        string         `cbor:"active,omitempty"`
+	Hash          []byte         `cbor:"hash,omitempty"`
+}
+type active struct {
+	audio                  map[string]audioReport
+	id                     string
+	base, joining          string // Only the immediate predecessor. The new entry never held it.
+	entries                []string
+	hash                   []byte
+	start, switched, grace time.Time
+	addAttempts            int
+	rotateFirst            bool
+}
+type room struct {
+	session   []byte
+	revision  uint64
+	members   []store.Place // Formal identities, even while rebuilding without an active round.
+	waiting   []store.Place
+	requests  map[string]*waitingRequest
+	timeouts  config.RoomTimeouts
+	departing []store.Place
+	streams   map[string]*Stream
+	paired    map[string]bool // Surviving entries of the last committed roster. Every pair was confirmed.
+	next      *candidate
+	active    *active
+	rotation  rotationSeries
+}
+type Hub struct {
+	mu       sync.Mutex
+	db       *store.Store
+	rooms    map[string]*room
+	timeouts config.RoomTimeouts
+}
+
+func New(db *store.Store, timeouts config.RoomTimeouts) *Hub {
+	return &Hub{db: db, rooms: make(map[string]*room), timeouts: timeouts}
+}
+func nonce() []byte { b := make([]byte, 32); rand.Read(b); return b }
+
+func (s *Stream) markChanged() {
+	if s == nil || s.changed {
 		return
 	}
-	h.phase = "collecting"
-	for id, p := range h.members {
-		p.keyEpoch = 0
-		p.KeyPackage, p.confirmation = "", ""
-		p.Offer, p.Ready = nil, nil
-		if h.leader == "" || id < h.leader {
-			h.leader = id
+	s.changed = true
+	// Do not let a continuous run of newer chats starve a roster update.
+	// An ordered decision is a barrier. Pairs after it need the latest roster.
+	s.beforeState = len(s.queue)
+	for i := len(s.queue) - 1; i >= 0; i-- {
+		if s.queue[i].Kind == "switch" {
+			break
+		}
+		if s.queue[i].Kind == "pair" {
+			s.beforeState = i
 		}
 	}
+	s.notify()
 }
 
-func (h *roomHub) maybeReadyLocked(now time.Time) {
-	for _, p := range h.members {
-		if p.confirmation != h.confirmation {
-			return
+func (s *Stream) discard(remove func(Event) bool) {
+	// Preserve the snapshot's position relative to the surviving events.
+	kept := s.queue[:0]
+	for _, e := range s.queue {
+		if !remove(e) {
+			kept = append(kept, e)
+		} else if s.changed && len(kept) < s.beforeState {
+			s.beforeState--
 		}
 	}
-	if h.phase != "ready" {
-		h.readyAt = now
-		h.establishedAt = now
-		h.phase = "ready"
-		h.logState("members_confirmed")
+	clear(s.queue[len(kept):])
+	s.queue = kept
+}
+
+func (r *room) signal(places []store.Place) {
+	for _, p := range places {
+		r.streams[p.Entry].markChanged()
 	}
 }
 
-// Summaries never copy per-recipient material or grant a lease by themselves.
-func (h *roomHub) summaryLocked(now time.Time) Snapshot {
-	return Snapshot{
-		RoomID: h.roomID, Protocol: Protocol, ServerID: h.serverID, SessionID: h.sessionID,
-		Generation: h.generation, Revision: h.revision, Suspended: h.suspended, Phase: h.phase,
-		KeyEpoch: h.keyEpoch, JoinSource: h.joinSource, RotationRevision: h.rotationRevision,
-		RoomInformation: h.roomInformationLocked(now),
+func ids(m []store.Place) []string {
+	out := make([]string, len(m))
+	for i, p := range m {
+		out[i] = p.Entry
 	}
+	return out
 }
 
-func (h *roomHub) leaseLocked(p *participant, now time.Time) int64 {
-	if p == nil || h.phase != "ready" || p.confirmation != h.confirmation || h.suspended {
-		return 0
-	}
-	lease := h.policy.Lease.Milliseconds()
-	if h.rotation != nil {
-		return min(lease, max(0, h.rotation.deadline.Sub(now).Milliseconds()))
-	}
-	if h.pending != nil {
-		deadline := h.readyAt.Add(h.policy.Rotation + h.policy.Lease)
-		return min(lease, max(0, deadline.Sub(now).Milliseconds()))
-	}
-	return lease
-}
-
-func (h *roomHub) snapshotLocked(identity string, now time.Time) Snapshot {
-	s := h.summaryLocked(now)
-	s.Leader, s.FirstSlot = h.leader, h.firstSlot
-	s.Members = make([]Member, 0, len(h.members))
-	if h.members[identity] != nil && h.pending != nil {
-		s.Join = h.pending.view(identity)
-		if h.rotation != nil && s.Join.Phase == "collecting" {
-			s.Join.Phase = "finishing_rotation"
+func find(places []store.Place, entry string) *store.Place {
+	for i := range places {
+		if places[i].Entry == entry {
+			return &places[i]
 		}
 	}
-	s.IdentityPolicy = h.identityPolicy
-	s.Rotation = h.rotationSnapshotLocked(identity)
-	for _, p := range h.members {
-		member := p.Member
-		if h.phase != "collecting" && h.phase != "welcoming" {
-			member.KeyPackage = ""
-		}
-		s.Members = append(s.Members, member)
-	}
-	slices.SortFunc(s.Members, compareMembers)
-	if p := h.members[identity]; p != nil && identity != h.leader && p.confirmation != h.confirmation && (h.phase == "confirming" || h.phase == "ready") {
-		s.Welcome = h.welcome
-	}
-	s.Confirmation = h.confirmation
-	s.LeaseMS = h.leaseLocked(h.members[identity], now)
-	return s
-}
-
-func (h *roomHub) expireLocked(now time.Time) {
-	if h.pending != nil && !now.Before(h.pending.deadline) {
-		h.pending = nil
-		h.rotationChangedLocked()
-	}
-	changed := false
-	for id, p := range h.members {
-		if now.Sub(p.lastSeen) >= h.policy.HeartbeatTimeout {
-			delete(h.members, id)
-			changed = true
-		}
-	}
-	if changed {
-		h.rosterChangedLocked(now, "heartbeat_timeout")
-		return
-	}
-	if len(h.members) == 0 {
-		return
-	}
-	if h.phase == "ready" {
-		if !h.suspended && (h.pending == nil || h.rotation != nil) {
-			h.smoothRotationLocked(now)
-		}
-		return
-	}
-	// Mutual-trust clients withhold packages until their users have verified
-	// every device. Keep that control-only wait separate from MLS timeouts;
-	// absent members still expire through the heartbeat check above.
-	if h.phase == "collecting" {
-		return
-	}
-	if now.Sub(h.started) < h.policy.TransitionTimeout {
-		return
-	}
-	for id, p := range h.members {
-		missing := (h.phase == "welcoming" && id == h.leader) || (h.phase == "confirming" && p.confirmation != h.confirmation)
-		if missing {
-			delete(h.members, id)
-		}
-	}
-	h.rosterChangedLocked(now, "transition_timeout")
-}
-
-func (h *roomHub) identities() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	ids := make([]string, 0, len(h.members))
-	for id := range h.members {
-		ids = append(ids, id)
-	}
-	return ids
-}
-
-func (h *roomHub) setSuspendedLocked(suspended bool, reason string) {
-	if h.suspended == suspended {
-		return
-	}
-	h.pending = nil
-	h.queue = nil
-	if suspended && len(h.members) != 0 {
-		h.totals.authorityPauses.Add(1)
-	}
-	h.suspended = suspended
-	h.changedLocked()
-	h.logState(reason)
-}
-
-// reconcile also suspends lease issuance when the membership authority is down.
-func (h *roomHub) reconcile(allowed map[string]bool, authorityAvailable bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	// Authority recovery must never renew a round whose native media keys
-	// may already have been retired by paused clients.
-	changed := h.suspended && authorityAvailable && len(h.members) > 0
-	h.setSuspendedLocked(!authorityAvailable, "authority_changed")
-	for id, ok := range allowed {
-		if !ok {
-			if _, exists := h.members[id]; exists {
-				delete(h.members, id)
-				changed = true
-			}
-		}
-	}
-	if changed {
-		h.rosterChangedLocked(h.now(), "admissions_reconciled")
-	}
-	h.expireLocked(h.now())
-}
-
-func (h *roomHub) end() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	clear(h.members)
-	h.queue = nil
-	h.rosterChangedLocked(h.now(), "room_ended")
-}
-
-func (h *roomHub) remove(identity string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.queue = slices.DeleteFunc(h.queue, func(q *queuedJoin) bool { return q.identity == identity })
-	if h.pending != nil && h.pending.entrant == identity {
-		h.pending = nil
-		h.rotationChangedLocked()
-	}
-	if _, ok := h.members[identity]; ok {
-		delete(h.members, identity)
-		h.rosterChangedLocked(h.now(), "admission_removed")
-	}
-}
-
-// Login revocation is deliberately separate from removing one room entry.
-func (h *roomHub) removeLogin(identity string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.queue = slices.DeleteFunc(h.queue, func(q *queuedJoin) bool { return strings.HasPrefix(q.identity, identity+".") })
-	if h.pending != nil && strings.HasPrefix(h.pending.entrant, identity+".") {
-		h.pending = nil
-		h.rotationChangedLocked()
-	}
-	changed := false
-	for id := range h.members {
-		if strings.HasPrefix(id, identity+".") {
-			delete(h.members, id)
-			changed = true
-		}
-	}
-	if changed {
-		h.rosterChangedLocked(h.now(), "login_removed")
-	}
-}
-
-// A previously bound peer may receive only a paused public snapshot while the
-// authority is unavailable. Recovery always rebuilds the round in reconcile.
-func (h *roomHub) suspendSnapshot(identity string, heartbeat bool) (Snapshot, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.setSuspendedLocked(true, "authority_unavailable")
-	if h.members[identity] == nil {
-		return Snapshot{}, false
-	}
-	if heartbeat {
-		return h.summaryLocked(h.now()), true
-	}
-	return h.snapshotLocked(identity, h.now()), true
-}
-
-func (h *roomHub) changedLocked() {
-	h.revision++
-	close(h.changed)
-	h.changed = make(chan struct{})
-}
-
-// Only phase metadata is logged; MLS packages, confirmations and keys stay out
-// of operational logs. All callers hold mu.
-func (h *roomHub) logState(reason string) {
-	if h.logger == nil {
-		return
-	}
-	attrs := []any{"event", "group.state_changed", "reason", reason, "phase", h.phase, "generation", h.generation, "revision", h.revision, "participants", len(h.members), "suspended", h.suspended}
-	attrs = append(attrs, "key_epoch", h.keyEpoch, "rotation_revision", h.rotationRevision)
-	if h.rotation != nil {
-		attrs = append(attrs, "rotation_epoch", h.rotation.epoch, "rotation_phase", h.rotation.phase)
-	}
-	if reason == "heartbeat_timeout" || reason == "transition_timeout" || h.suspended {
-		h.logger.Warn("Group coordination changed", attrs...)
-	} else {
-		h.logger.Info("Group coordination changed", attrs...)
-	}
-}
-
-// A stable member budget spans logins/entries. One member cannot occupy the
-// room's complete replay ledger by flooding requests or repeatedly rejoining.
-const nonceLifetime = 2 * time.Minute
-
-func (h *roomHub) pruneNoncesLocked(now time.Time) {
-	for id, values := range h.used {
-		for nonce, deadline := range values {
-			if !now.Before(deadline) {
-				delete(values, nonce)
-				h.usedCount--
-			}
-		}
-		if len(values) == 0 {
-			delete(h.used, id)
-		}
-	}
-	h.lastPruned = now
-}
-
-func (h *roomHub) consumeNonceLocked(member, nonce string, now time.Time) error {
-	if h.lastPruned.IsZero() || now.Sub(h.lastPruned) >= time.Second || h.usedCount >= 16384 {
-		h.pruneNoncesLocked(now)
-	}
-	values := h.used[member]
-	if _, exists := values[nonce]; exists {
-		return ErrReplay
-	}
-	if len(values) >= 512 || h.usedCount >= 16384 {
-		return ErrBudget
-	}
-	if values == nil {
-		values = make(map[string]time.Time)
-		h.used[member] = values
-	}
-	values[nonce] = now.Add(nonceLifetime)
-	h.usedCount++
 	return nil
 }
 
-// Watchers retain one wake-up channel, never a queue of snapshots. Replacing
-// a stream closes its predecessor without extending the heartbeat or lease.
-func (h *roomHub) watch(identity, publicKey, session string) (roomEvent, <-chan struct{}, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.expireLocked(h.now())
-	p := h.members[identity]
-	if p == nil || p.PublicKey != publicKey || session != h.sessionID {
-		return roomEvent{}, nil, false
+func (r *room) place(entry string) *store.Place {
+	if p := find(r.members, entry); p != nil {
+		return p
 	}
-	event := roomEvent{RoomID: h.roomID, ServerID: h.serverID, Revision: h.revision, RotationRevision: h.rotationRevision}
-	if h.joinSource != 0 && !h.suspended && h.phase == "ready" {
-		event.Generation, event.JoinSource = h.generation, h.joinSource
-	}
-	return event, h.changed, true
+	return find(r.waiting, entry)
 }
 
-func (h *roomHub) registerStream(identity string) (<-chan struct{}, func()) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if previous := h.streams[identity]; previous != nil {
-		close(previous)
+// A lost stream must also release its exact SQL place. Keep failed departures
+// behind the same barrier as the next operation, including re-subscription.
+func (r *room) drop(entry string) {
+	if p := r.place(entry); p != nil && r.streams[entry] != nil {
+		r.departing = append(r.departing, *p)
 	}
-	stop := make(chan struct{})
-	h.streams[identity] = stop
-	return stop, func() {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.streams[identity] == stop {
-			delete(h.streams, identity)
+	r.forget(entry)
+}
+
+func (r *room) forget(entry string) {
+	delete(r.requests, entry)
+	if s := r.streams[entry]; s != nil {
+		close(s.done)
+		delete(r.streams, entry)
+		clear(s.queue)
+		s.queue = nil
+	}
+	if r.active != nil && slices.Contains(r.active.entries, entry) {
+		r.retire()
+	}
+	if r.next.includes(entry) {
+		r.dropCandidate()
+	}
+	delete(r.paired, entry)
+}
+
+// A departure from the formal roster invalidates every content event for
+// that roster, including queued cutovers. Surviving session pairs stay valid.
+func (r *room) retire() {
+	r.active = nil
+	r.dropCandidate()
+	for _, s := range r.streams {
+		clear(s.queue)
+		s.queue = s.queue[:0]
+		s.beforeState = 0
+	}
+	r.signal(r.members)
+}
+
+// Always read the current SQL roster under the hub lock. A delayed watcher
+// cannot issue a lease or deliver queued ciphertext against an old roster.
+func (h *Hub) refresh(ctx context.Context, name string) (*room, error) {
+	r := h.rooms[name]
+	for r != nil && len(r.departing) != 0 {
+		p := r.departing[0]
+		if _, err := h.db.Leave(ctx, store.Member{ID: p.Account, LoginID: p.Login}, name, p.Entry); err != nil {
+			return nil, err
+		}
+		r.departing = r.departing[1:]
+	}
+	for {
+		m, err := h.db.Places(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if len(m) > store.MaxRoomMembers {
+			return nil, store.ErrRoomFull
+		}
+		if len(m) == 0 {
+			if r != nil {
+				for e := range r.streams {
+					r.forget(e)
+				}
+				delete(h.rooms, name)
+			}
+			return nil, store.ErrAdmissionChanged
+		}
+		if r == nil {
+			r = &room{streams: make(map[string]*Stream), timeouts: h.timeouts}
+			h.rooms[name] = r
+		}
+		now := time.Now()
+		expired := r.expired(m, now)
+		if expired == nil {
+			r.updatePlaces(m)
+			r.refreshRounds(now)
+			expired = r.warnWaiting(now)
+		}
+		if expired == nil {
+			return r, nil
+		}
+		if err := h.db.ReleaseReservation(ctx, name, *expired); err != nil {
+			return nil, err
 		}
 	}
+}
+
+func (r *room) updatePlaces(places []store.Place) {
+	oldMembers, oldWaiting := r.members, r.waiting
+	r.members, r.waiting = []store.Place{}, []store.Place{}
+	for _, p := range places {
+		if p.Admitted {
+			r.members = append(r.members, p)
+		} else {
+			r.waiting = append(r.waiting, p)
+		}
+	}
+
+	// Only a surviving formal identity can carry an established session.
+	// Before the first admission, overlapping reservations keep their session.
+	survivor := false
+	for _, p := range oldMembers {
+		if current := r.place(p.Entry); current != nil && current.SameIdentity(p) {
+			survivor = true
+		} else {
+			r.forget(p.Entry)
+		}
+	}
+	for _, p := range oldWaiting {
+		if current := r.place(p.Entry); current == nil || !current.SameIdentity(p) {
+			r.forget(p.Entry)
+		} else if len(oldMembers) == 0 {
+			survivor = true
+		}
+	}
+
+	switch {
+	case !survivor:
+		r.retire()
+		clear(r.paired)
+		r.resetReports()
+		r.session, r.revision = nonce(), 1
+		r.rotation = rotationSeries{reason: "initial_connection"}
+		r.signal(r.waiting)
+	case !slices.EqualFunc(oldMembers, r.members, store.Place.SameIdentity):
+		r.retire()
+		r.revision++
+		r.resetReports()
+		r.rotation = rotationSeries{reason: "members_changed"}
+		r.signal(r.waiting)
+	case !slices.EqualFunc(oldWaiting, r.waiting, store.Place.SameIdentity) ||
+		!slices.EqualFunc(oldMembers, r.members, func(a, b store.Place) bool { return a.Alias == b.Alias }):
+		r.signal(r.members)
+	}
+	if r.requests == nil {
+		r.requests = make(map[string]*waitingRequest)
+	}
+	for _, p := range r.waiting {
+		if r.requests[p.Entry] == nil {
+			r.requests[p.Entry] = &waitingRequest{pairs: make(map[string]pairResults), progress: time.Now()}
+		}
+	}
+}
+
+func (h *Hub) Run(ctx context.Context) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		changed := h.db.Changes().Admissions()
+		h.mu.Lock()
+		for name := range h.rooms {
+			_, _ = h.refresh(ctx, name)
+		}
+		h.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		case <-t.C:
+		}
+	}
+}
+
+func (h *Hub) access(ctx context.Context, m store.Member, room, entry string) (*room, error) {
+	r, err := h.refresh(ctx, room)
+	if err != nil {
+		return nil, err
+	}
+	p := r.place(entry)
+	if p == nil || p.Login != m.LoginID || p.Account != m.ID || !bytes.Equal(p.Device, m.Device) {
+		return nil, store.ErrDenied
+	}
+	return r, nil
+}
+
+func (h *Hub) Subscribe(ctx context.Context, m store.Member, name, entry string) (*Stream, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r, err := h.access(ctx, m, name, entry)
+	if err != nil {
+		return nil, err
+	}
+	if r.streams[entry] != nil {
+		return nil, store.ErrConflict
+	}
+	s := &Stream{
+		room: name, entry: entry, queue: make([]Event, 0, queueLimit),
+		wake: make(chan struct{}, 1), done: make(chan struct{}), limit: rate.NewLimiter(32, 48),
+	}
+	r.streams[entry] = s
+	s.markChanged()
+	if r.next.includes(entry) {
+		r.signal(r.next.members)
+	}
+	return s, nil
+}
+func (h *Hub) Unsubscribe(s *Stream) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r := h.rooms[s.room]; r != nil && r.streams[s.entry] == s {
+		r.drop(s.entry)
+		// Wake the lobby and release the slot even without another group request.
+		// Run retries failed writes; refresh also gates every subsequent grant.
+		_, _ = h.refresh(context.Background(), s.room)
+	}
+}
+
+func (h *Hub) Next(ctx context.Context, s *Stream) (Event, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return Event{}, err
+		}
+		h.mu.Lock()
+		r, err := h.refresh(ctx, s.room)
+		if err != nil || r.streams[s.entry] != s {
+			h.mu.Unlock()
+			return Event{}, store.ErrAdmissionChanged
+		}
+		ev, ok := r.poll(s, time.Now())
+		h.mu.Unlock()
+		if ok {
+			return ev, nil
+		}
+		select {
+		case <-ctx.Done():
+			return Event{}, ctx.Err()
+		case <-s.done:
+			return Event{}, store.ErrAdmissionChanged
+		case <-s.wake:
+		}
+	}
+}
+
+// Pair messages need the latest roster first. Accepted chat must precede a
+// subsequent join or periodic cutover. Removal purges affected events first.
+func (r *room) poll(s *Stream, now time.Time) (Event, bool) {
+	if s.changed && (s.beforeState == 0 || len(s.queue) == 0) {
+		s.changed = false
+		st := r.state(s.entry, now)
+		return Event{Kind: "state", State: &st}, true
+	}
+	if len(s.queue) == 0 {
+		return Event{}, false
+	}
+	if s.changed {
+		s.beforeState--
+	}
+	ev := s.queue[0]
+	s.queue = slices.Delete(s.queue, 0, 1)
+	if ev.Kind == "switch" && ev.Base != "" {
+		if a := r.current(); a != nil && a.id == ev.Round {
+			ev.OldReceiveMS = max(0, a.grace.Sub(now).Milliseconds())
+		}
+	}
+	return ev, true
+}
+
+func (r *room) writable(s *Stream) error {
+	if s == nil {
+		return store.ErrConflict
+	}
+	if len(s.queue) >= queueLimit {
+		r.drop(s.entry)
+		return ErrBusy
+	}
+	return nil
+}
+
+func (s *Stream) send(e Event) { s.queue = append(s.queue, e); s.notify() }
+
+// Successive roster changes can consume a whole burst preparing candidates.
+// Keep two tokens for the first grant and chat after cutover. Waiting reports
+// and queries have independent limits at the HTTP boundary.
+func (s *Stream) allow(op string) bool {
+	if op != "permit" && op != "chat" && s.limit.Tokens() < 3 {
+		return false
+	}
+	return s.limit.Allow()
+}
+
+func (r *room) current() *active {
+	a := r.active
+	if a == nil || len(a.entries) != len(r.members) {
+		return nil
+	}
+	for i, p := range r.members {
+		if p.Entry != a.entries[i] || !p.Admitted || r.streams[p.Entry] == nil {
+			return nil
+		}
+	}
+	return a
+}
+
+func (r *room) content(entry, round string, now time.Time) *active {
+	a := r.current()
+	if a == nil || a.id != round || !slices.Contains(a.entries, entry) || !now.Before(a.start.Add(hardStop)) {
+		return nil
+	}
+	return a
+}
+
+func (r *room) state(entry string, now time.Time) State {
+	st := State{VoiceProfile: VoiceProfile, Session: r.session, Revision: r.revision, Members: slices.Clone(r.members)}
+	if find(r.members, entry) == nil {
+		if find(r.waiting, entry) == nil {
+			return State{}
+		}
+		for i := range st.Members {
+			st.Members[i].Alias = ""
+		}
+	} else if a := r.current(); a != nil {
+		st.Active = a.id
+		st.Hash = a.hash
+	}
+	st.Waiting = r.waitingView(entry, now)
+	if c := r.next; c.includes(entry) {
+		st.Candidate, st.CandidateKind = c.id, c.kind
+		if st.Active != "" {
+			st.Base = c.base
+		}
+		st.Target = ids(c.members)
+		st.Creator = st.Target[0]
+		st.VerifyReady = c.verifyReady
+	}
+	return st
+}
+
+func (h *Hub) Handle(ctx context.Context, m store.Member, op string, q Request) (any, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r, err := h.access(ctx, m, q.Room, q.Entry)
+	if err != nil {
+		return nil, err
+	}
+	if op == "state" {
+		if q.Round != "" || !q.validFields(op) {
+			return nil, store.ErrInvalid
+		}
+		return r.state(q.Entry, time.Now()), nil
+	}
+	s := r.streams[q.Entry]
+	if s == nil {
+		return nil, store.ErrDenied
+	}
+	if !s.allow(op) {
+		return nil, ErrBusy
+	}
+	switch op {
+	case "pair":
+		return nil, r.pair(q)
+	case "permit":
+		return r.permit(q, time.Now())
+	case "chat":
+		a := r.content(q.Entry, q.Round, time.Now())
+		if a == nil {
+			return nil, store.ErrDenied
+		}
+		if !q.validFields(op) || !validChat(q.Entry, a, q.Data) {
+			return nil, store.ErrInvalid
+		}
+		for _, e := range a.entries {
+			if e != q.Entry {
+				if err := r.writable(r.streams[e]); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for _, e := range a.entries {
+			if e != q.Entry {
+				r.streams[e].send(Event{Kind: "chat", From: q.Entry, Round: a.id, Data: q.Data})
+			}
+		}
+		return nil, nil
+	default:
+		if op == "accept" {
+			if a := r.content(q.Entry, q.Round, time.Now()); a != nil && bytes.Equal(q.Hash, a.hash) && q.validFields(op) {
+				return nil, nil // Retry after a lost reply. Never enqueue another switch.
+			}
+		}
+		c := r.next
+		// A waiting caller cannot probe whether somebody else has a candidate.
+		if !c.includes(q.Entry) {
+			if find(r.waiting, q.Entry) != nil {
+				return nil, store.ErrDenied
+			}
+			return nil, store.ErrConflict
+		}
+		if c.id != q.Round {
+			return nil, store.ErrConflict
+		}
+		for _, p := range c.members {
+			if r.streams[p.Entry] == nil {
+				return nil, store.ErrConflict
+			}
+		}
+		if !q.validFields(op) {
+			return nil, store.ErrInvalid
+		}
+		if op == "abort" {
+			if c.kind != "add" {
+				return nil, store.ErrConflict
+			}
+			r.dropCandidate()
+			r.refreshRounds(time.Now())
+			return nil, nil
+		}
+		out, err := c.handle(op, q, r)
+		if err != nil || op != "accept" || c.accepted != len(c.members) {
+			return out, err
+		}
+		r.refreshRounds(time.Now())
+		if r.next != c || !r.canCommit(c) {
+			return nil, store.ErrConflict
+		}
+		// Reserve one ordered commit slot on each target stream before writing.
+		for _, p := range c.members {
+			if err := r.writable(r.streams[p.Entry]); err != nil {
+				return nil, err
+			}
+		}
+		if err := h.db.AdmitRound(ctx, q.Room, c.members, r.commitDeadline(c)); err != nil {
+			if errors.Is(err, store.ErrAdmissionChanged) {
+				// A newer SQL roster superseded this candidate during acceptance.
+				return nil, store.ErrConflict
+			}
+			return nil, err
+		}
+		r.commit(c, time.Now())
+		return out, nil
+	}
+}
+
+func (r *room) commit(c *candidate, now time.Time) {
+	entries := ids(c.members)
+	if c.joining != "" {
+		joined := *find(r.waiting, c.joining)
+		joined.Admitted, joined.ReservationOrder = true, 0
+		// Preserve aliases allocated since selection. Do not mutate any
+		// roster already queued for an earlier switch.
+		r.members = slices.Insert(slices.Clone(r.members), slices.Index(entries, joined.Entry), joined)
+		r.waiting = slices.DeleteFunc(r.waiting, func(p store.Place) bool { return p.Entry == joined.Entry })
+		delete(r.requests, joined.Entry)
+		r.revision++
+		r.resetReports()
+		r.signal(r.waiting)
+		if c.kind == "add" {
+			r.rotation = rotationSeries{reason: "members_changed"}
+		}
+	}
+	a := &active{id: c.id, base: c.base, joining: c.joining, hash: c.hash, entries: entries, start: c.start, switched: now}
+	if a.base != "" {
+		a.grace = now.Add(time.Second)
+		if end := r.active.start.Add(hardStop); end.Before(a.grace) {
+			a.grace = end
+		}
+	}
+	r.rotation.switched(r.active, a)
+	r.paired = make(map[string]bool, len(a.entries))
+	for _, entry := range a.entries {
+		r.paired[entry] = true
+	}
+	r.dropCandidate()
+	r.active = a
+	// A coalesced view is always delivered after the newest queued decision.
+	// It can describe later waiting activity without changing that decision.
+	for _, entry := range a.entries {
+		s := r.streams[entry]
+		ev := Event{Kind: "switch", Session: r.session, Revision: r.revision, Round: a.id,
+			CandidateKind: c.kind, Target: a.entries, Members: r.members, Hash: a.hash}
+		if entry != a.joining {
+			ev.Base = a.base
+		}
+		s.send(ev)
+		s.changed = false
+		s.markChanged()
+	}
+}
+
+// ReserveAttachment keeps cutover serialized with the metadata transaction.
+// SQLite rechecks the complete roster. File and network IO stay outside.
+func (h *Hub) ReserveAttachment(ctx context.Context, m store.Member, name, entry, round, id string, size int64, digest string, online func(string) bool) (store.Attachment, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r, err := h.access(ctx, m, name, entry)
+	if err != nil {
+		return store.Attachment{}, err
+	}
+	a := r.content(entry, round, time.Now())
+	if a == nil {
+		return store.Attachment{}, store.ErrDenied
+	}
+	available := make(map[string]store.AttachmentRecipient)
+	for _, p := range r.members {
+		if p.Entry != entry {
+			peer := p.AdmissionIdentity()
+			available[peer] = store.AttachmentRecipient{Device: p.Device, Online: online(peer)}
+		}
+	}
+	return h.db.CreateAttachment(
+		ctx, m, name, entry, id, size, digest, available, a.start.Add(hardStop),
+	)
+}
+
+func pairKey(a, b *store.Place) [2]string {
+	if bytes.Compare(a.Device, b.Device) > 0 {
+		a, b = b, a
+	}
+	return [2]string{a.Entry, b.Entry}
+}
+
+func (r *room) pair(q Request) error {
+	if len(q.Session) != 32 || !q.validFields("pair") {
+		return store.ErrInvalid
+	}
+	if r.next == nil {
+		return store.ErrDenied
+	}
+	from, to := find(r.next.members, q.Entry), find(r.next.members, q.Peer)
+	if from == nil || to == nil {
+		return store.ErrDenied
+	}
+	if !store.ValidEntryID(q.Round) {
+		return store.ErrInvalid
+	}
+	if !bytes.Equal(q.Session, r.next.session) || q.Round != r.next.id {
+		return store.ErrConflict
+	}
+	if bytes.Equal(from.Device, to.Device) {
+		return store.ErrDenied
+	}
+	k := pairKey(from, to)
+	if r.paired[k[0]] && r.paired[k[1]] {
+		return store.ErrConflict
+	}
+	c := r.next
+	sent := c.flights[k]
+	if q.Flight < 1 || q.Flight > 3 || (q.Flight == 2) != (q.Entry == k[1]) {
+		return store.ErrInvalid
+	}
+	if q.Flight <= len(sent) {
+		if bytes.Equal(sent[q.Flight-1], q.Data) {
+			return nil
+		}
+		return store.ErrConflict
+	}
+	if q.Flight != len(sent)+1 || !flightLength(q.Flight, q.Data) {
+		return store.ErrInvalid
+	}
+	dest := r.streams[q.Peer]
+	if err := r.writable(dest); err != nil {
+		return err
+	}
+	dest.send(Event{Kind: "pair", Session: c.session, Round: c.id, From: q.Entry, Flight: q.Flight, Data: q.Data})
+	c.flights[k] = append(sent, q.Data)
+	if q.Flight == 3 {
+		c.progress = time.Now()
+		if r.pairsReady(c) {
+			// A third party may already have tried to offer and received
+			// a conflict. It will never see the final pair packet itself.
+			r.buildProgress(c, pairedStage, c.progress)
+			r.signal(c.members)
+		}
+	}
+	return nil
 }

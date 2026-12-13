@@ -17,14 +17,17 @@ PLACEHOLDER = re.compile(r'%(?:\d+\$)?(lld|ld|d|@)')
 def read_table(language, table):
     source = RESOURCES / f"{language}.lproj" / f"{table}.strings"
     values = {}
-    for match in ENTRY.finditer(source.read_text()):
+    for line in source.read_text().splitlines():
+        if not line.strip() or line.lstrip().startswith("//"):
+            continue
+        match = ENTRY.fullmatch(line)
+        if not match:
+            FAILURES.append(f"{source}: invalid entry {line!r}")
+            continue
         key, value = map(json.loads, match.groups())
         if key in values:
             FAILURES.append(f"{source}: duplicate key {key!r}")
         values[key] = value
-    for line in source.read_text().splitlines():
-        if line.strip() and not line.lstrip().startswith("//") and not ENTRY.fullmatch(line):
-            FAILURES.append(f"{source}: invalid entry {line!r}")
     return values
 
 
@@ -40,7 +43,7 @@ def swift_key(value):
                 depth += (value[end] == "(") - (value[end] == ")")
                 end += 1
             expression = value[index + 2:end - 1]
-            numeric = re.search(r'\b(count|unreadCount|maxParticipants|number|index|retryAfter)\b', expression)
+            numeric = re.search(r'\b(count|unreadCount|occupiedCount|waitingCount|capacity|number|index|retryAfter)\b', expression)
             result += "%lld" if numeric else "%@"
             index = end
         else:
@@ -68,25 +71,35 @@ codes = set(re.findall(r'^    case \w+ = "([A-Z0-9_]+)"', (SHARED / "ClientError
 if codes != tables["Errors"].keys():
     FAILURES.append(f"Error code/resource mismatch: {codes ^ tables['Errors'].keys()}")
 
+referenced = set()
 for source in sorted(SHARED.rglob("*.swift")):
     for number, line in enumerate(source.read_text().splitlines(), 1):
         if line.lstrip().startswith(("//", "#Preview")):
             continue
         for match in re.finditer(QUOTED, line):
             value = match.group()[1:-1]
-            if not re.search(r'[\u3400-\u9fff]', value):
-                continue
             prefix = line[:match.start()]
             # These values are user content in fixtures, or native language names.
             if re.search(r'\b(name|displayName|senderName|text):\s*$', prefix):
                 continue
-            if source.name == "ChirpDesignReference.swift" and re.search(r'\bdescription:\s*$', prefix):
-                continue
             if prefix.endswith('Text(verbatim: '):
                 continue
-            key = swift_key(value)
-            if key not in tables["Localizable"]:
+            # Only Chinese literals require a translation by default. Explicit
+            # keys in other languages also count as references to the table.
+            requires_translation = re.search(r'[\u3400-\u9fff]', value)
+            try:
+                key = swift_key(value)
+            except json.JSONDecodeError:
+                if requires_translation:
+                    FAILURES.append(f"{source.relative_to(APPLE)}:{number}: invalid UI literal {value!r}")
+                continue
+            referenced.add(key)
+            if requires_translation and key not in tables["Localizable"]:
                 FAILURES.append(f"{source.relative_to(APPLE)}:{number}: missing UI key {key!r}")
+
+unused = tables["Localizable"].keys() - referenced
+if unused:
+    FAILURES.append(f"Unreferenced UI keys: {sorted(unused)}")
 
 if FAILURES:
     raise SystemExit("\n".join(FAILURES))

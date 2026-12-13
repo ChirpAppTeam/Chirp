@@ -1,0 +1,80 @@
+--- a/Sources/LiveKit/Core/SignalClient.swift
++++ b/Sources/LiveKit/Core/SignalClient.swift
+@@ -756,8 +756,10 @@
+         // Send the request to server...
+         try await _sendRequest(request)
+ 
+-        // Wait for the trackInfo...
+-        return try await completer.wait()
++        chirpMeasurePublish("add-sent")
++        let info = try await completer.wait()
++        chirpMeasurePublish("add-confirmed")
++        return info
+     }
+ 
+     func sendUpdateTrackSettings(trackSid: Track.Sid, settings: TrackSettings) async throws {
+@@ -1018,3 +1020,10 @@
+         return result
+     }
+ }
++
++// Disposable timing build. Do not print descriptions, track or participant IDs.
++func chirpMeasurePublish(_ stage: String) {
++    if getenv("CHIRP_TEST_PUBLISH_TIMING") != nil {
++        print("Measured publish", stage, DispatchTime.now().uptimeNanoseconds)
++    }
++}
+--- a/Sources/LiveKit/Participant/LocalParticipant.swift
++++ b/Sources/LiveKit/Participant/LocalParticipant.swift
+@@ -932,7 +932,9 @@
+                 // Attach sender to track...
+                 await track.set(transport: publisher, rtpSender: sender)
+ 
++                chirpMeasurePublish("negotiate-start")
+                 try await room.publisherShouldNegotiate()
++                chirpMeasurePublish("negotiate-scheduled")
+             }
+ 
+             let trackInfo = try await {
+@@ -958,7 +960,10 @@
+                 // module's availability waits on WebRTC's worker thread.
+                 if await RTC.run({ AudioManager.shared.engineAvailability.isInputAvailable }) {
+                     log("[Publish] Waiting for audio frame...")
+-                    try await track.startWaitingForFrames()
++                    chirpMeasurePublish("first-frame-start")
++                    do { try await track.startWaitingForFrames() }
++                    catch { chirpMeasurePublish("first-frame-failed"); throw error }
++                    chirpMeasurePublish("first-frame-complete")
+                 }
+             }
+ 
+--- a/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
++++ b/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
+@@ -366,7 +366,9 @@
+ 
+         do {
+             let publisher = try requirePublisher()
++            chirpMeasurePublish("publisher-answer-start")
+             try await publisher.set(remoteDescription: answer, offerId: offerId)
++            chirpMeasurePublish("publisher-answer-done")
+ 
+             // Applying the answer re-enables every encoding, and the server only reports
+             // qualities that changed, so nothing else brings the paused layers back.
+@@ -387,13 +389,17 @@
+         log("Received offer with offerId: \(offerId), creating & sending answer...")
+ 
+         do {
++            chirpMeasurePublish("subscriber-offer-start")
+             try await subscriber.set(remoteDescription: offer)
++            chirpMeasurePublish("subscriber-offer-done")
+             var answer = try await subscriber.createAnswer()
+             answer = try await subscriber.set(localDescription: answer, munging: [
+                 { Transport.mungeOpusStereo($0, matchingOffer: offer.sdp) },
+                 { Transport.mungeOpusNack($0, matchingOffer: offer.sdp) },
+             ])
++            chirpMeasurePublish("subscriber-answer-start")
+             try await signalClient.send(answer: answer, offerId: offerId)
++            chirpMeasurePublish("subscriber-answer-done")
+             connectSpan?.record("answer_sent")
+         } catch {
+             log("Failed to send answer for offerId: \(offerId), error: \(error)", .error)

@@ -64,7 +64,8 @@ internal class CallDiagnostics {
         val anonymous = tracks.mapIndexed { index, t ->
             val s = snapshot.tracks[index]
             DiagnosticTrack(t.muted, t.subscribed, t.subscriptionFailed, s.encryption, s.quality,
-                t.received, t.lost, t.jitterMS, t.roundTripMS, t.lastDecryptionEventAt?.let { (t.measuredAt - it).coerceAtLeast(0) })
+                t.received, t.lost, t.jitterMS, t.roundTripMS,
+                t.lastDecryptionEventAt?.takeIf { it in 0..t.measuredAt }?.let { t.measuredAt - it })
         }
         log.record(LogEvent.trackSample, details = LogDetails.Sample(snapshot.phase, snapshot.audio, state.held, lease, anonymous),
             expected = expected)
@@ -82,7 +83,7 @@ private fun TrackDiagnostic.encryption() = when {
     !encrypted -> TrackEncryption.failed
     decryptionFailure == VoiceFailure.MissingKey -> TrackEncryption.missingKey
     decryptionFailure == VoiceFailure.DecryptionFailed -> TrackEncryption.decryptionFailed
-    lastDecryptedAt != null -> TrackEncryption.verified
+    lastDecryptionMS != null -> TrackEncryption.verified
     else -> TrackEncryption.waiting
 }
 
@@ -98,7 +99,7 @@ internal fun CallState.diagnosticPhase() = when (phase) {
     CallPhase.Idle -> DiagnosticPhase.idle
     CallPhase.Joining -> DiagnosticPhase.connecting
     CallPhase.Securing -> when {
-        trust.pending -> DiagnosticPhase.verifying
+        targets.isNotEmpty() -> DiagnosticPhase.verifying
         chatVisible -> DiagnosticPhase.recovering
         connectingMedia -> DiagnosticPhase.connecting
         else -> DiagnosticPhase.securing

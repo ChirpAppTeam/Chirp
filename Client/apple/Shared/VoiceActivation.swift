@@ -87,10 +87,6 @@ final class VoiceActivationController: ObservableObject {
         control = VoiceActivationControl(settings: saved)
     }
 
-    func resetLocalSettings() {
-        settings = VoiceActivationSettings(enabled: false, thresholdDBFS: VoiceActivationSettings.defaultThreshold)
-        control.update(settings); control.resetMeter(); reading = VoiceActivationReading()
-    }
     func setEnabled(_ enabled: Bool) {
         ClientLog.shared.record(.audio, enabled ? "enableVoiceActivation" : "disableVoiceActivation")
         update(VoiceActivationSettings(enabled: enabled, thresholdDBFS: settings.thresholdDBFS))

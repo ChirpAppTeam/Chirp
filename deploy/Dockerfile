@@ -1,34 +1,41 @@
-FROM golang:1.27.4-alpine3.24 AS source
+FROM golang:1.27.5-alpine3.25 AS source
 RUN apk add --no-cache ca-certificates tzdata
 ENV TZ=Asia/Hong_Kong
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+
+# Local full suite only. The release image has no dependency on this stage.
+FROM source AS test
+COPY rust-toolchain.toml /tmp/chirp-toolchain.toml
+RUN apk add --no-cache build-base git rustup python3 && \
+    rustup-init -y --no-modify-path --profile minimal --default-toolchain "$(sed -n 's/^channel = "\(.*\)"/\1/p' /tmp/chirp-toolchain.toml)"
+ENV PATH=/root/.cargo/bin:${PATH}
 COPY cmd ./cmd
 COPY internal ./internal
-
-FROM source AS test
-RUN apk add --no-cache build-base python3
+COPY Client/apple/MLS/native ./Client/apple/MLS/native
+COPY docs/voice-frame-ratchet-vectors.json docs/voice-frame-state-vectors.json ./docs/
 COPY scripts ./scripts
 COPY deploy ./deploy
-CMD ["sh", "-c", "go test -race -count=1 ./... && go vet ./..."]
+CMD ["sh", "-c", "go test -race -count=1 -timeout=30m ./... && go vet ./..."]
 
 FROM source AS build
-ENV CGO_ENABLED=0
-RUN go test ./... && go vet ./...
+ENV CGO_ENABLED=0 GOFLAGS=-trimpath
+COPY cmd ./cmd
+COPY internal ./internal
+COPY scripts/identity-vectors ./scripts/identity-vectors
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    go test -short ./... && go vet ./...
 ARG CHIRP_VERSION=0.14.0-dev
-RUN go build -trimpath -ldflags "-X main.version=${CHIRP_VERSION}" -o /out/chirp ./cmd/chirp
-RUN mkdir -p /runtime/data /runtime/app/log /runtime/var/lib/chirp-media && \
-    chmod 700 /runtime/data /runtime/app/log /runtime/var/lib/chirp-media
-COPY deploy/authorization-key.default /out/authorization-key.default
-RUN chmod 0400 /out/authorization-key.default
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    go build -ldflags "-s -w -X main.version=${CHIRP_VERSION}" -o /out/chirp ./cmd/chirp
+RUN mkdir -p /runtime/data/attachments /runtime/app/log && chown -R 65532:65532 /runtime && chmod 700 /runtime/data /runtime/data/attachments /runtime/app/log
 
 FROM scratch AS app
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=source /usr/share/zoneinfo/Asia/Hong_Kong /usr/share/zoneinfo/Asia/Hong_Kong
 COPY --from=source /usr/share/zoneinfo/Asia/Hong_Kong /etc/localtime
 ENV TZ=Asia/Hong_Kong
-COPY --from=build --chown=65532:65532 /runtime/ /
+COPY --from=build /runtime/ /
 USER 65532:65532
 COPY --from=build /out/chirp /usr/local/bin/chirp
 ENV CHIRP_DATABASE_PATH=/data/chirp.db CHIRP_LISTEN_ADDR=0.0.0.0:18115
@@ -41,5 +48,3 @@ FROM app AS public
 LABEL org.opencontainers.image.licenses="AGPL-3.0-only" \
       org.opencontainers.image.source="https://github.com/YouZiFeiLe/Chirp"
 COPY LICENSE /usr/share/doc/chirp/LICENSE
-# This is the published open-source seed paired with the bundled clients' trust resource.
-COPY --from=build --chown=65532:65532 /out/authorization-key.default /usr/share/chirp/authorization-key.default

@@ -1,0 +1,124 @@
+"""Release checks with synthetic PE headers. No compiler or system DLLs needed."""
+from pathlib import Path, PureWindowsPath
+import json
+import runpy
+import struct
+from tempfile import TemporaryDirectory
+import unittest
+
+WINDOWS = Path(__file__).resolve().parents[1]
+payload = runpy.run_path(str(WINDOWS / "scripts/Check-Payload.py"))
+
+
+def image(machine=0x8664, dependency="kernel32.dll", exports=()):
+    data = bytearray(4096)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 60, 0x80)
+    struct.pack_into("<4sHH12xH", data, 0x80, b"PE\0\0", machine, 1, 240)
+    struct.pack_into("<H", data, 0x98, 0x20B)
+    # One import and a null descriptor in a mapped section.
+    struct.pack_into("<II", data, 0x98 + 120, 4096, 40)
+    struct.pack_into("<III", data, 0x98 + 240 + 12, 4096, 3584, 512)
+    struct.pack_into("<I", data, 512 + 12, 4096 + 40)
+    name = dependency.encode("ascii")
+    data[552:552 + len(name)] = name
+    if exports:
+        struct.pack_into("<II", data, 0x98 + 112, 4096 + 128, 2048)
+        struct.pack_into("<I4xI", data, 512 + 128 + 24, len(exports), 4096 + 176)
+        pos = 176 + len(exports) * 4
+        for i, symbol in enumerate(sorted(exports)):
+            struct.pack_into("<I", data, 512 + 176 + i * 4, 4096 + pos)
+            address = 512 + pos
+            value = symbol.encode("ascii")
+            data[address:address + len(value)] = value
+            pos += len(value) + 1
+    return data
+
+
+class ReleaseFiles(unittest.TestCase):
+    def setUp(self):
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.folder = Path(root.name)
+        self.exports = payload["required_exports"]()
+        for row in (WINDOWS / "installer/payload.txt").read_text().splitlines():
+            path = self.folder.joinpath(*PureWindowsPath(row).parts)
+            path.parent.mkdir(exist_ok=True, parents=True)
+            relative = path.relative_to(self.folder)
+            if relative.parts[0] == "Assets":
+                path.write_bytes((WINDOWS / "Chirp" / relative).read_bytes())
+            else:
+                path.write_bytes(image(exports=self.exports.get(path.name.lower())))
+
+        self.config = self.folder / "Chirp.runtimeconfig.json"
+        self.deps = self.folder / "Chirp.deps.json"
+        self.config.write_text(json.dumps({"runtimeOptions": {
+            "tfm": "net11.0", "includedFrameworks": [{"name": "Microsoft.NETCore.App", "version": "11.0.0"}],
+        }}), encoding="utf-8")
+        target = ".NETCoreApp,Version=v11.0/win-x64"
+        self.deps.write_text(json.dumps({
+            "runtimeTarget": {"name": target}, "targets": {target: {"Chirp/1.0.0": {}}},
+        }), encoding="utf-8")
+
+    def test_framework_dependent_publish(self):
+        for name in ("framework", "frameworks"):
+            with self.subTest(name=name):
+                self.config.write_text(json.dumps({"runtimeOptions": {"tfm": "net11.0", name: {}}}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "self-contained"):
+                    payload["check"](self.folder)
+
+    def test_missing_runtime_target(self):
+        self.deps.write_text('{"runtimeTarget":{"name":"other/win-x64"},"targets":{}}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "win-x64"):
+            payload["check"](self.folder)
+
+    def test_missing_projection(self):
+        (self.folder / "Microsoft.WinUI.dll").unlink()
+        with self.assertRaisesRegex(ValueError, "Microsoft.WinUI.dll"):
+            payload["check"](self.folder)
+
+    def test_release_runtime(self):
+        (self.folder / "Chirp.Protocol.exe").write_bytes(image(dependency="VCRUNTIME140.dll"))
+        payload["check"](self.folder)
+
+    def test_wrong_architecture(self):
+        (self.folder / "chirp_windows_audio.dll").write_bytes(image(machine=0x14C))
+        with self.assertRaisesRegex(ValueError, "not an x64"):
+            payload["check"](self.folder)
+
+    def test_missing_transitive_runtime(self):
+        (self.folder / "msvcp140.dll").write_bytes(image(dependency="MSVCP140_ATOMIC_WAIT.dll"))
+        with self.assertRaisesRegex(ValueError, "requires msvcp140_atomic_wait.dll"):
+            payload["check"](self.folder)
+
+    def test_damaged_import_table(self):
+        data = image(exports=self.exports["opus.dll"])
+        struct.pack_into("<I", data, 512 + 12, 0x400000)
+        (self.folder / "opus.dll").write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "out-of-range"):
+            payload["check"](self.folder)
+
+    def test_missing_exports(self):
+        names = self.exports["chirp_mls_native.dll"] - {"chirp_voice_frame"}
+        (self.folder / "chirp_mls_native.dll").write_bytes(image(exports=names))
+        with self.assertRaisesRegex(ValueError, "missing exports: chirp_voice_frame"):
+            payload["check"](self.folder)
+
+    def test_missing_resource(self):
+        (self.folder / "Chirp.pri").unlink()
+        with self.assertRaisesRegex(ValueError, "Chirp.pri"):
+            payload["check"](self.folder)
+
+    def test_wrong_icon(self):
+        (self.folder / "Assets/Tray.ico").write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "Tray.ico"):
+            payload["check"](self.folder)
+
+    def test_changed_illustration(self):
+        (self.folder / "Assets/Art/Gulls.png").write_bytes(b"wrong image")
+        with self.assertRaisesRegex(ValueError, "Gulls.png"):
+            payload["check"](self.folder)
+
+
+if __name__ == "__main__":
+    unittest.main()

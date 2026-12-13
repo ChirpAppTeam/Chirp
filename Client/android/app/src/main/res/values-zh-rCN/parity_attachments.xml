@@ -1,4 +1,0 @@
-<resources>
-    <string name="attachment_local_copy">分发已结束，本地仍可用</string>
-    <string name="attachment_preview_failed">无法预览这张图片。</string>
-</resources>

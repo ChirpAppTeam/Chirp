@@ -2,22 +2,17 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <SupportedOSPlatformVersion>$(TargetPlatformMinVersion)</SupportedOSPlatformVersion>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
+  <Import Project="BehaviorSources.props" />
   <ItemGroup>
-    <Compile Include="../Chirp/DesktopState.cs" Link="DesktopState.cs" />
-    <Compile Include="../Chirp/FeedbackState.cs" Link="FeedbackState.cs" />
-    <Compile Include="../Chirp/BackupConfirmationClock.cs" Link="BackupConfirmationClock.cs" />
-    <Compile Include="../Chirp/LoginLock.cs" Link="LoginLock.cs" />
+    <Compile Remove="CoreChecks/**/*.cs" />
     <Compile Include="../Chirp/WindowsHelloLoginKey.cs" Link="WindowsHelloLoginKey.cs" />
-    <Compile Include="../Chirp/NetworkClock.cs" Link="NetworkClock.cs" />
-    <Compile Include="../Chirp/MemberProfiles.cs" Link="MemberProfiles.cs" />
-    <Compile Include="../Chirp/ProtocolClient.cs" Link="ProtocolClient.cs" />
-    <Compile Include="../Chirp/PngFrames.cs" Link="PngFrames.cs" />
-    <Compile Include="../Chirp/ChatTimeline.cs" Link="ChatTimeline.cs" />
-    <Compile Include="../Chirp/AttachmentStatus.cs" Link="AttachmentStatus.cs" />
+    <Compile Include="../Chirp/UninstallData.cs" Link="UninstallData.cs" />
     <Compile Include="../Chirp/Images.cs" Link="Images.cs" />
     <Compile Include="../Chirp/AvatarImage.cs" Link="AvatarImage.cs" />
     <Compile Include="../Chirp/PairingImages.cs" Link="PairingImages.cs" />
@@ -26,8 +21,7 @@
     <PackageReference Include="QRCoder" />
     <Compile Include="../Chirp/AudioService.cs" Link="AudioService.cs" />
     <Compile Include="../Chirp/DefaultAudioDevices.cs" Link="DefaultAudioDevices.cs" />
-    <Compile Include="../Chirp/CaptureProcessing.cs" Link="CaptureProcessing.cs" />
-    <Content Include="../../apple/Shared/Resources/Sounds/*.mp3" Link="Sounds/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../apple/Shared/Resources/Sounds/*.mp3;../../apple/Shared/Resources/Sounds/*.m4a" Link="Sounds/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="NAudio.Wasapi" />
     <PackageReference Include="Concentus" />
     <PackageReference Include="OpusSharp.Natives" />

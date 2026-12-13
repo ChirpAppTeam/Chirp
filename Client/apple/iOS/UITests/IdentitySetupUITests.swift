@@ -1,168 +1,164 @@
 import XCTest
 
-/// Exercises identity setup and settings with offline fixtures.
-@MainActor
-final class IdentitySetupUITests: XCTestCase {
-    override func setUpWithError() throws {
-        continueAfterFailure = false
-        #if !targetEnvironment(simulator)
-        throw XCTSkip("Recovery setup UI checks use an isolated simulator")
-        #endif
-    }
+/// Uses the real app, the system file pickers and the isolated Stage 4 gateway.
+@MainActor final class IdentitySetupUITests: XCTestCase {
+    override func setUpWithError() throws { continueAfterFailure = false }
 
-    func testMatchingPasswordsPresentGenerationConfirmation() throws {
-        let app = launch()
-        let password = app.secureTextFields["recovery-new-password"]
-        XCTAssertTrue(password.waitForExistence(timeout: 10), app.debugDescription)
-        password.tap()
-        password.typeText("Chirp recovery UI test password")
-        let confirmation = app.secureTextFields["recovery-confirm-password"]
-        reveal(confirmation, in: app)
-        confirmation.tap()
-        confirmation.typeText("Chirp recovery UI test password")
-        let next = app.buttons["prepare-recovery-file"]
-        reveal(next, in: app)
-        next.tap()
-        let dialog = app.alerts["Generate a recovery file?"]
-        XCTAssertTrue(dialog.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(dialog.buttons["Generate and save"].exists)
-        dialog.buttons["Review password"].tap()
-        XCTAssertTrue(password.exists)
-        XCTAssertFalse(app.buttons["select-backup-to-verify"].exists)
-        reveal(next, in: app)
-        next.tap()
-        XCTAssertTrue(dialog.waitForExistence(timeout: 3))
-        dialog.buttons["Generate and save"].tap()
-        let systemCancel = app.buttons.matching(NSPredicate(
-            format: "(label == %@ OR label == %@) AND identifier != %@",
-            "Cancel", "取消", "cancel-identity-setup")).firstMatch
-        XCTAssertTrue(systemCancel.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertFalse(app.buttons["select-backup-to-verify"].exists)
-        attach("recovery-system-save-panel", app: app)
-        systemCancel.tap()
-        XCTAssertTrue(app.buttons["export-recovery-file"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["select-backup-to-verify"].exists)
-    }
-
-    func testImportStartsWithFileSelectionAndNoPasswordField() throws {
-        let app = launch(["--recovery-authorize", "--recovery-dark"])
-        XCTAssertTrue(app.buttons["select-recovery-file"].waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertEqual(app.secureTextFields.count, 0)
-        XCTAssertFalse(app.buttons["confirm-recovery-password"].exists)
-        attach("recovery-import-dark", app: app)
-    }
-
-    func testSavedFileShowsOptionalCheckAndRequiresFinalConfirmation() throws {
-        let app = launch(["--recovery-saved"])
-        XCTAssertTrue(app.buttons["select-backup-to-verify"].waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertEqual(app.secureTextFields.count, 0)
-        app.buttons["continue-after-recovery-save"].tap()
-        let finish = app.buttons["confirm-recovery-backup"]
-        XCTAssertTrue(finish.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertFalse(finish.isEnabled)
-        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: finish)
-        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 8), .completed)
-        let back = app.buttons["save-recovery-again"]
-        reveal(back, in: app)
-        back.tap()
-        XCTAssertTrue(app.buttons["select-backup-to-verify"].waitForExistence(timeout: 3))
-    }
-
-    func testDeviceAuthorizationSavesPNGToPhotos() throws {
-        let app = launch(["--recovery-authorize"])
-        XCTAssertTrue(app.buttons["select-recovery-file"].waitForExistence(timeout: 10))
-        let start = app.buttons["start-device-pairing"]
-        XCTAssertTrue(start.waitForExistence(timeout: 10), app.debugDescription)
-        reveal(start, in: app); start.tap()
-        let qr = app.descendants(matching: .any)["device-pairing-qr"]
-        XCTAssertTrue(qr.waitForExistence(timeout: 10), app.debugDescription)
-        let export = app.buttons["export-device-pairing-png"]
-        reveal(export, in: app)
-        XCTAssertTrue(export.isEnabled)
-        XCTAssertEqual(export.label, "Save QR code to Photos")
-        XCTAssertFalse(app.buttons["confirm-new-device-pairing-code"].exists)
-        attach("device-authorization-qr-light", app: app)
-        export.tap()
-        let prompt = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
-        if prompt.waitForExistence(timeout: 3) {
-            let allow = prompt.buttons.matching(NSPredicate(format: "label IN %@",
-                ["Allow", "Allow Adding Photos", "允许", "允许添加照片"])).firstMatch
-            XCTAssertTrue(allow.exists, prompt.debugDescription)
-            allow.tap()
-        }
-        let saved = app.descendants(matching: .any)["device-pairing-photo-saved"].firstMatch
-        XCTAssertTrue(saved.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertTrue(qr.exists)
-    }
-
-    func testDeviceAuthorizationCanCancelWithoutASecondDevice() throws {
-        let app = launch(["--recovery-authorize", "--recovery-dark"])
-        let start = app.buttons["start-device-pairing"]
-        XCTAssertTrue(start.waitForExistence(timeout: 10), app.debugDescription)
-        reveal(start, in: app); start.tap()
-        XCTAssertTrue(app.buttons["export-device-pairing-png"].waitForExistence(timeout: 10))
-        let cancel = app.buttons["Cancel this device authorization"]
-        reveal(cancel, in: app)
-        attach("device-authorization-qr-dark", app: app)
-        cancel.tap()
-        XCTAssertTrue(app.buttons["start-device-pairing"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["confirm-new-device-pairing-code"].exists)
-    }
-
-    func testAuthorizeNewDeviceIsASeparateSettingsEntry() {
+    private func connect() throws -> XCUIApplication {
+        let invite = try XCTUnwrap(ProcessInfo.processInfo.environment["CHIRP_TEST_INVITE"])
         let app = XCUIApplication()
-        app.launchArguments = ["--design-preview", "-appLanguage", "en"]
+        app.launchArguments = ["-appLanguage", "en", "-v6-selected-invitation", ""]
         app.launch()
-        let settings = app.buttons["open-account-settings"]
-        XCTAssertTrue(settings.waitForExistence(timeout: 10))
-        settings.tap()
-
-        let authorize = app.buttons["authorize-device-settings-action"]
-        let local = app.buttons["local-identity-settings-action"]
-        for _ in 0..<5 {
-            if authorize.isHittable && local.isHittable { break }
-            app.swipeUp()
+        let connect = app.buttons["connect-server"]
+        if app.buttons["manual-invite"].waitForExistence(timeout: 5) {
+            app.open(try XCTUnwrap(URL(string: invite)))
+            XCTAssertTrue(app.staticTexts["connection-destination"].waitForExistence(timeout: 5))
+            XCTAssertTrue(connect.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+            connect.tap()
         }
-        XCTAssertTrue(authorize.isHittable && local.isHittable, app.debugDescription)
-        XCTAssertFalse(app.buttons["connection-settings"].exists)
-        authorize.tap()
-
-        let scan = app.buttons["scan-device-pairing-qr"]
-        let importImage = app.buttons["import-device-pairing-image"]
-        let reset = app.buttons["reset-local-identity"]
-        XCTAssertTrue(scan.waitForExistence(timeout: 5))
-        XCTAssertTrue(importImage.exists)
-        XCTAssertFalse(reset.exists)
-        app.buttons["Done"].tap()
-
-        local.tap()
-        XCTAssertTrue(reset.waitForExistence(timeout: 5))
-        XCTAssertFalse(scan.exists)
-        XCTAssertFalse(importImage.exists)
-    }
-
-    private func launch(_ arguments: [String] = []) -> XCUIApplication {
-        let app = XCUIApplication()
-        app.launchArguments = ["--identity-setup-preview", "-appLanguage", "en"] + arguments
-        app.launch()
+        let alternative = app.buttons["Other sign-in options"]
+        let pair = app.buttons["pair-this-device"]
+        let ready = NSPredicate { _, _ in alternative.exists || pair.exists }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: ready, object: nil)], timeout: 15), .completed)
+        if alternative.exists && !pair.exists { reveal(alternative, in: app); alternative.tap() }
+        XCTAssertTrue(pair.waitForExistence(timeout: 3), app.debugDescription)
         return app
     }
-
     private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
-        let scroll = app.scrollViews["identity-setup-scroll"]
-        for _ in 0..<16 {
+        let scroll = app.scrollViews.firstMatch
+        for _ in 0..<5 {
             if element.isHittable { return }
-            let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
-            let end = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
-            start.press(forDuration: 0.05, thenDragTo: end)
+            scroll.swipeUp()
         }
         XCTAssertTrue(element.isHittable, app.debugDescription)
     }
 
-    private func attach(_ name: String, app: XCUIApplication) {
-        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
+    func testAnonymousPairingShowsRealSessionAndCancels() throws {
+        let app = try connect()
+        let pair = app.buttons["pair-this-device"]
+        XCTAssertTrue(pair.wait(for: \.isEnabled, toEqual: true, timeout: 8), app.debugDescription)
+        reveal(pair, in: app); pair.tap()
+        let cancel = app.buttons["cancel-verification"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Scan this code with a signed-in device."].exists)
+        let export = app.buttons["export-device-pairing-png"]
+        reveal(export, in: app)
+        // A cold Files process may take longer than the controls inside it.
+        // Its language follows the system independently of this app.
+        let picker = app.otherElements["Browse View (Picker)"]
+        let save = app.buttons["DOCPicker.actionButton"]
+        func openExporter() {
+            export.tap()
+            XCTAssertTrue(picker.waitForExistence(timeout: 20), app.debugDescription)
+            XCTAssertTrue(save.waitForExistence(timeout: 8), app.debugDescription)
+        }
+        openExporter()
+        let dismissExporter = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消"])).firstMatch
+        XCTAssertTrue(dismissExporter.exists, app.debugDescription)
+        dismissExporter.tap()
+        XCTAssertTrue(save.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(cancel.exists && export.exists)
+        openExporter()
+        let filename = app.textFields["DOCPicker.filenameTextField"]
+        XCTAssertTrue(filename.waitForExistence(timeout: 8))
+        filename.tap()
+        filename.typeText("-test\n")
+        if save.exists {
+            XCTAssertTrue(save.wait(for: \.isEnabled, toEqual: true, timeout: 8), app.debugDescription)
+            save.tap()
+        }
+        XCTAssertTrue(app.descendants(matching: .any)["pairing-image-saved"].waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(app.buttons["confirm-verification"].exists)
+        XCTAssertFalse(app.buttons["reject-verification"].exists)
+        cancel.tap()
+        XCTAssertTrue(pair.waitForExistence(timeout: 3))
+    }
+
+    func testRegistrationRequiresSavedFileReadBack() throws {
+        let app = try connect()
+        let register = app.buttons["start-registration"]
+        reveal(register, in: app)
+        register.tap()
+        let generate = app.buttons["generate-backup"]
+        XCTAssertTrue(generate.waitForExistence(timeout: 3))
+        XCTAssertFalse(generate.isEnabled)
+        let verify = app.buttons["read-recovery-file"]
+        XCTAssertFalse(verify.exists || app.buttons["import-recovery-file"].exists)
+        let name = app.textFields["register-name"]
+        let nickname = "Native" + String(UUID().uuidString.prefix(6))
+        name.tap(); name.typeText(nickname)
+        // An external invitation must not discard a form on an already connected site.
+        let invite = try XCTUnwrap(ProcessInfo.processInfo.environment["CHIRP_TEST_INVITE"])
+        // XCUIApplication.open launches a fresh process. Use the system to deliver to this one.
+        XCUIDevice.shared.system.open(try XCTUnwrap(URL(string: invite)))
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        XCTAssertEqual(name.value as? String, nickname)
+        let password = app.secureTextFields["recovery-password"]
+        let passphrase = "river718654maple92"
+        password.tap(); password.typeText(passphrase)
+        let filled = NSPredicate { _, _ in (password.value as? String)?.count == passphrase.count }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: filled, object: nil)], timeout: 5), .completed)
+        let again = app.secureTextFields["recovery-confirm-password"]
+        again.tap(); again.typeText(passphrase)
+        XCTAssertTrue(generate.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        // Submit the field so the software keyboard cannot cover the button.
+        again.typeText("\n")
+        reveal(generate, in: app); generate.tap()
+        let export = app.buttons["export-recovery-file"]
+        XCTAssertTrue(export.waitForExistence(timeout: 10))
+        XCTAssertFalse(verify.exists || app.buttons["import-recovery-file"].exists)
+        XCTAssertFalse(app.buttons["submit-application"].exists)
+
+        // Backing out of the discard alert must keep the generated identity.
+        let leave = app.buttons["cancel-account-setup"]
+        reveal(leave, in: app)
+        leave.tap()
+        let cancel = app.alerts.buttons["Cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 3))
+        cancel.tap()
+        XCTAssertTrue(export.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["submit-application"].exists)
+
+        // Dismissing Files without saving must not unlock the read-back step.
+        reveal(export, in: app)
+        let save = app.buttons["DOCPicker.actionButton"]
+        export.tap()
+        XCTAssertTrue(save.waitForExistence(timeout: 30), app.debugDescription)
+        // The form underneath Files has its own Cancel button.
+        let dismiss = app.buttons.matching(NSPredicate(format: "label IN %@ AND identifier != %@",
+                                                      ["Cancel", "取消"], "cancel-account-setup")).firstMatch
+        XCTAssertTrue(dismiss.waitForExistence(timeout: 5), app.debugDescription)
+        dismiss.tap()
+        XCTAssertTrue(save.waitForNonExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(export.exists && !verify.exists)
+
+        export.tap()
+        XCTAssertTrue(save.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(save.wait(for: \.isEnabled, toEqual: true, timeout: 8))
+        save.tap()
+        XCTAssertTrue(verify.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.buttons["submit-application"].exists)
+        reveal(verify, in: app)
+        verify.tap()
+        let file = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", nickname + "_iOS_")).firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 12), app.debugDescription)
+        file.tap()
+        XCTAssertTrue(app.buttons["submit-application"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(verify.exists || app.buttons["import-recovery-file"].exists)
+    }
+
+    func testRecoveryUsesOnlyTheExistingPasswordAndReturnsToSignIn() throws {
+        let app = try connect()
+        let recover = app.buttons["start-recovery"]
+        reveal(recover, in: app)
+        recover.tap()
+        let choose = app.buttons["import-recovery-file"]
+        XCTAssertTrue(choose.waitForExistence(timeout: 3))
+        XCTAssertFalse(choose.isEnabled)
+        XCTAssertFalse(app.buttons["read-recovery-file"].exists || app.buttons["generate-backup"].exists)
+        XCTAssertFalse(app.textFields["register-name"].exists)
+        XCTAssertFalse(app.secureTextFields["recovery-confirm-password"].exists)
+        app.buttons["cancel-account-setup"].tap()
+        XCTAssertTrue(recover.waitForExistence(timeout: 3))
     }
 }

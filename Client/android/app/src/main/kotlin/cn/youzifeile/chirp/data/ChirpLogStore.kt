@@ -18,6 +18,11 @@ internal class ChirpLogStore(private val directory: File) {
         const val RETENTION = 24 * HOUR
         const val APPLICATION_ID = 0x43485250
         private const val COLUMNS = "time_ms, event, outcome, error_code, duration_us, http_status, details, segment, seq"
+        private val schemaSQL = LogTable.entries.flatMap { table ->
+            listOf("CREATE TABLE $table (time_ms INTEGER NOT NULL, event TEXT NOT NULL, outcome TEXT, " +
+                "error_code TEXT, duration_us INTEGER, http_status INTEGER, details TEXT, segment TEXT NOT NULL, seq INTEGER NOT NULL)",
+                "CREATE INDEX ${table}_time ON $table(time_ms)")
+        }
         private val shardName = Regex("""(-?\d+)\.chirplog(?:-(?:journal|wal|shm))?""")
         private fun hour(time: Long) = Math.floorDiv(time, HOUR)
     }
@@ -48,11 +53,7 @@ internal class ChirpLogStore(private val directory: File) {
             if (fresh) db.transaction {
                 execSQL("PRAGMA application_id=$APPLICATION_ID")
                 version = 1
-                for (table in LogTable.entries) {
-                    execSQL("CREATE TABLE $table (time_ms INTEGER NOT NULL, event TEXT NOT NULL, outcome TEXT, " +
-                        "error_code TEXT, duration_us INTEGER, http_status INTEGER, details TEXT, segment TEXT NOT NULL, seq INTEGER NOT NULL)")
-                    execSQL("CREATE INDEX ${table}_time ON $table(time_ms)")
-                }
+                for (statement in schemaSQL) execSQL(statement)
             }
             return db
         } catch (e: Exception) {
@@ -65,6 +66,14 @@ internal class ChirpLogStore(private val directory: File) {
     private fun validate(db: SQLiteDatabase, schema: String) {
         if (DatabaseUtils.longForQuery(db, "PRAGMA $schema.application_id", null) != APPLICATION_ID.toLong() ||
             DatabaseUtils.longForQuery(db, "PRAGMA $schema.user_version", null) != 1L) throw IOException("Unsupported chirplog")
+        // A private shard must match exactly before retention deletes, writes or a snapshot can use it.
+        val expected = schemaSQL.toMutableSet()
+        db.rawQuery("SELECT sql FROM $schema.sqlite_schema", null).use { rows ->
+            while (rows.moveToNext()) {
+                if (rows.isNull(0) || !expected.remove(rows.getString(0))) throw IOException("Unexpected chirplog schema")
+            }
+        }
+        if (expected.isNotEmpty()) throw IOException("Incomplete chirplog schema")
     }
 
     private fun ensureDirectory() {
@@ -87,7 +96,7 @@ internal class ChirpLogStore(private val directory: File) {
                         for (row in events) {
                             insert.clearBindings()
                             insert.bindLong(1, row.time)
-                            insert.bindString(2, row.event.name)
+                            insert.bindString(2, row.event.operation)
                             row.outcome?.let { insert.bindString(3, it.name) }
                             row.error?.let { insert.bindString(4, it) }
                             row.duration?.let { insert.bindLong(5, it) }
@@ -114,6 +123,7 @@ internal class ChirpLogStore(private val directory: File) {
     }
 
     fun prune(now: Long) {
+        discardExports()
         val cutoff = now - RETENTION
         val boundary = hour(cutoff)
         if (writerHour?.let { it <= boundary } == true) close()

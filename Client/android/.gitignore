@@ -3,3 +3,10 @@
 **/build/
 local.properties
 .cxx/
+
+# Local signing inputs. Release signing is opt-in.
+*.jks
+*.keystore
+*.p12
+*.pfx
+/signing/*.properties

@@ -52,7 +52,7 @@ func (s *Store) SetAttachmentState(ctx context.Context, member Member, roomID, e
 	}
 	if state == AttachmentCompleted {
 		a.CompletedAt = a.UpdatedAt
-		a.ExpiresAt = time.Now().Add(AttachmentDeliveryTTL).Unix()
+		// The reservation and its transfer ID share one absolute deadline.
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE room_attachments SET state=?,revision=?,updated_at=?,completed_at=?,terminal_at=?,expires_at=? WHERE id=?`, a.State, a.Revision, a.UpdatedAt, a.CompletedAt, a.TerminalAt, a.ExpiresAt, a.ID)
 	if err != nil {
@@ -75,12 +75,14 @@ func (s *Store) ReconcileAttachments(ctx context.Context) ([]Attachment, error) 
 	if err != nil {
 		return changed, err
 	}
-	now := time.Now().Unix()
-	idle := time.Now().Add(-30 * time.Second).Unix()
-	const active = "f.state IN ('reserved','uploading','paused')"
-	condition := `f.state NOT IN ('cancelled','expired','delivered') AND (f.expires_at<=? OR (` + active + ` AND NOT ` + attachmentOwnerAllowed + `) OR (f.state IN ('reserved','uploading') AND f.updated_at<=?))`
-	args := []any{now, now, now, idle}
-	rows, err := s.db.QueryContext(ctx, "SELECT f.id FROM room_attachments f WHERE "+condition, args...)
+	// SQLite evaluates unixepoch() once per statement. Re-evaluating the
+	// condition in UPDATE accounts for a commit while waiting for the writer.
+	const expired = "f.expires_at<=unixepoch()"
+	const abandoned = "(f.state IN ('reserved','uploading','paused') AND NOT " + attachmentOwnerAllowed + ")"
+	const idle = "(f.state IN ('reserved','uploading') AND f.updated_at<=unixepoch()-30)"
+	const terminal = "(" + expired + " OR " + abandoned + ")"
+	const condition = "f.state NOT IN ('cancelled','expired','delivered') AND (" + terminal + " OR " + idle + ")"
+	rows, err := s.db.QueryContext(ctx, "SELECT f.id FROM room_attachments f WHERE "+condition)
 	if err != nil {
 		return changed, err
 	}
@@ -98,18 +100,17 @@ func (s *Store) ReconcileAttachments(ctx context.Context) ([]Attachment, error) 
 	if err != nil {
 		return changed, err
 	}
+	query := `UPDATE room_attachments AS f SET
+		state=CASE WHEN ` + expired + ` THEN 'expired' WHEN ` + abandoned + ` THEN 'cancelled' ELSE 'paused' END,
+		revision=revision+1, updated_at=unixepoch(),
+		terminal_at=CASE WHEN ` + terminal + ` THEN unixepoch() ELSE 0 END
+		WHERE f.id=? AND ` + condition + ` RETURNING ` + strings.ReplaceAll(attachmentColumns, "f.", "")
 	for _, id := range ids {
-		// Recompute the transition under the write lock: a concurrent complete
-		// must survive an uploader leaving immediately afterwards.
-		expression := `CASE WHEN f.expires_at<=? THEN 'expired' WHEN ` + active + ` AND NOT ` + attachmentOwnerAllowed + ` THEN 'cancelled' ELSE 'paused' END`
-		terminal := `CASE WHEN f.expires_at<=? OR (` + active + ` AND NOT ` + attachmentOwnerAllowed + `) THEN ? ELSE 0 END`
-		query := `UPDATE room_attachments AS f SET state=` + expression + `,revision=revision+1,terminal_at=` + terminal + ` WHERE f.id=? AND ` + condition + ` RETURNING ` + strings.ReplaceAll(attachmentColumns, "f.", "")
-		params := []any{now, now, now, now, now, now, now, id, now, now, now, idle}
 		tx, err := s.beginWrite(ctx)
 		if err != nil {
 			return changed, err
 		}
-		a, err := scanAttachment(tx.QueryRowContext(ctx, query, params...))
+		a, err := scanAttachment(tx.QueryRowContext(ctx, query, id))
 		if err != nil {
 			tx.Rollback()
 			if errors.Is(err, ErrNotFound) {
@@ -137,8 +138,7 @@ func (s *Store) ReapAttachments(ctx context.Context) ([]string, error) {
         (state IN ('cancelled','expired','delivered') AND terminal_at<=?) OR NOT EXISTS(
         SELECT 1 FROM attachment_recipients p JOIN room_admissions a ON p.identity=a.member_id||'.'||a.login_id||'.'||a.entry_id
         JOIN members m ON m.id=a.member_id JOIN room_settings r ON r.room_id=a.room_id
-        WHERE p.attachment_id=f.id AND a.room_id=f.room_id AND a.expires_at>? AND m.login_id=a.login_id
-        AND m.enabled=1 AND m.credential_expires_at>? AND r.deleted=0) RETURNING room_id`, time.Now().Add(-AttachmentTerminalRetention).Unix(), time.Now().Unix(), time.Now().Unix())
+        WHERE p.attachment_id=f.id AND a.room_id=f.room_id AND a.expires_at>? AND `+liveMember+` AND r.deleted=0) RETURNING room_id`, time.Now().Add(-AttachmentTerminalRetention).Unix(), time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}

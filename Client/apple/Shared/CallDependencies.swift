@@ -1,134 +1,78 @@
 import Foundation
-import ChirpMLS
 
-protocol CallRoomAPI: Sendable {
-    func joinSequence(for login: ClientSession) async throws -> Int64
-    @MainActor func admit(roomID: String, sequence: Int64, login: ClientSession, password: String?,
-                          identity: RoomIdentity?, progress: AdmissionUpdate) async throws -> (JoinResponse, SmoothJoinRound?)
-    func freshMediaToken(_ admission: RoomAdmission) async throws -> String
-    func leave(_ admission: RoomAdmission) async throws
-    func close()
-}
-
-extension APIClient: CallRoomAPI {
-    @MainActor func admit(roomID: String, sequence: Int64, login: ClientSession, password: String?,
-                          identity: RoomIdentity?, progress: AdmissionUpdate) async throws -> (JoinResponse, SmoothJoinRound?) {
-        guard let identity else { throw V5IdentityError.notEnrolled }
-        return try await identity.coordinateAdmission(api: self, login: login, roomID: roomID, sequence: sequence,
-                                                       password: password, progress: progress)
-    }
-}
-
-struct CallMediaParticipant: Sendable {
+struct CallMediaParticipant: Sendable, Equatable {
     let identity: String
     let microphoneEnabled: Bool
     let speaking: Bool
-    let listening: Bool?
 }
 
 enum CallMediaEvent: Sendable {
-    case connected, reconnecting, reconnected, disconnected
+    case connected, audioReady, reconnecting, reconnected, disconnected, microphonePermissionRevoked
     case participants([CallMediaParticipant])
-    case data(Data, sender: String?, encrypted: Bool)
-    case audioStatus(LocalizedMessage)
+    case audioStatus(AudioPreset, confirmed: Bool)
     case audioSystem(CallAudioSystemEvent)
-    case trackDiagnostics([CallTrackDiagnostic])
+    case trackDiagnostics(CallReceptionSample, subscriptionFailed: Bool = false)
     case failed(ClientFailure)
 }
 
-@MainActor
-protocol CallEncryptedSender {
-    func send(_ data: Data, destinations: [String]) async throws
-}
-
-@MainActor
-protocol CallMedia: AnyObject {
-    var isConnected: Bool { get }
-    var hasMicrophone: Bool { get }
-    func setVoiceActivation(_ control: VoiceActivationControl)
-    func connect(url: URL, token: String) async throws
-    func authorizeMedia(until deadline: ContinuousClock.Instant?, voiceKeyIndex: Int32?) -> Bool
-    func invalidate()
-    func suspendSending()
-    func stop() async
-    func pause() async throws
-    func installKeys(_ native: MLSClient, members: [MLSPeer], firstSlot: Int32) async throws
-    func handoff(_ native: MLSClient, state: GroupSnapshot, deadline: ContinuousClock.Instant, authorized: @escaping @MainActor () -> Bool) async throws
-    func prepareKeys(_ native: MLSClient, members: [MLSPeer], index: Int32) async throws
-    func switchKeys(index: Int32) async throws
-    func retireKeys(index: Int32) throws
-    func activate(authorized: @escaping @MainActor () -> Bool) async throws
+@MainActor protocol MicrophoneMedia: AnyObject {
     func revokeMicrophone()
     func setMicrophone(enabled: Bool, authorized: @escaping @MainActor () -> Bool) async throws
-    func releaseMicrophone() async throws
-    func applyAudioPreset(_ preset: AudioPreset, microphoneEnabled: Bool) async throws
-    func suspendAudio()
-    func resumeAudio() async throws
-    func setOutputDeviceID(_ id: String?) throws
-    func setPlayback(listening: Bool, volumes: [String: Double])
-    func encryptedSender(deadline: ContinuousClock.Instant, loginExpiresAt: Date) throws -> any CallEncryptedSender
 }
 
-@MainActor
-protocol CallGroupCoordinating: AnyObject {
-    var maySend: Bool { get }
-    var groupID: String? { get }
-    var firstSlot: Int32 { get }
-    var sendingDeadline: ContinuousClock.Instant? { get }
-    func prepareConfiguration() async
-    func start()
-    func cancel()
-    func stop() async
-    func suspend() async throws
-    func refresh() async throws
-    func invalidateRosterApproval() async throws
-}
+// Revocation must take effect before a pending permission prompt or SDK
+// publication returns. Serialize the track changes so a late unmute cannot
+// race the final mute, even if the SDK ignores task cancellation.
+@MainActor final class MicrophoneChanges {
+    private var generation = UUID()
+    private var pending: Task<Void, Never>?
 
-extension GroupSession: CallGroupCoordinating {
-    convenience init(login: ClientSession, admission: RoomAdmission, identity: DeviceIdentityStore, callbacks: CallGroupCallbacks) throws {
-        guard let prepare = callbacks.prepare, let switchKeys = callbacks.switchKeys, let retireKeys = callbacks.retireKeys,
-              let approveRoster = callbacks.approveRoster, let authorizationDeadline = callbacks.authorizationDeadline,
-              let authorizeMedia = callbacks.authorizeMedia, let smoothJoin = callbacks.smoothJoin else {
-            throw ClientFailure(.secureTransportMissing)
+    func cancel() {
+        generation = UUID()
+        pending?.cancel()
+    }
+
+    func apply(_ action: MicrophoneAction, to media: any MicrophoneMedia,
+               authorize: @escaping @MainActor () async throws -> Void,
+               permitted: @escaping @MainActor () -> Bool,
+               finish: @escaping @MainActor (ClientFailure?) -> Void) {
+        cancel()
+        if action == .mute { media.revokeMicrophone() }
+        let token = generation, previous = pending
+        pending = Task { [self] in
+            await previous?.value
+            guard generation == token else { return }
+            let failure: ClientFailure?
+            do {
+                if action == .unmute { try await authorize() }
+                guard generation == token else { return }
+                try await media.setMicrophone(enabled: action == .unmute) { [weak self] in
+                    self?.generation == token && permitted()
+                }
+                failure = nil
+            } catch { failure = .capture(error, fallback: .microphoneUpdateFailed) }
+            guard generation == token else { return }
+            pending = nil
+            finish(failure)
         }
-        try self.init(baseURL: login.connection.endpoints.groupBaseURL, login: login, admission: admission, identity: identity,
-                      onPause: callbacks.pause, onInstall: callbacks.install, onReady: callbacks.ready, onFailure: callbacks.failed,
-                      onPrepare: prepare, onSwitch: switchKeys, onRetire: retireKeys, onReconnect: callbacks.reconnected,
-                      approveRoster: approveRoster, authorizationDeadline: authorizationDeadline,
-                      authorizeMedia: authorizeMedia, onRoomInformation: callbacks.roomInformation, smoothJoin: smoothJoin)
     }
 }
 
-@MainActor
-struct CallGroupCallbacks {
-    let pause: @MainActor @Sendable () async throws -> Void
-    let install: @MainActor @Sendable (MLSClient, [MLSPeer]) async throws -> Void
-    let ready: @MainActor @Sendable ([MLSPeer]) async throws -> Void
-    let failed: @MainActor @Sendable (ClientFailure) async -> Void
-    var smoothJoin: SmoothJoinCallbacks?
-    var prepare: (@MainActor @Sendable (MLSClient, [MLSPeer], Int32) async throws -> Void)? = nil
-    var switchKeys: (@MainActor @Sendable (Int32) async throws -> Void)? = nil
-    var retireKeys: (@MainActor @Sendable (Int32) async throws -> Void)? = nil
-    var authorizeMedia: (@MainActor @Sendable (ContinuousClock.Instant?, Int32?) -> Bool)? = nil
-    var approveRoster: (@MainActor @Sendable ([MLSPeer]) throws -> String?)? = nil
-    var authorizationDeadline: (@MainActor @Sendable () -> ContinuousClock.Instant?)? = nil
-    var reconnected: (@MainActor @Sendable () -> Void)? = nil
-    var roomInformation: (@MainActor @Sendable (RoomPublicInformation?) -> Void)? = nil
-}
-
-@MainActor
-struct CallDependencies {
-    var identity: DeviceIdentityStore? = nil
-    // Dependency for isolated coordinators; the shipping app uses RoomIdentity.
-    var authorizeIdentity: @MainActor () -> Bool = { false }
-    var validateRoomIdentity: (ClientSession, String) async throws -> Void = { _, _ in }
-    var prepare: () async throws -> Void
-    var makeAPI: (ClientSession) -> any CallRoomAPI
-    var makeMedia: (AudioPreset, @escaping @MainActor (CallMediaEvent) -> Void) throws -> any CallMedia
-    var makeGroup: (ClientSession, RoomAdmission, CallGroupCallbacks) throws -> any CallGroupCoordinating
-    var validateAudioPreset: (AudioPreset) async throws -> Void
-    var makeAudio: () -> (any CallAudioHardware)? = { nil }
-    var requestMicrophoneAccess: () async -> Bool = { true }
-    var microphoneAccessGranted: () -> Bool = { true }
-    var now: () -> ContinuousClock.Instant = { .now }
+@MainActor protocol CallMedia: MicrophoneMedia {
+    var isConnected: Bool { get }
+    var isAudioReady: Bool { get }
+    var isMicrophoneEnabled: Bool { get }
+    func connect(api: APIClient, admission: RoomAdmission) async throws
+    func update(_ group: GroupSession) throws
+    func invalidate()
+    func stop() async
+    func applyAudioPreset(_ next: AudioPreset, microphoneEnabled: Bool) async throws
+    func setVoiceActivation(_ control: VoiceActivationControl)
+    func suspendAudio()
+    func resumeAudio() async throws
+    #if os(macOS)
+    func setOutputDeviceID(_ id: String?) throws
+    #endif
+    func retryAudio(for entries: Set<String>)
+    func setPlayback(_ playback: CallPlayback)
 }

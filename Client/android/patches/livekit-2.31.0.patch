@@ -1,118 +1,344 @@
---- a/io/livekit/android/e2ee/E2EEManager.kt
-+++ b/io/livekit/android/e2ee/E2EEManager.kt
-@@ -51,6 +51,21 @@
-     private var room: Room? = null
-     private val frameCryptors = mutableMapOf<Pair<String, Participant.Identity>, FrameCryptor>()
-     private var algorithm: FrameCryptorAlgorithm = FrameCryptorAlgorithm.AES_GCM
-+    private val chirpAudioSenders = mutableSetOf<Pair<String, Participant.Identity>>()
-+    /** Keep existing RTP cryptors and their counters across a key-slot switch. */
-+    @Synchronized
-+    fun chirpSwitchKey(index: Int) {
-+        require(index in 0..1 && enabled)
-+        frameCryptors.values.forEach { it.keyIndex = index }
-+    }
-+    /** Confirm the sender attached by onTrackPublished is using the active key before opening capture. */
-+    @Synchronized
-+    fun chirpSenderReady(trackId: String, participant: Participant.Identity): Boolean {
-+        if (keyProvider is ChirpDataGate) return enabled && (trackId to participant) in chirpAudioSenders
-+        val cryptor = frameCryptors[trackId to participant] ?: return false
-+        return enabled && cryptor.isEnabled && cryptor.keyIndex == keyProvider.getLatestKeyIndex(participant.value)
+--- a/io/livekit/android/ConnectOptions.kt
++++ b/io/livekit/android/ConnectOptions.kt
+@@ -71,6 +71,7 @@
+      * ```
+      */
+     val singlePeerConnection: Boolean = false,
++    val chirp: io.livekit.android.room.ChirpTransport? = null,
+ ) {
+     internal var reconnect: Boolean = false
+     internal var participantSid: String? = null
+--- a/io/livekit/android/room/DuplexTransportObserver.kt
++++ b/io/livekit/android/room/DuplexTransportObserver.kt
+@@ -40,6 +40,7 @@
+             if (receiver != null && streams != null) {
+                 val track = receiver.track() ?: return@executeOnRTCThread
+                 LKLog.v { "onAddTrack: ${track.kind()}, ${track.id()}, ${streams.fold("") { sum, it -> "$sum, $it" }}" }
++                track.setEnabled(false)
+                 engine.listener?.onAddTrack(receiver, track, streams)
+             }
+         }
+--- a/io/livekit/android/room/PeerConnectionTransport.kt
++++ b/io/livekit/android/room/PeerConnectionTransport.kt
+@@ -49,6 +49,7 @@
+ import kotlinx.coroutines.runBlocking
+ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.withLock
++import livekit.org.webrtc.AddIceObserver
+ import livekit.org.webrtc.IceCandidate
+ import livekit.org.webrtc.MediaConstraints
+ import livekit.org.webrtc.PeerConnection
+@@ -122,10 +123,18 @@
+         fun onOffer(sd: SessionDescription, offerId: Int)
+     }
+ 
++    private val iceObserver = object : AddIceObserver {
++        override fun onAddSuccess() = Unit
++        override fun onAddFailure(reason: String) {
++            if (!isClosed()) LKLog.w { "ICE candidate was rejected" }
++        }
 +    }
 +
-     private lateinit var emitEvent: (roomEvent: RoomEvent) -> Unit?
- 
-     internal var dataPacketCryptorManager: DataPacketCryptorManager = dataPacketCryptorManagerFactory.create(keyProvider)
-@@ -115,6 +130,10 @@
-     }
- 
-     fun addSubscribedTrack(track: Track, publication: TrackPublication, participant: RemoteParticipant, room: Room) {
-+        if (track is RemoteAudioTrack && keyProvider is ChirpDataGate) {
-+            keyProvider.installVoiceReceiver(requireNotNull(track.receiver), requireNotNull(participant.identity).value)
-+            return
-+        }
-         val rtpReceiver: RtpReceiver? = when (publication.track!!) {
-             is RemoteAudioTrack -> (publication.track!! as RemoteAudioTrack).receiver
-             is RemoteVideoTrack -> (publication.track!! as RemoteVideoTrack).receiver
-@@ -137,6 +156,7 @@
-         }
-     }
- 
-+    @Synchronized
-     fun removeSubscribedTrack(track: Track, publication: TrackPublication, participant: RemoteParticipant, room: Room) {
-         val trackId = publication.sid
-         val participantId = participant.identity
-@@ -157,6 +177,11 @@
+     fun addIceCandidate(candidate: IceCandidate) {
++        if (!isUdpCandidate(candidate.sdp)) return
+         executeRTCIfNotClosed {
+             if (peerConnection.remoteDescription != null && !restartingIce) {
+-                peerConnection.addIceCandidate(candidate)
++                peerConnection.addIceCandidate(candidate, iceObserver)
+             } else {
+                 pendingCandidates.add(candidate)
              }
-         } ?: throw IllegalArgumentException("rtpSender is null")
+@@ -153,15 +162,18 @@
+             }
+             initialOffer?.let {
+                 val localResult = peerConnection.setLocalDescription(it.sessionDescription)
++                if (isClosed()) return@launchRTCIfNotClosed Either.Right("PCT is closed.")
+                 if (localResult is Either.Right) {
+                     return@launchRTCIfNotClosed Either.Right("Could not set the initial offer: ${localResult.value}")
+                 }
+             }
+-            val result = peerConnection.setRemoteDescription(sd)
++            val result = peerConnection.setRemoteDescription(sd.forChirpAudio())
++            // The SDP observer suspends this coroutine. close() may have disposed the peer meanwhile.
++            if (isClosed()) return@launchRTCIfNotClosed Either.Right("PCT is closed.")
+             initialOffer = null
+             if (result is Either.Left) {
+                 pendingCandidates.forEach { pending ->
+-                    peerConnection.addIceCandidate(pending)
++                    peerConnection.addIceCandidate(pending, iceObserver)
+                 }
+                 pendingCandidates.clear()
+                 restartingIce = false
+@@ -470,7 +482,7 @@
+     }
  
-+        if (track is LocalAudioTrack && keyProvider is ChirpDataGate) {
-+            keyProvider.installVoiceSender(rtpSender, requireNotNull(participant.identity).value)
-+            synchronized(this) { chirpAudioSenders.add(publication.sid to requireNotNull(participant.identity)) }
-+            return
-+        }
-         val frameCryptor = addRtpSender(rtpSender, participant.identity!!, publication.sid, publication.track!!.kind.name.lowercase())
-         frameCryptor.setObserver { trackId, state ->
-             LKLog.i { "Sender::onFrameCryptionStateChanged: $trackId, state:  $state" }
-@@ -172,7 +197,9 @@
+     fun prepareForIceRestart() {
+-        restartingIce = true
++        executeRTCIfNotClosed { restartingIce = true }
+     }
+ 
+     fun isClosed() = isClosed.get()
+@@ -484,6 +496,7 @@
+     suspend fun close() {
+         launchRTCIfNotClosed {
+             isClosed.set(true)
++            pendingCandidates.clear()
+             peerConnection.dispose()
+             initialOffer = null
          }
-     }
- 
-+    @Synchronized
-     fun removePublishedTrack(track: Track, publication: TrackPublication, participant: LocalParticipant, room: Room) {
-+        participant.identity?.let { chirpAudioSenders.remove(publication.sid to it) }
-         val trackId = publication.sid
-         val participantId = participant.identity
-         val frameCryptor = frameCryptors.get(trackId to participantId)
-@@ -196,6 +223,7 @@
-         }
-     }
- 
-+    @Synchronized
-     private fun addRtpSender(sender: RtpSender, participantId: Participant.Identity, trackId: String, kind: String): FrameCryptor {
-         val frameCryptor = FrameCryptorFactory.createFrameCryptorForRtpSender(
-             peerConnectionFactory,
-@@ -211,6 +239,7 @@
-         return frameCryptor
-     }
- 
-+    @Synchronized
-     private fun addRtpReceiver(receiver: RtpReceiver, participantId: Participant.Identity, trackId: String, kind: String): FrameCryptor {
-         val frameCryptor = FrameCryptorFactory.createFrameCryptorForRtpReceiver(
-             peerConnectionFactory,
-@@ -242,7 +271,9 @@
-         LKLog.d { "ratchetSharedKey: newKey: $newKey" }
-     }
- 
-+    @Synchronized
-     internal fun cleanup() {
-+        chirpAudioSenders.clear()
-         for (frameCryptor in frameCryptors.values) {
-             frameCryptor.dispose()
-         }
-@@ -250,6 +281,7 @@
-     }
- 
-     internal fun dispose() {
-+        cleanup()
-         dataPacketCryptorManager.dispose()
-     }
- 
 --- a/io/livekit/android/room/RTCEngine.kt
 +++ b/io/livekit/android/room/RTCEngine.kt
-@@ -842,6 +842,9 @@
+@@ -331,21 +331,8 @@
+         val joinResponse = try {
+             client.join(url, token, options, roomOptions, offerValue)
+         } catch (e: RoomException.ConnectException) {
+-            // A server that predates /rtc/v1 answers that handshake with 404.
+-            if (!options.singlePeerConnection || e.statusCode != 404) {
+-                onError(e)
+-                throw e
+-            }
+-            LKLog.w { "server has no /rtc/v1 path, retrying on the legacy path with dual peer connections" }
+-            effectiveOptions = options.copy(singlePeerConnection = false)
+-            connectOptions = effectiveOptions
+-            closeEarlyPublisher()
+-            try {
+-                client.join(url, token, effectiveOptions, roomOptions)
+-            } catch (e: RoomException.ConnectException) {
+-                onError(e)
+-                throw e
+-            }
++            onError(e)
++            throw e
+         }
+         ensureActive()
+ 
+@@ -530,7 +517,23 @@
+         val sessionState = signalSessionState
+         val publisher = transport?.publisher ?: return null
+         val transceiver = publisher.withPeerConnection {
+-            addTransceiver(rtcTrack, transInit)
++            // SDP msid and ADD_TRACK.cid must name the same RTC track. Construct the
++            // transceiver with that track muted. Frame encryption is mandatory on the PC
++            // and the capture gate stays shut until the native sender has been verified.
++            check(rtcTrack.kind() == MediaStreamTrack.AUDIO_TRACK_KIND)
++            val bridge = checkNotNull(connectOptions?.chirp)
++            val alias = checkNotNull(localParticipantIdentity)
++            val enabled = rtcTrack.enabled()
++            check(rtcTrack.setEnabled(false))
++            val transceiver = addTransceiver(rtcTrack, transInit) ?: return@withPeerConnection null
++            try {
++                bridge.installSender(transceiver.sender, alias)
++                if (enabled) check(rtcTrack.setEnabled(true))
++                transceiver
++            } catch (failure: Throwable) {
++                transceiver.stop()
++                throw failure
++            }
+         } ?: return null
+         return SenderTransceiverHandle(publisher, transceiver, sessionState)
+     }
+@@ -642,186 +645,7 @@
+     @Synchronized
+     @VisibleForTesting(otherwise = VisibleForTesting.PACKAGE_PRIVATE)
+     fun reconnect() {
+-        if (reconnectingJob?.isActive == true) {
+-            LKLog.d { "Reconnection is already in progress" }
+-            return
+-        }
+-        if (this.isClosed) {
+-            LKLog.d { "Skip reconnection - engine is closed" }
+-            return
+-        }
+-        var url = sessionUrl
+-        val token = sessionToken
+-        if (url == null || token == null) {
+-            LKLog.w { "couldn't reconnect, no url or no token" }
+-            return
+-        }
+-        val forceFullReconnect = fullReconnectOnNext
+-        fullReconnectOnNext = false
+-        endSignalSession()
+-        val job = coroutineScope.launch {
+-            var hasResumedOnce = false
+-            var hasReconnectedOnce = false
+-
+-            val reconnectStartTime = SystemClock.elapsedRealtime()
+-            val reconnectPolicy = this@RTCEngine.reconnectPolicy
+-
+-            for (retries in 0 until MAX_RECONNECT_RETRIES) {
+-                // First try use previously valid url.
+-                if (retries != 0) {
+-                    try {
+-                        url = regionUrlProvider?.getNextBestRegionUrl() ?: url
+-                    } catch (e: Exception) {
+-                        e.rethrowIfCancellationSignal()
+-                        LKLog.d(e) { "Exception while getting next best region url while reconnecting." }
+-                    }
+-                }
+-
+-                ensureActive()
+-                if (retries != 0) {
+-                    yield()
+-                }
+-
+-                if (isClosed) {
+-                    LKLog.v { "RTCEngine closed, aborting reconnection" }
+-                    break
+-                }
+-
+-                val reconnectContext = ReconnectContext(
+-                    retryCount = retries,
+-                    elapsedTime = (SystemClock.elapsedRealtime() - reconnectStartTime).milliseconds,
+-                )
+-                val startDelay = reconnectPolicy.getNextRetryDelay(reconnectContext)
+-                if (startDelay == null) {
+-                    LKLog.i { "cancelling reconnection due to policy." }
+-                    break
+-                }
+-
+-                LKLog.i { "Reconnecting to signal, attempt ${retries + 1}" }
+-                delay(startDelay)
+-
+-                val isFullReconnect = when (reconnectType) {
+-                    // full reconnect after first try.
+-                    ReconnectType.DEFAULT -> retries != 0 || forceFullReconnect
+-                    ReconnectType.FORCE_SOFT_RECONNECT -> false
+-                    ReconnectType.FORCE_FULL_RECONNECT -> true
+-                }
+-
+-                var lastMessageSeq: Int? = null
+-                val connectOptions = connectOptions ?: ConnectOptions()
+-                if (isFullReconnect) {
+-                    LKLog.v { "Attempting full reconnect." }
+-
+-                    if (!hasReconnectedOnce) {
+-                        hasReconnectedOnce = true
+-                        listener?.onEngineReconnecting()
+-                    }
+-                    connectionState = ConnectionState.RECONNECTING
+-                    try {
+-                        closeResources("Full Reconnecting")
+-                        listener?.onFullReconnecting()
+-                        joinImpl(url!!, token, connectOptions, lastRoomOptions ?: RoomOptions())
+-                    } catch (e: Exception) {
+-                        e.rethrowIfCancellationSignal()
+-                        LKLog.w(e) { "Error during reconnection." }
+-                        // reconnect failed, retry.
+-                        continue
+-                    }
+-                } else {
+-                    if (!hasResumedOnce) {
+-                        hasResumedOnce = true
+-                        listener?.onEngineResuming()
+-                    }
+-                    connectionState = ConnectionState.RESUMING
+-                    LKLog.v { "Attempting soft reconnect." }
+-                    transport?.prepareForIceRestart()
+-                    try {
+-                        val response = client.reconnect(url!!, token, participantSid)
+-                        if (response is Either.Left) {
+-                            val reconnectResponse = response.value
+-                            val rtcConfig = makeRTCConfig(Either.Right(reconnectResponse), connectOptions)
+-                            transport?.updateRTCConfig(rtcConfig)
+-                            lastMessageSeq = reconnectResponse.lastMessageSeq
+-                        } else {
+-                            LKLog.w { "Did not receive reconnect response" }
+-                        }
+-                        client.onReadyForResponses()
+-                    } catch (e: Exception) {
+-                        e.rethrowIfCancellationSignal()
+-                        LKLog.w(e) { "Error during reconnection." }
+-                        // ws reconnect failed, retry.
+-                        continue
+-                    }
+-
+-                    LKLog.v { "ws reconnected, restarting ICE" }
+-                    listener?.onSignalConnected(true)
+-
+-                    // trigger publisher reconnect
+-                    // only restart publisher if it's needed
+-                    if (hasPublished) {
+-                        negotiatePublisher()
+-                    }
+-                }
+-
+-                ensureActive()
+-                if (isClosed) {
+-                    LKLog.v { "RTCEngine closed, aborting reconnection" }
+-                    break
+-                }
+-
+-                withTimeoutOrNull(MAX_ICE_CONNECT_TIMEOUT_MS.toLong()) {
+-                    // wait until publisher ICE connected
+-                    transport?.waitUntilConnected(hasPublished)
+-                }
+-
+-                ensureActive()
+-                if (isClosed) {
+-                    LKLog.v { "RTCEngine closed, aborting reconnection" }
+-                    break
+-                }
+-
+-                val connected = transport?.isConnected(hasPublished) == true
+-                if ((connectionState == ConnectionState.CONNECTED || connectionState == ConnectionState.RESUMING) && connected
+-                ) {
+-                    if (connectionState == ConnectionState.RESUMING) {
+-                        connectionState = ConnectionState.CONNECTED
+-                    }
+-                    if (lastMessageSeq != null) {
+-                        resendReliableMessagesForResume(lastMessageSeq).onFailure { e ->
+-                            LKLog.w(e) {
+-                                "Reliable data replay did not complete on resume; " +
+-                                    "buffered items remain queued for the next resume."
+-                            }
+-                        }
+-                    }
+-                    // Is connected, notify and return.
+-                    regionUrlProvider?.clearAttemptedRegions()
+-                    client.onPCConnected()
+-                    if (isFullReconnect) {
+-                        outgoingDataTrackManager.republishTracks()
+-                    }
+-                    incomingDataTrackManager.resendSubscriptionUpdates()
+-                    listener?.onPostReconnect(isFullReconnect)
+-                    return@launch
+-                }
+-
+-                // Didn't manage to reconnect, check if should continue to next attempt.
+-                val curReconnectTime = SystemClock.elapsedRealtime() - reconnectStartTime
+-                if (curReconnectTime > MAX_RECONNECT_TIMEOUT) {
+-                    break
+-                }
+-            }
+-
+-            close("Failed reconnecting")
+-            listener?.onEngineDisconnected(DisconnectReason.UNKNOWN_REASON)
+-        }
+-
+-        reconnectingJob = job
+-        job.invokeOnCompletion {
+-            if (reconnectingJob == job) {
+-                reconnectingJob = null
+-            }
+-        }
++        if (!isClosed) connectOptions?.chirp?.disconnected()
+     }
+ 
+     internal fun negotiatePublisher() {
+@@ -841,121 +665,11 @@
+     }
  
      @CheckResult
-     internal suspend fun sendData(dataPacket: LivekitModels.DataPacket): Result<Unit> {
-+        val gate = e2EEManager?.keyProvider as? io.livekit.android.e2ee.ChirpDataGate
-+            ?: return Result.failure(IllegalStateException("Chirp encryption is required"))
-+        val epoch = gate.dataEpoch
-         try {
-             ensurePublisherConnected(dataPacket.kind)
-         } catch (e: Exception) {
-@@ -851,29 +854,24 @@
- 
-         fun sendDataImpl(dataPacket: LivekitModels.DataPacket): Result<Unit> {
-             try {
+-    internal suspend fun sendData(dataPacket: LivekitModels.DataPacket): Result<Unit> {
+-        try {
+-            ensurePublisherConnected(dataPacket.kind)
+-        } catch (e: Exception) {
+-            e.rethrowIfCancellationSignal()
+-            return Result.failure(e)
+-        }
+-
+-        fun sendDataImpl(dataPacket: LivekitModels.DataPacket): Result<Unit> {
+-            try {
 -                // Redeclare to make variable
 -                var dataPacket = dataPacket
 -
@@ -136,64 +362,97 @@
 -                        }
 -                    }
 -                }
-+                if (!gate.maySendData(epoch)) {
-+                    return Result.failure(io.livekit.android.e2ee.ChirpDataKeyNotReady())
-+                }
-+                val payload = dataPacket.asEncryptedPacketPayload()
-+                    ?: return Result.failure(IllegalStateException("Unsupported Chirp packet"))
-+                val encryptedData = e2EEManager?.takeIf { it.isDataChannelEncryptionEnabled() }
-+                    ?.encrypt(payload.toByteArray())
-+                    ?: return Result.failure(IllegalStateException("Chirp encryption failed"))
-+                if (encryptedData.keyIndex != (epoch and 1L).toInt()) {
-+                    return Result.failure(io.livekit.android.e2ee.ChirpDataKeyNotReady())
-+                }
-+                var dataPacket = dataPacket.toBuilder().setEncryptedPacket(
-+                    LivekitModels.EncryptedPacket.newBuilder()
-+                        .setEncryptedValue(ByteString.copyFrom(encryptedData.payload))
-+                        .setIv(ByteString.copyFrom(encryptedData.iv))
-+                        .setKeyIndex(encryptedData.keyIndex)
-+                        .setEncryptionType(LivekitModels.Encryption.Type.GCM),
-+                ).build()
- 
-                 val isReliable = dataPacket.kind == LivekitModels.DataPacket.Kind.RELIABLE
-                 if (isReliable) {
-@@ -888,11 +886,6 @@
-                     return Result.failure(IllegalArgumentException("packet size (${packetBytes.size}) exceeds the max size (${MAX_DATA_PACKET_SIZE})"))
-                 }
- 
+-
+-                val isReliable = dataPacket.kind == LivekitModels.DataPacket.Kind.RELIABLE
+-                if (isReliable) {
+-                    dataPacket = dataPacket.toBuilder()
+-                        .setSequence(reliableDataSequence)
+-                        .build()
+-                }
+-
+-                val packetBytes = dataPacket.toByteArray()
+-
+-                if (packetBytes.size > MAX_DATA_PACKET_SIZE) {
+-                    return Result.failure(IllegalArgumentException("packet size (${packetBytes.size}) exceeds the max size (${MAX_DATA_PACKET_SIZE})"))
+-                }
+-
 -                if (isReliable && this.connectionState == ConnectionState.RECONNECTING) {
 -                    reliableMessageBuffer.queue(DataPacketItem(ByteBuffer.wrap(packetBytes), dataPacket.sequence))
 -                    reliableDataSequence++
 -                    return Result.success(Unit)
 -                }
-                 val buf = DataChannel.Buffer(
-                     ByteBuffer.wrap(packetBytes),
-                     true,
-@@ -900,6 +893,13 @@
-                 val channel = dataChannelForKind(dataPacket.kind)
-                     ?: throw RoomException.ConnectException("channel not established for ${dataPacket.kind.name}")
- 
-+                if (isClosed || reconnectingJob?.isActive == true ||
-+                    !connectionState.chirpPublisherReady(client.isConnected, channel.state())) {
-+                    return Result.failure(IllegalStateException("Chirp data channel is unavailable"))
-+                }
-+                if (!gate.maySendData(epoch)) {
-+                    return Result.failure(io.livekit.android.e2ee.ChirpDataKeyNotReady())
-+                }
-                 if (!channel.send(buf)) {
-                     return Result.failure(
-                         RoomException.ConnectException("failed to send data packet for ${dataPacket.kind.name}"),
-@@ -907,9 +907,6 @@
-                 }
- 
-                 if (isReliable) {
+-                val buf = DataChannel.Buffer(
+-                    ByteBuffer.wrap(packetBytes),
+-                    true,
+-                )
+-                val channel = dataChannelForKind(dataPacket.kind)
+-                    ?: throw RoomException.ConnectException("channel not established for ${dataPacket.kind.name}")
+-
+-                if (!channel.send(buf)) {
+-                    return Result.failure(
+-                        RoomException.ConnectException("failed to send data packet for ${dataPacket.kind.name}"),
+-                    )
+-                }
+-
+-                if (isReliable) {
 -                    // Wrap a fresh ByteBuffer so the queued item's position stays at 0; the
 -                    // ByteBuffer just sent has been drained by DataChannel.send.
 -                    reliableMessageBuffer.queue(DataPacketItem(ByteBuffer.wrap(packetBytes), dataPacket.sequence))
-                     reliableDataSequence++
-                 }
-             } catch (e: Exception) {
-@@ -1161,77 +1158,15 @@
+-                    reliableDataSequence++
+-                }
+-            } catch (e: Exception) {
+-                e.rethrowIfCancellationSignal()
+-                return Result.failure(e)
+-            }
+-            return Result.success(Unit)
+-        }
+-
+-        if (dataPacket.kind == LivekitModels.DataPacket.Kind.RELIABLE) {
+-            synchronized(reliableStateLock) {
+-                return sendDataImpl(dataPacket)
+-            }
+-        } else {
+-            return sendDataImpl(dataPacket)
+-        }
+-    }
+-
+-    internal suspend fun resendReliableMessagesForResume(lastMessageSeq: Int): Result<Unit> {
+-        try {
+-            ensurePublisherConnected(LivekitModels.DataPacket.Kind.RELIABLE)
+-        } catch (e: Exception) {
+-            e.rethrowIfCancellationSignal()
+-            return Result.failure(e)
+-        }
+-        val channel = dataChannelForKind(LivekitModels.DataPacket.Kind.RELIABLE)
+-            ?: return Result.failure(NullPointerException("reliable channel not established!"))
+-
+-        synchronized(reliableStateLock) {
+-            reliableMessageBuffer.popToSequence(lastMessageSeq)
+-            for (item in reliableMessageBuffer.getAll()) {
+-                // Send a duplicate so the underlying buffer keeps position=0 and survives
+-                // multiple resume attempts. DataChannel.send drains the buffer's position to
+-                // its limit; without duplicate(), the second replay would send empty bytes.
+-                if (!channel.send(DataChannel.Buffer(item.data.duplicate(), true))) {
+-                    return Result.failure(
+-                        RoomException.ConnectException(
+-                            "failed to replay reliable data packet at sequence ${item.sequence}",
+-                        ),
+-                    )
+-                }
+-            }
+-        }
+-
+-        return Result.success(Unit)
+-    }
++    internal suspend fun sendData(dataPacket: LivekitModels.DataPacket): Result<Unit> =
++        Result.failure(IllegalStateException("Chirp content requires the ordered room stream"))
++
++    internal suspend fun resendReliableMessagesForResume(lastMessageSeq: Int): Result<Unit> =
++        Result.failure(IllegalStateException("No live data-channel session"))
+ 
+     internal suspend fun waitForBufferStatusLow(kind: LivekitModels.DataPacket.Kind) {
+         try {
+@@ -1161,77 +875,15 @@
          serverResponse: Either<JoinResponse, ReconnectResponse>?,
          connectOptions: ConnectOptions,
      ): RTCConfiguration {
@@ -279,79 +538,59 @@
          }
  
          return rtcConfig
-@@ -1262,7 +1197,7 @@
-         fun onRoomUpdate(update: LivekitModels.Room)
-         fun onConnectionQuality(updates: List<LivekitRtc.ConnectionQualityInfo>)
-         fun onSpeakersChanged(speakers: List<LivekitModels.SpeakerInfo>)
--        fun onUserPacket(packet: LivekitModels.UserPacket, kind: LivekitModels.DataPacket.Kind, encryptionType: LivekitModels.Encryption.Type, participantIdentity: String)
-+        fun onUserPacket(dataPacket: LivekitModels.DataPacket, encryptionType: LivekitModels.Encryption.Type, keyEpoch: Long)
-         fun onStreamStateUpdate(streamStates: List<LivekitRtc.StreamStateInfo>)
-         fun onSubscribedQualityUpdate(subscribedQualityUpdate: LivekitRtc.SubscribedQualityUpdate)
-         fun onRequestSubscribedCodecRefresh() {}
-@@ -1553,11 +1488,58 @@
-             incomingDataTrackManager.handlePacketReceived(ByteString.copyFrom(buffer.data).toByteArray())
-             return
-         }
+@@ -1522,20 +1174,8 @@
+     /**
+      * Forwards an encoded [LivekitRtc.SignalRequest] produced by a UniFFI data track manager.
+      */
+-    internal fun sendDataTrackSignalRequest(requestBytes: ByteArray) {
+-        // Data-track publish / subscribe signaling requires the publisher PC / `_data_track` DC.
+-        if (!hasPublished) {
+-            negotiatePublisher()
+-        }
+-        client.sendEncodedRequest(requestBytes)
+-    }
+-
+-    /**
+-     * Queues serialized data-track packets on the dedicated `_data_track` data channel.
+-     */
+-    internal fun sendDataTrackPackets(packets: List<ByteArray>) {
+-        dataTrackPublisherChannel.sendPackets(packets)
+-    }
++    internal fun sendDataTrackSignalRequest(requestBytes: ByteArray) = Unit
++    internal fun sendDataTrackPackets(packets: List<ByteArray>) = Unit
+ 
+     // --------------------------------- DataChannel.Observer ------------------------------------//
+ 
+@@ -1545,111 +1185,8 @@
+     fun onStateChange(dataChannel: DataChannel) {
+     }
+ 
+-    fun onMessage(dataChannel: DataChannel, buffer: DataChannel.Buffer?) {
+-        if (buffer == null) {
+-            return
+-        }
+-        if (dataChannel.label() == DATA_TRACK_DATA_CHANNEL_LABEL) {
+-            incomingDataTrackManager.handlePacketReceived(ByteString.copyFrom(buffer.data).toByteArray())
+-            return
+-        }
 -        var dp = try {
-+        val packet = try {
-             LivekitModels.DataPacket.parseFrom(ByteString.copyFrom(buffer.data))
-         } catch (e: InvalidProtocolBufferException) {
-             LKLog.w(e) { "Failed to parse data packet, dropping." }
-             return
-+        }
-+
-+        if (packet.hasEncryptedPacket()) {
-+            val gate = e2EEManager?.keyProvider as? io.livekit.android.e2ee.ChirpDataGate ?: return
-+            if (packet.encryptedPacket.encryptionType != LivekitModels.Encryption.Type.GCM) return
-+            gate.receiveEncryptedData(packet.encryptedPacket.keyIndex, packet.serializedSize) { epoch ->
-+                receiveDataPacket(packet, epoch)
-+            }
-+        } else {
-+            receiveDataPacket(packet, null)
-+        }
-+    }
-+
-+    private fun receiveDataPacket(packet: LivekitModels.DataPacket, receivedEpoch: Long?) {
-+        var dp = packet
-+        var encryptionType = LivekitModels.Encryption.Type.NONE
-+        if (dp.hasEncryptedPacket()) {
-+            val dataPacketCryptor = dataPacketCryptorManager ?: return
-+            val gate = e2EEManager?.keyProvider as? io.livekit.android.e2ee.ChirpDataGate ?: return
-+            val index = dp.encryptedPacket.keyIndex
-+            if (receivedEpoch == null || gate.receiveDataEpoch(index) != receivedEpoch) return
-+            val encryptedPacket = EncryptedPacket(
-+                dp.encryptedPacket.encryptedValue.toByteArray(),
-+                dp.encryptedPacket.iv.toByteArray(),
-+                dp.encryptedPacket.keyIndex,
-+            )
-+            encryptionType = dp.encryptedPacket.encryptionType
-+
-+            val decryptedData = dataPacketCryptor.decrypt(Participant.Identity(dp.participantIdentity), encryptedPacket)
-+            if (decryptedData == null) {
-+                LKLog.i { "Failed to decrypt data packet." }
-+                return
-+            }
-+            val payload = try {
-+                LivekitModels.EncryptedPacketPayload.parseFrom(decryptedData)
-+            } catch (e: InvalidProtocolBufferException) {
-+                LKLog.w(e) { "Failed to parse decrypted data packet, dropping." }
-+                return
-+            } finally {
-+                decryptedData.fill(0)
-+            }
-+            if (gate.receiveDataEpoch(index) != receivedEpoch) return
-+
-+            dp = with(dp.toBuilder()) {
-+                setFromEncryptedPayload(payload)
-+                build()
-+            }
-         }
- 
-         if (dp.sequence > 0 && dp.participantSid.isNotEmpty()) {
-@@ -1571,42 +1553,13 @@
-             }
-         }
- 
+-            LivekitModels.DataPacket.parseFrom(ByteString.copyFrom(buffer.data))
+-        } catch (e: InvalidProtocolBufferException) {
+-            LKLog.w(e) { "Failed to parse data packet, dropping." }
+-            return
+-        }
+-
+-        if (dp.sequence > 0 && dp.participantSid.isNotEmpty()) {
+-            synchronized(reliableStateLock) {
+-                val lastSeq = reliableReceivedState[dp.participantSid]
+-                if (lastSeq != null && dp.sequence <= lastSeq) {
+-                    // ignore duplicate or out-of-order packets in reliable channel
+-                    return
+-                }
+-                this.reliableReceivedState[dp.participantSid] = dp.sequence
+-            }
+-        }
+-
 -        // Always decrypt if able, to allow for backward compatibility.
 -        val dataPacketCryptor = dataPacketCryptorManager
 -        var encryptionType = LivekitModels.Encryption.Type.NONE
@@ -381,28 +620,73 @@
 -            }
 -        }
 -
-         when (dp.valueCase) {
-             LivekitModels.DataPacket.ValueCase.SPEAKER -> {
-                 listener?.onActiveSpeakersUpdate(dp.speaker.speakersList)
-             }
- 
-             LivekitModels.DataPacket.ValueCase.USER -> {
+-        when (dp.valueCase) {
+-            LivekitModels.DataPacket.ValueCase.SPEAKER -> {
+-                listener?.onActiveSpeakersUpdate(dp.speaker.speakersList)
+-            }
+-
+-            LivekitModels.DataPacket.ValueCase.USER -> {
 -                listener?.onUserPacket(dp.user, dp.kind, encryptionType, dp.participantIdentity)
-+                listener?.onUserPacket(dp, encryptionType, receivedEpoch ?: return)
-             }
+-            }
+-
+-            LivekitModels.DataPacket.ValueCase.SIP_DTMF -> {
+-                // TODO
+-            }
+-
+-            LivekitModels.DataPacket.ValueCase.TRANSCRIPTION -> {
+-                listener?.onTranscriptionReceived(dp.transcription)
+-            }
+-
+-            LivekitModels.DataPacket.ValueCase.METRICS -> {
+-                // TODO
+-            }
+-
+-            LivekitModels.DataPacket.ValueCase.CHAT_MESSAGE -> {
+-                // TODO
+-            }
+-
+-            LivekitModels.DataPacket.ValueCase.RPC_REQUEST,
+-            LivekitModels.DataPacket.ValueCase.RPC_ACK,
+-            LivekitModels.DataPacket.ValueCase.RPC_RESPONSE,
+-            -> {
+-                listener?.onRpcPacketReceived(dp)
+-            }
+-
+-            LivekitModels.DataPacket.ValueCase.STREAM_HEADER,
+-            LivekitModels.DataPacket.ValueCase.STREAM_CHUNK,
+-            LivekitModels.DataPacket.ValueCase.STREAM_TRAILER,
+-            -> {
+-                listener?.onDataStreamPacket(dp, encryptionType)
+-            }
+-
+-            LivekitModels.DataPacket.ValueCase.ENCRYPTED_PACKET -> {
+-                // should be handled above.
+-            }
+-
+-            LivekitModels.DataPacket.ValueCase.VALUE_NOT_SET,
+-            null,
+-            -> {
+-                LKLog.v { "invalid value for data packet" }
+-            }
+-        }
+-    }
++    // SCTP provides an initial media section on listen-only joins. It carries no application content.
++    fun onMessage(dataChannel: DataChannel, buffer: DataChannel.Buffer?) = Unit
  
-             LivekitModels.DataPacket.ValueCase.SIP_DTMF -> {
+     private inner class DataChannelObserver(val dataChannel: DataChannel) : DataChannel.Observer {
+         override fun onBufferedAmountChange(p0: Long) {
 --- a/io/livekit/android/room/Room.kt
 +++ b/io/livekit/android/room/Room.kt
-@@ -523,6 +523,7 @@
- 
-             if (roomOptions.e2eeOptions != null) {
-                 e2eeManager = e2EEManagerFactory.create(roomOptions.e2eeOptions.keyProvider).apply {
-+                    dataChannelEncryptionEnabled = true
-                     setup(this@Room) { event ->
-                         coroutineScope.launch {
-                             emitWhenConnected(event)
-@@ -1298,6 +1299,7 @@
+@@ -602,4 +602,7 @@
+             ensureActive()
+-            networkCallbackManager.registerCallback()
++            // The SDK reconnects after *any* network loss/availability pair, even
++            // when the V6 stream and ICE are healthy. A Chirp call has no reconnect
++            // credential. Its signal, ICE and room lease detect actual loss.
++            if (options.chirp == null) networkCallbackManager.registerCallback()
+             if (options.audio) {
+                 var cancelPreconnect: (() -> Unit)? = null
+@@ -1298,6 +1301,7 @@
       * @suppress
       */
      override fun onAddTrack(receiver: RtpReceiver, track: MediaStreamTrack, streams: Array<out MediaStream>) {
@@ -410,7 +694,7 @@
          if (streams.isEmpty()) {
              LKLog.i { "add track with empty streams?" }
              return
-@@ -1324,6 +1326,7 @@
+@@ -1324,6 +1328,7 @@
       * @suppress
       */
      override fun onTrackBound(receiver: RtpReceiver, track: MediaStreamTrack, trackSid: String): Boolean {
@@ -418,30 +702,180 @@
          val participant = remoteParticipants.values.firstOrNull { it.getTrackPublication(trackSid) != null }
          if (participant == null) {
              LKLog.d { "no publication yet for bound track $trackSid" }
-@@ -1443,8 +1446,9 @@
-     /**
-      * @suppress
-      */
--    override fun onUserPacket(packet: LivekitModels.UserPacket, kind: LivekitModels.DataPacket.Kind, encryptionType: LivekitModels.Encryption.Type, participantIdentity: String) {
--        val participant = getParticipantBySid(packet.participantSid) as? RemoteParticipant
-+    override fun onUserPacket(dataPacket: LivekitModels.DataPacket, encryptionType: LivekitModels.Encryption.Type, keyEpoch: Long) {
-+        val packet = dataPacket.chirpEncryptedUser(encryptionType) ?: return
-+        val participant = remoteParticipants[Participant.Identity(packet.participantIdentity)] ?: return
-         val data = packet.payload.toByteArray()
-         val topic = if (packet.hasTopic()) {
-             packet.topic
-@@ -1452,9 +1456,9 @@
-             null
+--- a/io/livekit/android/room/SignalClient.kt
++++ b/io/livekit/android/room/SignalClient.kt
+@@ -196,39 +196,22 @@
+         // Clean up any pre-existing connection.
+         close(reason = "Starting new connection", shouldClearQueuedRequests = false)
+ 
+-        var wsUrlString = "${url.toWebsocketUrl()}/rtc${createConnectionParams(getClientInfo(options.clientProtocol), options, roomOptions)}"
+-        isReconnecting = options.reconnect
+-
+-        if (options.singlePeerConnection) {
+-            wsUrlString = SignalUrlBuilder.buildJoinRequestUrl(wsUrlString, options, roomOptions, networkInfo.getNetworkType(), publisherOffer)
+-            // The join request carries client metadata, so only the path is logged.
+-            LKLog.i { "connecting to ${wsUrlString.substringBefore('?')}?${SignalUrlBuilder.QUERY_JOIN_REQUEST}=<redacted>" }
+-        } else {
+-            LKLog.i { "connecting to $wsUrlString" }
+-        }
+-
++        require(options.singlePeerConnection && !options.autoSubscribe && !options.reconnect)
++        val transport = requireNotNull(options.chirp)
+         coroutineScope = CloseableCoroutineScope(SupervisorJob() + ioDispatcher)
+-        lastUrl = wsUrlString
+         lastOptions = options
+         lastRoomOptions = roomOptions
+-
+-        val request = Request.Builder()
+-            .url(wsUrlString)
+-            .addHeader("Authorization", "Bearer $token")
+-            .build()
+-
++        isReconnecting = false
+         return withDeadline(SIGNAL_CONNECT_TIMEOUT.milliseconds) {
+             suspendCancellableCoroutine { cont ->
+-                // Wait for join response through WebSocketListener
++                val socket = ChirpSignal(transport, publisherOffer?.toByteArray(), coroutineScope, this@SignalClient)
++                currentWs = socket
+                 joinContinuation = cont
+                 cont.invokeOnCancellation {
+-                    // If the coroutine is cancelled, websocket needs to be cancelled.
+-                    // onFailure will handle cleanup.
+-                    LKLog.v { "connect cancelled, abort websocket" }
+-                    joinContinuation = null
+-                    currentWs?.cancel()
++                    if (joinContinuation === cont) joinContinuation = null
++                    socket.cancel()
+                 }
+-                currentWs = websocketFactory.newWebSocket(request, this@SignalClient)
++                socket.start()
+             }
+         }
+     }
+@@ -346,7 +329,7 @@
+         val response = try {
+             LivekitRtc.SignalResponse.parseFrom(byteArray)
+         } catch (e: InvalidProtocolBufferException) {
+-            LKLog.w(e) { "Failed to parse signal response, dropping." }
++            (webSocket as? ChirpSignal)?.fail()
+             return
          }
  
--        val event = RoomEvent.DataReceived(this, data, participant, topic, encryptionType, participantIdentity)
-+        val event = RoomEvent.DataReceived(this, data, participant, topic, encryptionType, packet.participantIdentity, keyEpoch)
-         eventBus.postEvent(event, coroutineScope)
--        participant?.onDataReceived(event)
-+        participant.onDataReceived(event)
-     }
+@@ -368,34 +351,9 @@
+         if (webSocket != currentWs) {
+             return
+         }
+-        var reason: String? = null
+-        // The validate endpoint explains a rejected handshake; its status wins over the
+-        // handshake's when it answers with an error.
+-        var statusCode: Int? = response?.code
+-        try {
+-            val lastToken = webSocket.request().header("Authorization")
+-            lastUrl?.let { SignalUrlBuilder.toValidateUrl(it) }?.let {
+-                val request = Request.Builder()
+-                    .url(it)
+-                    .apply {
+-                        if (lastToken != null) {
+-                            addHeader("Authorization", lastToken)
+-                        }
+-                    }
+-                    .build()
+-
+-                val resp = okHttpClient.newCall(request).execute()
+-                val body = resp.body
+-                if (!resp.isSuccessful) {
+-                    reason = body?.string()
+-                    statusCode = resp.code
+-                }
+-                body?.close()
+-            }
+-        } catch (e: Throwable) {
+-            LKLog.e(e) { "failed to validate connection" }
+-        }
+-
++        // No out-of-tunnel validation or destination changes.
++        val reason: String? = null
++        val statusCode = response?.code
+         val wasConnected = isConnected
+         val wasReconnectHandshake = joinContinuation != null && isReconnecting
  
-     /**
+@@ -514,7 +472,8 @@
+         stream: String?,
+         builder: LivekitRtc.AddTrackRequest.Builder = LivekitRtc.AddTrackRequest.newBuilder(),
+     ) {
+-        val encryptionType = lastRoomOptions?.e2eeOptions?.encryptionType ?: LivekitModels.Encryption.Type.NONE
++        require(type == LivekitModels.TrackType.AUDIO && builder.source == LivekitModels.TrackSource.MICROPHONE)
++        val encryptionType = LivekitModels.Encryption.Type.GCM
+         val addTrackRequest = builder.apply {
+             setCid(cid)
+             setName(name)
+@@ -776,6 +735,10 @@
+         LKLog.v { "sending request: $request" }
+         if (!isConnected || currentWs == null) {
+             LKLog.w { "not connected, could not send request $request" }
++            return
++        }
++        if (!request.isChirpMedia()) {
++            (currentWs as? ChirpSignal)?.fail()
+             return
+         }
+         val message = request.toByteArray().toByteString()
+@@ -1222,6 +1185,7 @@
+ 
+     // new leave request handling
+     v13(13),
++    v16(16),
+ }
+ 
+ /**
+--- a/io/livekit/android/room/SinglePeerConnectionTransport.kt
++++ b/io/livekit/android/room/SinglePeerConnectionTransport.kt
+@@ -54,4 +54,9 @@
+     // Receiver ID to the track ID it was last attached as.
+     private val attachedTrackIds: MutableMap<String, String> = ConcurrentHashMap<String, String>()
++
++    // WebRTC's getTransceivers() disposes earlier wrappers, including the sender needed
++    // for key changes and unpublish. As sole offerer we create every receive section here.
++    // Only access these PC-owned wrappers on the RTC thread via withPeerConnection.
++    private val receiveSections = mutableListOf<RtpTransceiver>()
+     override val subscriber: PeerConnectionTransport
+         get() = publisher
+@@ -106,7 +111,8 @@
+      */
+     override suspend fun attachBoundTracks() {
+         publisher.withPeerConnection {
+-            for (transceiver in transceivers) {
++            receiveSections.removeAll { it.isStopped }
++            for (transceiver in receiveSections) {
+                 val trackId = transceiver.mid?.let { midToTrackId[it] } ?: continue
+                 val receiver = transceiver.receiver ?: continue
+                 val track = receiver.track() ?: continue
+@@ -124,7 +130,7 @@
+         val receiverId = receiver.id()
+         val mid = runBlocking {
+             publisher.withPeerConnection {
+-                transceivers.firstOrNull { it.receiver.id() == receiverId }?.mid
++                receiveSections.firstOrNull { !it.isStopped && it.receiver.id() == receiverId }?.mid
+             }
+         } ?: return null
+         return midToTrackId[mid]
+@@ -134,13 +140,12 @@
+         if (publisher.isClosed()) {
+             return
+         }
++        check(requirement.numAudios in 0..10 && requirement.numVideos == 0)
+         val transceiverInit = RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+         publisher.withPeerConnection {
+             for (i in 0..<requirement.numAudios) {
+-                addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, transceiverInit)
+-            }
+-            for (i in 0..<requirement.numVideos) {
+-                addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, transceiverInit)
++                val receiver = addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, transceiverInit)
++                receiveSections.add(checkNotNull(receiver))
+             }
+         }
+     }
 --- a/io/livekit/android/room/SubscriberTransportObserver.kt
 +++ b/io/livekit/android/room/SubscriberTransportObserver.kt
 @@ -60,6 +60,7 @@
@@ -452,16 +886,6 @@
              engine.listener?.onAddTrack(receiver, track, streams)
          }
      }
---- a/io/livekit/android/room/DuplexTransportObserver.kt
-+++ b/io/livekit/android/room/DuplexTransportObserver.kt
-@@ -40,6 +40,7 @@
-             if (receiver != null && streams != null) {
-                 val track = receiver.track() ?: return@executeOnRTCThread
-                 LKLog.v { "onAddTrack: ${track.kind()}, ${track.id()}, ${streams.fold("") { sum, it -> "$sum, $it" }}" }
-+                track.setEnabled(false)
-                 engine.listener?.onAddTrack(receiver, track, streams)
-             }
-         }
 --- a/io/livekit/android/room/participant/LocalParticipant.kt
 +++ b/io/livekit/android/room/participant/LocalParticipant.kt
 @@ -21,7 +21,6 @@
@@ -476,11 +900,11 @@
  import io.livekit.android.room.Room
  import io.livekit.android.room.SenderTransceiverHandle
  import io.livekit.android.room.TrackBitrateInfo
-+import io.livekit.android.room.chirpUserDataPacket
++import com.google.protobuf.ByteString
  import io.livekit.android.room.datastream.outgoing.OutgoingDataStreamManager
  import io.livekit.android.room.datatrack.DataTrackPublishException
  import io.livekit.android.room.datatrack.DataTrackPublishOptions
-@@ -195,6 +195,12 @@
+@@ -195,6 +195,16 @@
          return LocalAudioTrack.createTrack(context, peerConnectionFactory, options, audioTrackFactory, name)
      }
  
@@ -490,22 +914,44 @@
 +            iceTransportsType = livekit.org.webrtc.PeerConnection.IceTransportsType.NONE
 +        }, observer)
 +
++    /** Read the running factory, including any platform processing selected by the device. */
++    fun chirpAudioProcessing(): livekit.org.webrtc.audio.AudioProcessingState? =
++        peerConnectionFactory.audioProcessingState
++
      /**
       * Creates a video track, recording video through the supplied [capturer].
       *
-@@ -750,6 +756,11 @@
+@@ -506,7 +516,7 @@
+                 options = options,
+                 requestConfig = {
+                     disableDtx = !options.dtx
+-                    disableRed = !options.red
++                    disableRed = true
+                     addAllAudioFeatures(options.getFeaturesList())
+                     source = options.source?.toProto() ?: LivekitModels.TrackSource.MICROPHONE
+                 },
+@@ -750,6 +760,11 @@
                  is LocalAudioTrack -> {
                      previousTrackTransceiver = track.transceiver
                      track.transceiver = transceiver
 +                    // The authenticated clear prefix of an audio frame must contain only codec metadata.
 +                    val codecs = capabilitiesGetter(livekit.org.webrtc.MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO).codecs
-+                        .filter { it.mimeType.equals("audio/opus", true) || it.mimeType.equals("audio/red", true) }
++                        .filter { it.mimeType.equals("audio/opus", true) }
 +                    check(codecs.any { it.mimeType.equals("audio/opus", true) })
 +                    transceiver.setCodecPreferences(codecs).throwError()
                  }
  
                  else -> {
-@@ -1052,8 +1063,12 @@
+@@ -871,7 +886,7 @@
+                 senderTransceiver?.let { createdTransceiver ->
+                     val canRestorePreviousTransceiver = engine.rollbackSenderTransceiver(
+                         senderTransceiver = createdTransceiver,
+-                        stopTransceiver = track is LocalVideoTrack,
++                        stopTransceiver = true,
+                     )
+                     val transceiver = createdTransceiver.transceiver
+                     when (track) {
+@@ -1052,8 +1067,12 @@
  
              // Each publish creates a new transceiver, plus one per backup codec. Removing the
              // track from its sender doesn't release them, so they would otherwise be retained
@@ -520,35 +966,6 @@
              if (track is LocalVideoTrack) {
                  engine.stopTransceivers(listOfNotNull(track.transceiver) + track.simulcastTransceivers)
                  track.transceiver = null
-@@ -1211,20 +1226,14 @@
-             DataPublishReliability.RELIABLE -> DataPacket.Kind.RELIABLE
-             DataPublishReliability.LOSSY -> DataPacket.Kind.LOSSY
-         }
--        val packetBuilder = LivekitModels.UserPacket.newBuilder().apply {
--            payload = ByteString.copyFrom(data)
--            participantSid = sid.value
--            if (topic != null) {
--                setTopic(topic)
--            }
--            if (identities != null) {
--                addAllDestinationIdentities(identities.map { it.value })
--            }
--        }
--        val dataPacket = DataPacket.newBuilder()
--            .setUser(packetBuilder)
--            .setKind(kind)
--            .build()
-+        val dataPacket = chirpUserDataPacket(
-+            identity = identity?.value,
-+            sid = sid.value,
-+            kind = kind,
-+            data = data,
-+            topic = topic,
-+            destinations = identities.orEmpty().map { it.value },
-+        ) ?: return Result.failure(IllegalStateException("Chirp sender identity is unavailable"))
- 
-         return engine.sendData(dataPacket)
-     }
 --- a/io/livekit/android/room/participant/RemoteParticipant.kt
 +++ b/io/livekit/android/room/participant/RemoteParticipant.kt
 @@ -226,7 +226,8 @@
@@ -561,81 +978,3 @@
  
          // TODO: how does mediatrack send ended event?
  
---- a/io/livekit/android/room/PeerConnectionTransport.kt
-+++ b/io/livekit/android/room/PeerConnectionTransport.kt
-@@ -49,6 +49,7 @@
- import kotlinx.coroutines.runBlocking
- import kotlinx.coroutines.sync.Mutex
- import kotlinx.coroutines.sync.withLock
-+import livekit.org.webrtc.AddIceObserver
- import livekit.org.webrtc.IceCandidate
- import livekit.org.webrtc.MediaConstraints
- import livekit.org.webrtc.PeerConnection
-@@ -122,10 +123,18 @@
-         fun onOffer(sd: SessionDescription, offerId: Int)
-     }
- 
-+    private val iceObserver = object : AddIceObserver {
-+        override fun onAddSuccess() = Unit
-+        override fun onAddFailure(reason: String) {
-+            if (!isClosed()) LKLog.w { "ICE candidate was rejected" }
-+        }
-+    }
-+
-     fun addIceCandidate(candidate: IceCandidate) {
-+        if (!isUdpCandidate(candidate.sdp)) return
-         executeRTCIfNotClosed {
-             if (peerConnection.remoteDescription != null && !restartingIce) {
--                peerConnection.addIceCandidate(candidate)
-+                peerConnection.addIceCandidate(candidate, iceObserver)
-             } else {
-                 pendingCandidates.add(candidate)
-             }
-@@ -153,15 +162,18 @@
-             }
-             initialOffer?.let {
-                 val localResult = peerConnection.setLocalDescription(it.sessionDescription)
-+                if (isClosed()) return@launchRTCIfNotClosed Either.Right("PCT is closed.")
-                 if (localResult is Either.Right) {
-                     return@launchRTCIfNotClosed Either.Right("Could not set the initial offer: ${localResult.value}")
-                 }
-             }
--            val result = peerConnection.setRemoteDescription(sd)
-+            val result = peerConnection.setRemoteDescription(sd.udpOnly())
-+            // The SDP observer suspends this coroutine. close() may have disposed the peer meanwhile.
-+            if (isClosed()) return@launchRTCIfNotClosed Either.Right("PCT is closed.")
-             initialOffer = null
-             if (result is Either.Left) {
-                 pendingCandidates.forEach { pending ->
--                    peerConnection.addIceCandidate(pending)
-+                    peerConnection.addIceCandidate(pending, iceObserver)
-                 }
-                 pendingCandidates.clear()
-                 restartingIce = false
-@@ -470,7 +482,7 @@
-     }
- 
-     fun prepareForIceRestart() {
--        restartingIce = true
-+        executeRTCIfNotClosed { restartingIce = true }
-     }
- 
-     fun isClosed() = isClosed.get()
-@@ -484,6 +496,7 @@
-     suspend fun close() {
-         launchRTCIfNotClosed {
-             isClosed.set(true)
-+            pendingCandidates.clear()
-             peerConnection.dispose()
-             initialOffer = null
-         }
---- a/io/livekit/android/events/RoomEvent.kt
-+++ b/io/livekit/android/events/RoomEvent.kt
-@@ -274,6 +274,7 @@
-          * sender is not (or is no longer) a participant in this room.
-          */
-         val participantIdentity: String = "",
-+        val keyEpoch: Long = -1L,
-     ) :
-         RoomEvent(room) {
-         /**

@@ -1,7 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
-import java.util.Base64
-import groovy.json.JsonSlurper
 
 plugins {
     alias(libs.plugins.android.application)
@@ -9,48 +7,25 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val rnnoiseDirectory = layout.buildDirectory.dir("generated/rnnoise")
-abstract class PrepareAuthorizationTrust : DefaultTask() {
-    @get:InputFile @get:PathSensitive(PathSensitivity.NONE)
-    abstract val trustFile: RegularFileProperty
+// Never pick up signing credentials from the checkout by convention.
+val signingProperties = providers.gradleProperty("chirpSigningProperties")
+    .orElse(providers.environmentVariable("CHIRP_SIGNING_PROPERTIES"))
+    .orNull?.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
 
-    @get:OutputDirectory
-    abstract val assetsDirectory: DirectoryProperty
-
-    @TaskAction fun prepare() {
-        val source = trustFile.get().asFile
-        val trust = JsonSlurper().parse(source) as? Map<*, *>
-        require(trust?.keys == setOf("public_key")) { "AuthorizationTrust.json must contain only public_key" }
-        val key = trust?.get("public_key") as? String ?: error("Missing Ed25519 public key")
-        val decoded = Base64.getDecoder().decode(key)
-        require(decoded.size == 32 && Base64.getEncoder().encodeToString(decoded) == key) { "Invalid Ed25519 public key" }
-        val output = assetsDirectory.file("AuthorizationTrust.json").get().asFile
-        output.parentFile.mkdirs()
-        source.copyTo(output, overwrite = true)
+// Keep the day and night paintings identical on both platforms. Package only the
+// two current panoramas, never the rest of the asset catalog or its metadata.
+val tideAssets = layout.buildDirectory.dir("generated/tide-assets")
+val prepareTide = tasks.register<Sync>("prepareTide") {
+    val source = rootProject.file("../apple/Shared/Brand.xcassets/ChirpTidePanorama.imageset")
+    for (name in listOf("ChirpTidePanorama.jpg", "ChirpTidePanorama-dark.jpg")) {
+        val painting = source.resolve(name)
+        inputs.file(painting)
+        from(painting) { into("artwork") }
     }
+    into(tideAssets)
 }
-val authorizationAssets = tasks.register<PrepareAuthorizationTrust>("prepareAuthorizationTrust") {
-    trustFile.set(rootProject.layout.projectDirectory.file("../apple/Shared/Resources/AuthorizationTrust.json"))
-    assetsDirectory.set(layout.buildDirectory.dir("generated/authorization-assets"))
-}
-abstract class PrepareClientMessages : Exec() {
-    @get:OutputDirectory abstract val resourceDir: DirectoryProperty
-}
-val clientMessages = tasks.register<PrepareClientMessages>("prepareClientMessages") {
-    val catalogs = rootProject.file("../apple/Shared/Resources")
-    val mapping = project.file("src/main/shared-messages.json")
-    val script = rootProject.file("../../scripts/prepare-android-messages.py")
-    val nativeResources = project.file("src/main/res")
-    inputs.files(script, mapping, fileTree(catalogs) { include("*.lproj/*.strings") },
-        fileTree(nativeResources) { include("values/*.xml", "values-zh-rCN/*.xml") })
-    resourceDir.set(layout.buildDirectory.dir("generated/client-messages"))
-    commandLine(if (System.getProperty("os.name").startsWith("Windows")) "python" else "python3",
-        script, catalogs, mapping, resourceDir.get().asFile, nativeResources)
-}
-androidComponents.onVariants { variant ->
-    variant.sources.assets?.addGeneratedSourceDirectory(authorizationAssets, PrepareAuthorizationTrust::assetsDirectory)
-    variant.sources.res?.addGeneratedSourceDirectory(clientMessages, PrepareClientMessages::resourceDir)
-}
+
+val rnnoiseDirectory = layout.buildDirectory.dir("generated/rnnoise")
 val rnnoiseAssets = layout.buildDirectory.dir("generated/rnnoise-assets")
 val prepareRNNoise = tasks.register<Exec>("prepareRNNoise") {
     val repository = rootProject.projectDir.resolve("../..")
@@ -71,6 +46,7 @@ val prepareRNNoise = tasks.register<Exec>("prepareRNNoise") {
     }
 }
 tasks.configureEach {
+    if (name == "preBuild") dependsOn(prepareTide)
     if (name == "preBuild" || name.startsWith("configureCMake") || name.startsWith("buildCMake")) dependsOn(prepareRNNoise)
 }
 
@@ -88,7 +64,7 @@ android {
         targetSdk = 37
         // Android upgrades use versionCode. Chirp displays and reports the build within each versionName.
         versionCode = 26
-        versionName = "2026.12.6"
+        versionName = "2026.12.12"
         buildConfigField("int", "CLIENT_BUILD", "1")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
@@ -97,34 +73,38 @@ android {
 
     sourceSets["main"].assets.directories.add("../../apple/MLS/Sources/ChirpMLS/Resources")
     sourceSets["main"].assets.directories.add(rnnoiseAssets.get().asFile.absolutePath)
+    sourceSets["main"].assets.directories.add(tideAssets.get().asFile.absolutePath)
     val identityVectors = rootProject.file("../../internal/identity/testdata").absolutePath
     sourceSets["test"].resources.directories.add(identityVectors)
+    sourceSets["test"].resources.directories.add(rootProject.file("../../internal/group/testdata").absolutePath)
+    sourceSets["test"].resources.directories.add(rootProject.file("../../internal/testv6/testdata").absolutePath)
     sourceSets["androidTest"].assets.directories.add(identityVectors)
 
-    // GitHub source snapshots omit the private release signing directory.
-    val signingDirectory = rootProject.file("signing")
-    val releaseSigningConfig = if (signingDirectory.exists()) {
-        val releaseSigning = Properties().apply {
-            signingDirectory.resolve("release.properties").inputStream().use { load(it) }
+    signingConfigs {
+        signingProperties?.let { config ->
+            val props = Properties().apply { config.inputStream().use { load(it) } }
+            fun required(name: String) = requireNotNull(props.getProperty(name)?.takeIf { it.isNotEmpty() }) {
+                "Missing Android signing property $name"
+            }
+            create("release") {
+                storeFile = config.parentFile.resolve(required("storeFile"))
+                storeType = required("storeType")
+                storePassword = required("storePassword")
+                keyAlias = required("keyAlias")
+                keyPassword = required("keyPassword")
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
+            }
         }
-        signingConfigs.create("release") {
-            storeFile = signingDirectory.resolve(releaseSigning.getProperty("storeFile"))
-            storeType = releaseSigning.getProperty("storeType")
-            storePassword = releaseSigning.getProperty("storePassword")
-            keyAlias = releaseSigning.getProperty("keyAlias")
-            keyPassword = releaseSigning.getProperty("keyPassword")
-            enableV1Signing = false
-            enableV2Signing = true
-            enableV3Signing = true
-        }
-    } else null
+    }
 
     buildTypes {
         release {
-            signingConfig = releaseSigningConfig
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 
@@ -162,7 +142,6 @@ dependencies {
         implementation(libs.navigationevent.compose)
         implementation(libs.autofill)
         implementation(libs.graphics.path)
-        implementation(libs.graphics.shapes)
         implementation(libs.camera.viewfinder)
         implementation(libs.appcompat)
         implementation(libs.customview)
@@ -186,31 +165,27 @@ dependencies {
     implementation(platform(libs.kotlin.bom))
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.foundation)
+    implementation(libs.graphics.shapes)
     implementation(libs.compose.material)
-    implementation(libs.compose.navigation.suite)
 
     implementation(libs.activity.compose)
-    implementation(libs.adaptive.navigation)
-    implementation(libs.browser)
+    implementation(libs.adaptive.core)
     implementation(libs.core)
     implementation(libs.datastore)
     implementation(libs.lifecycle.compose)
     implementation(libs.lifecycle.viewmodel)
-    implementation(libs.navigation.runtime)
-    implementation(libs.navigation.ui)
     implementation(libs.telecom)
     implementation(libs.coroutines)
     implementation(libs.serialization)
-    implementation(libs.bouncycastle)
     implementation(libs.camera.camera2)
     implementation(libs.camera.lifecycle)
     implementation(libs.camera.view)
     implementation(libs.zxing)
-    implementation(libs.okhttp)
+    implementation(libs.okhttp) { version { strictly(libs.versions.okhttp.get()) } }
+    implementation(libs.okio)
     implementation(project(":livekit"))
 
     testImplementation(libs.junit)
-    testImplementation(libs.mockwebserver)
     testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.compose.test.junit)

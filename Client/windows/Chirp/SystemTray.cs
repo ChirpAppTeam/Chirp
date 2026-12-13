@@ -10,6 +10,7 @@ public sealed partial class MainWindow
     private const uint TrayId = 1;
     private const uint NimAdd = 0, NimModify = 1, NimDelete = 2, NimSetFocus = 3, NimSetVersion = 4;
     private DispatcherQueueTimer? trayRetry;
+    private bool trayAvailable;
 
     private NotifyIconData TrayData() => new()
     {
@@ -20,6 +21,7 @@ public sealed partial class MainWindow
     {
         trayRetry?.Stop();
         if (App.Exiting) return;
+        trayAvailable = false;
 
         var icon = TrayData();
         const uint nifMessage = 1, nifIcon = 2, nifTip = 4, nifShowTip = 0x80;
@@ -29,13 +31,13 @@ public sealed partial class MainWindow
         icon.Version = 4; // The callback packs the icon ID above the event in lParam.
         const int smCxSmIcon = 49, smCySmIcon = 50;
         const uint imageIcon = 1, loadFromFile = 0x10;
-        icon.Icon = LoadImage(0, AppIconPath, imageIcon, GetSystemMetrics(smCxSmIcon), GetSystemMetrics(smCySmIcon), loadFromFile);
+        icon.Icon = LoadImage(0, Path.Combine(AppContext.BaseDirectory, "Assets", "Tray.ico"), imageIcon, GetSystemMetrics(smCxSmIcon), GetSystemMetrics(smCySmIcon), loadFromFile);
         if (icon.Icon == 0) return;
         try
         {
             // Explorer also broadcasts TaskbarCreated for DPI changes, when the icon may still exist.
             if ((Shell_NotifyIcon(NimAdd, ref icon) || Shell_NotifyIcon(NimModify, ref icon)) &&
-                Shell_NotifyIcon(NimSetVersion, ref icon)) return;
+                Shell_NotifyIcon(NimSetVersion, ref icon)) { trayAvailable = true; return; }
         }
         finally { DestroyIcon(icon.Icon); }
 
@@ -78,18 +80,23 @@ public sealed partial class MainWindow
             anchor = new(bounds.Right, bounds.Top);
         else if (!GetCursorPos(out anchor)) return;
 
-        const uint exit = 1;
+        const uint exit = 1, open = 2, mute = 3;
         const uint rightButton = 2, rightAlign = 8, bottomAlign = 0x20, noNotify = 0x80, returnCommand = 0x100;
         const uint flags = rightButton | rightAlign | bottomAlign | noNotify | returnCommand;
         var menu = CreatePopupMenu();
         if (menu == 0) return;
         try
         {
+            if (!AppendMenu(menu, 0, open, Page.TrayOpenLabel)) return;
+            if (Page.CanMute) AppendMenu(menu, 0, mute, Page.TrayMuteLabel);
+            AppendMenu(menu, 0x800, 0, "");
             if (!AppendMenu(menu, 0, exit, Page.TrayExitLabel)) return;
             SetForegroundWindow(hwnd);
             var command = TrackPopupMenu(menu, flags, anchor.X, anchor.Y, 0, hwnd, 0);
             PostMessage(hwnd, 0, 0, 0); // Let the next tray menu dismiss normally.
             if (command == exit) RequestQuit();
+            else if (command == open) BringToFront();
+            else if (command == mute) Page.MuteLocally();
             else
             {
                 var icon = TrayData();

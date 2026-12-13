@@ -1,8 +1,21 @@
 diff --git a/Sources/LiveKit/Audio/AudioSessionEngineObserver.swift b/Sources/LiveKit/Audio/AudioSessionEngineObserver.swift
-index 35ed132..c80097e 100644
+index 6abd4cb..d8c9dc1 100644
 --- a/Sources/LiveKit/Audio/AudioSessionEngineObserver.swift
 +++ b/Sources/LiveKit/Audio/AudioSessionEngineObserver.swift
-@@ -64,12 +64,29 @@ public class AudioSessionEngineObserver: AudioEngineObserver, Loggable, @uncheck
+@@ -20,6 +20,12 @@
+ 
+ internal import LiveKitWebRTC
+ 
++public extension SessionRequirement {
++    /// Keep input routes discoverable while a device picker is open. Only an
++    /// actual recording requirement should set the engine's hasRecorded flag.
++    static let chirpRouteSelection: Self = [.playout, Self(rawValue: 1 << 2)]
++}
++
+ /// An ``AudioEngineObserver`` that configures the `AVAudioSession` based on the state of the audio engine.
+ public class AudioSessionEngineObserver: AudioEngineObserver, Loggable, @unchecked Sendable {
+     /// Controls automatic configuration of the `AVAudioSession` based on audio engine state.
+@@ -64,12 +70,29 @@
          set { _state.mutate { $0.isSpeakerOutputPreferred = newValue } }
      }
  
@@ -32,12 +45,14 @@ index 35ed132..c80097e 100644
  
          // Whether the next capture is expected to use Apple's voice processing
          // path. Updated by AudioManager before recording starts, since the ADM
-@@ -252,11 +269,12 @@ public class AudioSessionEngineObserver: AudioEngineObserver, Loggable, @uncheck
+@@ -269,11 +292,14 @@
      /// software processing the media-tuned presets keep remote audio at media
      /// playback loudness.
      static func selectConfiguration(state: State) -> AudioSessionConfiguration {
 -        guard state.isRecordingEnabled || state.hasRecorded else { return .playback }
-+        guard state.isRecordingEnabled || state.hasRecorded || state.chirpSpeakerOutputOverride != nil || state.chirpInputSelected else { return .playback }
++        let selectingRoute = state.sessionRequirements.values.contains { $0.contains(.chirpRouteSelection) }
++        guard state.isRecordingEnabled || state.hasRecorded || selectingRoute ||
++            state.chirpSpeakerOutputOverride != nil || state.chirpInputSelected else { return .playback }
 +        let speaker = state.chirpSpeakerOutputOverride ?? state.isSpeakerOutputPreferred
          return if state.isPlatformVoiceProcessingExpected {
 -            state.isSpeakerOutputPreferred ? .playAndRecordSpeaker : .playAndRecordReceiver

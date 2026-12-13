@@ -1,5 +1,13 @@
 namespace Chirp;
 
+internal static class CaptureTransition
+{
+    // Keep the hardware handle only across adjacent, uninterrupted grants.
+    // Whether any samples can be processed is checked separately on every packet.
+    internal static bool CanKeep(string current, string next, string previous, long until, long nextUntil, long now) =>
+        current.Length != 0 && next.Length != 0 && (next == current || previous == current) && until > now && nextUntil > now;
+}
+
 internal sealed class VoiceGate
 {
     private float gain;

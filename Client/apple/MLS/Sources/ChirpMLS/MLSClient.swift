@@ -1,165 +1,108 @@
-import Foundation
 import ChirpMLSNative
+import Foundation
+import Synchronization
 
-public struct MLSPeer: Codable, Equatable, Sendable {
-    public let identity: String
-    public let name: String
-    public let publicKey: String
-    public let keyPackage: String
-    public var binding: V5EntryBinding?
-    public var offer: V5RoundProof?
-    public var ready: V5ReadyProof?
-    public init(identity: String, name: String, publicKey: String, keyPackage: String, binding: V5EntryBinding? = nil, offer: V5RoundProof? = nil, ready: V5ReadyProof? = nil) {
-        self.identity = identity; self.name = name; self.publicKey = publicKey; self.keyPackage = keyPackage
-        self.binding = binding; self.offer = offer; self.ready = ready
+public enum MLSError: Error, Equatable { case invalid, rejected, unavailable }
+
+/// A site-bound Rust context. Permit calls can run concurrently with room
+/// preparation. The owner sequences multi-flight exchanges and checks the
+/// admission and round before using results.
+public final class MLSClient: Sendable {
+    private final class Handle: @unchecked Sendable {
+        let raw: OpaquePointer
+        init(_ raw: OpaquePointer) { self.raw = raw }
+        deinit { chirp_mls_free(raw) }
     }
-    enum CodingKeys: String, CodingKey { case identity, name, binding, offer, ready; case publicKey = "public_key", keyPackage = "key_package" }
-}
+    private let handle: Handle
+    // All holders of one admission share its terminal flag and teardown
+    // callback. A late track still refers only to its original admission.
+    private let voice = Mutex<NativeVoice?>(nil)
+    public let sid: Data
+    public let origin: String
 
-public struct MLSWelcome: Sendable {
-    public let welcome: String
-    public let confirmation: String
-}
-
-public enum MLSError: LocalizedError {
-    case failed(String)
-    public var errorDescription: String? {
-        switch self { case .failed(let detail): "安全群组验证失败：\(detail)" }
+    public init(sid: Data, origin: String) throws {
+        let pointer = sid.withUnsafeBytes { s in Data(origin.utf8).withUnsafeBytes { o in
+            chirp_mls_new(Self.borrow(s), Self.borrow(o))
+        }}
+        guard let pointer else { throw MLSError.invalid }
+        self.handle = Handle(pointer)
+        self.sid = sid
+        self.origin = origin
     }
-}
 
-// The Rust context serializes access through its own Mutex. Ownership remains
-// with this reference so actor teardown never sends an unowned raw pointer.
-private final class NativeHandle: @unchecked Sendable {
-    let pointer: OpaquePointer
-    init(identity: String) throws {
-        try Self.validateIdentity(identity)
-        guard let pointer = identity.withCString({ chirp_mls_new($0) }) else { throw MLSError.failed("无法创建客户端身份") }
-        self.pointer = pointer
-    }
-    deinit { chirp_mls_free(pointer) }
-
-    static func validateIdentity(_ identity: String) throws {
-        // withCString terminates at NUL. Validate before crossing either C
-        // identity boundary so Swift and Rust always authorize the same bytes.
-        guard !identity.isEmpty, identity.utf8.count <= 192,
-              identity.utf8.allSatisfy({ $0 > 0 && $0 < 128 }) else {
-            throw MLSError.failed("客户端身份无效")
+    public func enterRoom(roomID: String, session: Data, entry: Data, own: DeviceBundle,
+                          onInternalFailure: @escaping @MainActor @Sendable () -> Void = {}) throws {
+        _ = try call(CHIRP_ROOM_ENTER, [Data(roomID.utf8), session, entry, own.cbor.data])
+        guard let pointer = chirp_voice_acquire(handle.raw) else {
+            leaveRoom()
+            throw MLSError.unavailable
         }
-    }
-}
-
-public actor MLSClient {
-    public nonisolated let identity: String
-    private let handle: NativeHandle
-
-    public init(identity: String) throws {
-        self.identity = identity
-        handle = try NativeHandle(identity: identity)
+        voice.withLock { $0 = NativeVoice(pointer, onInternalFailure: onInternalFailure) }
     }
 
-    public func publicKey() throws -> String { try field("public_key", from: call(["operation": "identity"])) }
-    public func keyPackage() throws -> String { try field("key_package", from: call(["operation": "key_package"])) }
-    public func sign(_ proof: Data) throws -> String {
-        try field("signature", from: call(["operation": "sign", "message": proof.base64EncodedString()]))
+    public func mediaSession() throws -> NativeVoice {
+        guard let current = voice.withLock({ $0 }), !current.hasFailed else { throw MLSError.rejected }
+        return current
     }
 
-    public func authorize(policy: V5RoomPolicy, origin: String, roomID: String) throws {
-        try policy.validate()
-        guard policy.origin == origin, policy.roomID == roomID else { throw V5IdentityError.untrusted }
-        _ = try call(["operation": "authorize", "policy": try JSONSerialization.jsonObject(with: JSONEncoder().encode(policy)), "origin": origin, "room_id": roomID])
+    public func leaveRoom() {
+        let current = voice.withLock { value in
+            defer { value = nil }
+            return value
+        }
+        current?.revoke()
+        _ = try? call(CHIRP_ROOM_LEAVE)
     }
 
-    /// Called only after local identity, independent revocation state and exact
-    /// admission bindings have been verified. Server snapshots are not approval.
-    public func approve(groupID: String, members: [MLSPeer], authorizationHash: String) throws {
-        _ = try V5Crypto.bytes(authorizationHash, count: 32)
-        _ = try call(["operation": "approve", "group_id": groupID, "members": try publicMembers(members), "authorization_hash": authorizationHash])
+    private static func borrow(_ raw: UnsafeRawBufferPointer) -> ChirpBytes {
+        ChirpBytes(ptr: raw.bindMemory(to: UInt8.self).baseAddress, len: raw.count)
     }
 
-    public func create(groupID: String, members: [MLSPeer], keyEpoch: UInt64 = 0) throws -> MLSWelcome {
-        let result = try call(["operation": "create", "group_id": groupID, "key_epoch": keyEpoch, "members": try publicMembers(members)])
-        return MLSWelcome(welcome: try field("welcome", from: result), confirmation: try field("confirmation", from: result))
-    }
-
-    public func join(groupID: String, members: [MLSPeer], welcome: String, keyEpoch: UInt64 = 0) throws -> String {
-        try field("confirmation", from: call(["operation": "join", "group_id": groupID, "key_epoch": keyEpoch, "members": try publicMembers(members), "welcome": welcome]))
-    }
-
-    public func keyLifetimeMilliseconds(staged: Bool = false) throws -> Int64 {
-        let value = try field("milliseconds", from: call(["operation": staged ? "staged_lifetime" : "lifetime"]))
-        guard let milliseconds = Int64(value), milliseconds > 0, milliseconds <= 120_000 else { throw V5IdentityError.expired }
-        return milliseconds
-    }
-
-    public func senderKey(for identity: String, staged: Bool = false) throws -> Data {
-        try NativeHandle.validateIdentity(identity)
-        var data = Data(count: 32)
-        let result = data.withUnsafeMutableBytes { bytes in
-            identity.withCString {
-                let output = bytes.bindMemory(to: UInt8.self).baseAddress
-                return staged ? chirp_mls_staged_media_key(handle.pointer, $0, output) : chirp_mls_media_key(handle.pointer, $0, output)
+    func call(_ op: ChirpOperation, _ args: [Data] = []) throws -> Data {
+        var output = ChirpBuffer()
+        var inputs = [ChirpBytes]()
+        func invoke(_ n: Int) -> Int32 {
+            if n == args.count {
+                return inputs.withUnsafeBufferPointer {
+                    chirp_mls_call(handle.raw, op.rawValue, $0.baseAddress, $0.count, &output)
+                }
+            }
+            return args[n].withUnsafeBytes { raw in
+                inputs.append(Self.borrow(raw))
+                defer { inputs.removeLast() }
+                return invoke(n + 1)
             }
         }
-        guard result == 0 else { data.resetBytes(in: 0..<data.count); throw MLSError.failed("发送者尚未取得有效密钥") }
-        return data
-    }
-
-    /// Recovery requests may carry passwords and the returned JSON may contain a plaintext identity seed.
-    /// Keep both bodies out of diagnostics and clear the returned bytes after decoding a backup.
-    public func security(_ parameters: [String: String]) throws -> Data {
-        struct Status: Decodable { let error: String? }
-        var output = try nativeResponse(["operation": "security", "security": parameters])
-        do {
-            guard let status = try? JSONDecoder().decode(Status.self, from: output) else {
-                throw MLSError.failed("原生组件响应无效")
-            }
-            if let error = status.error { throw MLSError.failed(error) }
-            return output
-        } catch {
-            output.resetBytes(in: 0..<output.count)
-            throw error
+        let status = invoke(0)
+        guard status == 0 else {
+            chirp_mls_buffer_free(output)
+            if status == -2 { voice.withLock { $0 }?.internalFailure() }
+            throw status == -1 ? MLSError.rejected : MLSError.unavailable
         }
+        guard let ptr = output.ptr else { return Data() }
+        let length = output.len, capacity = output.capacity
+        return Data(bytesNoCopy: ptr, count: length, deallocator: .custom { p, _ in
+            chirp_mls_buffer_free(ChirpBuffer(ptr: p.assumingMemoryBound(to: UInt8.self), len: length, capacity: capacity))
+        })
     }
 
-    public func clear() throws { _ = try call(["operation": "clear"]) }
-
-    public func stagedKeyPackage() throws -> String { try field("key_package", from: call(["operation": "staged_key_package"])) }
-    public func createStaged(groupID: String, members: [MLSPeer], keyEpoch: UInt64 = 1) throws -> MLSWelcome {
-        let result = try call(["operation": "staged_create", "group_id": groupID, "key_epoch": keyEpoch, "members": try publicMembers(members)])
-        return MLSWelcome(welcome: try field("welcome", from: result), confirmation: try field("confirmation", from: result))
+    private func scalar(_ op: ChirpOperation, _ args: [Data] = []) throws -> UInt64 {
+        let bytes = try call(op, args)
+        guard bytes.count == 8 else { throw MLSError.invalid }
+        return bytes.reduce(0) { ($0 << 8) | UInt64($1) }
     }
-    public func joinStaged(groupID: String, members: [MLSPeer], welcome: String, keyEpoch: UInt64 = 1) throws -> String {
-        try field("confirmation", from: call(["operation": "staged_join", "group_id": groupID, "key_epoch": keyEpoch, "members": try publicMembers(members), "welcome": welcome]))
+    public func startTLS(pin: Data, root: Data, der: Data, delegation: Data, manifest: Data, minimum: UInt64) throws -> UInt64 {
+        try scalar(CHIRP_TLS_START, [pin, root, der, delegation, manifest, minimum.bigEndianBytes])
     }
-    public func activateStaged(groupID: String) throws { _ = try call(["operation": "activate_staged", "group_id": groupID]) }
-    public func discardStaged() throws { _ = try call(["operation": "discard_staged"]) }
-
-    private func publicMembers(_ members: [MLSPeer]) throws -> Any {
-        try JSONSerialization.jsonObject(with: JSONEncoder().encode(members))
+    public func onlineCertificateExpiry() throws -> Date {
+        Date(timeIntervalSince1970: TimeInterval(try scalar(CHIRP_TLS_ONLINE_EXPIRY)))
     }
-
-    private func field(_ key: String, from response: [String: Any]) throws -> String {
-        guard let value = response[key] as? String else { throw MLSError.failed("原生组件响应不完整") }
-        return value
-    }
-
-    private func nativeResponse(_ parameters: [String: Any]) throws -> Data {
-        var input = try JSONSerialization.data(withJSONObject: parameters, options: [.sortedKeys])
-        input.append(0)
-        defer { input.resetBytes(in: 0..<input.count) }
-        let result = input.withUnsafeBytes { bytes in
-            chirp_mls_call(handle.pointer, bytes.bindMemory(to: CChar.self).baseAddress)
-        }
-        guard let result else { throw MLSError.failed("原生组件无法响应") }
-        defer { chirp_mls_string_free(result) }
-        return Data(bytes: result, count: strlen(result))
-    }
-
-    private func call(_ parameters: [String: Any]) throws -> [String: Any] {
-        let output = try nativeResponse(parameters)
-        guard let response = try JSONSerialization.jsonObject(with: output) as? [String: Any] else { throw MLSError.failed("原生组件响应无效") }
-        if let error = response["error"] as? String { throw MLSError.failed(error) }
-        return response
-    }
+    public func feedTLS(_ records: Data) throws -> Data { try call(CHIRP_TLS_FEED, [records]) }
+    public func drainTLS() throws -> Data { try call(CHIRP_TLS_DRAIN) }
+    public func sendTLS(_ plaintext: Data) throws -> Data { try call(CHIRP_TLS_SEND, [plaintext]) }
+    public func binding() throws -> Data { try call(CHIRP_TLS_BINDING) }
+    public func closeTLS() { _ = try? call(CHIRP_TLS_CLOSE) }
+}
+extension UInt64 {
+    var bigEndianBytes: Data { withUnsafeBytes(of: bigEndian) { Data($0) } }
 }

@@ -11,9 +11,12 @@ case "${1:-}" in --host-only) targets=aarch64-apple-darwin ;; "") ;; *) echo 'Us
 set --
 for target in $targets; do
     cargo build --locked --release --manifest-path "$manifest" --target "$target"
-    set -- "$@" -library "$CARGO_TARGET_DIR/$target/release/libchirp_mls_native.a" -headers "$headers"
+    library="$CARGO_TARGET_DIR/$target/release/libchirp_mls_native.a"
+    xcrun lipo -verify_arch arm64 "$library"
+    printf '%s: %s\n' "$target" "$(xcrun lipo -archs "$library")"
+    set -- "$@" -library "$library" -headers "$headers"
 done
-# Notices include development dependencies, which release builds do not fetch.
+# Offline Cargo metadata also reads manifests outside the shipped dependency tree.
 cargo fetch --locked --manifest-path "$manifest" --target aarch64-apple-darwin
 python3 scripts/prepare-mls-notices.py
 mkdir -p "$PWD/.build/mls-framework" "$PWD/Client/apple/MLS/Artifacts"

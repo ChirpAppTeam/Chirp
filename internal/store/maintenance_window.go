@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"time"
-
-	"gitlab.youzifeile.cn/chirp/chirp-go/internal/telemetry"
 )
 
 var (
@@ -17,10 +15,10 @@ var (
 // DeadlineAt is a reminder for the operator. Neither the clock nor a restart
 // can end a call, reopen admissions, or mark deployment complete.
 type MaintenanceWindow struct {
-	Revision   int64 `json:"revision"`
-	Active     bool  `json:"active"`
-	StartedAt  int64 `json:"started_at"`
-	DeadlineAt int64 `json:"deadline_at"`
+	Revision   int64 `cbor:"revision"`
+	Active     bool  `cbor:"active"`
+	StartedAt  int64 `cbor:"started_at"`
+	DeadlineAt int64 `cbor:"deadline_at"`
 }
 
 func readWindow(ctx context.Context, q rowReader) (MaintenanceWindow, error) {
@@ -32,23 +30,6 @@ func readWindow(ctx context.Context, q rowReader) (MaintenanceWindow, error) {
 
 func (s *Store) Maintenance(ctx context.Context) (MaintenanceWindow, error) {
 	return readWindow(ctx, s.db)
-}
-
-// CheckJoinStart avoids creating an empty media room during maintenance. A
-// retry may already have committed while this request was being authenticated.
-// JoinRoom still makes the final decision inside its write transaction.
-func (s *Store) CheckJoinStart(ctx context.Context, m Member, room string, sequence int64) error {
-	var blocked bool
-	err := s.db.QueryRowContext(ctx, `SELECT started_at<>0 AND NOT EXISTS (
-		SELECT 1 FROM room_admissions WHERE member_id=? AND login_id=? AND room_id=? AND join_sequence=? AND expires_at>unixepoch()
-	) FROM maintenance_window WHERE id=1`, m.ID, m.LoginID, room, sequence).Scan(&blocked)
-	if err != nil {
-		return err
-	}
-	if blocked {
-		return ErrMaintenance
-	}
-	return nil
 }
 
 // Call inside the same IMMEDIATE transaction that grants new work.
@@ -111,53 +92,4 @@ func (s *Store) SetMaintenance(ctx context.Context, adminSession string, revisio
 	invalidate(&s.changes.admissions)
 	s.changes.mu.Unlock()
 	return w, nil
-}
-
-// Read the gate and outstanding work from a single SQLite snapshot. Counts
-// deliberately include unfinished uploads until the transfer monitor retires them.
-type RuntimeStats struct {
-	WriterWait           telemetry.LatencyStats `json:"writer_wait"`
-	Checkpoint           *CheckpointStats       `json:"checkpoint"`
-	Maintenance          MaintenanceWindow      `json:"maintenance"`
-	Admissions           int                    `json:"admissions"`
-	Reservations         int                    `json:"reservations"`
-	Uploads              int                    `json:"uploads"`
-	Deliveries           int                    `json:"deliveries"`
-	UnfinishedOperations int                    `json:"unfinished_operations"`
-	NeedsAttention       int                    `json:"needs_attention"`
-	ReservedBytes        int64                  `json:"reserved_bytes"`
-	QuotaBytes           int64                  `json:"quota_bytes"`
-	OpenConnections      int                    `json:"open_connections"`
-	InUseConnections     int                    `json:"in_use_connections"`
-	MaxConnections       int                    `json:"max_connections"`
-	WaitCount            int64                  `json:"wait_count"`
-	WaitMS               int64                  `json:"wait_ms"`
-}
-
-func (s *Store) RuntimeStats(ctx context.Context) (RuntimeStats, error) {
-	var v RuntimeStats
-	w := &v.Maintenance
-	err := s.db.QueryRowContext(ctx, `SELECT revision,started_at,deadline_at,
- (SELECT count(*) FROM room_admissions a JOIN members m ON m.id=a.member_id AND m.login_id=a.login_id
- JOIN room_settings r ON r.room_id=a.room_id WHERE a.expires_at>unixepoch() AND m.credential_expires_at>unixepoch() AND m.enabled=1 AND r.deleted=0),
- (SELECT count(*) FROM room_join_reservations WHERE expires_at>unixepoch()),
- (SELECT count(*) FROM room_attachments WHERE state IN ('reserved','uploading','paused')),
- (SELECT count(*) FROM room_attachments WHERE state='completed'),
- (SELECT count(*) FROM admin_operations WHERE status!='completed' AND expires_at>unixepoch()),
- (SELECT count(*) FROM admin_operations WHERE status='needs_attention' AND expires_at>unixepoch()),
- (SELECT coalesce(sum(ciphertext_size),0) FROM room_attachments WHERE state IN ('reserved','uploading','paused','completed'))
- FROM maintenance_window WHERE id=1`).Scan(&w.Revision, &w.StartedAt, &w.DeadlineAt, &v.Admissions, &v.Reservations,
-		&v.Uploads, &v.Deliveries, &v.UnfinishedOperations, &v.NeedsAttention, &v.ReservedBytes)
-	if err != nil {
-		return RuntimeStats{}, err
-	}
-	w.Active = w.StartedAt != 0
-	v.QuotaBytes = AttachmentTotalQuota
-	v.WriterWait = s.writerWait.Stats()
-	v.Checkpoint = s.checkpoint.Load()
-	stats := s.db.Stats()
-	v.OpenConnections, v.InUseConnections = stats.OpenConnections, stats.InUse
-	v.MaxConnections = stats.MaxOpenConnections
-	v.WaitCount, v.WaitMS = stats.WaitCount, stats.WaitDuration.Milliseconds()
-	return v, nil
 }

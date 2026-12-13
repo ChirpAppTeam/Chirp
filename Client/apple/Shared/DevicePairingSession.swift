@@ -1,335 +1,231 @@
 import ChirpMLS
+import CryptoKit
 import Foundation
-import LocalAuthentication
 import Observation
 
-/// The relay never decides whether an identity is trusted. Both native clients
-/// verify the signed transcript and the full vodozemac SAS with key confirmation.
-@MainActor @Observable
-final class DevicePairingSession: Identifiable {
-    nonisolated let id = UUID()
-    enum Role: Equatable { case newDevice, approvingDevice(importedImage: Bool) }
-    typealias Transport = @MainActor (String, Data) async throws -> DevicePairingState
-
-    let role: Role
-    let request: DevicePairingRequest
-    private(set) var decimals: [Int] = []
-    private(set) var localConfirmed = false
-    private(set) var peerConfirmed = false
-    private(set) var completed = false
-    private(set) var stopped = false
-    private(set) var isConfirming = false
-    private(set) var failure: String?
-    private(set) var approval: DevicePairingApproval?
-    private(set) var issuer = V5Device(accountKey: "", certificates: [])
-    private let identity: DeviceIdentityStore
-    private let scope: String
+@MainActor @Observable final class DevicePairingSession {
+    enum Purpose {
+        case friend(LocalDevice, VerificationOptions.Request)
+        case candidate(DeviceKeys, id: Data, tuple: Data)
+        case issuer(LocalDevice, candidate: Data)
+    }
+    enum Outcome { case trusted(TrustedDevice), child(LocalDevice), issued }
+    enum Phase { case waiting, comparing, confirming, finished, cancelled }
+    private(set) var phase = Phase.waiting
+    var roomLabelDraft: String?
+    private(set) var code: String?
+    let qr: String?
+    let id: Data
+    let api: APIClient
+    var request: VerificationOptions.Request? {
+        guard case .friend(_, let request) = purpose else { return nil }
+        return request
+    }
+    var isDevicePairing: Bool {
+        if case .friend = purpose { return false }
+        return true
+    }
+    var candidateID: Data? {
+        if case let .candidate(_, device, _) = purpose { return device }
+        return nil
+    }
+    private let purpose: Purpose
     private let native: MLSClient
-    private let transport: Transport
-    private let requireClock: @MainActor () throws -> Void
-    private let authorize: @MainActor () async throws -> Void
-    private let deadline: ContinuousClock.Instant
-    @ObservationIgnored private var isPolling = false
-    private var outbox: [DevicePairingAction] = []
-    private var receivedOffer: DevicePairingAction?
-    private var receivedReveal: DevicePairingAction?
-    private var receivedMAC: DevicePairingAction?
-    private var cryptographicComplete = false
-    private var approvalRequested = false
-    private var approvalQueued = false
-    private var permitEnrollment = true
-    private var mismatches = 0
-    private var transientFailure = false
+    let deadline: ContinuousClock.Instant
+    private let initial: Data?
+    private var certified: DeviceBundle?
+    private(set) var friend: TrustedDevice?
 
-    var safetyCode: String { decimals.map { String(format: "%04d", $0) }.joined(separator: " ") }
-    var importedImage: Bool { role == .approvingDevice(importedImage: true) }
-    var canConfirm: Bool { decimals.count == 3 && !localConfirmed && active && !isConfirming }
-    var active: Bool { !completed && !stopped }
-
-    private init(role: Role, request: DevicePairingRequest, identity: DeviceIdentityStore, native: MLSClient,
-                 transport: @escaping Transport, requireClock: @escaping @MainActor () throws -> Void,
-                 authorize: (@MainActor () async throws -> Void)?) {
-        self.role = role; self.request = request; self.identity = identity; scope = identity.currentScope
-        self.native = native; self.transport = transport
-        self.requireClock = requireClock
-        self.authorize = authorize ?? { try await Self.authenticateLocal() }
-        deadline = .now.advanced(by: .seconds(max(0, min(300, request.expirationDate.timeIntervalSinceNow))))
-    }
-
-    static func newDevice(identity: DeviceIdentityStore, authentication: AuthenticatedIdentitySetup, verifier: String,
-                          connection: ServerConnection, requireClock: @escaping @MainActor () throws -> Void, configuration: URLSessionConfiguration? = nil,
-                          transport: Transport? = nil) async throws -> DevicePairingSession {
-        ClientLog.shared.record(.identity, "newDevicePairing")
-        try requireClock()
-        let scope = identity.currentScope
-        let key = try identity.preparePairingKey()
-        var request = DevicePairingRequest(origin: authentication.origin, accountID: authentication.accountID,
-            accountKey: authentication.accountKey, deviceKey: key, nonce: V5Crypto.random().base64EncodedString(),
-            expiresAt: min(authentication.expiresAt - 3, Int64(Date().timeIntervalSince1970) + 297))
-        guard request.expiresAt > Int64(Date().timeIntervalSince1970) + 10 else { throw DevicePairingError.expired }
-        let native = try MLSClient(identity: "device-pairing-" + UUID().uuidString)
-        let result = try await security(native, ["action": "sas_start", "id": request.nonce, "context": request.context])
-        try requireClock()
-        guard let message = result.message,
-              let packet = try JSONSerialization.jsonObject(with: Data(message.utf8)) as? [String: String],
-              let commitment = packet["commitment"], packet["kind"] == "Request", identity.currentScope == scope else { throw V5IdentityError.invalid }
-        request.commitment = commitment; request.signature = try identity.signIdentityMessage(request.message)
-        try request.validate()
-        let post: Transport = transport ?? { path, body in
-            try await IdentitySetupAPI.post(path, connection: connection, body: body, configuration: configuration)
-        }
-        let session = DevicePairingSession(role: .newDevice, request: request, identity: identity, native: native,
-                                          transport: post, requireClock: requireClock, authorize: nil)
-        struct Start: Encodable { let setup_token: String; let code_verifier: String; let request: DevicePairingRequest }
-        let state = try await post("api/client/identity/pairing/start", JSONEncoder().encode(Start(setup_token: authentication.token, code_verifier: verifier, request: request)))
-        try session.checkActive(); try await session.receive(state)
-        return session
-    }
-
-    static func approvingDevice(code: String, identity: DeviceIdentityStore, connection: ServerConnection, importedImage: Bool,
-                                requireClock: @escaping @MainActor () throws -> Void, configuration: URLSessionConfiguration? = nil, transport: Transport? = nil,
-                                authorize: (@MainActor () async throws -> Void)? = nil) async throws -> DevicePairingSession {
-        ClientLog.shared.record(.identity, "openPairingRequest")
-        try requireClock()
-        let request = try DevicePairingRequest.parse(code), issuer = try identity.requireDevice()
-        guard request.origin == ServerAddress.identityOrigin(connection.passkeyOrigin),
-              identity.currentScope == request.origin + "|" + request.accountID,
-              issuer.accountKey == request.accountKey, identity.canEnroll,
-              issuer.certificates.count < V5Crypto.maxChain, issuer.leafKey != request.deviceKey else { throw V5IdentityError.untrusted }
-        let native = try MLSClient(identity: "device-pairing-" + UUID().uuidString)
-        let result = try await security(native, ["action": "sas_accept", "id": request.nonce, "context": request.context, "commitment": request.commitment])
-        try requireClock()
-        guard let message = result.message else { throw V5IdentityError.invalid }
-        let post: Transport = transport ?? { path, body in
-            try await IdentitySetupAPI.post(path, connection: connection, body: body, configuration: configuration)
-        }
-        let session = DevicePairingSession(role: .approvingDevice(importedImage: importedImage), request: request,
-            identity: identity, native: native, transport: post, requireClock: requireClock, authorize: authorize)
-        session.issuer = issuer
-        try session.enqueue("offer", payload: message)
-        do { try await session.flush() }
-        catch {
-            if Task.isCancelled {
-                session.stop()
-                throw CancellationError()
-            }
-            guard let networkError = error as? URLError else { throw error }
-            session.failure = networkError.localizedDescription
-            session.transientFailure = true
-        }
-        return session
-    }
-
-    func poll() async {
-        guard active, !isPolling, !isConfirming else { return }
-        isPolling = true; defer { isPolling = false }
-        do {
-            try checkActive(); try await flush()
-            guard active else { return }
-            let action = try signedAction(role == .newDevice ? "poll-new" : "poll-old")
-            let state = try await transport("api/client/identity/pairing/action", JSONEncoder().encode(action))
-            try checkActive(); try await receive(state); try await flush()
-            if transientFailure { failure = nil; transientFailure = false }
-        } catch { handle(error) }
-    }
-
-    // New-device confirmation is essential: a fresh device must not accept a
-    // replacement root supplied by a malicious server, even with valid signatures.
-    func confirmNewDevice() async {
-        ClientLog.shared.record(.identity, "confirmNewDevice")
-        guard role == .newDevice, canConfirm else { return }
-        isConfirming = true; defer { isConfirming = false }
-        guard await waitForPoll() else { return }
-        do { try checkActive(); try await confirm(); try await flush(); failure = nil }
-        catch { handle(error) }
-    }
-
-    func approve(enteredCode: String, canEnroll: Bool) async {
-        ClientLog.shared.record(.identity, "approveDevice")
-        guard role != .newDevice, canConfirm else { return }
-        isConfirming = true; defer { isConfirming = false }
-        guard await waitForPoll() else { return }
-        if importedImage && !Self.matches(enteredCode, decimals: decimals) {
-            mismatches += 1; failure = DevicePairingError.codeMismatch.localizedDescription
-            if mismatches >= 3 { stop() }
-            return
-        }
-        do {
-            try checkActive(); try await authorize(); try checkActive()
-            approvalRequested = true; permitEnrollment = canEnroll
-            try await confirm(); try await flush(); failure = nil
-        } catch { handle(error) }
-    }
-
-    static func matches(_ text: String, decimals: [Int]) -> Bool {
-        guard decimals.count == 3, text.utf8.allSatisfy({ (48...57).contains($0) || [9, 10, 13, 32, 45].contains($0) }) else { return false }
-        let digits = text.utf8.filter { (48...57).contains($0) }
-        return digits.count == 12 && String(decoding: digits, as: UTF8.self) == decimals.map { String(format: "%04d", $0) }.joined()
-    }
-
-    private func waitForPoll() async -> Bool {
-        while isPolling && active {
-            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
-        }
-        return active && !Task.isCancelled
-    }
-
-    func stopAtExpiration() async {
-        do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-        handle(DevicePairingError.expired)
-    }
-
-    func stop() {
-        ClientLog.shared.record(.identity, "stopPairing")
-        guard !stopped, !completed else { return }
-        // Cancellation is best effort; expiry and local teardown are mandatory.
-        let action = identity.currentScope == scope ? try? signedAction(role == .newDevice ? "cancel-new" : "cancel-old") : nil
-        stopped = true; outbox.removeAll(); decimals.removeAll()
-        let transport = transport, native = native
-        Task {
-            if let action { _ = try? await transport("api/client/identity/pairing/action", JSONEncoder().encode(action)) }
-            try? await native.clear()
+    private init(_ api: APIClient, _ id: Data, _ purpose: Purpose, _ initial: Data?, qr: String? = nil) throws {
+        guard id.count == 32 else { throw MLSError.invalid }
+        self.api = api; self.id = id; self.purpose = purpose; self.initial = initial; self.qr = qr
+        self.native = try MLSClient(sid: api.site.sid, origin: api.site.origin)
+        switch purpose {
+        case .friend: deadline = .now + .seconds(600)
+        default: deadline = .now + .seconds(300)
         }
     }
-
-    private func checkActive() throws {
+    static func verifyFriend(_ api: APIClient, own: LocalDevice, request: VerificationOptions.Request) async throws -> DevicePairingSession {
+        guard request.account != own.bundle.account, request.pin == nil || request.pin?.account == request.account else {
+            throw MLSError.rejected
+        }
+        if let id = request.invitationID {
+            guard request.pin != nil else { throw MLSError.rejected }
+            let wire = try await api.post("/sas/join", ["id": .bytes(id)]).blob
+            return try Self(api, id, .friend(own, request), wire)
+        }
+        var fields: [String: CBOR] = ["target": .bytes(request.account)]
+        if let pin = request.pin { fields["target_device"] = .bytes(pin.device) }
+        let id = try await api.post("/sas/open", fields).blob
+        return try Self(api, id, .friend(own, request), nil)
+    }
+    static func requestDevice(_ api: APIClient) async throws -> DevicePairingSession {
+        try await api.networkClock.verify()
+        let keys = try api.native.newDevice(), device = try MLSClient.randomID()
+        let tuple = try api.native.candidate(id: device, keys: keys)
+        let id = try await api.post("/sas/open", ["candidate": .bytes(tuple)]).blob
+        return try Self(api, id, .candidate(keys, id: device, tuple: tuple), nil, qr: PairingCode(id, candidate: tuple).string(api.site))
+    }
+    static func scanDevice(_ api: APIClient, own: LocalDevice, code: String) async throws -> DevicePairingSession {
+        try await api.networkClock.verify()
+        let qr = try PairingCode(code, site: api.site)
+        let tuple = try await api.post("/sas/join", ["id": .bytes(qr.session), "hash": .bytes(qr.fingerprint)]).blob
+        guard Data(SHA384.hash(data: tuple)) == qr.fingerprint else { throw MLSError.rejected }
+        return try Self(api, qr.session, .issuer(own, candidate: tuple), nil)
+    }
+    private func live() throws {
         try Task.checkCancellation()
-        try requireClock()
-        guard !stopped, identity.currentScope == scope, scope == request.origin + "|" + request.accountID else { throw DevicePairingError.scopeChanged }
-        let now = Int64(Date().timeIntervalSince1970)
-        guard ContinuousClock.now < deadline, now < request.expiresAt else { throw DevicePairingError.expired }
-        try request.validate(now: now)
+        guard phase != .cancelled, .now < deadline else { throw ClientFailure(.identityExpired) }
     }
 
-    private func signedAction(_ kind: String, payload: String = "") throws -> DevicePairingAction {
-        var action = DevicePairingAction(requestID: request.digest, action: kind, issuer: issuer, payload: payload)
-        action.signature = try identity.signIdentityMessage(action.message)
-        return action
+    func pairingPNG(at now: ContinuousClock.Instant = .now) throws -> Data {
+        guard phase == .waiting, now < deadline, let qr else { throw ClientFailure(.verificationEnded) }
+        return try DevicePairingImages.png(qr)
     }
-
-    private func enqueue(_ kind: String, payload: String) throws { outbox.append(try signedAction(kind, payload: payload)) }
-
-    private func flush() async throws {
-        while let action = outbox.first, active {
-            try checkActive()
-            let state = try await transport("api/client/identity/pairing/action", JSONEncoder().encode(action))
-            try checkActive(); outbox.removeFirst()
-            try await receive(state)
+    private func poll(watch: Bool) async throws -> CBOR {
+        try live()
+        var fields: [String: CBOR] = ["id": .bytes(id)]
+        if watch { fields["watch"] = .bool(true) }
+        do {
+            let msg = try await api.post("/sas/next", fields)
+            try live()
+            return msg
+        } catch let error as ClientFailure where error == ClientFailure(.denied, httpStatus: 403) {
+            throw ClientFailure(.verificationEnded)
         }
     }
-
-    private func receive(_ state: DevicePairingState) async throws {
-        try checkActive()
-        guard state.request == request else { throw V5IdentityError.changed }
-        try state.validate(expected: request)
-        if state.cancelled { throw DevicePairingError.cancelled }
-        if let offer = state.offer {
-            if issuer.leafKey.isEmpty { issuer = offer.issuer }
-            guard offer.issuer == issuer else { throw V5IdentityError.changed }
-            if role == .newDevice {
-                if let receivedOffer { guard receivedOffer == offer else { throw V5IdentityError.changed } }
-                else {
-                    let result = try await Self.security(native, ["action": "sas_receive", "id": request.nonce, "message": offer.payload])
-                    try checkActive(); receivedOffer = offer; try accept(result)
-                    guard let reveal = result.message else { throw V5IdentityError.invalid }
-                    try enqueue("reveal", payload: reveal)
+    // Keep the peer's confirmation tag queued until the user checks the code.
+    func watchFriendCancellation() async throws {
+        while friend != nil && phase == .comparing {
+            do {
+                let msg = try await poll(watch: true)
+                guard try msg.field("kind").string == "wait" else { throw MLSError.rejected }
+            } catch {
+                // A late watch can see the relay close after both tags were read.
+                guard phase == .comparing else { return }
+                throw error
+            }
+        }
+    }
+    private func next(_ kind: String) async throws -> Data {
+        while true {
+            let msg = try await poll(watch: false)
+            let k = try msg.field("kind").string
+            if k == "wait" { continue }
+            guard k == kind else { throw MLSError.rejected }
+            return try msg.field("wire").blob
+        }
+    }
+    private func send(_ wire: Data, kind: String = "flight") async throws {
+        try live()
+        try await api.post("/sas/send", ["id": .bytes(id), "kind": .text(kind), "wire": .bytes(wire)])
+    }
+    func exchange() async throws {
+        guard phase == .waiting else { throw MLSError.rejected }
+        let initiator: Bool
+        do {
+            switch purpose {
+            case let .friend(own, request):
+                let start = request.invitationID == nil
+                let wire: Data
+                if start { wire = try await next("peer") }
+                else if let initial { wire = initial } else { throw MLSError.invalid }
+                let peer = try DeviceBundle(CBOR.decode(wire))
+                let cert = try native.verify(peer)
+                guard peer.account != own.bundle.account, request.matches(TrustedDevice(peer, cert)) else {
+                    throw ClientFailure(.identityChanged)
                 }
+                try await api.requireCurrent(account: peer.account, device: cert.id, root: peer.root, fingerprint: cert.fingerprint)
+                try live(); friend = TrustedDevice(peer, cert)
+                if start { try await send(native.startSAS(own: own.bundle, peer: peer, keys: own.keys)) }
+                else { let first = try await next("flight"); try await send(native.replySAS(own: own.bundle, peer: peer, keys: own.keys, first: first)) }
+                initiator = start
+            case let .candidate(keys, _, tuple):
+                let issuer = try await DeviceBundle(CBOR.decode(next("peer")))
+                _ = try native.verify(issuer)
+                certified = issuer
+                try await send(native.startPairing(candidate: tuple, issuer: issuer, keys: keys, session: id))
+                initiator = true
+            case let .issuer(own, candidate):
+                let first = try await next("flight")
+                try await send(native.replyPairing(issuer: own.bundle, candidate: candidate, keys: own.keys, first: first, session: id))
+                initiator = false
             }
-        }
-        if role != .newDevice, let reveal = state.reveal {
-            if let receivedReveal { guard receivedReveal == reveal else { throw V5IdentityError.changed } }
-            else {
-                let result = try await Self.security(native, ["action": "sas_receive", "id": request.nonce, "message": reveal.payload])
-                try checkActive(); receivedReveal = reveal; try accept(result)
+            let input = try await next("flight")
+            try await send(native.receiveSAS(input))
+            if initiator {
+                let last = try await next("flight")
+                guard try native.receiveSAS(last).isEmpty else { throw MLSError.rejected }
             }
-        }
-        let peerMAC = role == .newDevice ? state.oldConfirmation : state.newConfirmation
-        if let peerMAC {
-            if let receivedMAC { guard receivedMAC == peerMAC else { throw V5IdentityError.changed } }
-            else {
-                let result = try await Self.security(native, ["action": "sas_receive", "id": request.nonce, "message": peerMAC.payload])
-                try checkActive(); receivedMAC = peerMAC; try accept(result); peerConfirmed = true
+            try live()
+            code = try native.sasCode(); phase = .comparing
+        } catch { cancel(); throw error }
+    }
+    // Check the live issuer before releasing consent for a new certificate.
+    // Already enrolled children are checked by their own device ID.
+    func checkedCandidate() throws -> PairingAttempt? {
+        guard case let .candidate(_, id, _) = purpose else { return nil }
+        guard let issuer = certified else { throw MLSError.rejected }
+        try DeviceIdentityStore.history(api.site, issuer.account).requireAllowed(native.verify(issuer).id)
+        return PairingAttempt(account: issuer.account, device: id)
+    }
+    func confirm() async throws -> Outcome {
+        try live()
+        guard phase == .comparing, let code else { throw MLSError.rejected }
+        if isDevicePairing { try api.networkClock.requireReady() }
+        phase = .confirming
+        do {
+            try await send(native.confirmSAS(code), kind: "tag")
+            let tag = try await next("tag")
+            let proof = try native.finishSAS(tag)
+            let outcome: Outcome
+            switch purpose {
+            case .friend:
+                guard let friend, proof == friend.fingerprint else { throw MLSError.rejected }
+                try await api.requireCurrent(account: friend.account, device: friend.id, root: friend.root, fingerprint: proof)
+                outcome = .trusted(friend)
+            case let .candidate(keys, device, _):
+                guard let issuer = certified else { throw MLSError.rejected }
+                let claim = try await next("claim")
+                outcome = .child(try await api.collectChild(claim: claim, keys: keys, id: device, issuer: issuer, proof: proof))
+            case let .issuer(old, candidate):
+                try await issueVerifiedChild(candidate, proof: proof, expected: old)
+                outcome = .issued
             }
-        }
-        try issueIfVerified()
-        if let signed = state.approval {
-            guard cryptographicComplete, localConfirmed, peerConfirmed else { throw V5IdentityError.untrusted }
-            let value = try JSONDecoder().decode(DevicePairingApproval.self, from: Data(signed.payload.utf8))
-            try value.validate(request: request, issuer: issuer)
-            approval = value; completed = true; failure = nil; transientFailure = false
-            try? await native.clear()
-        }
+            try live(); phase = .finished; self.code = nil; return outcome
+        } catch { cancel(); throw error }
     }
-
-    private func confirm() async throws {
-        let result = try await Self.security(native, ["action": "sas_confirm", "id": request.nonce])
-        try checkActive(); try accept(result)
-        guard let message = result.message else { throw V5IdentityError.invalid }
-        localConfirmed = true
-        try enqueue(role == .newDevice ? "new-confirm" : "old-confirm", payload: message)
-        try issueIfVerified()
+    private func issueVerifiedChild(_ candidate: Data, proof: Data, expected old: LocalDevice) async throws {
+        // FINISH returns the verified candidate hash and a one-use box key.
+        guard proof.count == 80, proof.prefix(48) == Data(SHA384.hash(data: candidate)) else { throw MLSError.rejected }
+        let v = try CBOR.decode(candidate).items
+        guard v.count == 8, try v[0].number == 6, try v[1].string == "pair-candidate",
+              try v[2].blob == api.site.sid, try v[3].string == api.site.origin else { throw MLSError.invalid }
+        let id = try v[4].blob
+        try api.networkClock.requireReady()
+        let auth = try await DeviceIdentityStore.authorize()
+        defer { auth.invalidate() }
+        let issuer = try DeviceIdentityStore.load(api.site, account: old.bundle.account, context: auth)
+        guard issuer.bundle == old.bundle else { throw MLSError.rejected }
+        let issuerCert = try native.verify(issuer.bundle)
+        try await api.requireCurrent(account: issuer.bundle.account, device: issuerCert.id, root: issuer.bundle.root, fingerprint: issuerCert.fingerprint)
+        try live()
+        try api.networkClock.requireReady()
+        let bundle = try native.issueChild(parent: issuer.bundle, keys: issuer.keys, device: id, publicKeys: v.suffix(3).map { try $0.blob })
+        guard let cert = bundle.chain.last, let box = try AES.GCM.seal(issuer.syncKey, using: SymmetricKey(data: proof.suffix(32)), authenticating: id).combined,
+              box.count == 60 else { throw MLSError.invalid }
+        // The transaction may commit even if either reply is lost or the app
+        // closes. Keep the exact public fingerprint until the owner checks it.
+        try DeviceIdentityStore.reviewPairing(api.site, account: issuer.bundle.account,
+                                              fingerprint: Data(SHA384.hash(data: cert)), keep: true)
+        try live()
+        let claim = try await api.post("/pair", ["cert": .bytes(cert), "box": .bytes(box)]).blob
+        guard claim.count == 32 else { throw MLSError.invalid }
+        try await send(claim, kind: "claim")
     }
-
-    private func issueIfVerified() throws {
-        guard role != .newDevice, cryptographicComplete, localConfirmed, peerConfirmed, approvalRequested, !approvalQueued else { return }
-        let device = try identity.issuePairedDevice(request, issuer: issuer, canEnroll: permitEnrollment)
-        let value = DevicePairingApproval(device: device)
-        try enqueue("approve", payload: String(decoding: JSONEncoder().encode(value), as: UTF8.self))
-        approvalQueued = true
+    func cancel() {
+        guard phase != .finished, phase != .cancelled else { return }
+        phase = .cancelled; code = nil; native.cancelSAS()
+        Task { [api, id] in _ = try? await api.post("/sas/cancel", ["id": .bytes(id)]) }
     }
-
-    private func accept(_ result: SecurityResult) throws {
-        if result.cancelled == true { throw DevicePairingError.cancelled }
-        if let values = result.decimals {
-            guard values.count == 3, values.allSatisfy({ (1000...9191).contains($0) }), decimals.isEmpty || decimals == values else { throw V5IdentityError.invalid }
-            decimals = values
-        }
-        if result.complete == true { cryptographicComplete = true }
-    }
-
-    private func handle(_ error: Error) {
-        ClientLog.shared.record(.identity, "devicePairing", outcome: .failed, failure: ClientFailure.capture(error))
-        guard active, !(error is CancellationError) else { return }
-        failure = error.localizedDescription
-        // A lost HTTP response may already have committed the immutable message.
-        // Keep the outbox for an exact retry; protocol errors fail closed.
-        if error is URLError { transientFailure = true; return }
-        if (error as? LAError)?.code == .userCancel { return }
-        stop()
-    }
-
-    private struct SecurityResult: Decodable {
-        let message: String?
-        let decimals: [Int]?
-        let complete: Bool?
-        let cancelled: Bool?
-    }
-    private static func security(_ native: MLSClient, _ parameters: [String: String]) async throws -> SecurityResult {
-        try JSONDecoder().decode(SecurityResult.self, from: await native.security(parameters))
-    }
-    private static func authenticateLocal() async throws {
-        let context = LAContext()
-        let reason: LocalizedMessage = "批准新设备访问此账号。请仅授权您本人持有的设备。"
-        try await LocalAuthenticationPrompt.verify(.deviceOwnerAuthentication, using: context, reason: reason.localized(in: AppLanguage.load().locale))
-    }
-
-    #if DEBUG
-    /// Offline visual fixture; it has no server or production identity and
-    /// cannot complete an authorization.
-    static func designPreview(identity: DeviceIdentityStore, authentication: AuthenticatedIdentitySetup) async throws -> DevicePairingSession {
-        let key = try identity.preparePairingKey()
-        var request = DevicePairingRequest(origin: authentication.origin, accountID: authentication.accountID,
-            accountKey: authentication.accountKey, deviceKey: key, nonce: V5Crypto.random().base64EncodedString(),
-            expiresAt: Int64(Date().timeIntervalSince1970) + 297)
-        let native = try MLSClient(identity: "pairing-preview-" + UUID().uuidString)
-        let result = try await security(native, ["action": "sas_start", "id": request.nonce, "context": request.context])
-        guard let message = result.message,
-              let packet = try JSONSerialization.jsonObject(with: Data(message.utf8)) as? [String: String],
-              let commitment = packet["commitment"] else { throw V5IdentityError.invalid }
-        request.commitment = commitment; request.signature = try identity.signIdentityMessage(request.message)
-        let snapshot = DevicePairingState(request: request)
-        return DevicePairingSession(role: .newDevice, request: request, identity: identity, native: native,
-            transport: { _, _ in snapshot }, requireClock: {}, authorize: nil)
-    }
-    #endif
 }

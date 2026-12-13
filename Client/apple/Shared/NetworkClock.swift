@@ -15,7 +15,7 @@ struct NetworkTimeSample: Sendable {
 @MainActor @Observable
 final class NetworkClock {
     enum Status: Equatable { case checking, ready, outOfSync(TimeInterval), unavailable }
-    private static let tolerance: TimeInterval = 2
+    static let tolerance: TimeInterval = 2
     private static let referenceLifetime: Duration = .seconds(900)
     private static let refreshInterval: Duration = .seconds(600)
     private static let retryInterval: Duration = .seconds(60)
@@ -72,6 +72,14 @@ final class NetworkClock {
     func isReadyNow() -> Bool {
         updateReading()
         return status == .ready
+    }
+
+    // Launch and reconnection can start before any view has taken a reading.
+    func verify() async throws {
+        try Task.checkCancellation()
+        await check()
+        try Task.checkCancellation()
+        try requireReady()
     }
 
     func requireReady() throws {

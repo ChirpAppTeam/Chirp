@@ -1,6 +1,0 @@
-{
-  "file": "Q0hJUlBLRVkAAQABAAEAAAAAAAMABLWWpF18ITTV1ELL7dE2rH1/LWkoEox2YzORTBcAAAF/O6DfITxh83PjS1CsYjzbf9jvK2M+czciCLUXlwyKkaU+2gDY4Qz5OzxZDmOREcrtHI/wIYtMpAZ19GZ81qUvOgUQZi+0jRcw3g13zrCByYOxw/wlW8u82oPdlH+LpjX+Cd7Gx7z0zzMz+m9GF3jCuMsnBl0tVkibfTRPsrLr2LniUT+qcAlZrgTufUPWyMZBaF/+rViD94rEwIIeF3HeE/qJNuZL/m1ZD2VcyA+nfOUEolgLJmEXQLqQXI0qiUASvSTfyFG44DmpfB+qASmmitFoQfTJ4ntTyTPtDyogWZzkIjiVgX2k5ioFR405Z2cfHM+YeqogkuHb5wY5pjw4yKUk2nA7Ga+9L5I4j8PmW6QFr63Jyv7x23f1U9Uj3xCwbBQDbC5Feka8uWXEwRCJm0ScLavrtQXkbJZX0I/Tz2ZmiZMaPhAnamHRk3pLGuKKPVVjxuUallD5SQCSX0oKe/5r2I8TRF3o+60ZYIg98xafP9j46OuRbySY63NOaunrW9g22y0GW1KNT245GlG2",
-  "notice": "Public deterministic test vector. Never use these keys, salt, nonce or password for a real identity.",
-  "password": " 公开测试 only public password 😀 ",
-  "payload": "{\"account_id\":\"member_public_fixture\",\"created_at\":\"2026-11-17T00:00:00Z\",\"identity_protocol\":\"chirp-mls-authenticated-v5\",\"payload_version\":1,\"root_algorithm\":\"Ed25519\",\"root_public_key\":\"6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=\",\"root_seed\":\"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\",\"service_origin\":\"https://fixture.test:443\",\"source_platform\":\"iOS\",\"username\":\"Fixture\"}"
-}

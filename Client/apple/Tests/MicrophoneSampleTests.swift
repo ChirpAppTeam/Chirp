@@ -7,6 +7,9 @@ import Testing
 #else
 @testable import Chirp
 import LiveKit
+#if os(iOS)
+import SwiftUI
+#endif
 #endif
 
 @Test(arguments: [false, true])
@@ -48,22 +51,94 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
     let sample = MicrophoneSample(), frame = Array(repeating: Float(0.25), count: 8_000)
     #expect(!sample.hasFrames)
     for _ in 0..<5 { sample.append(frame, sampleRate: 8_000) }
-    #expect(sample.hasFrames && sample.level > 0)
+    #expect(sample.hasFrames)
     let data = try #require(sample.finish(includeSample: true))
     #expect(data.count == 44 + 8_000 * 2 * 3)
     let player = try AVAudioPlayer(data: data)
     #expect(abs(player.duration - 3) < 0.01)
-    #expect(!sample.hasFrames && sample.level == 0)
+    #expect(!sample.hasFrames)
     sample.append(frame, sampleRate: 8_000)
-    #expect(sample.finish(includeSample: true) == nil && sample.level == 0)
+    #expect(sample.finish(includeSample: true) == nil)
 }
 
 @Test func aSilentMicrophoneFrameStillConfirmsThatCaptureIsRunning() {
     let sample = MicrophoneSample()
     sample.append(Array(repeating: 0, count: 480), sampleRate: 48_000)
-    #expect(sample.hasFrames && sample.level == 0)
+    #expect(sample.hasFrames)
     _ = sample.finish(includeSample: false)
     #expect(!sample.hasFrames)
+}
+
+@MainActor final class TestAudioHardware: CallAudioHardware {
+    var onEvent: (@MainActor @Sendable (CallAudioEvent) -> Void)?
+    var isTestPlaying = false
+    var recording = false
+    var failStop = false
+    private var devices = CallAudioSnapshot()
+    private(set) var recordingPreset: AudioPreset?
+
+    func acquireSettingsSession() async throws -> () -> Void { {} }
+    func setVoiceActivation(_ control: VoiceActivationControl) {}
+    func refresh() async { onEvent?(.devices(devices)) }
+    func selectInput(_ id: String) async throws { devices.inputID = id }
+    func selectOutput(_ id: String) async throws { devices.outputID = id }
+    func preferOutput(_ output: CallAudioOutput) async throws {
+        devices.route = switch output {
+        case .system: .other
+        case .speaker: .speaker
+        case .receiver: .receiver
+        }
+    }
+    func startTest(preset: AudioPreset) async throws {
+        recording = true
+        recordingPreset = preset
+    }
+    func finishTest(playSample: Bool) async throws {
+        if failStop { throw ClientFailure(.microphoneTestFailed) }
+        recording = false
+        isTestPlaying = playSample
+    }
+}
+
+@MainActor @Test func preCallAudioSelectionDoesNotCaptureAndCarriesIntoTheTest() async throws {
+    let hardware = TestAudioHardware(), audio = CallAudioController(hardware: hardware)
+    let release = try await audio.acquireSettingsSession()
+    defer { release() }
+    try await audio.selectInput("desk")
+    #if os(macOS)
+    try await audio.selectOutput("headphones")
+    #else
+    try await audio.preferOutput(.speaker)
+    #endif
+    #expect(!hardware.recording && audio.devices.inputID == "desk")
+    #if os(macOS)
+    #expect(audio.devices.outputID == "headphones")
+    #else
+    #expect(audio.output == .speaker)
+    #endif
+    try await audio.startTest(preset: .appleOnly)
+    #expect(hardware.recordingPreset == .appleOnly && audio.testPhase == .measuring)
+    await #expect(throws: ClientFailure(.audioControlBusy)) { try await audio.selectInput("system") }
+    try await audio.prepareForCall()
+    #expect(audio.testPhase == .idle && !hardware.recording && audio.devices.inputID == "desk")
+}
+
+@Test @MainActor func joiningWaitsForLocalCaptureAndPlaybackToStop() async throws {
+    let hardware = TestAudioHardware()
+    let audio = CallAudioController(hardware: hardware)
+    try await audio.startTest(preset: .appleOnly)
+    hardware.failStop = true
+    await #expect(throws: ClientFailure(.microphoneTestFailed)) { try await audio.prepareForCall() }
+    #expect(hardware.recording && audio.hasPendingWork)
+    hardware.failStop = false
+    try await audio.prepareForCall()
+    #expect(!hardware.recording && !audio.hasPendingWork)
+
+    try await audio.startTest(preset: .appleOnly)
+    await audio.cancelTest(playSample: true)?.value
+    #expect(hardware.isTestPlaying)
+    try await audio.prepareForCall()
+    #expect(!hardware.isTestPlaying && !audio.hasPendingWork)
 }
 
 #if os(iOS) && !SWIFT_PACKAGE
@@ -106,9 +181,8 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
             player = next
             return next
         })
-        let activation = VoiceActivationControl()
-        hardware.setVoiceActivation(activation)
         let audio = CallAudioController(hardware: hardware)
+        let activation = audio.voiceActivation.control
         #if os(iOS)
         let deactivations = Mutex(0)
         var transitionObserver: (any NSObjectProtocol)?
@@ -167,6 +241,38 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
     }
 
     #if os(iOS)
+    @Test func openingPreCallSettingsListsInputsWithoutStartingAudioAndRestoresPlayback() async throws {
+        let manager = AudioManager.shared
+        try manager.audioSession.chirpSetSpeakerOutputOverride(nil)
+        let session = AVAudioSession.sharedInstance()
+        try #require(!manager.isEngineRunning)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let permission = AVCaptureDevice.authorizationStatus(for: .audio)
+        let hardware = LiveKitAudioHardware(), audio = CallAudioController(hardware: hardware)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: MicrophoneTestView(audio: audio))
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        for _ in 0..<60 where audio.devices.inputs.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        try #require(audio.devices.inputs.contains { !$0.id.isEmpty })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(session.category == .playAndRecord)
+        #expect(!manager.isEngineRunning && !hardware.isTestPlaying && audio.testPhase == .idle)
+        #expect(AVCaptureDevice.authorizationStatus(for: .audio) == permission)
+        #expect(scene.activationState == .foregroundActive)
+
+        // A separate component starts listening while the settings are open.
+        // Its playback session should survive dismissal using its own category.
+        let listener = try manager.acquireSessionRequirement(.playbackOnly)
+        defer { try? listener.release() }
+        window.rootViewController = UIViewController()
+        for _ in 0..<60 where session.category != .playback { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(session.category == .playback)
+        #expect(!manager.isEngineRunning && !hardware.isTestPlaying)
+        #expect(AVCaptureDevice.authorizationStatus(for: .audio) == permission)
+    }
+
     @Test func receiverAndSpeakerWorkWhileListeningAndCapturing() async throws {
         let hardware = LiveKitAudioHardware()
         var snapshot = CallAudioSnapshot()
@@ -175,8 +281,14 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
         guard snapshot.supportsReceiver else { return }
         // Use the same session lifetime as the real settings view, before
         // joining a room or starting capture. No WebRTC engine is running.
-        let releaseSettings = try hardware.acquireSettingsSession()
+        let releaseSettings = try await hardware.acquireSettingsSession()
         defer { releaseSettings() }
+        await hardware.refresh()
+        let idleInputID = try #require(snapshot.inputs.first?.id)
+        try await hardware.selectInput(idleInputID)
+        await hardware.refresh()
+        #expect(snapshot.inputID == idleInputID && !AudioManager.shared.isEngineRunning)
+        try await hardware.selectInput("system")
         for output in [CallAudioOutput.speaker, .receiver, .speaker] {
             try await hardware.preferOutput(output)
             for _ in 0..<20 {
@@ -187,11 +299,6 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
             #expect(snapshot.route.output == output, "Idle selection did not reach \(output)")
             #expect(!AudioManager.shared.isEngineRunning)
         }
-        let idleInputID = try #require(snapshot.inputs.first?.id)
-        try await hardware.selectInput(idleInputID)
-        await hardware.refresh()
-        #expect(snapshot.inputID == idleInputID && !AudioManager.shared.isEngineRunning)
-        try await hardware.selectInput("system")
         let requirement = try AudioManager.shared.acquireSessionRequirement(.playbackOnly)
         do {
             for output in [CallAudioOutput.receiver, .speaker, .receiver] {
@@ -240,11 +347,60 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
 @Test func microphoneSampleNeverSerializesNonFiniteValuesAndDiscardingReturnsNoAudio() throws {
     let sample = MicrophoneSample()
     sample.append([.nan, .infinity, -.infinity, 9, -9], sampleRate: 48_000)
-    #expect(sample.level.isFinite)
-    #expect(sample.finish(includeSample: false) == nil && sample.level == 0)
+    let wav = try #require(sample.finish(includeSample: true))
+    #expect(Array(wav.dropFirst(44)) == [0, 0, 0, 0, 0, 0, 255, 127, 1, 128])
+    let discarded = MicrophoneSample()
+    discarded.append([0.5], sampleRate: 48_000)
+    #expect(discarded.finish(includeSample: false) == nil && !discarded.hasFrames)
     let changing = MicrophoneSample()
     changing.append(Array(repeating: 0.1, count: 8_000), sampleRate: 8_000)
     changing.append(Array(repeating: 0.2, count: 4_000), sampleRate: 16_000)
     let player = try AVAudioPlayer(data: #require(changing.finish(includeSample: true)))
     #expect(abs(player.duration - 0.25) < 0.01)
+}
+
+@MainActor private final class DelayedMicrophone: MicrophoneMedia {
+    var revokeCount = 0
+    var requests = [Bool]()
+    var beforeOpening: (() -> Void)?
+    var acceptedLateOpen = false
+
+    func revokeMicrophone() { revokeCount += 1 }
+
+    func setMicrophone(enabled: Bool, authorized: @escaping @MainActor () -> Bool) async throws {
+        requests.append(enabled)
+        if enabled {
+            beforeOpening?()
+            // Simulate a delayed SDK callback which ignores task cancellation.
+            await Task.yield()
+            acceptedLateOpen = authorized()
+        }
+    }
+}
+
+@MainActor @Test(arguments: [false, true])
+func windowCloseRevokesPendingPermissionAndTrackPublication(duringPermission: Bool) async {
+    let changes = MicrophoneChanges()
+    let media = DelayedMicrophone()
+    await withCheckedContinuation { done in
+        let close = {
+            changes.apply(.mute, to: media, authorize: {
+                Issue.record("Muting must never ask for permission")
+            }, permitted: { false }, finish: { failure in
+                #expect(failure == nil)
+                done.resume()
+            })
+            #expect(media.revokeCount == 1)
+        }
+        if !duringPermission { media.beforeOpening = close }
+        changes.apply(.unmute, to: media, authorize: {
+            if duringPermission { close() }
+            await Task.yield()
+        }, permitted: { true }, finish: { _ in
+            Issue.record("A superseded unmute must not update the UI")
+        })
+    }
+    media.beforeOpening = nil
+    #expect(media.requests == (duringPermission ? [false] : [true, false]))
+    #expect(!media.acceptedLateOpen)
 }

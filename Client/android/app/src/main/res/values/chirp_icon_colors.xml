@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="chirp_icon_background">#FFCFE7EF</color>
+    <color name="chirp_icon_ink">#FF23323A</color>
+    <color name="chirp_splash_background">#FFF6FAFA</color>
+</resources>

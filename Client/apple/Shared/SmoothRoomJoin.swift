@@ -1,413 +1,350 @@
-import Foundation
 import ChirpMLS
+import Foundation
+import Observation
 
-struct JoinConsent: Codable, Equatable, Sendable {
-    let base: UInt64, groupID: String, roster: String, entrant: String, firstSlot: Int32
-    let identity: String, version: Int64, expires: Int64, approved: Bool
-    var signature = ""
-    enum CodingKeys: String, CodingKey {
-        case base = "base_generation", groupID = "group_id", roster = "roster_hash", firstSlot = "first_slot", expires = "expires_at"
-        case entrant, identity, version, approved, signature
+private let voiceProfile = CBOR.text("chirp-voice-tree-v1")
+
+struct RoomAdmission: Equatable, Sendable {
+    let roomID: String
+    let entry: Data
+    var entryID: String { entry.hexString }
+    var fields: [String: CBOR] { ["room": .text(roomID), "entry_id": .text(entryID)] }
+}
+
+struct RoomSwitchRequest {
+    let source: RoomAdmission
+    let target: LobbyRoom
+    let password: String
+
+    var confirmationMessage: LocalizedMessage {
+        "离开会清空本房聊天和草稿，并停止附件传输。随后会申请静音加入「\(target.name)」。若目标房满员、密码更改或站点开始维护，可能无法加入。离开后即使取消申请，返回原房也需重新加入。"
     }
-    var message: Data {
-        V5Crypto.message("Chirp smooth join consent v1", [String(base), groupID, roster, entrant, String(firstSlot), identity,
-                                                          String(version), String(expires), String(approved)])
-    }
-    func validate(target: JoinTarget, signer: String, leafKey: String, now: Int64) throws {
-        guard base == target.base, groupID == target.groupID, roster == target.roster, entrant == target.entrant,
-              firstSlot == target.slot, identity == signer, version >= 0, expires > now, expires <= now + 120 else { throw V5IdentityError.invalid }
-        try V5Crypto.verify(key: leafKey, signature: signature, message: message)
+
+    func validate(current: RoomAdmission?, destination: LobbyRoom?, maintenance: Bool) throws {
+        guard !maintenance else { throw ClientFailure(.maintenance) }
+        guard current == source, target.id != source.roomID, let destination,
+              destination.id == target.id, destination.name == target.name,
+              destination.passwordRequired == target.passwordRequired else { throw ClientFailure(.groupStateChanged) }
+        guard destination.canRequestPlace else { throw ClientFailure(.roomFull) }
     }
 }
 
-struct JoinCandidate: Decodable, Sendable {
-    let generation: UInt64, entrant: String, firstSlot: Int32, phase: String, leader: String, members: [MLSPeer]
-    let consents: [String: JoinConsent]?, welcome: String?, confirmation: String?
-    enum CodingKeys: String, CodingKey { case generation, entrant, firstSlot = "first_slot", phase, leader, members, consents, welcome, confirmation }
-}
+/// A read-only check belongs to the target page or password sheet that started it.
+@MainActor @Observable final class RoomSwitchPreview {
+    private(set) var checking: RoomSwitchRequest?
+    var confirmation: RoomSwitchRequest?
+    @ObservationIgnored private var task: Task<Void, Never>?
 
-enum AdmissionProgress: Equatable {
-    case preparing
-    case queued(position: Int, deadline: ContinuousClock.Instant)
-    case full(retryAt: ContinuousClock.Instant, deadline: ContinuousClock.Instant)
-    case candidate(String)
-    case fallback(deadline: ContinuousClock.Instant, rejected: Bool)
-    case committing
-}
-
-typealias AdmissionUpdate = @MainActor (AdmissionProgress) async throws -> Void
-
-struct JoinQueueWait: Equatable, Sendable {
-    let position: Int
-    let retry: Duration
-}
-
-struct JoinReply: Decodable {
-    let roomID: String, protocolName: String, serverID: String, sessionID: String, generation: UInt64, status: String
-    let candidate: JoinCandidate?, rotationRevision: UInt64?, committed: GroupSnapshot?
-    let queue: JoinQueueWait?
-    enum CodingKeys: String, CodingKey {
-        case roomID = "room_id", protocolName = "protocol", serverID = "server_id", sessionID = "session_id", generation
-        case status = "join_status", candidate = "join_candidate", rotationRevision = "rotation_revision"
-        case position = "queue_position", retry = "retry_after_ms", idle = "queue_idle_ms"
-    }
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        roomID = try c.decode(String.self, forKey: .roomID); protocolName = try c.decode(String.self, forKey: .protocolName)
-        serverID = try c.decode(String.self, forKey: .serverID); sessionID = try c.decode(String.self, forKey: .sessionID)
-        generation = try c.decode(UInt64.self, forKey: .generation); status = try c.decode(String.self, forKey: .status)
-        rotationRevision = try c.decodeIfPresent(UInt64.self, forKey: .rotationRevision)
-        candidate = try c.decodeIfPresent(JoinCandidate.self, forKey: .candidate)
-        committed = status == "committed" ? try GroupSnapshot(from: decoder) : nil
-        if status == "busy" {
-            let position = try c.decode(Int.self, forKey: .position)
-            let retry = try c.decode(Int.self, forKey: .retry)
-            let idle = try c.decode(Int.self, forKey: .idle)
-            guard (1...64).contains(position), retry > 0, retry < idle, candidate == nil else {
-                throw ClientFailure(.invalidGroupResponse)
+    func start(_ request: RoomSwitchRequest, preflight: @escaping @MainActor () async throws -> Void,
+               failed: @escaping @MainActor (Error) -> Void) {
+        guard checking == nil, confirmation == nil else { return }
+        checking = request
+        task = Task {
+            do {
+                try await preflight()
+                guard !Task.isCancelled else { return }
+                confirmation = request
+            } catch {
+                guard !Task.isCancelled else { return }
+                failed(error)
             }
-            queue = JoinQueueWait(position: position, retry: .milliseconds(retry))
+            checking = nil
+            task = nil
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        checking = nil
+        confirmation = nil
+    }
+}
+
+extension APIClient {
+    struct RoomPreflight {
+        fileprivate let connection: APIClient
+        fileprivate let room: String
+        fileprivate let fields: [String: CBOR]
+    }
+
+    /// This request never reserves a place, even while the caller is still in another room.
+    func preflight(room: String, password: String) async throws -> RoomPreflight {
+        var request: [String: CBOR] = ["room": .text(room), "voice_profile": voiceProfile]
+        if !password.isEmpty { request["password"] = .text(password) }
+        try await post("/room/preflight", request)
+        try Task.checkCancellation()
+        return RoomPreflight(connection: self, room: room, fields: request)
+    }
+
+    func reserve(room: String, password: String) async throws -> RoomAdmission {
+        try await reserve(preflight(room: room, password: password))
+    }
+
+    func reserve(_ request: RoomPreflight) async throws -> RoomAdmission {
+        guard request.connection === self else { throw ClientFailure(.groupStateChanged) }
+        try Task.checkCancellation()
+        // Once the write starts, keep its receipt even on cancellation. Only
+        // that exact entry may be released, including if promotion won.
+        let entry = try await Task { try await post("/room/reserve", request.fields).string }.value
+        let admission = try RoomAdmission(roomID: request.room, entry: Data(hex: entry, count: 32))
+        if Task.isCancelled {
+            _ = try await Task { try await leaveRoom(admission) }.value
+            throw CancellationError()
+        }
+        return admission
+    }
+}
+
+enum TrustResult: String, Sendable {
+    case trusted, missing, unavailable
+}
+
+struct WaitingRequest: Identifiable, Equatable, Sendable {
+    enum Status: String, Sendable { case checking, verification, queued, preparing }
+
+    struct Pair: Equatable, Sendable {
+        let member: RoomMember
+        let memberResult: TrustResult?
+        let waitingResult: TrustResult?
+        var needsVerification: Bool { memberResult == .missing || waitingResult == .missing }
+        var complete: Bool { memberResult == .trusted && waitingResult == .trusted }
+
+        init(_ row: CBOR, members: [RoomMember]) throws {
+            let entry = try Data(hex: row.field("peer").string, count: 32)
+            guard case .map(let fields) = row,
+                  Set(fields.keys).isSubset(of: ["peer", "member_result", "waiting_result"]),
+                  let member = members.first(where: { $0.entry == entry })
+            else { throw MLSError.invalid }
+            self.member = member
+            func result(_ key: String) throws -> TrustResult? {
+                guard let value = fields[key] else { return nil }
+                guard let result = try TrustResult(rawValue: value.string) else { throw MLSError.invalid }
+                return result
+            }
+            memberResult = try result("member_result")
+            waitingResult = try result("waiting_result")
+        }
+    }
+
+    let applicant: RoomMember
+    let status: Status
+    let pairs: [Pair]
+    let expires: ContinuousClock.Instant
+    let expiring: Bool
+    var id: Data { applicant.entry }
+
+    init(_ row: CBOR, members: [RoomMember], now: ContinuousClock.Instant) throws {
+        applicant = try RoomMember(row)
+        guard !applicant.admitted, case .map(let fields) = row,
+              Set(fields.keys) == ["entry_id", "account", "device", "admitted", "status", "pairs", "expires_in_ms", "expiring"],
+              let status = try Status(rawValue: row.field("status").string),
+              // Go expresses the underlying interval as signed nanoseconds.
+              let ms = try Int64(exactly: row.field("expires_in_ms").number), ms <= Int64.max / 1_000_000
+        else { throw MLSError.invalid }
+        self.status = status
+        pairs = try row.field("pairs").items.map { try Pair($0, members: members) }
+        expires = now + .milliseconds(ms)
+        expiring = try row.field("expiring").flag
+    }
+
+    // A formal recipient sees just its own pair. The aggregate can reflect
+    // missing trust elsewhere, but cannot contradict the visible results.
+    func validate(visible: [RoomMember], total: Int, preparing: Bool) throws {
+        guard pairs.count == visible.count, zip(pairs, visible).allSatisfy({ $0.member.sameDevice(as: $1) }),
+              (status == .preparing) == preparing else { throw MLSError.invalid }
+        let missing = pairs.contains(where: \.needsVerification)
+        let complete = total > 0 && pairs.allSatisfy(\.complete)
+        switch status {
+        case .preparing: guard total == 0 || complete else { throw MLSError.invalid }
+        case .verification: guard missing || visible.count < total else { throw MLSError.invalid }
+        case .queued: guard complete else { throw MLSError.invalid }
+        case .checking: guard !missing, !complete || visible.count < total else { throw MLSError.invalid }
+        }
+    }
+}
+
+extension WaitingRequest {
+    var progress: LocalizedMessage { "已完成 \(pairs.filter(\.complete).count)/\(pairs.count)" }
+
+    // Only the applicant sees every pair. Members receive one pair and the
+    // aggregate status, so they cannot infer a count or name other participants.
+    var delayReason: LocalizedMessage? {
+        switch status {
+        case .queued: "已完成核验，正在排队等待房间开始协商。"
+        case .checking where pairs.isEmpty: "正在等待首位成员加入。"
+        case .checking where pairs.contains(where: { $0.memberResult == .unavailable || $0.waitingResult == .unavailable }):
+            "设备授权暂不可用，正在等待更新。"
+        case .checking: "正在等待成员回应"
+        case .verification, .preparing: nil
+        }
+    }
+}
+
+extension WaitingRequest.Pair {
+    func detail(forApplicant: Bool) -> LocalizedMessage {
+        if complete { return forApplicant ? "双方已完成核验" : "你已完成，等待其他成员" }
+        func result(_ value: TrustResult?) -> LocalizedMessage {
+            switch value {
+            case .trusted: "已信任"
+            case .missing: "需核验"
+            case .unavailable: "授权暂不可用"
+            case nil: "未回应"
+            }
+        }
+        let mine = result(forApplicant ? waitingResult : memberResult)
+        let theirs = result(forApplicant ? memberResult : waitingResult)
+        return "本机 \(mine) · 对方 \(theirs)"
+    }
+}
+
+struct GroupSnapshot {
+    enum Kind: String { case first, rebuild, rotate, add }
+
+    let session: Data
+    let revision: UInt64
+    let members: [RoomMember]
+    let requests: [WaitingRequest]
+    let reservations: [RoomMember]
+    let target: [RoomMember]
+    let kind: Kind?
+    let candidate: String
+    let active: String
+    let hash: Data?
+    let verifyReady: Bool
+    // Only an ordered decision carries this value. Even zero is distinct
+    // from a snapshot, which cannot authorize activation.
+    let switchGrace: Duration?
+
+    private static func formalMembers(_ value: CBOR) throws -> [RoomMember] {
+        try value.field("members").items.map { row in
+            guard case .map(let fields) = row,
+                  Set(fields.keys).isSubset(of: ["entry_id", "account", "device", "admitted", "alias"])
+            else { throw MLSError.invalid }
+            let member = try RoomMember(row)
+            guard member.admitted else { throw MLSError.invalid }
+            return member
+        }
+    }
+
+    init(switchEvent event: CBOR, after previous: GroupSnapshot) throws {
+        guard case .map(let fields) = event, fields["kind"] == .text("switch"),
+              Set(fields.keys).isSubset(of: ["kind", "session", "roster_revision", "round", "candidate_kind",
+                                             "target", "members", "hash", "base", "old_receive_ms"]),
+              let kind = previous.kind, previous.verifyReady,
+              fields["candidate_kind"] == .text(kind.rawValue), fields["round"] == .text(previous.candidate),
+              fields["session"] == .bytes(previous.session),
+              fields["base"] == (previous.active.isEmpty ? nil : .text(previous.active)),
+              fields["target"] == .array(previous.target.map { .text($0.entry.hexString) })
+        else { throw MLSError.rejected }
+        let ms = try fields["old_receive_ms"]?.number
+        let digest = try event.field("hash").blob
+        let formal = try Self.formalMembers(event)
+        let aliases = formal.compactMap(\.alias)
+        guard digest.count == 48, formal.count == previous.target.count,
+              zip(formal, previous.target).allSatisfy({ $0.sameDevice(as: $1) }),
+              Set(aliases).count == aliases.count,
+              ms.map({ !previous.active.isEmpty && (1...1000).contains($0) }) ?? true
+        else { throw MLSError.rejected }
+        session = previous.session
+        revision = try event.field("roster_revision").number
+        let promoted = kind == .first || kind == .add
+        guard promoted ? (previous.revision < .max && revision == previous.revision + 1) : revision == previous.revision
+        else { throw MLSError.rejected }
+        members = formal
+        // Reports belong to the old revision. Keep the other reservation IDs
+        // for pending saves and muted reminders until the new reports arrive.
+        reservations = previous.reservations.filter { waiting in
+            !formal.contains { $0.entry == waiting.entry }
+        }
+        requests = promoted ? [] : previous.requests
+        active = previous.candidate
+        hash = digest
+        switchGrace = .milliseconds(Int(ms ?? 0))
+        self.kind = nil
+        candidate = ""
+        target = []
+        verifyReady = false
+    }
+
+    init(_ value: CBOR, now: ContinuousClock.Instant = .now) throws {
+        guard case .map(let fields) = value, fields["voice_profile"] == voiceProfile,
+              Set(fields.keys).isSubset(of: ["voice_profile", "session", "roster_revision", "members", "waiting",
+                                             "active", "hash", "candidate", "candidate_kind",
+                                             "target", "creator", "base", "verify_ready"]) else { throw MLSError.invalid }
+        session = try value.field("session").blob
+        revision = try value.field("roster_revision").number
+        let formal = try Self.formalMembers(value)
+        members = formal
+        requests = try value.field("waiting").items.map { try WaitingRequest($0, members: formal, now: now) }
+        reservations = requests.map(\.applicant)
+        let all = members + reservations
+        let aliases = members.compactMap(\.alias)
+        func ordered(_ rows: [RoomMember]) -> Bool {
+            zip(rows, rows.dropFirst()).allSatisfy { $0.entry.lexicographicallyPrecedes($1.entry) }
+        }
+        guard session.count == 32, revision > 0, (1...10).contains(all.count),
+              ordered(members), ordered(reservations),
+              Set(all.map(\.entry)).count == all.count, Set(all.map(\.account)).count == all.count,
+              Set(all.map(\.device)).count == all.count, Set(aliases).count == aliases.count else { throw MLSError.invalid }
+
+        hash = try fields["hash"]?.blob
+        if let id = try fields["active"]?.string {
+            _ = try Data(hex: id, count: 32)
+            guard !members.isEmpty, hash?.count == 48 else {
+                throw MLSError.invalid
+            }
+            active = id
         } else {
-            guard !c.contains(.position), !c.contains(.retry), !c.contains(.idle) else { throw ClientFailure(.invalidGroupResponse) }
-            queue = nil
+            guard hash == nil else { throw MLSError.invalid }
+            active = ""
         }
-    }
-}
+        switchGrace = nil
 
-struct JoinTarget {
-    let roomID: String, serverID: String, sessionID: String, base: UInt64, generation: UInt64
-    let entrant: String, roster: String, slot: Int32
-    var groupID: String { "\(roomID)/\(serverID)/\(sessionID)/\(generation)" }
-}
-
-// Candidate proofs and MLS materials have no access to an active media adapter.
-@MainActor
-final class SmoothJoinRound {
-    let target: JoinTarget
-    let policy: V5RoomPolicy
-    let binding: V5EntryBinding
-    let native: MLSClient
-    let social: SocialIdentity
-    let device: DeviceIdentityStore
-    let resident: Bool
-    let observation = UUID()
-    let deadline = ContinuousClock.now.advanced(by: .seconds(18))
-    private var observed = false
-    private var vote: JoinConsent?
-    private(set) var consents: [String: JoinConsent] = [:]
-    private(set) var package = "", confirmation = ""
-    private var welcome = ""
-    private(set) var acknowledged = false
-    private(set) var lifetime = KeyLifetime()
-
-    init(roomID: String, serverID: String, sessionID: String, base: UInt64, candidate: JoinCandidate,
-         policy: V5RoomPolicy, binding: V5EntryBinding, native: MLSClient, social: SocialIdentity, device: DeviceIdentityStore, resident: Bool) throws {
-        try policy.validate()
-        guard roomID == policy.roomID, !sessionID.isEmpty, !serverID.isEmpty, base > 0,
-              candidate.generation > base, (0...1).contains(candidate.firstSlot) else { throw V5IdentityError.invalid }
-        self.policy = policy; self.binding = binding; self.native = native; self.social = social; self.device = device; self.resident = resident
-        target = JoinTarget(roomID: roomID, serverID: serverID, sessionID: sessionID, base: base, generation: candidate.generation,
-                            entrant: candidate.entrant, roster: V5Crypto.rosterHash(candidate.members.compactMap(\.binding)), slot: candidate.firstSlot)
-        try validateMembers(candidate.members, leader: candidate.leader)
+        guard let id = try fields["candidate"]?.string else {
+            guard ["candidate_kind", "creator", "target", "base", "verify_ready"].allSatisfy({ fields[$0] == nil })
+            else { throw MLSError.invalid }
+            candidate = ""
+            kind = nil
+            target = []
+            verifyReady = false
+            return
+        }
+        _ = try Data(hex: id, count: 32)
+        candidate = id
+        guard fields["verify_ready"] == nil || fields["verify_ready"] == .bool(true) else { throw MLSError.invalid }
+        verifyReady = fields["verify_ready"] != nil
+        let base = try fields["base"]?.string
+        kind = try Kind(rawValue: value.field("candidate_kind").string)
+        switch kind {
+        case .first where members.isEmpty && reservations.count == 1 && base == nil:
+            target = reservations
+        case .rebuild where active.isEmpty && base == nil:
+            target = members
+        case .rotate where !active.isEmpty && base == active:
+            target = members
+        case .add where !members.isEmpty && base == (active.isEmpty ? nil : active):
+            let selected = requests.filter { $0.status == .preparing }
+            guard selected.count == 1 else { throw MLSError.invalid }
+            target = (members + [selected[0].applicant]).sorted { $0.entry.lexicographicallyPrecedes($1.entry) }
+        default: throw MLSError.invalid
+        }
+        guard id != active, let first = target.first, try value.field("creator").string == first.entry.hexString,
+              try value.field("target").items == target.map({ .text($0.entry.hexString) }) else { throw MLSError.invalid }
     }
 
-    func request(_ op: String, entryID: String) -> GroupRequest {
-        GroupRequest(roomID: target.roomID, entryID: entryID, serverID: target.serverID, sessionID: target.sessionID,
-                     generation: target.base, operation: op, joinGeneration: target.generation)
-    }
-    func release() { social.releaseCandidate(observation) }
-
-    private func validateMembers(_ peers: [MLSPeer], leader: String) throws {
-        let ids = peers.map(\.identity)
-        guard peers.count >= 2, ids == ids.sorted(), ids.first == leader, ids.contains(target.entrant),
-              (binding.identity != target.entrant) == resident, peers.first(where: { $0.identity == binding.identity })?.binding == binding,
-              Set(peers.map(\.publicKey)).count == peers.count, V5Crypto.rosterHash(peers.compactMap(\.binding)) == target.roster else { throw V5IdentityError.changed }
-        _ = try V5Crypto.validateRoster(peers, policy: policy, groupID: target.groupID, epoch: 0)
-    }
-
-    // The coordinator omits KeyPackage bytes after publishing the Welcome. Its signed offers remain.
-    private func validatePublishedOffers(_ peers: [MLSPeer], confirmation: String) throws {
-        _ = try V5Crypto.bytes(confirmation, count: 32)
-        for peer in peers {
-            guard let offer = peer.offer, offer.groupID == target.groupID, offer.keyEpoch == 0,
-                  offer.policyHash == policy.digest, offer.rosterHash == target.roster else { throw V5IdentityError.invalid }
-            _ = try V5Crypto.bytes(offer.keyPackageHash, count: 32)
-            try V5Crypto.verify(key: peer.publicKey, signature: offer.signature, message: offer.message)
-            if let ready = peer.ready {
-                guard ready.groupID == target.groupID, ready.keyEpoch == 0, ready.policyHash == policy.digest,
-                      ready.rosterHash == target.roster, ready.confirmation == confirmation else { throw V5IdentityError.invalid }
-                try V5Crypto.verify(key: peer.publicKey, signature: ready.signature, message: ready.message)
+    func recipient(_ entry: Data) throws -> RoomMember {
+        if let me = members.first(where: { $0.entry == entry }) {
+            guard kind != .add || !active.isEmpty else { throw MLSError.rejected }
+            for request in requests {
+                try request.validate(visible: [me], total: members.count, preparing: target.contains(request.applicant))
             }
+            return me
         }
+        guard requests.count == 1, let request = requests.first, request.id == entry,
+              active.isEmpty, members.allSatisfy({ $0.alias == nil }),
+              target.isEmpty || target.contains(request.applicant) else { throw MLSError.rejected }
+        try request.validate(visible: members, total: members.count, preparing: !target.isEmpty)
+        return request.applicant
     }
-
-    func locallyApproved(_ peers: [MLSPeer]) throws -> Bool {
-        guard social.voiceAllowed, social.failure == nil else { throw V5IdentityError.expired }
-        var approved = true
-        for peer in peers {
-            let account = MemberProfile.memberID(for: peer.identity)
-            guard let device = peer.binding?.device, social.deviceAuthorized(device), !social.blocked(accountID: account, device: device) else { throw V5IdentityError.untrusted }
-            if peer.identity != binding.identity && !social.hasTrustRecord(accountID: account, device: device) { approved = false }
-        }
-        return approved
-    }
-
-    func step(_ c: JoinCandidate, entryID: String, current: GroupSnapshot?) async throws -> GroupRequest? {
-        try Task.checkCancellation()
-        guard deadline > .now, c.generation == target.generation, c.entrant == target.entrant, c.firstSlot == target.slot,
-              ["trust", "finishing_rotation", "collecting", "welcoming", "confirming", "ready"].contains(c.phase) else { throw ClientFailure(.groupMembershipLost) }
-        try validateMembers(c.members, leader: c.leader)
-        if let current {
-            let epoch = current.rotation.flatMap { $0.phase == "switching" ? $0.epoch : nil } ?? current.keyEpoch ?? 0
-            guard current.generation == target.base, current.sessionID == target.sessionID, current.serverID == target.serverID,
-                  target.slot == (current.slot(for: epoch) ^ 1),
-                  Set(c.members.filter { $0.identity != c.entrant }.compactMap { $0.binding?.digest }) == current.rosterBindings else { throw V5IdentityError.changed }
-        }
-        let now = Int64(Date().timeIntervalSince1970)
-        let votes = c.consents ?? [:]
-        guard Set(votes.keys).isSubset(of: c.members.map(\.identity)), c.phase == "trust" || votes.count == c.members.count else { throw V5IdentityError.invalid }
-        for peer in c.members {
-            if let v = votes[peer.identity] { try v.validate(target: target, signer: peer.identity, leafKey: peer.binding!.device.leafKey, now: now); guard v.approved else { throw V5IdentityError.untrusted } }
-        }
-        if !observed { try await social.observeCandidate(observation, members: c.members); observed = true }
-        try Task.checkCancellation()
-        guard deadline > .now else { throw ClientFailure(.groupUpdateTimedOut) }
-        let approved = try locallyApproved(c.members)
-        if vote?.approved != approved {
-            var v = JoinConsent(base: target.base, groupID: target.groupID, roster: target.roster, entrant: target.entrant,
-                                firstSlot: target.slot, identity: binding.identity, version: social.verifiedSocialVersion, expires: now + 90, approved: approved)
-            v.signature = try device.signIdentityMessage(v.message); vote = v
-        }
-        if votes[binding.identity] != vote {
-            var r = request("admit_consent", entryID: entryID); r.consent = vote; return r
-        }
-        guard approved, c.phase != "trust", c.phase != "finishing_rotation", current?.rotation == nil else { return nil }
-        consents = votes
-        guard let own = c.members.first(where: { $0.identity == binding.identity }) else { throw V5IdentityError.changed }
-        if c.phase == "collecting" {
-            if package.isEmpty { package = try await (resident ? native.stagedKeyPackage() : native.keyPackage()) }
-            if !own.keyPackage.isEmpty { guard package == own.keyPackage else { throw V5IdentityError.changed }; return nil }
-            guard let bytes = Data(base64Encoded: package) else { throw V5IdentityError.invalid }
-            var offer = V5RoundProof(groupID: target.groupID, keyEpoch: 0, policyHash: policy.digest, rosterHash: target.roster, keyPackageHash: V5Crypto.hash(bytes))
-            offer.signature = try await native.sign(offer.message)
-            var r = request("admit_package", entryID: entryID); r.keyPackage = package; r.offer = offer; return r
-        }
-        guard let bytes = Data(base64Encoded: package), !bytes.isEmpty,
-              own.offer?.keyPackageHash == V5Crypto.hash(bytes) else { throw V5IdentityError.changed }
-        if c.phase == "welcoming" {
-            guard own.keyPackage == package, c.members.allSatisfy({ !$0.keyPackage.isEmpty }) else { throw V5IdentityError.changed }
-        } else {
-            try validatePublishedOffers(c.members, confirmation: c.confirmation ?? "")
-        }
-        if c.phase == "welcoming" && c.leader != binding.identity { return nil }
-        if confirmation.isEmpty {
-            try await native.approve(groupID: target.groupID, members: c.members, authorizationHash: social.authorizationHash(for: c.members))
-            lifetime.begin()
-            if c.phase == "welcoming" {
-                let result = try await (resident ? native.createStaged(groupID: target.groupID, members: c.members, keyEpoch: 0) : native.create(groupID: target.groupID, members: c.members))
-                welcome = result.welcome; confirmation = result.confirmation
-            } else {
-                guard let welcome = c.welcome, !welcome.isEmpty else { throw V5IdentityError.invalid }
-                confirmation = try await (resident ? native.joinStaged(groupID: target.groupID, members: c.members, welcome: welcome, keyEpoch: 0) : native.join(groupID: target.groupID, members: c.members, welcome: welcome))
-            }
-        }
-        if c.phase == "welcoming" {
-            var r = request("admit_publish", entryID: entryID); r.welcome = welcome; r.confirmation = confirmation; return r
-        }
-        guard !confirmation.isEmpty, confirmation == c.confirmation else { throw ClientFailure(.groupConfirmationMismatch) }
-        if !acknowledged {
-            _ = try await native.keyLifetimeMilliseconds(staged: resident)
-            for peer in c.members {
-                var key = try await native.senderKey(for: peer.identity, staged: resident)
-                key.resetBytes(in: 0..<key.count)
-            }
-            acknowledged = true
-        }
-        if own.ready == nil {
-            var ready = V5ReadyProof(groupID: target.groupID, keyEpoch: 0, policyHash: policy.digest, rosterHash: target.roster, confirmation: confirmation)
-            ready.signature = try await native.sign(ready.message)
-            var r = request("admit_ack", entryID: entryID); r.confirmation = confirmation; r.ready = ready; return r
-        }
-        if c.phase == "ready" {
-            _ = try V5Crypto.validateRoster(c.members, policy: policy, groupID: target.groupID, epoch: 0, confirmation: confirmation)
-            if !resident { return request("admit_commit", entryID: entryID) }
-        }
-        return nil
-    }
-
-    func validateCommit(_ state: GroupSnapshot) throws {
-        guard acknowledged, lifetime.isValid(), state.groupID == target.groupID, state.joinSource == target.base,
-              state.firstSlot ?? 0 == target.slot, state.keyEpoch ?? 0 == 0, state.identityPolicy == policy,
-              state.phase == "ready", !state.suspended, !confirmation.isEmpty, confirmation == state.confirmation,
-              consents.count == state.members.count else { throw ClientFailure(.groupConfirmationMismatch) }
-        try validateMembers(state.members, leader: state.leader)
-        try validatePublishedOffers(state.members, confirmation: confirmation)
-        _ = try V5Crypto.validateRoster(state.members, policy: policy, groupID: target.groupID, epoch: 0, confirmation: confirmation)
-        guard try locallyApproved(state.members) else { throw V5IdentityError.untrusted }
-        for peer in state.members {
-            guard let v = consents[peer.identity], v.approved else { throw V5IdentityError.untrusted }
-            try v.validate(target: target, signer: peer.identity, leafKey: peer.binding!.device.leafKey, now: Int64(Date().timeIntervalSince1970))
-        }
-    }
-}
-
-struct RoomReservation: Decodable, Sendable {
-    let roomID: String, entryID: String, identity: String, displayName: String, livekitURL: String
-    let sequence: Int64, expires: Int64
-    enum CodingKeys: String, CodingKey {
-        case roomID = "room_id", entryID = "entry_id", identity = "participant_identity", displayName = "display_name"
-        case livekitURL = "livekit_url", sequence = "join_sequence", expires = "admission_expires_at"
-    }
-    func response(token: String) -> JoinResponse {
-        JoinResponse(livekitURL: livekitURL, roomID: roomID, displayName: displayName, entryID: entryID, joinSequence: sequence,
-                     admissionExpiresAt: expires, participantIdentity: identity, token: token, keyProtocol: VoiceRooms.keyProtocol,
-                     mediaTransport: "udp", e2eeRequired: true)
-    }
-}
-
-@MainActor
-extension RoomIdentity {
-    func coordinateAdmission(api: APIClient, login: ClientSession, roomID: String, sequence: Int64,
-                             password: String?, progress: AdmissionUpdate) async throws -> (JoinResponse, SmoothJoinRound?) {
-        async let configuration = api.groupConfiguration(roomID: roomID, login: login)
-        let proof = try await api.preflight(roomID: roomID, sequence: sequence, password: password)
-        try proof.validate(roomID: roomID, sequence: sequence, login: login)
-        let config = try await configuration
-        try config.validate(roomID: roomID, passkeyOrigin: login.connection.passkeyOrigin)
-        let policy = config.identityPolicy
-        try await progress(.preparing)
-        try Task.checkCancellation()
-        // A reserve may succeed before a lost response. Resolve it using the same proof even on cancellation.
-        let reservation = try await Task {
-            do { return try await api.reserve(roomID: roomID, sequence: sequence, proof: proof.proof) }
-            catch is URLError { return try await api.reserve(roomID: roomID, sequence: sequence, proof: proof.proof) }
-        }.value
-        let reserved = reservation.response(token: "")
-        guard reserved.matchesAdmission(roomID: roomID, sequence: sequence, login: login) else { throw ClientFailure(.invalidAdmission) }
-        let proofDeadline = ContinuousClock.now.advanced(by: .seconds(Double(proof.expiresAt) - Date().timeIntervalSince1970))
-        let rejected: Bool
-        do {
-            try Task.checkCancellation()
-            try reserved.validate(roomID: roomID, sequence: sequence, login: login)
-            guard reservation.expires <= Int64(Date().timeIntervalSince1970) + 30 else { throw ClientFailure(.invalidAdmission) }
-            _ = try ServerAddress.validate(reservation.livekitURL, websocket: true)
-            switch try await prepareReservation(reserved, config: config, policy: policy, login: login, progress: progress) {
-            case let .fallback(wasRejected):
-                rejected = wasRejected
-            case let .committed(round):
-                do {
-                    let token = try await api.freshMediaToken(reserved.admission)
-                    try Task.checkCancellation()
-                    return (reservation.response(token: token), round)
-                } catch {
-                    round.release()
-                    throw error
-                }
-            }
-        } catch {
-            await Task { try? await api.leave(reserved.admission) }.value
-            throw error
-        }
-        await Task { try? await api.leave(reserved.admission) }.value
-        try Task.checkCancellation()
-        try await progress(.fallback(deadline: proofDeadline, rejected: rejected))
-        guard social.voiceAllowed else { throw V5IdentityError.expired }
-        try await progress(.committing)
-        return (try await api.completeJoin(proof, roomID: roomID, sequence: sequence, login: login), nil)
-    }
-
-    private enum ReservationResult {
-        case committed(SmoothJoinRound)
-        case fallback(rejected: Bool)
-    }
-
-    private func prepareReservation(_ reserved: JoinResponse, config: GroupConfiguration, policy: V5RoomPolicy, login: ClientSession,
-                                    progress: AdmissionUpdate) async throws -> ReservationResult {
-        let admission = reserved.admission
-        let native = try MLSClient(identity: admission.identity)
-        let publicKey = try await native.publicKey()
-        let binding = try identity.entryBinding(login: login, admission: admission, mlsKey: publicKey, policy: policy)
-        try await native.authorize(policy: policy, origin: policy.origin, roomID: admission.roomID)
-        let transport = GroupTransport(baseURL: login.connection.endpoints.groupBaseURL, login: login, admission: admission, native: native, publicKey: publicKey)
-        defer { transport.close() }
-        let end = ContinuousClock.now.advanced(by: .seconds(min(20, Double(reserved.admissionExpiresAt) - Date().timeIntervalSince1970)))
-        let initial = GroupRequest(roomID: admission.roomID, entryID: admission.entryID, serverID: config.serverID,
-                                   operation: "admit_prepare", smoothRotation: true, smoothJoin: true, binding: binding)
-        var action = initial, round: SmoothJoinRound?, transferred = false
-        var commitSent = false
-        defer { if !transferred { round?.release() } }
-        do {
-            while end > .now {
-                try Task.checkCancellation()
-                guard social.voiceAllowed else { throw V5IdentityError.expired }
-                if action.operation == "admit_commit", !commitSent {
-                    try await progress(.committing)
-                    commitSent = true
-                }
-                let reply: JoinReply
-                do { reply = try await transport.admissionAction(action, until: end) }
-                catch let failure as ClientFailure where failure.code == ClientErrorCode.joinQueueFull.rawValue
-                    && failure.httpStatus == 429 && action.operation == "admit_prepare" && round == nil {
-                    let retryAt = min(end, .now.advanced(by: .seconds(min(failure.retryAfter ?? 1, 30))))
-                    try await progress(.full(retryAt: retryAt, deadline: end))
-                    try await Task.sleep(until: retryAt)
-                    continue
-                } catch {
-                    try Task.checkCancellation()
-                    guard (commitSent || action.operation == "admit_prepare"),
-                          error is URLError || (error as? GroupRequestError)?.temporarilyUnavailable == true else { throw error }
-                    // A commit may have succeeded just before maintenance began.
-                    // Query only our signed target. A still-pending round can commit again.
-                    if commitSent, let round { action = round.request("admit_status", entryID: admission.entryID) }
-                    try await Task.sleep(until: min(end, .now.advanced(by: .milliseconds(50)))); continue
-                }
-                try Task.checkCancellation()
-                guard end > .now else { throw ClientFailure(.joinWaitExpired) }
-                switch reply.status {
-                case "busy" where round == nil && action.operation == "admit_prepare":
-                    guard let queue = reply.queue else { throw ClientFailure(.invalidGroupResponse) }
-                    let retryAt = ContinuousClock.now.advanced(by: min(queue.retry, .seconds(30)))
-                    try await progress(.queued(position: queue.position, deadline: end))
-                    try await Task.sleep(until: min(end, retryAt))
-                case "fallback" where round == nil && reply.candidate == nil: return .fallback(rejected: false)
-                case "pending":
-                    guard let c = reply.candidate else { throw ClientFailure(.invalidGroupResponse) }
-                    if round == nil {
-                        round = try SmoothJoinRound(roomID: admission.roomID, serverID: config.serverID, sessionID: reply.sessionID, base: reply.generation,
-                                                    candidate: c, policy: policy, binding: binding, native: native, social: social, device: identity, resident: false)
-                    }
-                    guard let round, round.target.sessionID == reply.sessionID, round.target.base == reply.generation,
-                          round.target.generation == c.generation else { throw V5IdentityError.changed }
-                    if c.phase == "fallback", !commitSent { return .fallback(rejected: true) }
-                    if !commitSent { try await progress(.candidate(c.phase)) }
-                    if let next = try await round.step(c, entryID: admission.entryID, current: nil) { action = next }
-                    else { action = round.request("admit_status", entryID: admission.entryID); action.revision = reply.rotationRevision }
-                case "committed":
-                    guard commitSent, let round, let state = reply.committed else { throw V5IdentityError.changed }
-                    try round.validateCommit(state)
-                    transferred = true; return .committed(round)
-                case "aborted": throw ClientFailure(.admissionExpired)
-                default: throw ClientFailure(.invalidGroupResponse)
-                }
-            }
-            throw ClientFailure(.joinWaitExpired)
-        } catch {
-            // Zero removes only a wait. The outer exact leave also covers promotion,
-            // a lost prepare reply, and a commit that raced cancellation.
-            let cancel = round?.request("admit_cancel", entryID: admission.entryID)
-                ?? GroupRequest(roomID: admission.roomID, entryID: admission.entryID, serverID: config.serverID,
-                                operation: "admit_cancel", joinGeneration: 0)
-            _ = await Task { try? await transport.admissionAction(cancel) }.value
-            throw error
-        }
-    }
-}
-
-@MainActor
-struct SmoothJoinCallbacks {
-    let social: SocialIdentity
-    var committed: SmoothJoinRound?
-    let adopt: (GroupSnapshot, SmoothJoinRound) throws -> Void
-    let handoff: (MLSClient, GroupSnapshot, ContinuousClock.Instant, @escaping @MainActor () -> Bool) async throws -> Void
-    let didHandoff: (GroupSnapshot) -> Void
 }

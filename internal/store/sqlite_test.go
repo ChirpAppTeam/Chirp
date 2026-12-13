@@ -5,12 +5,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
+
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,23 +19,22 @@ import (
 
 func TestOpenRejectsUnsupportedAndIncompleteDatabasesWithoutWriting(t *testing.T) {
 	for name, ddl := range map[string]string{
-		"unrelated":              "CREATE TABLE other(data); INSERT INTO other VALUES('keep')",
-		"other application":      "PRAGMA application_id=37",
-		"other version marker":   "PRAGMA user_version=1",
-		"unversioned":            schemaDDL,
-		"previous":               schemaSQL + "PRAGMA user_version=25",
-		"future":                 schemaSQL + "PRAGMA user_version=99",
-		"missing table":          schemaSQL + "DROP TABLE client_login_resumptions",
-		"missing index":          schemaSQL + "DROP INDEX identity_setups_expiry",
-		"missing sender":         schemaSQL + "DROP INDEX identity_signals_sender",
-		"missing recipient":      schemaSQL + "DROP INDEX identity_signals_recipient",
-		"missing trigger":        schemaSQL + "DROP TRIGGER identity_blacklist_no_delete",
-		"unknown table":          schemaSQL + "CREATE TABLE extra(data)",
-		"unexpected constraint":  strings.Replace(schemaSQL, ", 'chirp-android'", "", 1),
-		"missing setting":        schemaSQL + "DELETE FROM registration_settings",
-		"missing maintenance":    schemaSQL + "DELETE FROM maintenance_window",
-		"missing version policy": schemaSQL + "DELETE FROM client_version_policies WHERE platform='android'",
-		"missing default room":   schemaSQL + "DELETE FROM room_settings",
+		"unrelated":               "CREATE TABLE other(data); INSERT INTO other VALUES('keep')",
+		"other application":       "PRAGMA application_id=37",
+		"other version marker":    "PRAGMA user_version=1",
+		"unversioned":             schemaDDL,
+		"V5":                      "CREATE TABLE passkey_accounts(id TEXT); INSERT INTO passkey_accounts VALUES ('preserve'); PRAGMA user_version=26",
+		"previous":                schemaSQL + "PRAGMA user_version=100",
+		"future":                  schemaSQL + "PRAGMA user_version=102",
+		"missing table":           schemaSQL + "DROP TABLE account_sync",
+		"missing index":           schemaSQL + "DROP INDEX revoked_device",
+		"missing trigger":         schemaSQL + "DROP TRIGGER no_unrevoke",
+		"missing cleanup trigger": schemaSQL + "DROP TRIGGER queue_cleanup",
+		"unknown table":           schemaSQL + "CREATE TABLE extra(data)",
+		"unexpected constraint":   strings.Replace(schemaSQL, "length(sid)=32", "length(sid)=31", 1),
+		"missing setting":         schemaSQL + "DELETE FROM registration_settings",
+		"missing maintenance":     schemaSQL + "DELETE FROM maintenance_window",
+		"missing default room":    schemaSQL + "DELETE FROM room_settings",
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := testdb.Path(t)
@@ -104,132 +103,72 @@ func TestConcurrentInitializationAndRestart(t *testing.T) {
 	group.Wait()
 }
 
-func TestRegistrationSettingsPreserveExistingDatabaseAndSurviveRestart(t *testing.T) {
-	ctx := t.Context()
-	db := openTestStore(t)
-	request, err := db.RegisterPasskey(ctx, PasskeyAccount{ID: "existing", Nickname: "Oliver", CredentialID: []byte("existing"), CredentialJSON: []byte(`{}`)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := db.Path()
-	if closed, err := db.RegistrationClosed(ctx); err != nil || closed {
-		t.Fatalf("registration should initially be open: closed=%t, err=%v", closed, err)
-	}
-	if err := db.SetRegistrationClosed(ctx, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	restarted, err := Open(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { restarted.Close() })
-	if requests, err := restarted.ListRegistrationRequests(ctx); err != nil || len(requests) != 1 || requests[0] != request {
-		t.Fatalf("database lost an existing request: %+v, %v", requests, err)
-	}
-	if closed, err := restarted.RegistrationClosed(ctx); err != nil || !closed {
-		t.Fatalf("registration should remain closed after a restart: closed=%t, err=%v", closed, err)
-	}
-}
-
-func TestCeremonyConcurrentConsumptionAcrossPools(t *testing.T) {
-	ctx := context.Background()
-	dsn := testdb.Path(t)
-	one, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer one.Close()
-	two, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer two.Close()
-	if err := one.SavePasskeyCeremony(ctx, "once", "", "login", []byte(`{"challenge":1}`), time.Now().Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	var accepted atomic.Int32
-	var group sync.WaitGroup
-	for i := range 20 {
-		s := []*Store{one, two}[i%2]
-		group.Go(func() {
-			payload, err := s.ConsumePasskeyCeremony(ctx, "once", "login")
-			if err == nil {
-				if string(payload) != `{"challenge":1}` {
-					t.Error("payload changed")
-				}
-				accepted.Add(1)
-			} else if !errors.Is(err, ErrNotFound) {
-				t.Error(err)
-			}
-		})
-	}
-	group.Wait()
-	if accepted.Load() != 1 {
-		t.Fatalf("challenge consumed %d times", accepted.Load())
-	}
-}
-
-func TestSQLiteCollationsAndIdempotentUpdates(t *testing.T) {
+func TestSQLitePragmasOnEveryConnection(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	member, _ := addTestMember(t, s, "朋友 😀")
-	if _, err := s.UpdateMember(ctx, member.ID, member.DisplayName, true); err != nil {
-		t.Fatal(err)
-	}
 	for range 2 {
-		if err := s.DisableMember(ctx, member.ID); err != nil {
-			t.Fatal("idempotent disable failed", err)
+		var connections []*sql.Conn
+		for range 4 {
+			conn, err := s.db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			connections = append(connections, conn)
+			for pragma, want := range map[string]string{
+				"journal_mode": "wal", "foreign_keys": "1", "busy_timeout": "10000", "synchronous": "2", "locking_mode": "normal",
+				"journal_size_limit": strconv.Itoa(walRetentionBytes), "wal_autocheckpoint": "1000",
+			} {
+				var got string
+				if err := conn.QueryRowContext(ctx, "PRAGMA "+pragma).Scan(&got); err != nil || got != want {
+					t.Errorf("%s = %s, want %s: %v", pragma, got, want, err)
+				}
+			}
+			if _, err := conn.ExecContext(ctx, "INSERT INTO account_sync VALUES(?,1,zeroblob(28))", "missing"); err == nil {
+				t.Error("foreign key violation accepted")
+			}
 		}
-	}
-	if _, err := s.UpdateMember(ctx, strings.ToUpper(member.ID), "wrong", true); !errors.Is(err, ErrNotFound) {
-		t.Fatal("member IDs are not case sensitive", err)
-	}
-	id := NewPasskeyID()
-	account := PasskeyAccount{ID: id, Nickname: "Alice", CredentialID: []byte("case-test"), CredentialJSON: []byte(`{}`)}
-	if _, err := s.RegisterPasskey(ctx, account); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.CheckRegistrationName(ctx, "aLiCe"); !errors.Is(err, ErrRegistrationExists) {
-		t.Fatal("nickname uniqueness is not case insensitive", err)
-	}
-	account.ID = NewPasskeyID()
-	account.Nickname = "alice"
-	account.CredentialID = []byte("different-key")
-	if _, err := s.RegisterPasskey(ctx, account); !errors.Is(err, ErrRegistrationExists) {
-		t.Fatal("duplicate nickname accepted", err)
+		// Force fresh physical connections for the second pass.
+		s.db.SetMaxIdleConns(0)
+		for _, conn := range connections {
+			conn.Close()
+		}
+		s.db.SetMaxIdleConns(4)
 	}
 }
 
-func TestConcurrentPendingRegistrationLimit(t *testing.T) {
-	s := openTestStore(t)
+func TestSQLiteWaitingWriterHonorsCancellation(t *testing.T) {
 	ctx := context.Background()
-	register := func(i int) error {
-		id := NewPasskeyID()
-		_, err := s.RegisterPasskey(ctx, PasskeyAccount{ID: id, Nickname: fmt.Sprintf("Friend%c%c", 'A'+i/26, 'A'+i%26), CredentialID: []byte(fmt.Sprint(i)), CredentialJSON: []byte(`{}`)})
-		return err
+	s := openTestStore(t)
+	tx, err := s.beginWrite(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for i := range 98 {
-		if err := register(i); err != nil {
-			t.Fatal(err)
+	defer tx.Rollback()
+	waitCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err = s.write(waitCtx, "UPDATE registration_settings SET closed=1")
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > 2*time.Second {
+		t.Fatal("waiting writer did not honor cancellation", time.Since(started), err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.write(ctx, "UPDATE registration_settings SET closed=0"); err != nil {
+		t.Fatal("cancellation leaked a transaction or connection", err)
+	}
+}
+
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(t.Context(), testdb.Path(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
 		}
-	}
-	var accepted atomic.Int32
-	var group sync.WaitGroup
-	for i := range 12 {
-		group.Go(func() {
-			err := register(98 + i)
-			if err == nil {
-				accepted.Add(1)
-			} else if !errors.Is(err, ErrRegistrationCapacity) {
-				t.Error(err)
-			}
-		})
-	}
-	group.Wait()
-	if accepted.Load() != 2 {
-		t.Fatalf("accepted %d pending requests, want 2", accepted.Load())
-	}
+	})
+	return s
 }

@@ -14,74 +14,84 @@ CREATE TABLE maintenance_window (
 ) STRICT;
 INSERT INTO maintenance_window VALUES (1, 0, 0, 0);
 
-CREATE TABLE members (
-    id TEXT PRIMARY KEY NOT NULL,
-    display_name TEXT NOT NULL,
-    profile_revision INTEGER NOT NULL DEFAULT 0 CHECK (profile_revision >= 0),
-    credential_hash BLOB UNIQUE CHECK (length(credential_hash) = 32),
-    login_id TEXT NOT NULL DEFAULT '',
-    room_join_sequence INTEGER NOT NULL DEFAULT 0 CHECK (room_join_sequence >= 0),
-    credential_expires_at INTEGER NOT NULL DEFAULT 0,
-    last_login_at TEXT NOT NULL DEFAULT '',
-    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-    is_admin INTEGER NOT NULL DEFAULT 0 CHECK (is_admin IN (0, 1)),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+
+CREATE TABLE instance (
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ sid BLOB NOT NULL CHECK(length(sid)=32),
+ origin TEXT NOT NULL,
+ root BLOB NOT NULL CHECK(length(root)=2592),
+ generation INTEGER NOT NULL CHECK(generation>0)
 ) STRICT;
 
+CREATE TABLE members (
+ id TEXT PRIMARY KEY CHECK(length(id)=64),
+ root BLOB UNIQUE NOT NULL CHECK(length(root)=2592),
+ display_name TEXT NOT NULL UNIQUE,
+ display_name_key TEXT NOT NULL UNIQUE CHECK(display_name_key<>''),
+ profile_revision INTEGER NOT NULL DEFAULT 0 CHECK(profile_revision>=0),
+ updated_at TEXT NOT NULL DEFAULT '',
+ enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+ active INTEGER NOT NULL DEFAULT 0 CHECK(active IN (0,1)),
+ is_admin INTEGER NOT NULL DEFAULT 0 CHECK(is_admin IN (0,1)),
+ revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+ login_id TEXT NOT NULL DEFAULT '',
+ login_device BLOB,
+ CHECK ((login_id='' AND login_device IS NULL) OR
+        (login_id<>'' AND length(login_device)=32 AND login_device IS NOT NULL AND enabled AND active)),
+ FOREIGN KEY(id, login_device) REFERENCES devices(member_id,id)
+) STRICT;
+CREATE UNIQUE INDEX one_account_per_connection ON members(login_id) WHERE login_id<>'';
+
+CREATE TABLE devices (
+ member_id TEXT NOT NULL REFERENCES members(id),
+ id BLOB NOT NULL UNIQUE CHECK(length(id)=32),
+ cert BLOB UNIQUE NOT NULL,
+ parent BLOB,
+ login_key BLOB UNIQUE NOT NULL CHECK(length(login_key)=1568),
+ claim BLOB UNIQUE CHECK(length(claim)=48),
+ pair_box BLOB CHECK(length(pair_box)=60),
+ PRIMARY KEY(member_id,id),
+ FOREIGN KEY(member_id,parent) REFERENCES devices(member_id,id)
+) STRICT;
+-- Prevent a revoked key from being reintroduced under another ID or role.
+CREATE TABLE registered_keys (
+ public_key BLOB PRIMARY KEY,
+ member_id TEXT NOT NULL REFERENCES members(id)
+) STRICT;
+CREATE TABLE requests (
+ id TEXT PRIMARY KEY,
+ kind TEXT NOT NULL CHECK(kind IN ('register','recover')),
+ member_id TEXT NOT NULL,
+ name TEXT NOT NULL,
+ root BLOB NOT NULL,
+ cert BLOB NOT NULL,
+ state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','rejected'))
+) STRICT;
+CREATE UNIQUE INDEX pending_certificate ON requests(cert) WHERE state='pending';
+
+-- NULL device denotes a permanent account ban. Only owner revocations carry user signatures.
+CREATE TABLE revocations (
+ member_id TEXT NOT NULL REFERENCES members(id),
+ device BLOB,
+ revision INTEGER NOT NULL,
+ statement BLOB,
+ PRIMARY KEY(member_id,revision),
+ FOREIGN KEY(member_id,device) REFERENCES devices(member_id,id)
+) STRICT;
+CREATE UNIQUE INDEX revoked_device ON revocations(device) WHERE device IS NOT NULL;
+CREATE UNIQUE INDEX revoked_account ON revocations(member_id) WHERE device IS NULL;
+CREATE TRIGGER no_unrevoke BEFORE DELETE ON revocations BEGIN SELECT RAISE(ABORT,'permanent revocation'); END;
+CREATE TRIGGER no_rewrite BEFORE UPDATE ON revocations BEGIN SELECT RAISE(ABORT,'permanent revocation'); END;
+
+CREATE TABLE account_sync (
+ member_id TEXT PRIMARY KEY REFERENCES members(id),
+ version INTEGER NOT NULL CHECK(version>0),
+ sealed BLOB NOT NULL CHECK(length(sealed)>=28)
+) STRICT;
 CREATE TABLE member_avatars (
     member_id TEXT PRIMARY KEY NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     image_data BLOB NOT NULL CHECK (length(image_data) > 0 AND length(image_data) < 5000000),
     revision TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE passkey_accounts (
-    id TEXT PRIMARY KEY NOT NULL,
-    nickname TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(nickname) BETWEEN 3 AND 15),
-    request_id TEXT NOT NULL UNIQUE,
-    member_id TEXT UNIQUE REFERENCES members(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL,
-    approved_at TEXT
-) STRICT;
-
-CREATE TABLE passkey_credentials (
-    id BLOB PRIMARY KEY NOT NULL,
-    account_id TEXT NOT NULL REFERENCES passkey_accounts(id) ON DELETE CASCADE,
-    credential_json BLOB NOT NULL
-) STRICT;
-
-CREATE TABLE passkey_ceremonies (
-    token_hash BLOB PRIMARY KEY NOT NULL CHECK (length(token_hash) = 32),
-    kind TEXT NOT NULL CHECK (kind IN ('register', 'login')),
-    payload BLOB NOT NULL,
-    expires_at INTEGER NOT NULL
-) STRICT;
-CREATE INDEX passkey_ceremonies_expiry ON passkey_ceremonies(expires_at);
-
-CREATE TABLE passkey_sessions (
-    token_hash BLOB PRIMARY KEY NOT NULL CHECK (length(token_hash) = 32),
-    account_id TEXT NOT NULL REFERENCES passkey_accounts(id) ON DELETE CASCADE,
-    expires_at INTEGER NOT NULL
-) STRICT;
-CREATE INDEX passkey_sessions_expiry ON passkey_sessions(expires_at);
-
-CREATE TABLE client_authorizations (
-    code_hash BLOB PRIMARY KEY NOT NULL CHECK (length(code_hash) = 32),
-    member_id TEXT NOT NULL UNIQUE REFERENCES members(id) ON DELETE CASCADE,
-    client_id TEXT NOT NULL CHECK (client_id IN ('chirp-apple', 'chirp-windows', 'chirp-android')),
-    code_challenge TEXT NOT NULL,
-    expires_at INTEGER NOT NULL
-) STRICT;
-CREATE INDEX client_authorizations_expiry ON client_authorizations(expires_at);
-
-CREATE TABLE client_login_resumptions (
-    member_id TEXT PRIMARY KEY NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
-    login_id TEXT NOT NULL,
-    origin TEXT NOT NULL,
-    platform TEXT NOT NULL CHECK (platform IN ('ios', 'macos', 'android', 'windows')),
-    challenge TEXT NOT NULL DEFAULT '',
-    challenge_expires_at INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE room_settings (
@@ -121,38 +131,37 @@ CREATE TABLE room_admissions (
 CREATE INDEX room_admissions_room ON room_admissions(room_id, expires_at);
 CREATE INDEX room_admissions_expiry ON room_admissions(expires_at);
 
-CREATE TRIGGER clear_login_grants AFTER UPDATE OF login_id ON members
-WHEN OLD.login_id <> NEW.login_id
-BEGIN
-    DELETE FROM client_login_resumptions WHERE member_id = OLD.id;
-    DELETE FROM room_join_reservations WHERE member_id = OLD.id;
-    DELETE FROM room_admissions WHERE member_id = OLD.id;
-END;
 
-CREATE TABLE client_version_policies (
-    platform TEXT PRIMARY KEY NOT NULL CHECK (platform IN ('ios', 'macos', 'windows', 'android')),
-    latest_version TEXT NOT NULL,
-    latest_build INTEGER NOT NULL CHECK (latest_build > 0),
-    minimum_version TEXT NOT NULL,
-    minimum_build INTEGER NOT NULL CHECK (minimum_build > 0),
-    updated_at TEXT NOT NULL
+CREATE TABLE room_media_aliases (
+ entry_id TEXT PRIMARY KEY REFERENCES room_admissions(entry_id) ON DELETE CASCADE,
+ alias TEXT NOT NULL UNIQUE
 ) STRICT;
-INSERT INTO client_version_policies(platform, latest_version, latest_build, minimum_version, minimum_build, updated_at)
-SELECT column1, column2, column3, column2, column3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-FROM (VALUES
-    ('ios', '2026.12.6', 1),
-    ('macos', '2026.12.6', 1),
-    ('windows', '2026.12.6', 1),
-    ('android', '2026.12.6', 1)
-);
+
+CREATE TABLE session_cleanup (
+ entry_id TEXT PRIMARY KEY,
+ room_id TEXT NOT NULL,
+ member_id TEXT NOT NULL,
+ login_id TEXT NOT NULL,
+ alias TEXT
+) STRICT;
+CREATE TRIGGER queue_cleanup BEFORE DELETE ON room_admissions BEGIN
+ INSERT INTO session_cleanup(entry_id,room_id,member_id,login_id,alias)
+ VALUES(OLD.entry_id,OLD.room_id,OLD.member_id,OLD.login_id,(SELECT alias FROM room_media_aliases WHERE entry_id=OLD.entry_id));
+END;
+CREATE TRIGGER clear_login_grants AFTER UPDATE OF login_id ON members
+WHEN OLD.login_id <> NEW.login_id BEGIN
+ DELETE FROM room_join_reservations WHERE member_id=OLD.id;
+ DELETE FROM room_admissions WHERE member_id=OLD.id;
+END;
 
 CREATE TABLE room_attachments (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 32),
     room_id TEXT NOT NULL REFERENCES room_settings(room_id),
     owner_identity TEXT NOT NULL,
-    ciphertext_size INTEGER NOT NULL CHECK (ciphertext_size BETWEEN 16 AND 104865792),
+    transfer_id TEXT NOT NULL UNIQUE CHECK(length(transfer_id)=64),
+    ciphertext_size INTEGER NOT NULL CHECK (ciphertext_size BETWEEN 16 AND 104864000),
     uploaded_chunks INTEGER NOT NULL DEFAULT 0 CHECK (uploaded_chunks >= 0),
-    ciphertext_sha256 TEXT NOT NULL CHECK (length(ciphertext_sha256) = 64),
+    ciphertext_sha384 TEXT NOT NULL CHECK (length(ciphertext_sha384) = 96),
     state TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','uploading','paused','completed','delivered','cancelled','expired')),
     revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
     updated_at INTEGER NOT NULL,
@@ -172,100 +181,6 @@ CREATE TABLE attachment_recipients (
 CREATE TABLE attachment_chunks (
     attachment_id TEXT NOT NULL REFERENCES room_attachments(id) ON DELETE CASCADE,
     chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
-    sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+    sha384 TEXT NOT NULL CHECK (length(sha384) = 96),
     PRIMARY KEY (attachment_id, chunk_index)
-) STRICT;
-
-CREATE TABLE member_identities (
-    member_id TEXT PRIMARY KEY NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    account_key TEXT NOT NULL UNIQUE,
-    device_identity BLOB NOT NULL,
-    login_id TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE registered_devices (
-    device_key TEXT PRIMARY KEY NOT NULL,
-    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    account_key TEXT NOT NULL,
-    document BLOB NOT NULL,
-    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
-    platform TEXT NOT NULL CHECK (platform IN ('ios', 'macos', 'windows', 'android')),
-    created_at INTEGER NOT NULL,
-    last_login_at INTEGER NOT NULL DEFAULT 0
-) STRICT;
-CREATE INDEX registered_devices_member ON registered_devices(member_id);
-
-CREATE TABLE identity_blacklist (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL CHECK(kind IN ('account', 'device')),
-    subject TEXT NOT NULL,
-    account_id TEXT NOT NULL,
-    account_key TEXT NOT NULL,
-    username TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    UNIQUE(kind, subject)
-) STRICT;
-CREATE TRIGGER identity_blacklist_no_delete BEFORE DELETE ON identity_blacklist BEGIN SELECT RAISE(ABORT, 'permanent blacklist'); END;
-CREATE TRIGGER identity_blacklist_no_update BEFORE UPDATE ON identity_blacklist BEGIN SELECT RAISE(ABORT, 'permanent blacklist'); END;
-
-CREATE TABLE identity_setups (
-    token_hash BLOB PRIMARY KEY NOT NULL CHECK (length(token_hash) = 32),
-    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    client_id TEXT NOT NULL CHECK (client_id IN ('chirp-apple', 'chirp-windows', 'chirp-android')),
-    origin TEXT NOT NULL,
-    code_challenge TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
-    candidate_root TEXT NOT NULL DEFAULT '',
-    candidate_device TEXT NOT NULL DEFAULT '',
-    challenge TEXT NOT NULL DEFAULT ''
-) STRICT;
-CREATE INDEX identity_setups_expiry ON identity_setups(expires_at);
-
-CREATE TABLE identity_signals (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-    sender TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    recipient TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    document BLOB NOT NULL,
-    expires_at INTEGER NOT NULL
-) STRICT;
-CREATE INDEX identity_signals_expiry ON identity_signals(expires_at);
-CREATE INDEX identity_signals_sender ON identity_signals(sender);
-CREATE INDEX identity_signals_recipient ON identity_signals(recipient);
-
-CREATE TABLE retired_passkeys (
-    credential_id BLOB PRIMARY KEY NOT NULL,
-    account_id TEXT NOT NULL,
-    nickname TEXT NOT NULL,
-    credential_json BLOB NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('rejected', 'blacklisted'))
-) STRICT;
-
--- A row exists only once the corresponding revocation commits. Keep the
--- display record separate from the exact identities needed by the worker.
-CREATE TABLE admin_operations (
-    id TEXT PRIMARY KEY NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('remove_participant','revoke_login','end_room')),
-    room_id TEXT NOT NULL,
-    member_id TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('pending','completed','needs_attention')),
-    target_count INTEGER NOT NULL DEFAULT 0,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    failures INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    last_failure_at INTEGER NOT NULL DEFAULT 0,
-    next_retry_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
-) STRICT;
-CREATE INDEX admin_operations_due ON admin_operations(status, next_retry_at, created_at);
-CREATE INDEX admin_operations_expiry ON admin_operations(expires_at);
-
--- Remove each row as soon as both stages succeed. Targets intentionally
--- survive account deletion, room changes, and application restarts.
-CREATE TABLE admin_operation_entries (
-    operation_id TEXT NOT NULL REFERENCES admin_operations(id) ON DELETE CASCADE,
-    identity TEXT NOT NULL,
-    group_done INTEGER NOT NULL DEFAULT 0 CHECK(group_done IN (0,1)),
-    media_done INTEGER NOT NULL DEFAULT 0 CHECK(media_done IN (0,1)),
-    PRIMARY KEY(operation_id, identity)
 ) STRICT;

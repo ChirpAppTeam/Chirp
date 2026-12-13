@@ -1,7 +1,7 @@
 {
   "profiles": {
-    "Chirp (Package)": {
-      "commandName": "MsixPackage"
+    "Chirp": {
+      "commandName": "Project"
     }
   }
 }

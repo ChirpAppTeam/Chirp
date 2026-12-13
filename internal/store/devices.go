@@ -1,352 +1,386 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
-	"encoding/json"
+	"encoding/hex"
 	"errors"
-	"strings"
+	"slices"
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 )
 
-var ErrBlacklisted = errors.New("identity is permanently blacklisted")
-var ErrCurrentDevice = errors.New("the current device cannot be revoked")
-var ErrLastDevice = errors.New("at least one valid device must remain")
-var ErrRevocationUnavailable = errors.New("device revocation history is unavailable")
-
-type DeviceRevocationCheck func(ctx context.Context, accountKey, deviceKey string) (bool, error)
-
-type RegisteredDevice struct {
-	DeviceKey   string          `json:"device_key"`
-	AccountID   string          `json:"account_id"`
-	AccountKey  string          `json:"account_key"`
-	Device      identity.Device `json:"device"`
-	Name        string          `json:"name"`
-	Platform    string          `json:"platform"`
-	CreatedAt   int64           `json:"created_at"`
-	LastLoginAt int64           `json:"last_login_at"`
-	Revoked     bool            `json:"revoked"`
-}
-
-type BlacklistEntry struct {
-	Sequence   int64  `json:"sequence"`
-	Kind       string `json:"kind"`
-	Subject    string `json:"subject"`
-	AccountID  string `json:"account_id"`
-	AccountKey string `json:"account_key"`
-	Username   string `json:"username"`
-	CreatedAt  int64  `json:"created_at"`
-}
-
-func accountAllowed(ctx context.Context, tx *sql.Tx, id string) error {
-	var enabled, banned bool
-	err := tx.QueryRowContext(ctx, "SELECT enabled, EXISTS(SELECT 1 FROM identity_blacklist WHERE kind = 'account' AND subject = members.id) FROM members WHERE id = ?", id).Scan(&enabled, &banned)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotApproved
+// Each certificate is stored once. A parent ban prevents further issuance by
+// that parent, but does not invalidate children already enrolled before the ban.
+func status(ctx context.Context, tx *sql.Tx, id string, device []byte) (identity.DeviceStatus, error) {
+	var d identity.DeviceStatus
+	a, err := hex.DecodeString(id)
+	if err != nil || len(a) != 32 || len(device) != 32 {
+		return d, ErrInvalid
 	}
+	d.Account = [32]byte(a)
+	d.Device = [32]byte(device)
+	err = tx.QueryRowContext(ctx, `SELECT m.root,m.revision,NOT m.enabled,r.device IS NOT NULL,r.statement
+ FROM members m LEFT JOIN revocations r ON r.member_id=m.id AND r.device=? WHERE m.id=? AND m.active`, device, id).
+		Scan(&d.Root, &d.Revision, &d.AccountBanned, &d.DeviceRevoked, &d.Revocation)
 	if err != nil {
-		return err
+		return d, missing(err)
 	}
-	if banned {
-		return ErrBlacklisted
-	}
-	if !enabled {
-		return ErrMemberDisabled
-	}
-	return nil
-}
-
-func activeLogin(ctx context.Context, tx *sql.Tx, m Member) error {
-	if err := accountAllowed(ctx, tx, m.ID); err != nil {
-		return err
-	}
-	var active bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM members WHERE id = ? AND login_id = ? AND enabled = 1 AND credential_expires_at > ?)", m.ID, m.LoginID, time.Now().Unix()).Scan(&active); err != nil {
-		return err
-	}
-	if !active {
-		return ErrDeviceIdentity
-	}
-	return nil
-}
-
-func deviceBlocked(ctx context.Context, tx *sql.Tx, key string) (bool, error) {
-	var banned bool
-	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM identity_blacklist WHERE kind = 'device' AND subject = ?)", key).Scan(&banned)
-	return banned, err
-}
-
-// Only a new enrollment checks the issuer's current registration. Previously
-// registered children stay independent when an issuer is later revoked.
-func registerDevice(ctx context.Context, tx *sql.Tx, memberID string, device identity.Device, platform, name string) error {
-	name = strings.TrimSpace(name)
-	if !validName(name) {
-		return ErrInvalidName
-	}
-	if err := accountAllowed(ctx, tx, memberID); err != nil {
-		return err
-	}
-	var rootBlocked bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM identity_blacklist WHERE kind='account' AND account_key=? UNION ALL SELECT 1 FROM member_identities WHERE account_key=? AND member_id!=?)", device.AccountKey, device.AccountKey, memberID).Scan(&rootBlocked); err != nil {
-		return err
-	}
-	if rootBlocked {
-		return ErrBlacklisted
-	}
-	if device.Validate(time.Now()) != nil {
-		return ErrDeviceIdentity
-	}
-	blocked, err := deviceBlocked(ctx, tx, device.LeafKey())
-	if err != nil {
-		return err
-	}
-	if blocked {
-		return ErrBlacklisted
-	}
-	var owner, root string
-	err = tx.QueryRowContext(ctx, "SELECT member_id, account_key FROM registered_devices WHERE device_key = ?", device.LeafKey()).Scan(&owner, &root)
-	if err == nil {
-		if owner != memberID || root != device.AccountKey {
-			return ErrDeviceIdentity
+	for next := device; next != nil; {
+		if len(d.Chain) >= identity.MaxChain {
+			return d, ErrInvalid
 		}
-		return nil
+		var cert []byte
+		if err = tx.QueryRowContext(ctx, "SELECT cert,parent FROM devices WHERE member_id=? AND id=?", id, next).Scan(&cert, &next); err != nil {
+			return d, missing(err)
+		}
+		d.Chain = append(d.Chain, cert)
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return err
+	slices.Reverse(d.Chain)
+	return d, nil
+}
+
+func (s *Store) Status(ctx context.Context, login, id string, device []byte) (identity.DeviceStatus, error) {
+	var zero identity.DeviceStatus
+	// Read both certificate chains and the revision from one WAL snapshot
+	// without holding the writer lock while resolving the signer.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return zero, err
 	}
-	leaf := device.Certificates[len(device.Certificates)-1]
-	if leaf.IssuerKey != device.AccountKey {
-		blocked, err = deviceBlocked(ctx, tx, leaf.IssuerKey)
+	defer tx.Rollback()
+	if _, err = current(ctx, tx, login); err != nil {
+		return zero, err
+	}
+	d, err := status(ctx, tx, id, device)
+	if err != nil || d.Revocation == nil {
+		return d, err
+	}
+	// The issuer may be a child or sibling of the target and may itself
+	// have been revoked later. Resolve the historical certificate exactly.
+	fp, err := identity.RevocationSigner(d.Revocation)
+	if err != nil {
+		return zero, err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT id,cert FROM devices WHERE member_id=?", id)
+	if err != nil {
+		return zero, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var signer, cert []byte
+		if err = rows.Scan(&signer, &cert); err != nil {
+			return zero, err
+		}
+		if !bytes.Equal(identity.Hash(cert), fp) {
+			continue
+		}
+		if err = rows.Close(); err != nil {
+			return zero, err
+		}
+		issuer, err := status(ctx, tx, id, signer)
 		if err != nil {
-			return err
+			return zero, err
 		}
-		if blocked {
-			return ErrBlacklisted
-		}
-		var document []byte
-		err = tx.QueryRowContext(ctx, "SELECT document FROM registered_devices WHERE device_key = ? AND member_id = ? AND account_key = ?", leaf.IssuerKey, memberID, device.AccountKey).Scan(&document)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		var issuer identity.Device
-		if err != nil || json.Unmarshal(document, &issuer) != nil || issuer.Validate(time.Now()) != nil || !issuer.Certificates[len(issuer.Certificates)-1].CanEnroll || issuer.Certificates[len(issuer.Certificates)-1].Hash() != leaf.ParentHash {
-			return ErrDeviceIdentity
-		}
+		d.SignerChain = issuer.Chain
+		return d, nil
 	}
-	data, err := json.Marshal(device)
-	if err != nil {
-		return err
+	if err = rows.Err(); err != nil {
+		return zero, err
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO registered_devices(device_key, member_id, account_key, document, name, platform, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)", device.LeafKey(), memberID, device.AccountKey, data, name, platform, time.Now().Unix())
-	return err
+	return zero, identity.ErrInvalid
 }
 
-func (s *Store) Devices(ctx context.Context, accountID string) ([]RegisteredDevice, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT d.device_key, d.member_id, d.account_key, d.document, d.name, d.platform, d.created_at, d.last_login_at, EXISTS(SELECT 1 FROM identity_blacklist b WHERE b.kind = 'device' AND b.subject = d.device_key) FROM registered_devices d WHERE d.member_id = ? ORDER BY d.created_at, d.device_key", accountID)
+type StatusAccount struct {
+	Account []byte   `cbor:"account"`
+	Root    []byte   `cbor:"root"`
+	Devices [][]byte `cbor:"devices"`
+}
+
+// StatusTargets is the same for every authenticated member. Keep banned
+// accounts and devices in scope so clients can verify their signed denials.
+func (s *Store) StatusTargets(ctx context.Context, login string) ([]StatusAccount, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := current(ctx, tx, login); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT unhex(m.id),m.root,d.id FROM members m
+ JOIN devices d ON d.member_id=m.id WHERE m.active ORDER BY m.id,d.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	result := []RegisteredDevice{}
+	out := []StatusAccount{}
 	for rows.Next() {
-		var d RegisteredDevice
-		var data []byte
-		if err = rows.Scan(&d.DeviceKey, &d.AccountID, &d.AccountKey, &data, &d.Name, &d.Platform, &d.CreatedAt, &d.LastLoginAt, &d.Revoked); err != nil {
+		var account, root, device []byte
+		if err := rows.Scan(&account, &root, &device); err != nil {
 			return nil, err
 		}
-		if err = json.Unmarshal(data, &d.Device); err != nil {
-			return nil, err
+		if len(out) == 0 || !bytes.Equal(out[len(out)-1].Account, account) {
+			out = append(out, StatusAccount{Account: account, Root: root})
 		}
-		result = append(result, d)
+		last := &out[len(out)-1]
+		last.Devices = append(last.Devices, device)
 	}
-	return result, rows.Err()
+	return out, rows.Err()
 }
 
-func (s *Store) RenameDevice(ctx context.Context, member Member, key, name string) error {
-	name = strings.TrimSpace(name)
-	if !validName(name) {
-		return ErrInvalidName
+const PairingLifetime = 5 * time.Minute
+
+// The clients derive a one-use box key during SAS. Enrollment commits
+// independently of delivery of the sealed sync key.
+func (s *Store) Pair(ctx context.Context, site identity.Site, login string, cert, box []byte) ([]byte, error) {
+	if len(box) != 12+32+16 {
+		return nil, ErrInvalid
+	}
+	tx, err := s.beginWrite(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	m, err := current(ctx, tx, login)
+	if err != nil {
+		return nil, err
+	}
+	parent, err := status(ctx, tx, m.ID, m.Device)
+	if err != nil {
+		return nil, err
+	}
+	child, err := site.VerifyChain(parent.Account, parent.Root, append(parent.Chain, cert))
+	if err != nil {
+		return nil, err
+	}
+	claim := make([]byte, 32)
+	rand.Read(claim)
+	digest := identity.Hash(claim)
+	if err = enroll(ctx, tx, child, cert, m.Device, box, digest); err != nil {
+		return nil, err
+	}
+	if err = changed(tx.ExecContext(ctx, "UPDATE members SET revision=revision+1 WHERE id=?", m.ID)); err != nil {
+		return nil, err
+	}
+	// Publish before releasing the SQLite writer lock. Even an uncertain
+	// commit leaves a cleanup deadline for exactly this delivery.
+	s.pairUntil.Store([48]byte(digest), time.Now().Add(PairingLifetime))
+	return claim, tx.Commit()
+}
+
+type Pairing struct {
+	Account []byte   `cbor:"account"`
+	Root    []byte   `cbor:"root"`
+	Chain   [][]byte `cbor:"chain"`
+	Box     []byte   `cbor:"box"`
+}
+
+func (s *Store) Pickup(ctx context.Context, claim []byte) (Pairing, error) {
+	var p Pairing
+	if len(claim) != 32 {
+		return p, ErrInvalid
+	}
+	tx, err := s.beginWrite(ctx)
+	if err != nil {
+		return p, err
+	}
+	defer tx.Rollback()
+	var id string
+	var device []byte
+	digest := identity.Hash(claim)
+	until, ok := s.pairUntil.Load([48]byte(digest))
+	if !ok || !time.Now().Before(until.(time.Time)) {
+		return Pairing{}, ErrNotFound
+	}
+	if err = tx.QueryRowContext(ctx, "SELECT member_id,id,pair_box FROM devices WHERE claim=?", digest).Scan(&id, &device, &p.Box); err != nil {
+		return Pairing{}, missing(err)
+	}
+	d, err := status(ctx, tx, id, device)
+	if err != nil {
+		return Pairing{}, err
+	}
+	if d.AccountBanned || d.DeviceRevoked {
+		return Pairing{}, ErrDenied
+	}
+	p.Account = d.Account[:]
+	p.Root = d.Root
+	p.Chain = d.Chain
+	return p, nil
+}
+
+func (s *Store) Revoke(ctx context.Context, site identity.Site, login string, target, wire []byte) error {
+	tx, err := s.beginWrite(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	m, err := current(ctx, tx, login)
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(m.Device, target) {
+		return ErrDenied
+	}
+	signer, err := status(ctx, tx, m.ID, m.Device)
+	if err != nil {
+		return err
+	}
+	victim, err := status(ctx, tx, m.ID, target)
+	if err != nil {
+		return err
+	}
+	from, err := site.VerifyChain(signer.Account, signer.Root, signer.Chain)
+	if err != nil {
+		return err
+	}
+	to, err := site.VerifyChain(victim.Account, victim.Root, victim.Chain)
+	if err != nil {
+		return err
+	}
+	if err = from.VerifyRevocation(to, wire); err != nil {
+		return err
+	}
+	return s.ban(ctx, tx, m.ID, target, wire)
+}
+
+func (s *Store) Ban(ctx context.Context, login, id string, device []byte) error {
+	if device != nil && len(device) != 32 {
+		return ErrInvalid
 	}
 	tx, err := s.beginWrite(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err = activeLogin(ctx, tx, member); err != nil {
+	if err = requireAdminSession(ctx, tx, login); err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, "UPDATE registered_devices SET name = ? WHERE device_key = ? AND member_id = ?", name, key, member.ID)
-	if err = changed(result, err); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.ban(ctx, tx, id, device, nil)
 }
 
-// All permanent account bans, including last-device revocations, run under
-// the same write lock as administrator grants and role changes.
-func blacklistAccount(ctx context.Context, tx *sql.Tx, id string) error {
-	if err := protectAdministrator(ctx, tx, id); err != nil {
-		return err
-	}
-	var nickname, root string
-	err := tx.QueryRowContext(ctx, `SELECT a.nickname, coalesce(i.account_key, '')
-		FROM passkey_accounts a LEFT JOIN member_identities i ON i.member_id=a.member_id
-		WHERE a.member_id=?`, id).Scan(&nickname, &root)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	now := time.Now().UTC()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO identity_blacklist(kind,subject,account_id,account_key,username,created_at)
-		VALUES('account',?,?,?,?,?) ON CONFLICT(kind,subject) DO NOTHING`, id, id, root, nickname, now.Unix()); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO identity_blacklist(kind,subject,account_id,account_key,username,created_at)
-		SELECT 'device',device_key,member_id,account_key,?,? FROM registered_devices WHERE member_id=?
-		ON CONFLICT(kind,subject) DO NOTHING`, nickname, now.Unix(), id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE members SET enabled=0, login_id='', credential_expires_at=0, updated_at=? WHERE id=?", now.Format(time.RFC3339), id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM identity_setups WHERE member_id=?", id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM client_authorizations WHERE member_id=?", id); err != nil {
-		return err
-	}
-	if err := revokeDeviceAuthorizations(ctx, tx, id); err != nil {
-		return err
-	}
-	return clearBrowserSessions(ctx, tx, id)
-}
-
-func (s *Store) RevokeDevice(ctx context.Context, member Member, key string, check DeviceRevocationCheck) error {
-	var root string
-	err := s.db.QueryRowContext(ctx, "SELECT account_key FROM registered_devices WHERE member_id = ? AND device_key = ?", member.ID, key).Scan(&root)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if check == nil {
-		return ErrRevocationUnavailable
-	}
-	// Replay the signed log before taking the business database write lock.
-	// Revocations are permanent. Recheck the target's root and the login in the transaction.
-	revoked, err := check(ctx, root, key)
-	if err != nil {
-		return errors.Join(ErrRevocationUnavailable, err)
-	}
-	var confirmedRoot string
-	if revoked {
-		confirmedRoot = root
-	}
-	return s.revokeDevice(ctx, member, key, confirmedRoot, false)
-}
-
-func (s *Store) AdminRevokeDevice(ctx context.Context, memberID, key string) error {
-	return s.revokeDevice(ctx, Member{ID: memberID}, key, "", true)
-}
-
-func (s *Store) revokeDevice(ctx context.Context, member Member, key, confirmedRoot string, admin bool) error {
-	tx, err := s.beginWrite(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var root, username, loginID string
-	var data []byte
-	err = tx.QueryRowContext(ctx, `SELECT d.account_key, a.nickname, i.login_id, i.device_identity
-		FROM registered_devices d JOIN passkey_accounts a ON a.member_id=d.member_id
-		JOIN member_identities i ON i.member_id=d.member_id
-		WHERE d.member_id=? AND d.device_key=?`, member.ID, key).Scan(&root, &username, &loginID, &data)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	var current identity.Device
-	if json.Unmarshal(data, &current) != nil || current.LeafKey() == "" {
-		return ErrDeviceIdentity
-	}
-	if !admin {
-		if err = activeLogin(ctx, tx, member); err != nil {
+func (s *Store) ban(ctx context.Context, tx *sql.Tx, id string, device, statement []byte) error {
+	if device != nil {
+		// An administrator can ban an approved first device even before
+		// the owner has confirmed the backup and activated the account.
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM devices WHERE member_id=? AND id=?)", id, device).Scan(&exists); err != nil {
 			return err
 		}
-		if member.LoginID != loginID {
-			return ErrDeviceIdentity
-		}
-		if current.LeafKey() == key {
-			return ErrCurrentDevice
-		}
-		if confirmedRoot == "" || confirmedRoot != root || confirmedRoot != current.AccountKey {
-			return ErrDeviceIdentity
+		if !exists {
+			return ErrNotFound
 		}
 	}
-	remaining, err := hasOtherDevice(ctx, tx, member.ID, key)
+	var revision int64
+	err := tx.QueryRowContext(ctx, `UPDATE members SET revision=revision+1,
+ enabled=CASE WHEN ?1 IS NULL THEN 0 ELSE enabled END,
+ login_id=CASE WHEN ?1 IS NULL OR login_device=?1 THEN '' ELSE login_id END,
+ login_device=CASE WHEN ?1 IS NULL OR login_device=?1 THEN NULL ELSE login_device END
+ WHERE id=?2 AND enabled RETURNING revision`, device, id).Scan(&revision)
+	if err != nil {
+		return missing(err)
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO revocations VALUES(?,?,?,?)", id, device, revision, statement); err != nil {
+		return conflict(err)
+	}
+	// Inspect the resulting state while holding the same SQLite writer lock.
+	// A denied ban rolls back the revision, login, entry and cleanup changes.
+	var usableAdmin bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM members m JOIN devices d ON d.member_id=m.id
+		WHERE m.enabled=1 AND m.active=1 AND m.is_admin=1
+		AND NOT EXISTS (SELECT 1 FROM revocations r WHERE r.member_id=m.id
+			AND (r.device IS NULL OR r.device=d.id)))`).Scan(&usableAdmin)
 	if err != nil {
 		return err
 	}
-	if !remaining {
-		if !admin {
-			return ErrLastDevice
-		}
-		if err := blacklistAccount(ctx, tx, member.ID); err != nil {
-			return err
-		}
-	} else {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO identity_blacklist(kind,subject,account_id,account_key,username,created_at)
-			VALUES('device',?,?,?,?,?) ON CONFLICT(kind,subject) DO NOTHING`, key, member.ID, root, username, time.Now().Unix()); err != nil {
-			return err
-		}
-		if current.LeafKey() == key {
-			if _, err := tx.ExecContext(ctx, "UPDATE members SET login_id='', credential_expires_at=0 WHERE id=?", member.ID); err != nil {
-				return err
-			}
-		}
+	if !usableAdmin {
+		return ErrDenied
 	}
-	return s.commitChange(tx, "member/"+member.ID)
+	if _, err = tx.ExecContext(ctx, "UPDATE devices SET claim=NULL,pair_box=NULL WHERE member_id=? AND (? IS NULL OR id=?)", id, device, device); err != nil {
+		return err
+	}
+	return s.commitChange(tx, "member/"+id)
 }
 
-func hasOtherDevice(ctx context.Context, tx *sql.Tx, owner, except string) (bool, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT document FROM registered_devices d WHERE member_id = ? AND device_key != ? AND NOT EXISTS(SELECT 1 FROM identity_blacklist b WHERE b.kind = 'device' AND b.subject = d.device_key)", owner, except)
+type DeviceInfo struct {
+	Account     []byte `cbor:"account"`
+	Name        string `cbor:"name"`
+	Device      []byte `cbor:"device"`
+	Fingerprint []byte `cbor:"fingerprint"`
+	Banned      bool   `cbor:"banned"`
+	Revoked     bool   `cbor:"revoked"`
+}
+
+func (s *Store) Devices(ctx context.Context, login string, all bool) ([]DeviceInfo, error) {
+	m, err := s.Current(ctx, login)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var data []byte
-		var d identity.Device
-		if err = rows.Scan(&data); err != nil {
-			return false, err
-		}
-		if json.Unmarshal(data, &d) == nil && d.Validate(time.Now()) == nil {
-			return true, nil
-		}
+	if all && !m.IsAdmin {
+		return nil, ErrDenied
 	}
-	return false, rows.Err()
-}
-
-func (s *Store) Blacklist(ctx context.Context) ([]BlacklistEntry, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT sequence, kind, subject, account_id, account_key, username, created_at FROM identity_blacklist ORDER BY sequence")
+	rows, err := s.db.QueryContext(ctx, `SELECT unhex(m.id),m.display_name,d.id,d.cert,NOT m.enabled,r.device IS NOT NULL
+ FROM members m JOIN devices d ON d.member_id=m.id LEFT JOIN revocations r ON r.device=d.id
+ WHERE (? OR m.id=?) ORDER BY m.id,d.id`, all, m.ID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	result := []BlacklistEntry{}
+	out := []DeviceInfo{}
 	for rows.Next() {
-		var b BlacklistEntry
-		if err = rows.Scan(&b.Sequence, &b.Kind, &b.Subject, &b.AccountID, &b.AccountKey, &b.Username, &b.CreatedAt); err != nil {
+		var v DeviceInfo
+		var cert []byte
+		if err = rows.Scan(&v.Account, &v.Name, &v.Device, &cert, &v.Banned, &v.Revoked); err != nil {
 			return nil, err
 		}
-		result = append(result, b)
+		v.Fingerprint = identity.Hash(cert)
+		out = append(out, v)
 	}
-	return result, rows.Err()
+	return out, rows.Err()
+}
+
+type Sync struct {
+	Version int64  `cbor:"version"`
+	Sealed  []byte `cbor:"sealed"`
+}
+
+// Only the client can authenticate the GCM tag. The server enforces framing,
+// ownership, and the exact previous version under the SQLite writer lock.
+func (s *Store) Sync(ctx context.Context, login string, update *Sync) (Sync, error) {
+	var v Sync
+	// Both reads use one snapshot. Only a versioned update needs the writer.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: update == nil})
+	if err != nil {
+		return v, err
+	}
+	defer tx.Rollback()
+	m, err := current(ctx, tx, login)
+	if err != nil {
+		return v, err
+	}
+	err = tx.QueryRowContext(ctx, "SELECT version,sealed FROM account_sync WHERE member_id=?", m.ID).Scan(&v.Version, &v.Sealed)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return v, err
+	}
+	if update == nil {
+		return v, nil
+	}
+	if len(update.Sealed) < 28 || len(update.Sealed) > 256<<10 || update.Version < 0 {
+		return Sync{}, ErrInvalid
+	}
+	if v.Version != update.Version {
+		return Sync{}, ErrConflict
+	}
+	v.Version++
+	v.Sealed = update.Sealed
+	_, err = tx.ExecContext(ctx, `INSERT INTO account_sync VALUES(?,?,?) ON CONFLICT(member_id)
+ DO UPDATE SET version=excluded.version,sealed=excluded.sealed`, m.ID, v.Version, v.Sealed)
+	if err != nil {
+		return Sync{}, err
+	}
+	return v, tx.Commit()
 }

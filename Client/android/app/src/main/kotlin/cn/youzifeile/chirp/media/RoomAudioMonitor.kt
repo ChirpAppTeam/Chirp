@@ -3,22 +3,44 @@ package cn.youzifeile.chirp.media
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder.AudioSource
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import cn.youzifeile.chirp.data.verify
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import livekit.org.webrtc.audio.ChirpAudioDeviceRoutes
 import livekit.org.webrtc.audio.JavaAudioDeviceModule
 
 internal const val AUDIO_TAKEN_OVER = "CLIENT_AUDIO_TAKEN_OVER"
+internal const val CAPTURE_SILENCED = "MICROPHONE_SILENCED"
+
+internal data class MicrophoneSession(val id: Int, val silenced: Boolean)
+internal enum class CaptureAccess { Available, Silenced, TakenOver }
+
+// A zero PCM buffer may just be a quiet room. Only the framework can tell us
+// that concurrent capture policy has silenced this particular recorder.
+internal fun captureAccess(
+    sessions: List<MicrophoneSession>, current: Int?, last: Int?, systemCall: Boolean,
+): CaptureAccess {
+    if (systemCall) return CaptureAccess.TakenOver
+    val active = current?.takeIf { it > 0 }
+    val own = active ?: last?.takeIf { it > 0 }
+    val receiving = sessions.filterNot { it.silenced }
+    if (receiving.isNotEmpty() && receiving.none { it.id == own }) return CaptureAccess.TakenOver
+    if (active != null && sessions.any { it.id == active && it.silenced }) return CaptureAccess.Silenced
+    return CaptureAccess.Available
+}
 
 /** Telecom owns playback focus. Observe the system call mode and the microphones actually receiving input. */
 internal class RoomAudioMonitor(
     context: Context,
     private val playbackInterrupted: () -> Unit,
     private val takenOver: () -> Unit,
+    private val captureSilenced: () -> Unit = takenOver,
 ) : AudioManager.AudioRecordingCallback(), AudioManager.OnModeChangedListener {
     private val manager = context.getSystemService(AudioManager::class.java)
     private val main = context.mainExecutor
@@ -30,8 +52,8 @@ internal class RoomAudioMonitor(
         try {
             manager.registerAudioRecordingCallback(this, Handler(Looper.getMainLooper()))
             try {
-                onModeChanged(manager.mode)
-                checkMicrophone()
+                // Do not displace an existing system call when opening a new one.
+                verify(available(), AUDIO_TAKEN_OVER)
                 currentCoroutineContext().ensureActive()
                 block()
             } finally {
@@ -43,20 +65,35 @@ internal class RoomAudioMonitor(
     }
 
     override fun onModeChanged(mode: Int) {
-        if (mode == AudioManager.MODE_RINGTONE || mode == AudioManager.MODE_IN_CALL ||
-            mode == AudioManager.MODE_CALL_REDIRECT || mode == AudioManager.MODE_ASSISTANT_CONVERSATION) takenOver()
+        if (mode in systemModes) takenOver()
     }
 
-    override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) = checkMicrophone()
+    override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
+        checkCapture()
+    }
 
-    private fun checkMicrophone() {
+    fun available() = access() != CaptureAccess.TakenOver
+
+    fun checkCapture(): Boolean {
+        when (access()) {
+            CaptureAccess.Available -> return true
+            CaptureAccess.Silenced -> captureSilenced()
+            CaptureAccess.TakenOver -> takenOver()
+        }
+        return false
+    }
+
+    private fun access(): CaptureAccess {
         // A queued start/stop notification can outlive its recorder. Compare a fresh snapshot with
         // WebRTC's session, retaining its ID while Android finishes removing a stopped recording.
-        val recordings = manager.activeRecordingConfigurations
-        val local = captureModule?.let(ChirpAudioDeviceRoutes::recordingSessionId)?.takeIf { it > 0 }
-        if (local != null) lastCaptureSession = local
-        val receiving = recordings.filter { !it.isClientSilenced && it.clientAudioSource in microphoneSources }
-        if (receiving.isNotEmpty() && receiving.none { it.clientAudioSessionId == lastCaptureSession }) takenOver()
+        val recordings = manager.activeRecordingConfigurations.mapNotNull {
+            if (it.clientAudioSource in microphoneSources) MicrophoneSession(it.clientAudioSessionId, it.isClientSilenced) else null
+        }
+        val recorder = captureModule?.let(ChirpAudioDeviceRoutes::recordingSource)
+        val session = recorder?.audioSessionId?.takeIf { it > 0 }
+        if (session != null) lastCaptureSession = session
+        val current = if (recorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) session else null
+        return captureAccess(recordings, current, lastCaptureSession, manager.mode in systemModes)
     }
 
     fun playoutFailed() {
@@ -67,6 +104,14 @@ internal class RoomAudioMonitor(
     }
 
     private companion object {
+        val systemModes = buildSet {
+            add(AudioManager.MODE_RINGTONE)
+            add(AudioManager.MODE_IN_CALL)
+            add(AudioManager.MODE_CALL_REDIRECT)
+            if (Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1) {
+                add(AudioManager.MODE_ASSISTANT_CONVERSATION)
+            }
+        }
         val microphoneSources = setOf(AudioSource.DEFAULT, AudioSource.MIC, AudioSource.CAMCORDER,
             AudioSource.VOICE_RECOGNITION, AudioSource.VOICE_COMMUNICATION, AudioSource.UNPROCESSED,
             AudioSource.VOICE_PERFORMANCE)

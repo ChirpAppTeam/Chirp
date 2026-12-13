@@ -1,23 +1,22 @@
 package cn.youzifeile.chirp.data
 
-import cn.youzifeile.chirp.media.VoiceKeys
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Protocol
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
 import android.content.Context
 import android.database.DatabaseUtils
 import android.database.sqlite.SQLiteDatabase
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -53,14 +52,30 @@ class ClientLogTest {
     private fun SQLiteDatabase.number(sql: String) = DatabaseUtils.longForQuery(this, sql, null)
     private fun SQLiteDatabase.text(sql: String) = DatabaseUtils.stringForQuery(this, sql, null)
 
+    @Test fun networkObserverRetainsOnlyFixedOperationsAndCurrentGeneration() = runBlocking {
+        assertNull(log.begin("/room/signal"))
+        log.setEnabled(true)
+        val abandoned = requireNotNull(log.begin("/room/preflight"))
+        log.clear()
+        abandoned(ChirpException("PRIVATE_TOKEN", 403), 403)
+        requireNotNull(log.begin("/admin/PRIVATE_ROOM"))(null, 428)
+        requireNotNull(log.begin("/PRIVATE_ACTION"))(ChirpException("PRIVATE_TOKEN", 403), 403)
+        export { db, file ->
+            assertEquals(2L, db.number("SELECT count(*) FROM network"))
+            assertEquals("administration", db.text("SELECT event FROM network WHERE http_status=428 AND outcome='succeeded'"))
+            assertEquals("request", db.text("SELECT event FROM network WHERE http_status=403 AND outcome='failed'"))
+            assertFalse(file.readBytes().decodeToString().contains("PRIVATE_"))
+        }
+    }
+
     @Test fun consentPrivacyOrderingAndPortableSnapshot() = runBlocking {
         assertFalse(log.enabled.value)
-        log.record(LogEvent.browserLogin)
+        log.record(LogEvent.loginAccepted)
         assertNull(log.prepareExport())
         assertFalse(directory.exists())
         log.setEnabled(true)
         val beforeStop = log.begin(LogEvent.preflight)
-        log.record(LogEvent.phoneLogin, LogOutcome.failed, "PRIVATE_ACCOUNT_123")
+        log.record(LogEvent.sessionEnded, LogOutcome.failed, "PRIVATE_ACCOUNT_123")
         log.record(LogEvent.voiceDecrypt, details = LogDetails.Voice(2, 80_000, 50_000))
         log.record(LogEvent.voiceDecrypt, details = LogDetails.Voice(1, 70_000, 70_000))
         coroutineScope { repeat(4) { launch(Dispatchers.Default) { repeat(90) { log.record(LogEvent.rooms) } } } }
@@ -103,7 +118,7 @@ class ClientLogTest {
         inFlight?.finish()
         assertNull(log.prepareExport())
         assertTrue(runCatching { log.finishExport(stale) { error("stale snapshot") } }.isFailure)
-        log.record(LogEvent.browserLogin)
+        log.record(LogEvent.loginAccepted)
         export { db, _ ->
             assertEquals(1L, db.number("SELECT seq FROM account"))
             assertEquals(0L, db.number("SELECT count(*) FROM network"))
@@ -144,16 +159,9 @@ class ClientLogTest {
 
     @Test fun networkUsesOnlyNamedOperationsStatusAndAllowlistedFailures() = runBlocking {
         log.setEnabled(true)
-        var code = "PRIVATE_SERVER_TEXT"
-        val http = ChirpHttp(OkHttpClient.Builder().addInterceptor { chain ->
-            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(403).message("PRIVATE_REASON")
-                .body("""{"error":{"code":"$code"}}""".toResponseBody("application/json".toMediaType())).build()
-        }, log)
-        for (response in listOf("PRIVATE_SERVER_TEXT", "private prose", "CLIENT_NETWORK_FAILURE")) {
-            code = response
-            val request = Request.Builder().url("https://private-host.test/private-account")
-                .header("Authorization", "Bearer PRIVATE_TOKEN").build()
-            assertTrue(runCatching { http.json(request, operation = LogEvent.preflight) }.isFailure)
+        for (code in listOf("PRIVATE_SERVER_TEXT", "private prose", "CLIENT_NETWORK_FAILURE")) {
+            val span = log.begin(LogEvent.preflight)
+            span?.finish(ChirpException(code, 403))
         }
         export { db, file ->
             assertEquals(3L, db.number("SELECT count(*) FROM network WHERE event='preflight' AND outcome='failed' " +
@@ -164,49 +172,93 @@ class ClientLogTest {
         }
     }
 
-    @Test fun onlyFreshAuthorizedVoiceFramesFromTheCurrentConsentWindowAreCounted() = runBlocking {
-        val material = ByteArray(32) { it.toByte() }
-        val first = "f8b1da3285d1b49a75b87464a233efe1f25c700000000000000000000000010c00".hexToByteArray()
-        val second = "f87c624d442c7488134062139d879cdcc467950000000000000000000000020c00".hexToByteArray()
-        var allowed = true
-        val keys = VoiceKeys({ allowed }, { 0L }, log)
-        keys.install("PRIVATE_SENDER", 0, material)
-        keys.activate(0)
-        log.setEnabled(true)
-        assertNotNull(keys.open("PRIVATE_SENDER", first))
-        log.clear()
-        assertNull(keys.open("PRIVATE_SENDER", first))
-        assertNull(keys.open("PRIVATE_SENDER", second.copyOf().apply { this[0] = 0 }))
-        allowed = false
-        assertNull(keys.open("PRIVATE_SENDER", second))
-        keys.flushTiming()
-        assertNull(log.prepareExport())
-        allowed = true
-        assertNotNull(keys.open("PRIVATE_SENDER", second))
-        keys.flushTiming()
-        export { db, file ->
-            assertEquals(1L, db.number("SELECT json_extract(details,'$.frames') FROM crypto"))
-            val nanos = db.number("SELECT json_extract(details,'$.total_ns') FROM crypto")
-            assertTrue(nanos > 0)
-            assertEquals(nanos, db.number("SELECT json_extract(details,'$.max_ns') FROM crypto"))
-            assertFalse(file.readBytes().decodeToString().contains("PRIVATE_SENDER"))
-        }
-    }
-
     @Test fun diskFailureHasBoundedBacklogAndReportsExactlyHowManyRowsWereDropped() = runBlocking {
         log.prepareExport() // Wait for startup maintenance.
         directory.writeText("unavailable")
         try {
             log.setEnabled(true)
+            log.record(LogEvent.voiceDropsWhileStaged, details = LogDetails.Dropped(1000))
+            log.record(LogEvent.voicePayloadTooLarge, details = LogDetails.Dropped(79))
             repeat(4096) { log.record(LogEvent.rooms) }
             assertTrue(runCatching { log.prepareExport() }.isFailure)
         } finally { check(directory.delete()) }
         export { db, _ ->
             val dropped = db.number("SELECT sum(json_extract(details,'$.count')) FROM application WHERE event='storageOverflow'")
             assertTrue(dropped > 0)
-            assertEquals(4097L, dropped + db.number("SELECT count(*) FROM navigation") +
+            assertEquals(4099L, dropped + db.number("SELECT count(*) FROM navigation") + db.number("SELECT count(*) FROM crypto") +
                 db.number("SELECT count(*) FROM settings WHERE event='recordingEnabled'"))
         }
+    }
+
+    @Test fun openPickerHoldsAnUnlinkedSingleUseSnapshotAndDoesNotIncludeLaterRows() = runBlocking {
+        log.setEnabled(true)
+        log.record(LogEvent.friends)
+        val token = checkNotNull(log.prepareExport())
+        assertFalse(directory.listFiles().orEmpty().any { it.name.startsWith("export-") })
+        log.record(LogEvent.settings)
+        log.foreground()
+        val file = File.createTempFile("support-", ".chirplog", context.cacheDir)
+        try {
+            log.finishExport(token) { file.outputStream() }
+            SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                assertEquals("friends", db.text("SELECT group_concat(event) FROM navigation"))
+            }
+            assertTrue(runCatching { log.finishExport(token) { ByteArrayOutputStream() } }.isFailure)
+        } finally { file.delete() }
+        val first = checkNotNull(log.prepareExport())
+        val second = checkNotNull(log.prepareExport())
+        assertTrue(runCatching { log.finishExport(first) { ByteArrayOutputStream() } }.isFailure)
+        log.finishExport(second, null)
+        assertTrue(runCatching { log.finishExport(second) { ByteArrayOutputStream() } }.isFailure)
+    }
+
+    @Test fun sameVersionShardsRejectUnexpectedTablesAndMissingIndices() = runBlocking {
+        log.setEnabled(true)
+        log.record(LogEvent.friends)
+        log.setEnabled(false)
+        export { _, _ -> Unit }
+        val shard = directory.listFiles()!!.single { it.nameWithoutExtension.toLongOrNull() != null }
+        fun change(sql: String) {
+            SQLiteDatabase.openDatabase(shard.path, null, SQLiteDatabase.OPEN_READWRITE or
+                SQLiteDatabase.NO_LOCALIZED_COLLATORS).use { db ->
+                db.execSQL(sql)
+                assertEquals(1L, db.number("PRAGMA user_version"))
+                assertEquals(ChirpLogStore.APPLICATION_ID.toLong(), db.number("PRAGMA application_id"))
+            }
+        }
+        change("CREATE TABLE unknown (value TEXT)")
+        assertTrue(runCatching { log.prepareExport() }.isFailure)
+        change("DROP TABLE unknown")
+        export { db, _ -> assertEquals("friends", db.text("SELECT event FROM navigation")) }
+        change("DROP INDEX navigation_time")
+        assertTrue(runCatching { log.prepareExport() }.isFailure)
+        assertFalse(directory.listFiles().orEmpty().any { it.name.startsWith("export-") })
+    }
+
+    @Test fun blockedDestinationDoesNotBlockRecordingOrClearingPrivateLogs() = runBlocking {
+        log.setEnabled(true)
+        val name = checkNotNull(log.prepareExport())
+        val entered = CountDownLatch(1)
+        val allow = CountDownLatch(1)
+        val bytes = ByteArrayOutputStream()
+        val export = async(start = CoroutineStart.UNDISPATCHED) {
+            log.finishExport(name) {
+                entered.countDown()
+                check(allow.await(10, TimeUnit.SECONDS))
+                bytes
+            }
+        }
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            log.record(LogEvent.rooms)
+            withTimeout(5000) {
+                log.clear()
+                assertNull(log.prepareExport())
+            }
+        } finally { allow.countDown() }
+        export.await()
+        assertTrue(bytes.size() > 0)
+        assertNull(log.prepareExport())
     }
 
     @Test fun snapshotExcludesFutureRowsAndRejectsForeignFiles() = runBlocking {

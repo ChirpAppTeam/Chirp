@@ -1,0 +1,61 @@
+namespace Chirp;
+
+public sealed partial class MainPage
+{
+    // Network replies have already been reduced to a closed set of codes
+    // by the engine. Local OS exceptions are never interpolated into the UI.
+    private string Error(string code) => code switch
+    {
+        "ADMIN_RESULT_UNCERTAIN" => T("未能确认执行结果。请先刷新并核对最终状态，避免重复操作。", "Result unconfirmed. Refresh and check the final state before retrying."),
+        "ADMIN_REFRESH_REQUIRED" => T("请等管理数据刷新后，重新核对操作对象。", "Wait for a fresh administration list and review the target again."),
+        "ACTIVATION_REQUIRED" => T("请在本机账号列表检查原注册申请，获批后用原身份登录并完成首次激活。", "Check the original registration in the account list. Sign in with that identity after approval to finish activation."),
+        "AEC_UNAVAILABLE" or "RNNOISE_UNAVAILABLE" => T("语音处理组件不可用，请检查安装文件或改用系统通信处理。", "Voice processing is unavailable. Check installation files or select Windows communications."),
+        "AUDIO_INPUT_FAILED" or "AUDIO_DEVICE_UNAVAILABLE" => T("无法使用音频设备。请检查麦克风权限、设备连接和处理预设。", "Check microphone permission, device connections and the voice processing preset."),
+        "AUDIO_DECODE_FAILED" or "AUDIO_OUTPUT_FAILED" => T("无法播放声音，请检查输出设备或从声音设置切换扬声器。", "Playback failed. Check the output device or change speakers in Sound settings."),
+        "AUDIO_TEST_BUSY" => T("请在通话外进行麦克风测试。", "Test the microphone outside a call."),
+        "AVATAR_DIMENSIONS_EXCEEDED" => T("头像宽高均不能超过 8192 像素，且总像素不超过 3200 万。", "Use an image up to 8192 pixels on each side and 32 megapixels in total."),
+        "INVALID_AVATAR" => T("头像转换未通过校验，请换一张静态图片。", "The converted photo couldn't be verified. Choose another still image."),
+        "BACKUP_MISMATCH" => T("文件与本次申请不符。请选择刚才导出的文件。", "This file does not match the current application. Choose the copy you just saved."),
+        "BACKUP_NOT_CONFIRMED" => T("请先导出并重新选择恢复文件进行校验。", "Save your recovery file and choose it again for verification."),
+        "CAMERA_UNAVAILABLE" => T("无法访问摄像头，请检查权限或从图片导入。", "Camera unavailable. Check permissions or import a QR image."),
+        "CLIPBOARD_UNAVAILABLE" => T("无法复制，请先关闭占用剪贴板的应用再试。", "Couldn't copy. Check whether another app is using the clipboard and try again."),
+        "CONFIRMATION_EXPIRED" => T("确认已过期。请检查最新状态后重新操作。", "Confirmation expired. Check the current state and start again."),
+        "ROOM_CHANGED" => T("房间已更名、密码要求已变更或房间已移除。请核对大厅后重新加入。", "The room name or password requirement changed, or the room was removed. Review it in the lobby before joining again."),
+        "CONNECTION_LOST" => T("无法保持站点连接，请检查网络、系统时间和站点状态。", "Couldn't maintain a connection. Check the network, system time and site status."),
+        "CONTENT_PAUSED" => T("房间许可暂不可用。请等待成员与密钥核验完成。", "Room permission is unavailable. Wait for membership and key checks."),
+        "DEVICE_CHAIN_LIMIT" => T("这台设备的授权链已达上限。请使用层级更短的设备或恢复文件。", "Device chain limit reached. Pair from a shorter chain or use your recovery file."),
+        "FILE_ALREADY_EXISTS" => T("已有同名文件，请更换文件名或文件夹。", "A file with this name exists. Choose another name or folder."),
+        "FILE_TOO_LARGE" => T("文件超过此操作的大小限制。", "The file exceeds the size limit for this action."),
+        "FILE_ORIGIN_UNAVAILABLE" => T("无法写入下载来源标记。请选择支持该标记的本机 NTFS 文件夹。", "Can't mark the download's origin. Choose a local NTFS folder that supports this mark."),
+        "FILE_WRITE_FAILED" => T("无法保存文件。请检查扩展名、文件夹权限与剩余空间。", "Can't save this file. Check the extension, folder permissions and free space."),
+        "FRIEND_LIST_FULL" => T("好友设备记录已满，请先移除不再使用的记录。", "The list of verified devices is full. Remove unused entries first."),
+        "HELLO_KEY_DELETE_FAILED" => T("Windows Hello 密钥未能清除，请检查当前用户的登录设置。", "Couldn't delete the Windows Hello key. Check this user's sign-in settings."),
+        "HELLO_KEY_UNAVAILABLE" => T("Windows Hello 验证未完成或密钥不可用。请检查登录选项，勿直接删除本机身份。", "Windows Hello could not verify the key. Check sign-in options before removing any identities."),
+        "IDENTITY_STORE_IN_USE" => T("此 Windows 用户的另一个 Chirp 进程仍在使用本机身份。请退出该进程后重新打开。", "Another Chirp process for this Windows account is using the identity store. Exit it and reopen Chirp."),
+        "IDENTITY_STORE_UNAVAILABLE" => T("本机身份库不可用。请检查 Windows 用户、磁盘空间和数据目录权限。", "Can't access saved identities. Check the Windows account, disk space and folder permissions."),
+        "INVALID_LABEL" => T("备注需要可见文字，最多 64 个 UTF-8 字节，不能包含控制字符。", "Enter a visible label of up to 64 UTF-8 bytes without control characters."),
+        "INVALID_MAINTENANCE" => T("维护时长为 1～1440 的整数分钟。", "Choose a whole number of minutes from 1 to 1440."),
+        "INVALID_NAME" => T("名称需要 1～80 个字符，不能包含控制字符。", "Use 1–80 characters without control characters."),
+        "INVALID_PAIRING_IMAGE" => T("请选择一张只含一个 Chirp 二维码的静态图，最大 8 MiB，宽高不超过 4096 像素。", "Choose a still image with one Chirp QR code, up to 8 MiB and 4096 pixels per side."),
+        "INVALID_PASSWORD" => T("恢复密码需要 16～1024 个 UTF-8 字节。", "Use 16–1024 UTF-8 bytes for the recovery password."),
+        "INVALID_ROOM_DESCRIPTION" => T("房间说明最多 280 个字符，除换行外不能包含控制字符。", "Use up to 280 characters. Only line breaks can be control characters."),
+        "INVALID_ROOM_PASSWORD" => T("请两次输入相同的房间密码，使用 8～128 个字符，不含控制字符。", "Enter the same room password twice, with 8–128 characters and no control characters."),
+        "LOGIN_REQUIRED" => T("请先登录站点。", "Sign in to the site first."),
+        "LOG_EMPTY" => T("暂无可导出的日志。", "No recent diagnostics to export."),
+        "LOG_EXPORT_FAILED" => T("无法导出日志，请检查目标文件夹。", "Couldn't export diagnostics. Check the selected folder."),
+        "LOG_UNAVAILABLE" => T("无法访问本机诊断日志，其他功能可继续使用。", "Local diagnostics are unavailable. You can keep using Chirp."),
+        "MEDIA_CONNECTION_FAILED" => T("语音连接中断，通话已结束。请检查 UDP 网络后重新加入。", "The audio connection ended. Check UDP connectivity and rejoin."),
+        "NATIVE_FAILURE" => T("本机安全组件未能完成校验，操作已停止。请检查安装文件和站点状态。", "The local security component could not complete verification. Check installation files and site status."),
+        "PAIR_REVIEW_REQUIRED" => T("未能确认签发结果。请检查新机，并在个人设备里核对完整指纹。", "Issuance unconfirmed. Check the new device and compare the full fingerprint in My devices."),
+        "PICKUP_PENDING" => T("请先核对上次配对的结果，领取证书或处理配对提醒。", "Review the previous pairing, collect its certificate or dismiss the reminder first."),
+        "PROTOCOL_START_FAILED" or "PROTOCOL_STOPPED" => T("协议进程无法运行，请确认安装文件完整并重启 Chirp。", "The protocol process is unavailable. Check the installation and restart Chirp."),
+        "RECOVERY_INVALID" => T("恢复文件无法校验，请核对原站点、文件和密码。", "Couldn't verify the recovery file. Check the original site, file and password."),
+        "REPLACEMENT_REQUIRED" => T("本机原有身份已变化，请重新核对完整指纹。", "The identity on this PC has changed. Check the full fingerprint again."),
+        "REQUEST_FAILED" => T("站点未能完成请求。请刷新后核对结果。", "The site couldn't complete this request. Refresh to check the result."),
+        "ROOM_RELEASE_UNCONFIRMED" => T("未取得有效离房回执。请等待原位置释放后再加入。", "Room release was not confirmed. Wait for the previous place to be released before joining."),
+        "ROOM_STREAM_OVERFLOW" => T("房间更新积压，通话已停止。请重新加入。", "Room updates fell behind. Rejoin the room."),
+        "ROOM_UNAVAILABLE" => T("本次房间位置已不可用。请回到大厅重新检查。", "This admission is no longer available. Check the lobby again."),
+        "WRONG_CODE_KIND" => T("二维码用途不符，请核对是站点连接、好友核验还是本人设备配对。", "Check the code type. Site, friend verification and device pairing codes are different."),
+        _ => SharedCopy.Error(code, english)
+    };
+}

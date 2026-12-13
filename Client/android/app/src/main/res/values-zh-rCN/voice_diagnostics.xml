@@ -1,9 +1,0 @@
-<resources>
-    <string name="call_diagnostics">通话诊断</string>
-    <string name="diagnostics_export">导出脱敏诊断</string>
-    <string name="remote_track_unencrypted">检测到未加密的麦克风音轨，通话已结束。</string>
-    <string name="track_encryption_failed">音频加密失败，通话已结束。</string>
-    <string name="track_not_published">对方尚未发布麦克风音轨</string>
-    <string name="track_network_lost">网络连接已丢失</string>
-    <string name="track_subscription_failed">麦克风音轨订阅失败</string>
-</resources>

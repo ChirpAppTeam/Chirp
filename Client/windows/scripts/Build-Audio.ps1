@@ -11,7 +11,8 @@ $stamp = @($PSCommandPath,$prepare,$patch) | Get-FileHash | ForEach-Object Hash
 # Use matching headers and libraries together, or keep the developer shell's SDK.
 $versions = [xml](Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../Directory.Packages.props'))
 $sdk = [version]($versions.Project.ItemGroup.PackageVersion | Where-Object Include -eq 'Microsoft.Windows.SDK.BuildTools').Version
-$cache = $env:NUGET_PACKAGES ?? (Join-Path $HOME '.nuget/packages')
+$cache = $env:NUGET_PACKAGES
+if (!$cache) { $cache = Join-Path $HOME '.nuget/packages' }
 $headers = Join-Path $cache "microsoft.windows.sdk.cpp/$sdk/c/Include/$($sdk.ToString(3)).0"
 $libs = Join-Path $cache "microsoft.windows.sdk.cpp.x64/$sdk/c"
 $includes, $libPaths = @(), @()
@@ -23,8 +24,8 @@ if ((Test-Path -LiteralPath "$headers/ucrt/stdlib.h") -and (Test-Path -LiteralPa
 
 $versionFile = Join-Path $Output 'rnnoise.build'
 if ((Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $versionFile) -and [IO.File]::ReadAllText($versionFile) -eq ($stamp -join ':')) { return }
-python $prepare --output $package
-if (!(Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+python -X utf8 $prepare --output $package
+if (!(Get-Command cl.exe -ErrorAction SilentlyContinue) -or ($env:VSCMD_ARG_TGT_ARCH -and $env:VSCMD_ARG_TGT_ARCH -ne 'x64')) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
     $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     if (!$vs) { throw 'Install the Visual Studio x64 C++ build tools.' }
@@ -35,7 +36,7 @@ $src = Join-Path $package 'Sources/CRNNoise'
 Push-Location $package
 try {
     $files = (Get-ChildItem -LiteralPath $src -Filter '*.c').FullName
-    cl.exe /nologo /O2 /MT /LD /std:c11 /DRNNOISE_BUILD /DDLL_EXPORT /DWIN32 /DDISABLE_DEBUG_FLOAT=1 "/I$src" "/I$src/include" @includes $files /link @libPaths "/OUT:$dll"
+    cl.exe /nologo /O2 /MT /LD /std:c11 /DRNNOISE_BUILD /DDLL_EXPORT /DWIN32 /DDISABLE_DEBUG_FLOAT=1 "/I$src" "/I$src/include" @includes $files /link /MACHINE:X64 @libPaths "/OUT:$dll"
     if ($LASTEXITCODE) { throw 'RNNoise build failed' }
     [IO.File]::WriteAllText($versionFile,($stamp -join ':'))
 } finally { Pop-Location }

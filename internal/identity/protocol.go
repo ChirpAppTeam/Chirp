@@ -1,235 +1,426 @@
-// Package identity implements the public, independently verifiable V5 identity
-// documents. Signing keys belong to clients; the server only verifies proofs.
+// Package identity implements the Chirp v6 certificate, recovery and login
+// formats independently of the native client. All signed objects are tagged
+// COSE_Sign1 with embedded deterministic CBOR, empty external AAD and context.
 package identity
 
 import (
-	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/binary"
+	"bytes"
+	"crypto/hmac"
+	"crypto/mldsa"
+	"crypto/mlkem"
+	"crypto/sha512"
 	"errors"
-	"slices"
+	"net/netip"
 	"strconv"
 	"strings"
-	"time"
+
+	"github.com/fxamacker/cbor/v2"
 )
 
-const Protocol = "chirp-mls-authenticated-v5"
 const MaxChain = 8
-const MaxDeviceLifetime = 5 * 365 * 24 * time.Hour
-const MaxEntryLifetime = 20 * time.Hour
+const maxObject = 256 << 10
+const ExporterLabel = "EXPORTER-Chirp-v6-binding"
 
-var ErrInvalid = errors.New("invalid V5 identity or authorization proof")
+var ErrInvalid = errors.New("invalid Chirp v6 identity, encoding or authentication")
+var enc, dec = modes()
 
-// Message is the cross-language signing format: a domain and a sequence of
-// byte fields, each prefixed by its unsigned 32-bit big-endian byte length.
-// Text uses UTF-8; digest records embed the original binary message unchanged.
-// Arrays include their count before their elements. No JSON bytes are signed.
-func Message(domain string, fields ...string) []byte {
-	var out []byte
-	for _, field := range append([]string{domain}, fields...) {
-		out = binary.BigEndian.AppendUint32(out, uint32(len(field)))
-		out = append(out, field...)
+func modes() (cbor.EncMode, cbor.DecMode) {
+	e, err := cbor.CoreDetEncOptions().EncMode()
+	if err != nil {
+		panic(err)
 	}
-	return out
-}
-
-func Hash(data []byte) string {
-	sum := sha256.Sum256(data)
-	return base64.StdEncoding.EncodeToString(sum[:])
-}
-
-func Bytes(value string, size int) ([]byte, bool) {
-	b, err := base64.StdEncoding.Strict().DecodeString(value)
-	return b, err == nil && len(b) == size && base64.StdEncoding.EncodeToString(b) == value
-}
-
-func Verify(key, signature string, message []byte) bool {
-	k, ok := Bytes(key, ed25519.PublicKeySize)
-	s, valid := Bytes(signature, ed25519.SignatureSize)
-	return ok && valid && ed25519.Verify(k, message, s)
-}
-
-func Sign(key ed25519.PrivateKey, message []byte) string {
-	return base64.StdEncoding.EncodeToString(ed25519.Sign(key, message))
-}
-
-func validTime(start, end int64, limit time.Duration, now time.Time) bool {
-	return start > 0 && end > start && end-start <= int64(limit/time.Second) && start <= now.Unix()+60 && end > now.Unix()
-}
-
-type Certificate struct {
-	AccountKey string `json:"account_key"`
-	DeviceKey  string `json:"device_key"`
-	IssuerKey  string `json:"issuer_key"`
-	ParentHash string `json:"parent_hash"`
-	Serial     string `json:"serial"`
-	CanEnroll  bool   `json:"can_enroll"`
-	NotBefore  int64  `json:"not_before"`
-	NotAfter   int64  `json:"not_after"`
-	Signature  string `json:"signature"`
-}
-
-func (c Certificate) Message() []byte {
-	permission := "0"
-	if c.CanEnroll {
-		permission = "1"
+	d, err := (cbor.DecOptions{
+		DupMapKey:        cbor.DupMapKeyEnforcedAPF,
+		IndefLength:      cbor.IndefLengthForbidden,
+		MaxNestedLevels:  16,
+		MaxArrayElements: 32,
+		MaxMapPairs:      16,
+	}).DecMode()
+	if err != nil {
+		panic(err)
 	}
-	return Message("Chirp device certificate v5", c.AccountKey, c.DeviceKey, c.IssuerKey, c.ParentHash, c.Serial, permission, strconv.FormatInt(c.NotBefore, 10), strconv.FormatInt(c.NotAfter, 10))
+	return e, d
 }
 
-func (c Certificate) Hash() string {
-	return Hash(Message("Chirp device certificate digest v5", string(c.Message()), c.Signature))
+// Only used on the fixed arrays, byte strings, integers, strings and COSE
+// header maps below. Decoding checks the shape and exact original bytes.
+func encode(x any) []byte {
+	b, err := enc.Marshal(x)
+	if err != nil {
+		panic(err)
+	}
+	return b
 }
 
+func unpack(raw []byte, n int) ([]any, error) {
+	var a []any
+	if len(raw) > maxObject || dec.Unmarshal(raw, &a) != nil || len(a) != n {
+		return nil, ErrInvalid
+	}
+	canonical, err := enc.Marshal(a)
+	if err != nil || !bytes.Equal(raw, canonical) {
+		return nil, ErrInvalid
+	}
+	return a, nil
+}
+
+func blob(v any) []byte    { b, _ := v.([]byte); return b }
+func Hash(b []byte) []byte { h := sha512.Sum384(b); return h[:] }
+func Public(seed []byte) ([]byte, error) {
+	k, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)
+	if err != nil {
+		return nil, err
+	}
+	return k.PublicKey().Bytes(), nil
+}
+
+func validSigningKey(key []byte) bool {
+	_, err := mldsa.NewPublicKey(mldsa.MLDSA87(), key)
+	return err == nil
+}
+
+type Site struct {
+	SID    [32]byte
+	Origin string
+}
+
+func (s Site) valid() bool {
+	host, ok := strings.CutPrefix(s.Origin, "https://")
+	if !ok {
+		return false
+	}
+	port := ""
+	if strings.HasPrefix(host, "[") {
+		ip, suffix, ok := strings.Cut(host[1:], "]")
+		addr, err := netip.ParseAddr(ip)
+		if !ok || err != nil || !addr.Is6() || addr.Zone() != "" {
+			return false
+		}
+		port = suffix
+	} else {
+		if i := strings.IndexByte(host, ':'); i >= 0 {
+			host, port = host[:i], host[i:]
+		}
+		if len(host) > 253 {
+			return false
+		}
+		for label := range strings.SplitSeq(host, ".") {
+			if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+				return false
+			}
+			for _, c := range label {
+				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+					return false
+				}
+			}
+		}
+	}
+	if port == "" {
+		return true
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(port, ":"), 10, 16)
+	return port[0] == ':' && err == nil && n > 0
+}
+
+func (s Site) ExporterContext() ([]byte, error) {
+	if !s.valid() {
+		return nil, ErrInvalid
+	}
+	return encode([]any{s.SID[:], s.Origin}), nil
+}
+
+var protected = encode(map[int]int{1: -50})
+
+func signatureInput(payload []byte) []byte {
+	return encode([]any{"Signature1", protected, []byte{}, payload})
+}
+
+func envelope(payload, sig []byte) []byte {
+	return encode(cbor.Tag{Number: 18, Content: []any{protected, map[int]int{}, payload, sig}})
+}
+
+func (s Site) sign(seed []byte, kind string, fields ...any) ([]byte, error) {
+	if !s.valid() {
+		return nil, ErrInvalid
+	}
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)
+	if err != nil {
+		return nil, err
+	}
+	return s.signWithKey(key, kind, fields...)
+}
+
+func (s Site) signWithKey(key *mldsa.PrivateKey, kind string, fields ...any) ([]byte, error) {
+	payload := encode(append([]any{6, kind, s.SID[:], s.Origin}, fields...))
+	sig, err := key.SignDeterministic(signatureInput(payload), nil)
+	if err != nil {
+		return nil, err
+	}
+	return envelope(payload, sig), nil
+}
+
+func (s Site) verify(pk, wire []byte, kind string, n int) ([]any, error) {
+	var tag cbor.RawTag
+	if !s.valid() || len(wire) > maxObject || dec.Unmarshal(wire, &tag) != nil || tag.Number != 18 {
+		return nil, ErrInvalid
+	}
+	a, err := unpack(tag.Content, 4)
+	if err != nil {
+		return nil, err
+	}
+	payload, sig := blob(a[2]), blob(a[3])
+	// Rebuilding the envelope enforces the exact protected and unprotected
+	// maps, tag encoding, embedded payload and absence of additional headers.
+	if len(sig) != 4627 || !bytes.Equal(wire, envelope(payload, sig)) {
+		return nil, ErrInvalid
+	}
+	key, err := mldsa.NewPublicKey(mldsa.MLDSA87(), pk)
+	if err != nil || mldsa.Verify(key, signatureInput(payload), sig, nil) != nil {
+		return nil, ErrInvalid
+	}
+	f, err := unpack(payload, 4+n)
+	if err != nil || f[0] != uint64(6) || f[1] != kind || !bytes.Equal(blob(f[2]), s.SID[:]) || f[3] != s.Origin {
+		return nil, ErrInvalid
+	}
+	return f[4:], nil
+}
+
+func (s Site) Delegate(root []byte, generation, start, end uint64, online []byte) ([]byte, error) {
+	pub, err := Public(root)
+	if err != nil || start >= end || !validSigningKey(online) || bytes.Equal(pub, online) {
+		return nil, ErrInvalid
+	}
+	return s.sign(root, "delegation", generation, start, end, online)
+}
+
+func (s Site) Manifest(online []byte, generation uint64, delegation []byte) ([]byte, error) {
+	return s.sign(online, "manifest", generation, Hash(delegation))
+}
+
+func (s Site) VerifyServer(pin, root, delegation, manifest []byte, floor, now uint64) (online []byte, generation uint64, err error) {
+	if !bytes.Equal(pin, Hash(root)) {
+		return nil, 0, ErrInvalid
+	}
+	d, err := s.verify(root, delegation, "delegation", 4)
+	if err != nil {
+		return nil, 0, err
+	}
+	g, okG := d[0].(uint64)
+	start, okS := d[1].(uint64)
+	end, okE := d[2].(uint64)
+	online = blob(d[3])
+	if !okG || !okS || !okE || g < floor || now < start || now >= end || bytes.Equal(root, online) {
+		return nil, 0, ErrInvalid
+	}
+	m, err := s.verify(online, manifest, "manifest", 2)
+	if err != nil || m[0] != g || !bytes.Equal(blob(m[1]), Hash(delegation)) {
+		return nil, 0, ErrInvalid
+	}
+	return online, g, nil
+}
+
+type DeviceKeys struct{ Sig, Login, Peer []byte }
 type Device struct {
-	AccountKey   string        `json:"account_key"`
-	Certificates []Certificate `json:"certificates"`
+	Account, ID [32]byte
+	Keys        DeviceKeys
+	Fingerprint []byte
+	site        Site
+	root        []byte
 }
 
-func (d Device) LeafKey() string {
-	if len(d.Certificates) == 0 {
-		return ""
+// VerifyChain takes the expected account and pinned root from the caller.
+// Certificate revocation is a separate authorization check by the host.
+func (s Site) VerifyChain(account [32]byte, root []byte, certs [][]byte) (Device, error) {
+	if len(certs) == 0 || len(certs) > MaxChain {
+		return Device{}, ErrInvalid
 	}
-	return d.Certificates[len(d.Certificates)-1].DeviceKey
-}
-
-func (d Device) Hash() string {
-	fields := []string{d.AccountKey, strconv.Itoa(len(d.Certificates))}
-	for _, c := range d.Certificates {
-		fields = append(fields, c.Hash())
+	issuer, parent := root, Hash(root)
+	seen := map[string]bool{string(root): true}
+	var leaf Device
+	for _, cert := range certs {
+		f, err := s.verify(issuer, cert, "device", 6)
+		if err != nil || !bytes.Equal(blob(f[0]), account[:]) || !bytes.Equal(blob(f[2]), parent) {
+			return Device{}, ErrInvalid
+		}
+		id, sig, login, peer := blob(f[1]), blob(f[3]), blob(f[4]), blob(f[5])
+		if len(id) != 32 || !validSigningKey(sig) {
+			return Device{}, ErrInvalid
+		}
+		for _, key := range [][]byte{login, peer} {
+			if _, err := mlkem.NewEncapsulationKey1024(key); err != nil {
+				return Device{}, ErrInvalid
+			}
+		}
+		for _, v := range [][]byte{id, sig, login, peer} {
+			if seen[string(v)] {
+				return Device{}, ErrInvalid
+			}
+			seen[string(v)] = true
+		}
+		issuer, parent = sig, Hash(cert)
+		leaf = Device{
+			Account: account, ID: [32]byte(id),
+			Keys:        DeviceKeys{Sig: sig, Login: login, Peer: peer},
+			Fingerprint: parent, site: s, root: bytes.Clone(root),
+		}
 	}
-	return Hash(Message("Chirp device identity digest v5", fields...))
+	return leaf, nil
 }
 
-func (d Device) Validate(now time.Time) error {
-	if _, ok := Bytes(d.AccountKey, 32); !ok || len(d.Certificates) == 0 || len(d.Certificates) > MaxChain {
+func (s Site) Issue(account [32]byte, root []byte, parents [][]byte, seed []byte, id [32]byte, keys DeviceKeys) ([]byte, error) {
+	if len(parents) >= MaxChain {
+		return nil, ErrInvalid
+	}
+	issuer, parent := root, Hash(root)
+	if len(parents) > 0 {
+		p, err := s.VerifyChain(account, root, parents)
+		if err != nil {
+			return nil, err
+		}
+		issuer, parent = p.Keys.Sig, p.Fingerprint
+	}
+	pk, err := Public(seed)
+	if err != nil || !bytes.Equal(pk, issuer) {
+		return nil, ErrInvalid
+	}
+	cert, err := s.sign(seed, "device", account[:], id[:], parent, keys.Sig, keys.Login, keys.Peer)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = s.VerifyChain(account, root, append(parents[:len(parents):len(parents)], cert)); err != nil {
+		return nil, err
+	}
+	return cert, nil
+}
+
+func (d Device) sameAccount(target Device) bool {
+	return d.site == target.site && d.Account == target.Account && len(d.root) > 0 && bytes.Equal(d.root, target.root)
+}
+
+func (d Device) Revoke(seed []byte, target Device) ([]byte, error) {
+	pk, err := Public(seed)
+	if err != nil || !d.sameAccount(target) || !bytes.Equal(pk, d.Keys.Sig) {
+		return nil, ErrInvalid
+	}
+	return d.site.sign(seed, "revoke", d.Account[:], d.Fingerprint, target.ID[:], target.Fingerprint)
+}
+
+func (d Device) VerifyRevocation(target Device, wire []byte) error {
+	if !d.sameAccount(target) {
 		return ErrInvalid
 	}
-	issuer, parent, deadline := d.AccountKey, "", int64(1<<63-1)
-	seen := map[string]bool{issuer: true}
-	for i, c := range d.Certificates {
-		_, keyOK := Bytes(c.DeviceKey, 32)
-		_, serialOK := Bytes(c.Serial, 16)
-		if !keyOK || !serialOK || c.AccountKey != d.AccountKey || c.IssuerKey != issuer || c.ParentHash != parent || seen[c.DeviceKey] || c.NotAfter > deadline || !validTime(c.NotBefore, c.NotAfter, MaxDeviceLifetime, now) || !Verify(issuer, c.Signature, c.Message()) {
+	f, err := d.site.verify(d.Keys.Sig, wire, "revoke", 4)
+	if err != nil || !bytes.Equal(blob(f[0]), d.Account[:]) || !bytes.Equal(blob(f[1]), d.Fingerprint) ||
+		!bytes.Equal(blob(f[2]), target.ID[:]) || !bytes.Equal(blob(f[3]), target.Fingerprint) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// RevocationSigner selects the certificate to include with an already
+// verified stored statement. The fingerprint alone confers no authority.
+func RevocationSigner(wire []byte) ([]byte, error) {
+	var tag cbor.RawTag
+	if len(wire) > maxObject || dec.Unmarshal(wire, &tag) != nil || tag.Number != 18 {
+		return nil, ErrInvalid
+	}
+	env, err := unpack(tag.Content, 4)
+	if err != nil {
+		return nil, err
+	}
+	f, err := unpack(blob(env[2]), 8)
+	if err != nil || f[0] != uint64(6) || f[1] != "revoke" || len(blob(f[5])) != sha512.Size384 {
+		return nil, ErrInvalid
+	}
+	return blob(f[5]), nil
+}
+
+// Challenge returns the ciphertext and the expected response for this tunnel.
+// Keep the expectation private and single-use.
+func (d Device) Challenge(binding []byte) (ct, expected []byte, err error) {
+	pk, err := mlkem.NewEncapsulationKey1024(d.Keys.Login)
+	if err != nil {
+		return nil, nil, err
+	}
+	k, ct := pk.Encapsulate()
+	defer clear(k)
+	tag, err := d.LoginMAC(k, binding)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ct, tag, nil
+}
+
+func (d Device) LoginMAC(secret, binding []byte) ([]byte, error) {
+	if !d.site.valid() || len(secret) != 32 || len(binding) != 48 {
+		return nil, ErrInvalid
+	}
+	h := hmac.New(sha512.New384, secret)
+	h.Write([]byte("chirp-v6-login"))
+	h.Write(d.site.SID[:])
+	h.Write(d.Account[:])
+	h.Write(d.ID[:])
+	h.Write(binding)
+	return h.Sum(nil), nil
+}
+
+// VerifyLogin compares a single-use expectation from Challenge with the
+// response on that same connection. Reject truncation even if both are short.
+func VerifyLogin(expected, response []byte) error {
+	if len(expected) != sha512.Size384 || !hmac.Equal(expected, response) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// LoginChallenge uses the key validated at enrollment. Normal login neither
+// requests a signature nor parses or verifies any device certificate.
+func (s Site) LoginChallenge(account, id [32]byte, login, binding []byte) ([]byte, []byte, error) {
+	d := Device{site: s, Account: account, ID: id, Keys: DeviceKeys{Login: login}}
+	return d.Challenge(binding)
+}
+
+// A snapshot covers one requested device, including its public chain. The
+// account revision advances on every enrollment or ban, even of other devices.
+type DeviceStatus struct {
+	Account, Device              [32]byte
+	Root                         []byte
+	Chain                        [][]byte
+	Revision                     uint64
+	AccountBanned, DeviceRevoked bool
+	Revocation                   []byte
+	SignerChain                  [][]byte
+}
+
+const SnapshotRefresh = 20
+const SnapshotLifetime = 60
+
+func (s Site) SignStatus(online *mldsa.PrivateKey, generation uint64, nonce []byte, now uint64, d DeviceStatus) ([]byte, error) {
+	if !s.valid() || online == nil || len(nonce) != 32 || generation == 0 || d.Revision == 0 || len(d.Chain) == 0 || len(d.Chain) > MaxChain || now+SnapshotLifetime < now {
+		return nil, ErrInvalid
+	}
+	var evidence any
+	if d.Revocation != nil || d.SignerChain != nil {
+		if !d.DeviceRevoked || len(d.Revocation) == 0 || len(d.SignerChain) == 0 || len(d.SignerChain) > MaxChain {
+			return nil, ErrInvalid
+		}
+		evidence = []any{d.Revocation, d.SignerChain}
+	}
+	return s.signWithKey(online, "device-status", generation, nonce, now, now+SnapshotRefresh, now+SnapshotLifetime, d.Revision, d.Account[:], d.Root, d.Device[:], d.Chain, d.AccountBanned, d.DeviceRevoked, evidence)
+}
+
+// VerifyPairCandidate checks the unsigned public tuple. It confers no device
+// authority. Only a subsequently issued certificate is accepted for enrollment.
+func (s Site) VerifyPairCandidate(wire []byte) error {
+	f, err := unpack(wire, 8)
+	if err != nil || f[0] != uint64(6) || f[1] != "pair-candidate" || !bytes.Equal(blob(f[2]), s.SID[:]) ||
+		f[3] != s.Origin || len(blob(f[4])) != 32 || !validSigningKey(blob(f[5])) || bytes.Equal(blob(f[6]), blob(f[7])) {
+		return ErrInvalid
+	}
+	for _, v := range f[6:] {
+		if _, err := mlkem.NewEncapsulationKey1024(blob(v)); err != nil {
 			return ErrInvalid
 		}
-		if i < len(d.Certificates)-1 && !c.CanEnroll {
-			return ErrInvalid
-		}
-		seen[c.DeviceKey] = true
-		issuer, parent, deadline = c.DeviceKey, c.Hash(), c.NotAfter
 	}
 	return nil
-}
-
-// RoomPolicy is the V5 wire format. Every field contributes to the context digest.
-type RoomPolicy struct {
-	Origin         string   `json:"origin"`
-	RoomID         string   `json:"room_id"`
-	TrustID        string   `json:"trust_id"`
-	OwnerKey       string   `json:"owner_key"`
-	Version        int64    `json:"version"`
-	PreviousHash   string   `json:"previous_hash"`
-	Members        []string `json:"members"`
-	RevokedDevices []string `json:"revoked_devices"`
-	NotBefore      int64    `json:"not_before"`
-	NotAfter       int64    `json:"not_after"`
-	Signer         Device   `json:"signer"`
-	Signature      string   `json:"signature"`
-}
-
-func (p RoomPolicy) Message() []byte {
-	fields := []string{p.Origin, p.RoomID, p.TrustID, p.OwnerKey, strconv.FormatInt(p.Version, 10), p.PreviousHash, strconv.Itoa(len(p.Members))}
-	fields = append(fields, p.Members...)
-	fields = append(fields, strconv.Itoa(len(p.RevokedDevices)))
-	fields = append(fields, p.RevokedDevices...)
-	fields = append(fields, strconv.FormatInt(p.NotBefore, 10), strconv.FormatInt(p.NotAfter, 10), p.Signer.Hash())
-	return Message("Chirp room policy v5", fields...)
-}
-
-func (p RoomPolicy) Hash() string {
-	return Hash(Message("Chirp room policy digest v5", string(p.Message()), p.Signature))
-}
-
-// Validate accepts only the public mutual-trust context.
-func (p RoomPolicy) Validate() error {
-	if !p.IsMutual() {
-		return ErrInvalid
-	}
-	return nil
-}
-
-func (p RoomPolicy) Allows(device Device, now time.Time) error {
-	if err := p.Validate(); err != nil {
-		return err
-	}
-	return device.Validate(now)
-}
-
-type EntryBinding struct {
-	Device     Device `json:"device"`
-	Origin     string `json:"origin"`
-	RoomID     string `json:"room_id"`
-	TrustID    string `json:"trust_id"`
-	PolicyHash string `json:"policy_hash"`
-	Identity   string `json:"identity"`
-	MLSKey     string `json:"mls_key"`
-	Nonce      string `json:"nonce"`
-	NotBefore  int64  `json:"not_before"`
-	NotAfter   int64  `json:"not_after"`
-	Signature  string `json:"signature"`
-}
-
-func (e EntryBinding) Message() []byte {
-	return Message("Chirp admission binding v5", e.Device.Hash(), e.Origin, e.RoomID, e.TrustID, e.PolicyHash, e.Identity, e.MLSKey, e.Nonce, strconv.FormatInt(e.NotBefore, 10), strconv.FormatInt(e.NotAfter, 10))
-}
-
-func (e EntryBinding) Hash() string {
-	return Hash(Message("Chirp admission binding digest v5", string(e.Message()), e.Signature))
-}
-
-func (e EntryBinding) Validate(policy RoomPolicy, now time.Time) error {
-	_, keyOK := Bytes(e.MLSKey, 32)
-	_, nonceOK := Bytes(e.Nonce, 32)
-	if !keyOK || !nonceOK || e.Origin != policy.Origin || e.RoomID != policy.RoomID || e.TrustID != policy.TrustID || e.PolicyHash != policy.Hash() || e.Identity == "" || len(e.Identity) > 192 || strings.ContainsAny(e.Identity, "\x00\r\n") || policy.Allows(e.Device, now) != nil || !validTime(e.NotBefore, e.NotAfter, MaxEntryLifetime, now) || !Verify(e.Device.LeafKey(), e.Signature, e.Message()) {
-		return ErrInvalid
-	}
-	return nil
-}
-
-type RoundProof struct {
-	GroupID        string `json:"group_id"`
-	KeyEpoch       uint64 `json:"key_epoch"`
-	PolicyHash     string `json:"policy_hash"`
-	RosterHash     string `json:"roster_hash"`
-	KeyPackageHash string `json:"key_package_hash"`
-	Signature      string `json:"signature"`
-}
-
-func (p RoundProof) Message() []byte {
-	return Message("Chirp round offer v5", p.GroupID, strconv.FormatUint(p.KeyEpoch, 10), p.PolicyHash, p.RosterHash, p.KeyPackageHash)
-}
-
-type ReadyProof struct {
-	GroupID      string `json:"group_id"`
-	KeyEpoch     uint64 `json:"key_epoch"`
-	PolicyHash   string `json:"policy_hash"`
-	RosterHash   string `json:"roster_hash"`
-	Confirmation string `json:"confirmation"`
-	Signature    string `json:"signature"`
-}
-
-func (p ReadyProof) Message() []byte {
-	return Message("Chirp epoch ready v5", p.GroupID, strconv.FormatUint(p.KeyEpoch, 10), p.PolicyHash, p.RosterHash, p.Confirmation)
-}
-
-func RosterHash(bindings []EntryBinding) string {
-	hashes := make([]string, 0, len(bindings))
-	for _, binding := range bindings {
-		hashes = append(hashes, binding.Hash())
-	}
-	slices.Sort(hashes)
-	fields := append([]string{strconv.Itoa(len(hashes))}, hashes...)
-	return Hash(Message("Chirp roster digest v5", fields...))
 }

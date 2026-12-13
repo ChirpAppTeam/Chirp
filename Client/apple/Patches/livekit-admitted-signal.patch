@@ -1,0 +1,272 @@
+--- a/Sources/LiveKit/Core/Room.swift
++++ b/Sources/LiveKit/Core/Room.swift
+@@ -126,7 +126,7 @@
+ 
+     let activeParticipantCompleters = CompleterMapActor<Void>(label: "Participant active", defaultTimeout: .defaultParticipantActiveTimeout)
+ 
+-    let signalClient = SignalClient()
++    let signalClient: SignalClient
+ 
+     // MARK: - DataChannels
+ 
+@@ -287,6 +287,7 @@
+ 
+         // Built before `super.init()`, so without the back-reference it needs; `attach` supplies
+         // that below, while the room is still unreachable to anything else.
++        signalClient = SignalClient(requiresAdmission: roomOptions?.encryptionOptions?.encodedAudio != nil)
+         let dataStreams = DataStreams()
+         _state = StateSync(State(connectOptions: connectOptions ?? ConnectOptions(),
+                                  roomOptions: roomOptions ?? RoomOptions(),
+@@ -396,6 +397,16 @@
+                         connectOptions: ConnectOptions? = nil,
+                         roomOptions: RoomOptions? = nil) async throws
+     {
++        // The transport policy is immutable for the lifetime of this room.
++        if requiresAdmission {
++            guard urlString == Self.admittedOrigin, token.isEmpty, roomOptions == nil,
++                  _state.roomOptions.singlePeerConnection,
++                  _state.roomOptions.encryptionOptions?.encodedAudio?.isRetired == false,
++                  connectOptions?.autoSubscribe == false, connectOptions?.enableMicrophone == false
++            else { throw LiveKitError(.invalidState) }
++        } else if roomOptions?.encryptionOptions?.encodedAudio != nil {
++            throw LiveKitError(.invalidState)
++        }
+         guard let providedUrl = URL(string: urlString), providedUrl.isValidForConnect else {
+             log("URL parse failed", .error)
+             throw LiveKitError(.failedToParseUrl)
+@@ -615,6 +626,10 @@
+     {
+         log("withError: \(String(describing: disconnectError)), isFullReconnect: \(isFullReconnect)")
+ 
++        // Revoke an active admission before any asynchronous teardown. The
++        // initial pre-connect cleanup has no connection-scoped manager yet.
++        e2eeManager?.options?.encodedAudio?.retire()
++
+         // Reap all in-flight RPCs with `recipientDisconnected` (1503). Runs before the
+         // participant-state wipe so callers don't hang on the response timeout during
+         // disconnect / full reconnect.
+--- a/Sources/LiveKit/Core/Room+Region.swift
++++ b/Sources/LiveKit/Core/Room+Region.swift
+@@ -55,6 +55,7 @@
+     // With LiveKit Cloud, it will also determine the best edge data center for
+     // the current client to connect to if a token is provided.
+     public func prepareConnection(url providedUrlString: String, token: String? = nil) async throws {
++        guard !requiresAdmission else { throw LiveKitError(.invalidState) }
+         // Must be in disconnected state.
+         guard _state.connectionState == .disconnected else {
+             throw LiveKitError(.stateMismatch, message: "Cannot prepare connection when in state \(_state.connectionState)")
+--- a/Sources/LiveKit/Core/Room+Engine.swift
++++ b/Sources/LiveKit/Core/Room+Engine.swift
+@@ -173,6 +173,15 @@
+         // Make a copy, instead of modifying the user-supplied RTCConfiguration object.
+         let rtcConfiguration = LKRTCConfiguration.liveKitDefault()
+ 
++        if requiresAdmission {
++            // Apply before the early offer as well as when applying JOIN.
++            rtcConfiguration.cryptoOptions?.sframeRequireFrameEncryption = true
++            rtcConfiguration.iceServers = []
++            rtcConfiguration.iceTransportPolicy = .all
++            rtcConfiguration.enableDscp = connectOptions.isDscpEnabled
++            return rtcConfiguration
++        }
++
+         // Set iceServers provided by the server
+         rtcConfiguration.iceServers = connectResponse?.rtcIceServers ?? []
+ 
+@@ -425,6 +433,12 @@
+             throw LiveKitError(.invalidState)
+         }
+ 
++        if requiresAdmission {
++            // A new connection needs a new admission and a fresh voice session.
++            await cleanUp(withError: LiveKitError(.network))
++            return
++        }
++
+         let url = _state.read { $0.connectedUrl ?? $0.providedUrl }
+         guard let url, let token = _state.token else {
+             log("[Connect] Url or token is nil", .error)
+--- a/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
++++ b/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
+@@ -109,7 +109,7 @@
+         if case let .join(joinResponse) = connectResponse {
+             log("\(joinResponse.serverInfo)", .info)
+ 
+-            if e2eeManager != nil, !joinResponse.sifTrailer.isEmpty {
++            if !requiresAdmission, e2eeManager != nil, !joinResponse.sifTrailer.isEmpty {
+                 e2eeManager?.keyProvider.setSifTrailer(trailer: joinResponse.sifTrailer)
+             }
+ 
+@@ -215,6 +215,8 @@
+             return
+         }
+ 
++        // Only the local user can resume capture in an admitted room.
++        guard muted || !requiresAdmission else { return }
+         do {
+             if muted {
+                 try await publication.mute()
+@@ -364,7 +366,9 @@
+ 
+         do {
+             let publisher = try requirePublisher()
+-            try await publisher.set(remoteDescription: answer, offerId: offerId)
++            let sdp = requiresAdmission ? ChirpSignal.preferShortOpusPackets(in: answer.sdp) : answer.sdp
++            let remote = sdp == answer.sdp ? answer : RTC.createSessionDescription(type: answer.type, sdp: sdp)
++            try await publisher.set(remoteDescription: remote, offerId: offerId)
+ 
+             // Applying the answer re-enables every encoding, and the server only reports
+             // qualities that changed, so nothing else brings the paused layers back.
+--- a/Sources/LiveKit/Core/SignalClient.swift
++++ b/Sources/LiveKit/Core/SignalClient.swift
+@@ -91,6 +91,10 @@
+             try await webSocket.send(data: data)
+ 
+         } catch {
++            if requiresAdmission {
++                await cleanUp(withError: LiveKitError(.network))
++                return
++            }
+             log("Failed to send queued request \(request) with error: \(error)", .warning)
+         }
+     })
+@@ -113,7 +117,7 @@
+     struct State {
+         var connectionState: ConnectionState = .disconnected
+         var disconnectError: LiveKitError?
+-        var socket: WebSocket?
++        var socket: (any SignalSocket)?
+         var messageLoopTask: AnyTaskCancellable?
+         var lastJoinResponse: Livekit_JoinResponse?
+         var rtt: Int64 = 0
+@@ -143,7 +147,18 @@
+     private var _nextRequestId: UInt32 = 0
+     private var _dataBlobCompleters: [UInt32: AsyncCompleter<Data>] = [:]
+ 
+-    init() {
++    nonisolated let requiresAdmission: Bool
++    private var openStream: ChirpSignal.Open?
++    private var installed = false
++
++    func install(_ open: @escaping ChirpSignal.Open) throws {
++        guard requiresAdmission, !installed else { throw LiveKitError(.invalidState) }
++        installed = true
++        openStream = open
++    }
++
++    init(requiresAdmission: Bool = false) {
++        self.requiresAdmission = requiresAdmission
+         log()
+         _state.onDidMutate = { [weak self] newState, oldState in
+             guard let self else { return }
+@@ -169,6 +184,20 @@
+         }
+         let encoded = try testingResponse.serializedData()
+         await _responseQueue.processIfResumed((response: testingResponse, encoded: encoded))
++    }
++
++    private func join(_ socket: any SignalSocket, connectSpan: Span?) async throws -> ConnectResponse {
++        _state.mutate { $0.socket = socket }
++        try Task.checkCancellation()
++        connectSpan?.record("ws_open")
++        startDataTrackResponses()
++        let task = socket.observe(self)
++        _state.mutate { $0.messageLoopTask = task }
++        let response = try await _connectResponseCompleter.wait()
++        try Task.checkCancellation()
++        guard _state.socket === socket else { throw LiveKitError(.invalidState) }
++        _state.mutate { $0.connectionState = .connected }
++        return response
+     }
+ 
+     @discardableResult
+@@ -185,6 +214,27 @@
+     {
+         await cleanUp()
+ 
++        if requiresAdmission {
++            guard let open = openStream, reconnectMode == nil, singlePeerConnection,
++                  connectOptions?.autoSubscribe == false else { throw LiveKitError(.invalidState) }
++            openStream = nil
++            _state.mutate { $0.connectionState = .connecting }
++            do {
++                try Task.checkCancellation()
++                let socket = try await open(publisherOffer?.serializedData())
++                guard connectionState == .connecting, !Task.isCancelled else {
++                    socket.close()
++                    throw CancellationError()
++                }
++                return try await join(socket, connectSpan: connectSpan)
++            } catch {
++                await cleanUp(withError: LiveKitError(.network))
++                // No validation request, legacy retry or regional failover.
++                if error is CancellationError { throw CancellationError() }
++                throw LiveKitError(.network)
++            }
++        }
++
+         if let reconnectMode {
+             log("[Connect] mode: \(String(describing: reconnectMode))")
+         }
+@@ -220,27 +270,7 @@
+             let socket = try await WebSocket(url: url,
+                                              headers: [(name: "Authorization", value: "Bearer \(token)")],
+                                              timeoutInterval: connectOptions?.socketConnectTimeoutInterval ?? .defaultSocketConnect)
+-            try Task.checkCancellation()
+-            connectSpan?.record("ws_open")
+-
+-            _state.mutate { $0.socket = socket }
+-            startDataTrackResponses()
+-
+-            let messageLoopTask = socket.subscribe(self) { observer, message in
+-                await observer.onWebSocketMessage(message, from: socket)
+-            } onFailure: { observer, error in
+-                await observer.onWebSocketFailure(error, from: socket)
+-            }
+-            _state.mutate { $0.messageLoopTask = messageLoopTask }
+-
+-            let connectResponse = try await _connectResponseCompleter.wait()
+-            // Check cancellation after received join response
+-            try Task.checkCancellation()
+-
+-            // Successfully connected
+-            _state.mutate { $0.connectionState = .connected }
+-
+-            return connectResponse
++            return try await join(socket, connectSpan: connectSpan)
+         } catch let connectionError {
+             // Skip validation if user cancelled
+             if connectionError is CancellationError {
+@@ -377,12 +407,12 @@
+ }
+ 
+ extension SignalClient {
+-    func onWebSocketFailure(_ error: Error, from socket: WebSocket) async {
++    func onWebSocketFailure(_ error: Error, from socket: any SignalSocket) async {
+         guard !Task.isCancelled, _state.socket === socket else { return }
+         await cleanUp(withError: error)
+     }
+ 
+-    func onWebSocketMessage(_ message: URLSessionWebSocketTask.Message, from socket: WebSocket) async {
++    func onWebSocketMessage(_ message: URLSessionWebSocketTask.Message, from socket: any SignalSocket) async {
+         guard !Task.isCancelled, _state.socket === socket else { return }
+ 
+         // The server mirrors the client's encoding and this SDK has sent
+@@ -432,7 +462,7 @@
+ }
+ 
+ private extension SignalClient {
+-    func completeJoinResponse(_ response: Livekit_JoinResponse, from socket: WebSocket?) {
++    func completeJoinResponse(_ response: Livekit_JoinResponse, from socket: (any SignalSocket)?) {
+         // A delayed callback from a retired connection must not complete a new connect().
+         guard _state.socket === socket else { return }
+         _connectResponseCompleter.resume(returning: .join(response))
+@@ -979,7 +1009,7 @@
+ }
+ 
+ private extension SignalClient {
+-    func requireWebSocket() async throws -> WebSocket {
++    func requireWebSocket() async throws -> any SignalSocket {
+         guard let result = _state.socket else {
+             log("WebSocket is nil", .error)
+             throw LiveKitError(.invalidState, message: "WebSocket is nil")

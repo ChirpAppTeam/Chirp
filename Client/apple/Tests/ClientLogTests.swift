@@ -7,6 +7,7 @@ import Testing
 @testable import ChirpCore
 #else
 @testable import Chirp
+@testable import LiveKit
 #endif
 
 /// Read the actual exported file using a fresh, read-only SQLite connection.
@@ -29,15 +30,9 @@ final class ClientLogFixture: Sendable {
     }
 
     deinit {
+        log.flushAtExit()
         try? FileManager.default.removeItem(at: root)
         UserDefaults.standard.removePersistentDomain(forName: suite)
-    }
-
-    func callEvents() async throws -> [CallDiagnostic] {
-        let data = try await log.export()
-        return try rows(data, "SELECT details FROM call WHERE event='lifecycle' ORDER BY rowid").map {
-            try JSONDecoder().decode(CallDiagnostic.self, from: Data($0[0].utf8))
-        }
     }
 
     func rows(_ data: Data, _ sql: String) throws -> [[String]] {
@@ -67,9 +62,44 @@ final class ClientLogFixture: Sendable {
 }
 
 @Suite struct ClientLogTests {
+    @Test func exportFilenameUsesOneUTCTimestampAcrossMidnight() {
+        #if os(iOS)
+        let platform = "iOS"
+        #else
+        let platform = "macOS"
+        #endif
+        let instant = Date(timeIntervalSince1970: 1_798_761_599)
+        #expect(ClientLog.exportFilename(at: instant) == "\(platform)_2026-12-31_235959Z.chirplog")
+        #expect(ClientLog.exportFilename(at: instant.addingTimeInterval(1)) == "\(platform)_2027-01-01_000000Z.chirplog")
+    }
+
+    @MainActor @Test func preLoginFailuresAreExportableWithoutTheInvitation() async throws {
+        let fixture = try ClientLogFixture()
+        let app = ApplicationSession(savedInvite: "private-invitation", log: fixture.log)
+        await #expect(throws: ClientFailure(.invalidServerAddress)) { try await app.connect() }
+        fixture.log.setEnabled(true)
+        await #expect(throws: ClientFailure(.invalidServerAddress)) { try await app.connect() }
+        await #expect(throws: ClientFailure(.deviceIdentityRequired)) { try await app.login() }
+        let data = try await fixture.log.export()
+        #expect(try fixture.rows(data, "SELECT event, outcome, error_code FROM network ORDER BY seq") == [
+            ["connect", "started", ""], ["connect", "failed", ClientErrorCode.invalidServerAddress.rawValue]
+        ])
+        #expect(try fixture.rows(data, "SELECT event, outcome, error_code FROM account ORDER BY seq") == [
+            ["login", "started", ""], ["login", "failed", ClientErrorCode.deviceIdentityRequired.rawValue]
+        ])
+        #expect(data.range(of: Data("private-invitation".utf8)) == nil)
+    }
+
+    #if !SWIFT_PACKAGE
+    @Test func appStartsWithLiveKitLoggingDisabled() {
+        // Check the logger cached by the SDK in the running app without reconfiguring it.
+        #expect(type(of: sharedLogger) == DisabledLogger.self)
+    }
+    #endif
+
     @Test func consentClearAndSnapshotAreOrdered() async throws {
         let fixture = try ClientLogFixture(), log = fixture.log
-        log.start()
+        log.startRetention()
         log.record(.account, "beforeConsent")
         await #expect(throws: ChirpLogError.empty) { try await log.export() }
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
@@ -124,11 +154,12 @@ final class ClientLogFixture: Sendable {
         let manager = FileManager.default
         #expect(try manager.contentsOfDirectory(atPath: fixture.directory.path).count == 3)
 
+        log.flushAtExit()
         fixture.clock.set(start.addingTimeInterval(hour * 25 + 29))
         let defaults = try #require(UserDefaults(suiteName: fixture.suite))
         let reopened = ClientLog(directory: fixture.directory, defaults: defaults, now: { fixture.clock.now })
         #expect(reopened.recordingGeneration == 0)
-        reopened.start()
+        reopened.startRetention()
         reopened.flushAtExit() // Wait for startup cleanup without letting export perform it.
         let shards = try manager.contentsOfDirectory(at: fixture.directory, includingPropertiesForKeys: nil)
         #expect(shards.count == 2)
@@ -144,70 +175,27 @@ final class ClientLogFixture: Sendable {
         await #expect(throws: ChirpLogError.empty) { try await reopened.export() }
     }
 
-    @Test func requestLogsOnlyAllowlistedMetadataAndKeepsUnknownServerCodesPrivate() async throws {
+    @Test func networkLogsKeepUnknownServerCodesPrivate() async throws {
         let fixture = try ClientLogFixture(enabled: true)
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [PrivateLogResponse.self]
-        let session = HTTPDataSession(configuration: configuration, log: fixture.log)
-        defer { session.close() }
-        var request = URLRequest(url: URL(string: "https://private-address.invalid/private-account?code=private-query")!)
-        request.setValue("Bearer private-credential", forHTTPHeaderField: "Authorization")
-        request.httpBody = Data("private-message private-secret-key".utf8)
-        request.httpMethod = "POST"
-        _ = try await session.data(for: request, operation: "profileUpdate")
-        fixture.log.finish(fixture.log.begin(), .account, "browserLogin", error: CancellationError())
+        let failure = ClientFailure(serverCode: "PRIVATE_SERVER_VALUE", httpStatus: 403)
+        fixture.log.finish(fixture.log.begin(), .network, "download", error: failure)
+        fixture.log.finish(fixture.log.begin(), .account, "login", error: CancellationError())
         let data = try await fixture.log.export()
         #expect(try fixture.rows(data, "SELECT outcome, error_code IS NULL FROM account") == [["cancelled", "1"]])
         let rows = try fixture.rows(data, "SELECT event,outcome,error_code,http_status,duration_us FROM network")
         #expect(rows.count == 1)
-        #expect(rows.first?.prefix(4) == ["profileUpdate", "failed", ClientErrorCode.unknownServerError.rawValue, "403"])
+        #expect(rows.first?.prefix(4) == ["download", "failed", ClientErrorCode.unknownServerError.rawValue, "403"])
         #expect(Int64(rows.first?.last ?? "") != nil)
-        for marker in ["private-address", "private-account", "private-query", "private-message", "private-secret-key",
-                       "private-credential", "PRIVATE_SERVER_VALUE", "private-response"] {
-            #expect(data.range(of: Data(marker.utf8)) == nil)
-        }
+        #expect(data.range(of: Data("PRIVATE_SERVER_VALUE".utf8)) == nil)
     }
 
-    @Test func recoveryLogsOutcomesWithoutPasswordsOrIdentitySeeds() async throws {
+    @Test func identityFailuresDoNotPersistCredentials() async throws {
         let fixture = try ClientLogFixture(enabled: true)
-        let key = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 7, count: 32))
-        let payload = RecoveryPayload(rootSeed: key.rawRepresentation.base64EncodedString(),
-            rootPublicKey: key.publicKey.rawRepresentation.base64EncodedString(), serviceOrigin: "https://fixture.test:443",
-            accountID: "member_log_fixture", username: "recovery-log-fixture", createdAt: "2026-11-17T00:00:00Z", sourcePlatform: "macOS")
-        let password = "recovery log fixture password"
-        let wrongPassword = "incorrect log fixture password"
-        let file = try await RecoveryFile.encrypt(payload, password: password, confirmation: password, log: fixture.log)
-        let recovered = try await RecoveryFile.decrypt(file, password: password, log: fixture.log)
-        #expect(recovered.rootSeed == payload.rootSeed)
-        await #expect(throws: IdentitySetupError.self) {
-            try await RecoveryFile.decrypt(file, password: wrongPassword, log: fixture.log)
-        }
-        let snapshot = try await fixture.log.export()
-        let rows = try fixture.rows(snapshot, "SELECT event,outcome,details IS NULL FROM crypto ORDER BY rowid")
-        #expect(rows == [["recoveryEncrypt", "succeeded", "1"], ["recoveryDecrypt", "succeeded", "1"], ["recoveryDecrypt", "failed", "1"]])
-        for secret in [password, wrongPassword, payload.rootSeed, payload.username, file.base64EncodedString()] {
-            #expect(snapshot.range(of: Data(secret.utf8)) == nil)
-        }
-    }
-
-    @MainActor @Test func switchingAccountsKeepsOnlyAnonymousLoginEvents() async throws {
-        let fixture = try ClientLogFixture(enabled: true)
-        let login = LoginSession(log: fixture.log)
-        for marker in ["a", "b"] {
-            let value = try ClientSession(data: JSONSerialization.data(withJSONObject: [
-                "device_identity": fixtureDeviceJSON(),
-                "member": ["id": "account-" + marker, "display_name": "Private Name"],
-                "credential": "chirp_" + String(repeating: marker, count: 43),
-                "participant_identity": "account-" + marker + ".login_private",
-                "expires_at": Int(Date().timeIntervalSince1970) + 3600
-            ]), connection: testServerConnection)
-            try login.acceptFixture(value)
-            login.clear(ClientFailure(.loginExpired))
-        }
+        let privateError = NSError(domain: "private-account", code: 1, userInfo: [NSLocalizedDescriptionKey: "private-recovery-password"])
+        fixture.log.finish(fixture.log.begin(), .account, "login", error: privateError)
         let data = try await fixture.log.export()
-        #expect(try fixture.rows(data, "SELECT event FROM account ORDER BY rowid")
-                == [["loginAccepted"], ["sessionEnded"], ["loginAccepted"], ["sessionEnded"]])
-        for marker in ["Private Name", "account-a", "account-b", "login_private", "chirp_aaaa", "chirp_bbbb"] {
+        #expect(try fixture.rows(data, "SELECT outcome FROM account") == [["failed"]])
+        for marker in ["private-account", "private-recovery-password"] {
             #expect(data.range(of: Data(marker.utf8)) == nil)
         }
     }
@@ -245,18 +233,6 @@ final class ClientLogFixture: Sendable {
         let data = try await log.export()
         #expect(try fixture.rows(data, "SELECT COUNT(*) FROM chat") == [["840"]])
     }
-}
-
-private final class PrivateLogResponse: URLProtocol, @unchecked Sendable {
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func startLoading() {
-        let response = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(#"{"error":{"code":"PRIVATE_SERVER_VALUE","message":"private-response"}}"#.utf8))
-        client?.urlProtocolDidFinishLoading(self)
-    }
-    override func stopLoading() {}
 }
 
 @Test(arguments: ["", "PRAGMA application_id=1128813136; PRAGMA user_version=1;",

@@ -8,6 +8,7 @@ import argparse
 from datetime import datetime
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 
@@ -44,6 +45,13 @@ def main() -> int:
     project = prepare_project()
     result = ROOT / (".build/identity-device-tests-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".xcresult")
     log = ROOT / ".build/identity-device-tests.log"
+    checks = [
+        "NativeIdentityChecks/pendingSelectionDoesNotRequireAnUnlockedKeychainItem()",
+        "NativeIdentityChecks/systemUnlockAndDeviceOnlyKeychain()",
+        "deviceStorageRequiresAccountAndAllThreeCertifiedKeys()",
+        "backupMustRoundTripFromDiskWithCorrectPassword()",
+        "syncCiphertextBindsAccountAndVersionAndRejectsDuplicates()",
+    ]
     command = [
         "xcodebuild", "-project", str(project), "-scheme", "Chirp-iOS", "-configuration", "Debug",
         "-destination", "platform=iOS,id=" + args.device,
@@ -52,7 +60,7 @@ def main() -> int:
         "-disableAutomaticPackageResolution", "-onlyUsePackageVersionsFromResolvedFile",
         "-allowProvisioningUpdates", "DEVELOPMENT_TEAM=" + args.team,
         "CODE_SIGN_STYLE=Automatic", "CODE_SIGN_IDENTITY=Apple Development",
-        "-only-testing:Chirp-iOS-Tests/IdentityAndFriendsTests",
+        *(f"-only-testing:Chirp-iOS-Tests/{check}" for check in checks),
         "-resultBundlePath", str(result), "test",
     ]
     print("Running isolated identity tests; log:", log, flush=True)
@@ -68,9 +76,15 @@ def main() -> int:
             if cleanup.returncode:
                 print("Isolated app cleanup did not complete; inspect its installation with devicectl.")
     print("Result bundle:", result)
-    for line in log.read_text(errors="replace").splitlines():
-        if "CHIRPKEY v1 hardware:" in line or "** TEST " in line:
+    output = log.read_text(errors="replace")
+    for line in output.splitlines():
+        if "Test run with" in line or "** TEST " in line:
             print(line)
+    if status == 0:
+        for check in checks:
+            name = check.split("/")[-1]
+            if not re.search(r"Test " + re.escape(name) + r" passed", output):
+                raise SystemExit(f"Missing passing device test: {name}")
     return status
 
 

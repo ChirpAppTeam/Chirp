@@ -1,156 +1,177 @@
 #!/usr/bin/env python3
-"""Exercise Android group/attachment coordinators against the disposable real Go API.
+"""Run V6 Android JVM tests and JNI interop against an ephemeral Go gateway, without an Android SDK."""
 
-Uses synthetic fixture identities. The Activity flow uses the repository's public demo authority.
-The selected device must already have the current Debug app and test APK installed.
-"""
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack
+import hashlib
+import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+import platform
 import re
-import secrets
 import shutil
-import socket
 import subprocess
 import tempfile
+import urllib.request
 
-from protocol_fixtures import build_go, go_fixture, local_livekit, loopback_port, write_config
+ROOT = Path(__file__).resolve().parents[1]
+ANDROID = ROOT / "Client/android"
+HOST = ANDROID / "host-tests"
+OUT = ROOT / ".build/android-host"
+MLS = ROOT / "Client/apple/MLS/native"
+CPP = ANDROID / "app/src/main/cpp"
+PACKAGE = "cn.youzifeile.chirp"
+SOURCE = Path("kotlin/cn/youzifeile/chirp")
+DATA = """Protocol Cbor LogEvent NativeCore ChirpHttp DeviceIdentity IdentitySetup AccountIndex Authorization Friends SessionRepository
+          Administration DevicePairing ActiveAccount ForegroundRecovery AttachmentCache AttachmentBandwidth AttachmentCrypto AttachmentResume
+          AttachmentState AttachmentTransport"""
+MEDIA = """GroupIdentity RoomTrust SmoothJoin GroupTransport MediaPermit SecureGroup NativeVoice RoomChat RoomAttachments
+           PreviewTransform CaptureSettings VoiceActivity TrackDiagnostic RoomCues"""
+TESTS = """data.ProtocolTest data.IdentityVectorTest data.AuthorizationHistoryTest data.ForegroundRecoveryTest data.AdministrationTest data.LogEventTest
+           data.AttachmentCacheTest data.AttachmentCryptoTest data.AttachmentBandwidthTest data.AttachmentResumeTest data.AttachmentStateTest
+           media.CaptureSettingsTest media.VoiceActivityTest media.TrackDiagnosticTest media.MediaPermitTest media.RoomChatTest media.SecureGroupTest
+           media.SmoothJoinTest media.RoomPresenceTrackerTest media.RoomCuesTest"""
+
+
+def run(*args):
+    subprocess.run(args, cwd=ROOT, check=True)
+
+
+def dependencies():
+    cache = OUT / "maven"
+    cache.mkdir(exist_ok=True)
+    jars = {"tool": [], "test": []}
+    for line in (HOST / "classpath.lock").read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        checksum, scope, coordinate = line.split()
+        group, name, version = coordinate.split(":")
+        filename = f"{name}-{version}.jar"
+        jar = cache / filename
+        if not jar.exists():
+            path = f"{group.replace('.', '/')}/{name}/{version}/{filename}"
+            print("Fetching", coordinate, flush=True)
+            with urllib.request.urlopen("https://repo.maven.apache.org/maven2/" + path, timeout=90) as stream:
+                with tempfile.NamedTemporaryFile(dir=cache, delete=False) as part:
+                    shutil.copyfileobj(stream, part)
+            temp = Path(part.name)
+            if hashlib.sha256(temp.read_bytes()).hexdigest() != checksum:
+                temp.unlink()
+                raise RuntimeError(f"Checksum mismatch for {coordinate}")
+            temp.replace(jar)
+        if hashlib.sha256(jar.read_bytes()).hexdigest() != checksum:
+            raise RuntimeError(f"Checksum mismatch for {jar}")
+        jars[scope].append(str(jar))
+    return os.pathsep.join(jars["tool"] + jars["test"]), os.pathsep.join(jars["test"])
+
+
+def kotlin(java):
+    compiler, libraries = dependencies()
+    src = ANDROID / "app/src"
+    main = src / "main" / SOURCE
+    test = src / "test" / SOURCE
+    classes = [f"{PACKAGE}.{name}" for name in TESTS.split()]
+    jar = OUT / "suite.jar"
+    run(java, "--enable-native-access=ALL-UNNAMED", "-XX:TieredStopAtLevel=1", "-Xmx1500m", "-cp", compiler,
+        "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-jvm-target", "17", "-no-stdlib", "-no-reflect",
+        "-classpath", libraries, "-d", jar, HOST / "Interop.kt", HOST / "MultiParty.kt", HOST / "Transfers.kt",
+        HOST / "Signal.kt",
+        src / "androidTest" / SOURCE / "data/NativeVectors.kt", test / "data/Vectors.kt",
+        *(main / "data" / f"{name}.kt" for name in DATA.split()),
+        *(main / "media" / f"{name}.kt" for name in MEDIA.split()),
+        *(test / (name.replace(".", "/") + ".kt") for name in TESTS.split()))
+    cp = os.pathsep.join([str(jar), libraries, str(ROOT / "internal/identity/testdata"),
+                         str(ROOT / "internal/group/testdata"), str(ROOT / "internal/testv6/testdata")])
+    run(java, "-cp", cp, "org.junit.runner.JUnitCore", *classes)
+    return cp
+
+
+def native(jdk):
+    # Choose the installed toolchain explicitly. A desktop run needs no mobile Rust targets.
+    pin = re.search(r'^channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text(), re.MULTILINE)
+    os.environ.setdefault("RUSTUP_TOOLCHAIN", pin.group(1))
+    version = subprocess.check_output(["rustc", "-vV"], cwd=ROOT, text=True)
+    target = next(line[6:] for line in version.splitlines() if line.startswith("host: "))
+    if os.name != "nt":
+        os.environ.setdefault("CARGO_HOME", str(ROOT / ".build/cargo-home"))
+    cargo = ROOT / ".build/mls-native"
+    run("cargo", "build", "--locked", "--release", "--target", target, "--manifest-path", MLS / "Cargo.toml",
+        "--target-dir", cargo)
+    system = platform.system().lower()
+    if system == "windows":
+        # Run in a Visual Studio x64 developer shell. Build the same JNI and
+        # WebRTC frame hooks as the APK, with the desktop JDK's JNI headers.
+        flags = ["/nologo", "/MD", "/utf-8", "/O2", "/I", jdk / "include", "/I", jdk / "include/win32",
+                 "/I", MLS / "include", "/I", CPP / "webrtc"]
+        run("cl", *flags, "/std:c11", "/c", CPP / "mls_jni.c", f"/Fo{OUT / 'mls.obj'}")
+        run("cl", *flags, "/std:c++20", "/EHsc", "/GR-", "/LD", f"/Fo{OUT}\\", CPP / "voice_receiver.cpp",
+            HOST / "Frames.cpp", OUT / "mls.obj", cargo / target / "release/chirp_mls_native.lib",
+            "/link", f"/OUT:{OUT / 'chirp_mls.dll'}", f"/IMPLIB:{OUT / 'chirp_mls.lib'}",
+            "mincore.lib", "ws2_32.lib", "bcrypt.lib",
+            "ntdll.lib", "userenv.lib", "advapi32.lib")
+        return
+    flags = ["-fPIC", "-Wall", "-Werror", "-I", jdk / "include", "-I", jdk / "include" / system,
+             "-I", MLS / "include", "-I", CPP / "webrtc"]
+    archive = cargo / target / "release/libchirp_mls_native.a"
+    link = ["-dynamiclib", "-o", OUT / "libchirp_mls.dylib"] if system == "darwin" else [
+        "-shared", "-o", OUT / "libchirp_mls.so", "-ldl", "-lpthread", "-lm"]
+    run("clang", "-std=c11", *flags, "-c", CPP / "mls_jni.c", "-o", OUT / "mls.o")
+    run("clang++", "-std=c++20", "-fno-rtti", *flags, OUT / "mls.o", CPP / "voice_receiver.cpp",
+        HOST / "Frames.cpp", archive, *link)
+
+
+def gateway(*, livekit_port=None):
+    binary = OUT / ("gateway.exe" if os.name == "nt" else "gateway")
+    command = (["go"] if os.name == "nt" else ["sh", "scripts/go.sh"]) + ["build", "-o", binary]
+    entry = HOST / "testdata/gateway.go"
+    # Only change the two fixed SFU addresses in this test process. Keep the
+    # production proxy, stream handler, authentication, and admission checks intact.
+    server = ROOT / "internal/httpapi/server.go"
+    source = server.read_text()
+    fixtures = {}
+    if livekit_port is None:
+        destinations = {'"ws://livekit:7880/rtc/v1"': "androidSignalURL", '"http://livekit:7880"': "androidPeer.URL"}
+        fixtures[str(server.with_name("androidfixture.go"))] = str(HOST / "testdata/relay/fixture.go")
+    else:
+        if type(livekit_port) is not int or not 1024 <= livekit_port <= 65535:
+            raise ValueError("Invalid local LiveKit port")
+        destinations = {
+            '"ws://livekit:7880/rtc/v1"': f'"ws://127.0.0.1:{livekit_port}/rtc/v1"',
+            '"http://livekit:7880"': f'"http://127.0.0.1:{livekit_port}"',
+        }
+    for address, local in destinations.items():
+        if source.count(address) != 1:
+            raise RuntimeError("Update the Android signal test for the current SFU destination")
+        source = source.replace(address, local)
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        copy = Path(directory) / "server.go"
+        copy.write_text(source)
+        overlay = Path(directory) / "overlay.json"
+        overlay.write_text(json.dumps({"Replace": {str(server): str(copy), **fixtures}}))
+        run(*command, "-overlay", overlay, entry)
+    return binary
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--serial", required=True, action="append",
-        help="List the sender and receiver for paired tests. For --microphone-intent list the resident, speaker, and listener.")
-    parser.add_argument("--livekit-server", type=Path, help="LiveKit server executable for the production Activity flow on Android Emulator")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--production-only", action="store_true", help="Run only the Activity flow against the local SFU")
-    mode.add_argument("--paired", action="store_true", help="Run the two-emulator peer flow in the same room on a local SFU")
-    mode.add_argument("--microphone-intent", action="store_true", help="Verify microphone intent and encrypted audio on three emulators")
-    mode.add_argument("--authorization-history", action="store_true",
-        help="Verify signed history, device revocation, and restart against the current service")
-    mode.add_argument("--startup-repeats", type=int, metavar="N",
-        help="Time one first verification and N trusted rejoins with two emulators (joining talker first)")
+    parser.add_argument("--rotation", action="store_true", help="Wait through the real scheduled key rotation")
+    parser.add_argument("--unit-only", action="store_true", help="Only run portable JVM tests, skipping Rust, JNI and Go")
     args = parser.parse_args()
-    if args.startup_repeats is not None and not 0 <= args.startup_repeats <= 20:
-        parser.error("--startup-repeats must be between 0 and 20")
-    paired = args.paired or args.startup_repeats is not None or args.microphone_intent
-    if args.production_only and not args.livekit_server:
-        parser.error("--production-only requires --livekit-server")
-    peer_count = 3 if args.microphone_intent else 2
-    if paired and (not args.livekit_server or len(args.serial) != peer_count or len(set(args.serial)) != peer_count):
-        parser.error(f"Peer tests require --livekit-server and {peer_count} distinct --serial devices")
-    livekit = args.livekit_server.resolve(strict=True) if args.livekit_server else None
-    sdk = Path(os.environ.get("ANDROID_HOME", str(Path.home() / "Library/Android/sdk")))
-    adb = shutil.which("adb") or str(sdk / "platform-tools/adb")
-    with tempfile.TemporaryDirectory(prefix="chirp-android-protocol-") as temporary:
-        work = Path(temporary)
-        binary = build_go(work, "./scripts/api-fixture")
-        runs = [args.serial] if paired else [[serial] for serial in args.serial]
-        for index, serials in enumerate(runs):
-            print("Running Android fixture on " + ", ".join(serials), flush=True)
-            directory = work / str(index)
-            directory.mkdir()
-            with local_livekit(livekit, directory, node_ip="10.0.2.2") as media_env:
-                if args.microphone_intent:
-                    media_env["CHIRP_FIXTURE_MICROPHONE_INTENT"] = "1"
-                devices = [[adb, "-s", serial] for serial in serials]
-                run_fixture(devices, binary, directory, media_env, args.production_only, paired, args.startup_repeats,
-                            args.authorization_history)
-
-
-def run_fixture(devices, binary, work, media_env, production_only, paired, startup_repeats, authorization_history=False):
-    with go_fixture(binary, work, **media_env) as fixture, ExitStack() as cleanup:
-        if media_env and "production_flow" not in fixture:
-            reason = fixture.get("production_flow_skipped")
-            if not reason:
-                raise RuntimeError("The fixture did not initialize the requested Activity flow")
-            if production_only or paired:
-                raise RuntimeError(f"This mode requires the production Activity flow. {reason}")
-            print(f"Skipping the optional Activity flow. {reason}", flush=True)
-        if paired and ("production_peer" not in fixture or "peer_comparison_key" not in fixture):
-            raise RuntimeError("The fixture did not initialize the receiver and out-of-band SAS comparison")
-        ports = [fixture["url"].rsplit(":", 1)[1]]
-        if "production_flow" in fixture:
-            ports.append(media_env["CHIRP_FIXTURE_LIVEKIT_PORT"])
-        path = work / f"android-attachment-fixture-{secrets.token_hex(8)}.json"
-        write_config(path, fixture)
-        remote = PurePosixPath("/sdcard/Android/data/cn.youzifeile.chirp.android/files") / path.name
-        for device in devices:
-            prepare_device(device, ports, path, remote, cleanup)
-        if authorization_history:
-            device, = devices
-            suite = "cn.youzifeile.chirp.data.AuthorizationHistoryInteropTest"
-            extra = ["-e", "authorization_history", "true"]
-            instrument(device, remote, suite + "#signedReadsAndRevocationSurviveStorageFailure", 1, extra=extra)
-            subprocess.run(device + ["shell", "am", "force-stop", "cn.youzifeile.chirp.android"], check=True)
-            instrument(device, remote, suite + "#deniesBeforeReadingOrEnrollingAfterProcessRestart", 1, extra=extra)
-        elif startup_repeats is not None:
-            guest, resident = devices
-            device_port = loopback_port(socket.SOCK_STREAM)
-            endpoint = f"tcp:{device_port}"
-            host_port = subprocess.check_output(resident + ["forward", "tcp:0", endpoint], text=True).strip()
-            cleanup.callback(subprocess.run, resident + ["forward", "--remove", f"tcp:{host_port}"], check=False)
-            subprocess.run(guest + ["reverse", "--no-rebind", endpoint, f"tcp:{host_port}"], check=True)
-            cleanup.callback(subprocess.run, guest + ["reverse", "--remove", endpoint], check=False)
-            run_peers(devices, remote, "RoomStartupLatencyTest",
-                      ["-e", "timing_port", str(device_port), "-e", "startup_repeats", str(startup_repeats)])
-        elif paired and len(devices) == 3:
-            run_peers(devices, remote, "RoomMicrophoneIntentTest", roles=("resident", "speaker", "listener"))
-        elif paired:
-            run_peers(devices, remote)
-        else:
-            device, = devices
-            if not production_only:
-                instrument(device, remote, "cn.youzifeile.chirp.ui.IdentitySetupUiTest", expected=1)
-                instrument(device, remote, "cn.youzifeile.chirp.media.GroupProtocolTest,cn.youzifeile.chirp.media.AttachmentProtocolTest", expected=4)
-            if "production_flow" in fixture:
-                instrument(device, remote, "cn.youzifeile.chirp.ui.ProductionFlowTest")
-
-
-def prepare_device(device, ports, path, remote, cleanup):
-    for port in ports:
-        endpoint = f"tcp:{port}"
-        subprocess.run(device + ["reverse", "--no-rebind", endpoint, endpoint], check=True, stdout=subprocess.DEVNULL)
-        cleanup.callback(subprocess.run, device + ["reverse", "--remove", endpoint], check=False, stdout=subprocess.DEVNULL)
-    subprocess.run(device + ["shell", "mkdir", "-p", str(remote.parent)], check=True)
-    cleanup.callback(subprocess.run, device + ["shell", "rm", "-f", str(remote)], check=False, stdout=subprocess.DEVNULL)
-    subprocess.run(device + ["push", str(path), str(remote)], check=True, stdout=subprocess.DEVNULL)
-
-
-def run_peers(devices, remote, test="PeerFlowTest", extra=(), roles=("sender", "receiver")):
-    failures = []
-    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
-        by_role = {pool.submit(instrument, device, remote, "cn.youzifeile.chirp.ui." + test, 1, role, extra): role
-                   for device, role in zip(devices, roles)}
-        for future in as_completed(by_role):
-            try:
-                future.result()
-            except (OSError, subprocess.SubprocessError, RuntimeError) as error:
-                failures.append(f"{by_role[future]}: {error}")
-    if failures:
-        raise RuntimeError("Android peer fixture failed. " + " | ".join(failures))
-
-
-def instrument(device, remote, classes, expected=None, role=None, extra=()):
-    options = ["-w", "-r", "-e", "peer_role", role] if role else ["-w"]
-    result = subprocess.run(device + ["shell", "am", "instrument"] + options + list(extra) + ["-e", "class", classes, "-e",
-        "attachment_fixture", remote.name, "cn.youzifeile.chirp.android.test/androidx.test.runner.AndroidJUnitRunner"],
-        text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=420 if role else 300)
-    print(f"{device[-1]}{f' ({role})' if role else ''}\n{result.stdout}", flush=True)
-    successful = re.search(r"^OK \(([1-9][0-9]*) tests?\)", result.stdout, re.MULTILINE)
-    if result.returncode or not successful or expected is not None and int(successful[1]) != expected:
-        raise RuntimeError("Android fixture checks failed for " + classes)
-    if role:
-        statuses = re.findall(r"^INSTRUMENTATION_STATUS_CODE: (-?\d+)[ \t]*$", result.stdout, re.MULTILINE)
-        finished = re.search(r"^INSTRUMENTATION_CODE: -1[ \t]*$", result.stdout, re.MULTILINE)
-        if [status for status in statuses if status != "2"] != ["1", "0"] or not finished:
-            raise RuntimeError("AndroidJUnitRunner did not report one executed and passed peer test")
+    if not os.environ.get("JAVA_HOME"):
+        parser.error("Set JAVA_HOME to a desktop JDK with JNI headers")
+    jdk = Path(os.environ["JAVA_HOME"]).resolve()
+    java = jdk / "bin/java"
+    OUT.mkdir(exist_ok=True, parents=True)
+    cp = kotlin(java)
+    if args.unit_only:
+        return
+    if os.name == "nt" and not shutil.which("cl"):
+        parser.error("Use a Visual Studio x64 developer shell with C++ build tools")
+    native(jdk)
+    binary = gateway()
+    os.environ["CHIRP_TEST_ROTATION"] = "1" if args.rotation else "0"
+    run(java, "--enable-native-access=ALL-UNNAMED", f"-Djava.library.path={OUT}", "-cp", cp,
+        PACKAGE + ".data.InteropKt", binary)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except RuntimeError as error:
-        raise SystemExit(str(error))
+    main()

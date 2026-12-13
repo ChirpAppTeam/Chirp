@@ -17,7 +17,6 @@ enum CallAudioOutput: String, CaseIterable, Sendable { case system, speaker, rec
 struct CallAudioDevice: Identifiable, Equatable, Sendable {
     let id: String
     let name: String
-    var route: CallAudioRoute = .unknown
 }
 
 /// Device names and IDs are UI-only. This type deliberately isn't Codable.
@@ -28,17 +27,12 @@ struct CallAudioSnapshot: Equatable, Sendable {
     var outputID = "system"
     var inputName = ""
     var outputName = ""
-    var activeInputID: String?
     var route: CallAudioRoute = .unknown
     var supportsReceiver = false
     var fellBackToDefault = false
 
-    var headsetInputs: [CallAudioDevice] {
-        inputs.filter { $0.route == .bluetooth || $0.route == .wired }
-    }
-
     var alternateBuiltInOutput: CallAudioOutput? {
-        guard supportsReceiver, headsetInputs.isEmpty else { return nil }
+        guard supportsReceiver else { return nil }
         switch route {
         case .speaker: return .receiver
         case .receiver: return .speaker
@@ -47,7 +41,10 @@ struct CallAudioSnapshot: Equatable, Sendable {
     }
 
     var outputTitle: LocalizedMessage {
-        switch route {
+        #if os(macOS)
+        if !outputName.isEmpty { return "\(outputName)" }
+        #endif
+        return switch route {
         case .speaker: "扬声器"
         case .receiver: "听筒"
         case .bluetooth: outputName.isEmpty ? "蓝牙耳机" : "\(outputName)"
@@ -58,15 +55,13 @@ struct CallAudioSnapshot: Equatable, Sendable {
 
 enum CallAudioSystemEvent: Equatable, Sendable {
     case routeChanged, interrupted, takenOverByAnotherApp, systemSleep, resumeRecommended, resumeDeclined, servicesReset
-    case becameActive(otherAudioPlaying: Bool)
 }
 
 enum CallAudioInterruption {
-    case waitingForSystem, needsUser, resuming
+    case needsUser, resuming
 
     var status: LocalizedMessage {
         switch self {
-        case .waitingForSystem: "系统音频暂不可用"
         case .needsUser: "系统尚未建议恢复，请手动恢复音频"
         case .resuming: "正在恢复音频"
         }
@@ -83,22 +78,20 @@ enum CallAudioEvent: Sendable {
 protocol CallAudioHardware: AnyObject {
     var onEvent: (@MainActor @Sendable (CallAudioEvent) -> Void)? { get set }
     var isTestPlaying: Bool { get }
-    func acquireSettingsSession() throws -> () -> Void
+    func acquireSettingsSession() async throws -> () -> Void
     func setVoiceActivation(_ control: VoiceActivationControl)
-    func readDevices() async -> CallAudioSnapshot?
     func refresh() async
     func selectInput(_ id: String) async throws
     func selectOutput(_ id: String) async throws
     func preferOutput(_ output: CallAudioOutput) async throws
     func startTest(preset: AudioPreset) async throws
     func finishTest(playSample: Bool) async throws
-    func playRoomSound(_ sound: RoomPresenceSound)
-    func stopRoomSounds()
 }
 
-/// One app-owned audio owner. It serializes probe teardown before any call starts.
+/// Serializes audio device changes and local microphone tests.
 @MainActor
 final class CallAudioController: ObservableObject {
+    let voiceActivation = VoiceActivationController(defaults: .standard)
     enum TestPhase { case idle, starting, measuring, stopping, playing }
     @Published private(set) var devices = CallAudioSnapshot()
     /// The picker follows the actual route, including changes made by iOS.
@@ -106,13 +99,14 @@ final class CallAudioController: ObservableObject {
     @Published private(set) var testPhase: TestPhase = .idle
     @Published private(set) var isChangingDevice = false
     @Published private(set) var error: ClientFailure?
+    #if os(macOS)
+    var onOutputChange: ((String?) -> Void)?
+    #endif
     var onSystemEvent: (@MainActor (CallAudioSystemEvent) -> Void)?
-    var onDiagnostic: (@MainActor (CallDiagnostic.Event) -> Void)?
     private let hardware: (any CallAudioHardware)?
     private var starting: Task<Void, Error>?
     private var metering: Task<Void, Never>?
     private var stopping: Task<Void, Never>?
-    private var changing: Task<Void, Error>?
     private var testID: UUID?
     private var stopID: UUID?
     private var cleanupFailed = false
@@ -120,14 +114,18 @@ final class CallAudioController: ObservableObject {
 
     var isAvailable: Bool { hardware != nil }
     var hasPendingWork: Bool { testPhase != .idle || isChangingDevice || stopID != nil }
-    var isTesting: Bool { testPhase == .starting || testPhase == .measuring }
 
     init(hardware: (any CallAudioHardware)?) {
         self.hardware = hardware
+        hardware?.setVoiceActivation(voiceActivation.control)
         hardware?.onEvent = { [weak self] event in
             guard let self else { return }
             switch event {
-            case let .devices(snapshot): devices = snapshot
+            case let .devices(snapshot):
+                devices = snapshot
+                #if os(macOS)
+                onOutputChange?(snapshot.outputID == "system" ? nil : snapshot.outputID)
+                #endif
             case let .failed(failure): error = failure; _ = cancelTest()
             case let .system(event):
                 switch event {
@@ -139,34 +137,20 @@ final class CallAudioController: ObservableObject {
         }
     }
 
-    func resetLocalSettings() async {
-        await cancelTest()?.value; error = nil
-        try? await hardware?.selectInput("system"); try? await hardware?.selectOutput("system")
-        try? await hardware?.preferOutput(.system); devices = CallAudioSnapshot(); await hardware?.refresh()
-    }
     func refresh() async { await hardware?.refresh() }
-    func readDevices() async -> CallAudioSnapshot? { await hardware?.readDevices() }
 
-    /// The settings screen owns listening/routing until its task ends. iOS
-    /// cannot keep a receiver route when its audio session is inactive.
-    func acquireSettingsSession() throws -> () -> Void {
+    /// Keeps the system's input and output routes available while the picker is visible.
+    func acquireSettingsSession() async throws -> () -> Void {
         guard let hardware else { throw ClientFailure(.audioControlUnavailable) }
-        return try hardware.acquireSettingsSession()
+        return try await hardware.acquireSettingsSession()
     }
-
-    func playRoomSound(_ sound: RoomPresenceSound) {
-        guard !isChangingDevice, testPhase == .idle else { return }
-        hardware?.playRoomSound(sound)
-    }
-    func stopRoomSounds() { hardware?.stopRoomSounds() }
 
     private func change(_ operation: StaticString = #function, _ action: @escaping @MainActor (any CallAudioHardware) async throws -> Void) async throws {
         guard let hardware else { throw ClientFailure(.audioControlUnavailable) }
         guard !isChangingDevice, testPhase == .idle else { throw ClientFailure(.audioControlBusy) }
         isChangingDevice = true; error = nil
         let task = Task { @MainActor in try await action(hardware); await hardware.refresh() }
-        changing = task
-        defer { changing = nil; isChangingDevice = false }
+        defer { isChangingDevice = false }
         let span = ClientLog.shared.begin()
         do {
             try await task.value
@@ -185,8 +169,8 @@ final class CallAudioController: ObservableObject {
     func prepareForCall() async throws {
         await cancelTest()?.value
         if testPhase == .playing { await cancelTest()?.value }
-        _ = try? await changing?.value
         if cleanupFailed { throw error ?? ClientFailure(.microphoneTestFailed) }
+        guard !hasPendingWork else { throw ClientFailure(.audioControlBusy) }
     }
 
     func startTest(preset: AudioPreset, owner: UUID? = nil) async throws {
@@ -201,7 +185,6 @@ final class CallAudioController: ObservableObject {
             try Task.checkCancellation()
             guard testID == id else { throw CancellationError() }
             starting = nil; testPhase = .measuring
-            onDiagnostic?(.microphoneTestStarted)
             metering = Task { @MainActor [weak self] in
                 do { try await Task.sleep(for: .seconds(10)) } catch { return }
                 guard let self, testID == id, !Task.isCancelled else { return }
@@ -234,7 +217,6 @@ final class CallAudioController: ObservableObject {
             catch { cleanupFailed = true; self.error = ClientFailure.capture(error, fallback: .microphoneTestFailed) }
             guard stopID == id else { return }
             stopID = nil; stopping = nil
-            onDiagnostic?(.microphoneTestStopped)
             testPhase = cleanupFailed ? .stopping : hardware?.isTestPlaying == true ? .playing : .idle
             if testPhase == .idle { testOwner = nil }
             if testPhase == .playing {

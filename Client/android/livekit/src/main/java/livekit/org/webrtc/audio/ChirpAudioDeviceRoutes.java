@@ -28,11 +28,6 @@ public final class ChirpAudioDeviceRoutes {
         }
     }
 
-    public static int recordingSessionId(JavaAudioDeviceModule module) {
-        AudioRecord record = recordingSource(module);
-        return record == null ? 0 : record.getAudioSessionId();
-    }
-
     /** Null resets to the system route. The upstream public wrapper dereferences it while logging. */
     public static void setInput(JavaAudioDeviceModule module, AudioDeviceInfo device) {
         module.audioInput.setPreferredDevice(device);

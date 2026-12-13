@@ -10,29 +10,32 @@ import androidx.core.graphics.createBitmap
 import androidx.core.graphics.drawable.toBitmap
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
-import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LauncherIconTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
-    @Test fun colorAndThemedIconsKeepTheSameShieldAndFiveOpenings() {
+    @Test fun adaptiveLayersKeepTheGullWithinTheLauncherMask() {
         val icon = context.getDrawable(context.applicationInfo.icon) as AdaptiveIconDrawable
         val mono = requireNotNull(icon.monochrome)
-        val color = icon.foreground.toBitmap(432, 432)
-        val mask = mono.toBitmap(432, 432)
-        var mismatch = 0
-        for (y in 0 until 432) for (x in 0 until 432) {
-            val visible = Color.alpha(mask.getPixel(x, y)) >= 128
-            if (visible != (Color.alpha(color.getPixel(x, y)) >= 128)) mismatch++
-            if (visible) assertTrue("Shield outside the 66 dp safe circle", (x-216)*(x-216) + (y-216)*(y-216) <= 132*132)
-        }
-        assertTrue("Color and themed silhouettes differ at $mismatch pixels", mismatch < 1200)
-        // The five transparent bars divide the shield into six solid runs across its middle.
-        for (layer in listOf(color, mask)) {
-            fun solid(x: Int) = Color.alpha(layer.getPixel(x, 216)) >= 128
-            assertEquals(6, (1 until 432).count { solid(it) && !solid(it - 1) })
+        for (layer in listOf(icon.foreground, mono)) {
+            val bitmap = createBitmap(432, 432)
+            layer.setBounds(0, 0, 432, 432)
+            layer.draw(Canvas(bitmap))
+            fun visibleNear(cx: Int, cy: Int) = (cx - 10..cx + 10).any { x ->
+                (cy - 10..cy + 10).any { y ->
+                    (x - 216) * (x - 216) + (y - 216) * (y - 216) <= 132 * 132 &&
+                        Color.alpha(bitmap.getPixel(x, y)) >= 128
+                }
+            }
+            // 108 dp canvas at 4x. The body bleeds into the mask by design.
+            assertTrue("Beak missing", visibleNear(336, 214))
+            assertTrue("Forehead missing", visibleNear(210, 135))
+            assertTrue("Neck missing", visibleNear(192, 237))
+            assertFalse("Top margin filled", visibleNear(216, 97))
+            bitmap.recycle()
         }
         savePreview(icon, mono)
     }

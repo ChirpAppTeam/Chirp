@@ -23,7 +23,7 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于和朋友进行加密语音通话。</string>
 	<key>NSCameraUsageDescription</key>
-	<string>仅在扫描新设备授权二维码时使用摄像头，画面只在本机识别，不上传或发送。拒绝后仍可导入二维码图片或使用恢复文件。</string>
+	<string>扫描服务器邀请码和设备核验码。摄像头画面只在本机识别。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连接你配置的自托管语音服务器。</string>
 	<key>LSApplicationCategoryType</key>
@@ -36,12 +36,12 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>cn.youzifeile.chirp.authentication</string>
+			<string>cn.youzifeile.chirp.connect</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>cn.youzifeile.chirp</string>
+				<string>chirp</string>
 			</array>
 		</dict>
 	</array>
@@ -52,6 +52,8 @@
 			<string>cn.youzifeile.chirp.log</string>
 			<key>UTTypeDescription</key>
 			<string>Chirp client log</string>
+			<key>UTTypeIconFile</key>
+			<string>ChirpLog.icns</string>
 			<key>UTTypeConformsTo</key>
 			<array><string>public.data</string></array>
 			<key>UTTypeTagSpecification</key>
@@ -65,6 +67,8 @@
 			<string>cn.youzifeile.chirp.chirpkey</string>
 			<key>UTTypeDescription</key>
 			<string>Chirp encrypted identity recovery</string>
+			<key>UTTypeIconFile</key>
+			<string>ChirpKey.icns</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.data</string>
@@ -82,7 +86,24 @@
 	<array>
 		<dict>
 			<key>CFBundleTypeName</key>
+			<string>Chirp client log</string>
+			<key>CFBundleTypeIconFile</key>
+			<string>ChirpLog.icns</string>
+			<!-- Exported logs have an icon, but Chirp does not open them. -->
+			<key>CFBundleTypeRole</key>
+			<string>None</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>cn.youzifeile.chirp.log</string>
+			</array>
+			<key>LSHandlerRank</key>
+			<string>None</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
 			<string>Chirp encrypted identity recovery</string>
+			<key>CFBundleTypeIconFile</key>
+			<string>ChirpKey.icns</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSItemContentTypes</key>

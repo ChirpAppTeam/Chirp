@@ -6,37 +6,132 @@ import Vision
 
 struct DevicePairingCameraView: View {
     let onCode: @MainActor (String) -> Void
+    let choosePhoto: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @Environment(\.openURL) private var openURL
+    #endif
     @State private var camera = PairingCameraModel()
     @State private var delivered = false
+    @State private var retry = 0
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 20) {
-                MessageText("请扫描您本人新设备当前显示的 Chirp 设备授权二维码。扫描后仍需核对安全码并确认批准。")
-                    .font(.callout).padding(.horizontal, 24)
-                if let session = camera.session {
-                    PairingCameraPreview(session: session)
-                        .frame(minHeight: 260, maxHeight: 420).clipShape(.rect(cornerRadius: 16))
-                        .padding(.horizontal, 24)
-                        .accessibilityLabel(Text(verbatim: LocalizedMessage(stringLiteral: "设备授权扫码取景框").localized(in: AppLanguage.load().locale)))
-                } else if let failure = camera.failure {
-                    Image(systemName: "camera.fill").font(.largeTitle).accessibilityHidden(true)
-                    Text(verbatim: failure).font(.callout).padding(24)
-                    MessageText("您也可以返回设置，导入二维码图片。")
-                } else { ProgressView { MessageText("正在准备摄像头…") } }
-                Spacer(minLength: 16)
+            ScrollView {
+                VStack(spacing: 18) {
+                    if let session = camera.session {
+                        MessageText("请将一个 Chirp 二维码放入取景框")
+                            #if os(iOS)
+                            .font(.headline).foregroundStyle(ChirpTheme.ink)
+                            #endif
+                        PairingCameraPreview(session: session)
+                            .aspectRatio(1, contentMode: .fit)
+                            .frame(maxWidth: 380)
+                            .clipShape(.rect(cornerRadius: 18))
+                            .overlay {
+                                // Give the white guide a dark edge even over a white QR code.
+                                RoundedRectangle(cornerRadius: 14)
+                                    .strokeBorder(ChirpTheme.overlay, lineWidth: 6)
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 12)
+                                            .strokeBorder(.white, lineWidth: 2).padding(2)
+                                    }
+                                    .padding(16).allowsHitTesting(false)
+                            }
+                            .messageAccessibilityLabel("二维码取景框")
+                    } else if camera.failed {
+                        #if os(iOS)
+                        Image(systemName: "camera.fill").font(.largeTitle).foregroundStyle(ChirpTheme.accent)
+                            .frame(width: 76, height: 76).background(ChirpTheme.hero, in: .circle)
+                            .accessibilityHidden(true)
+                        Text("无法使用摄像头").font(.title2.bold()).foregroundStyle(ChirpTheme.ink)
+                        if AVCaptureDevice.authorizationStatus(for: .video) == .denied {
+                            Text("请在系统设置中允许 Chirp 使用摄像头。")
+                                .foregroundStyle(ChirpTheme.secondary)
+                            Button("打开系统设置") {
+                                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                            }
+                            .chirpPrimaryAction()
+                        } else {
+                            Text("可以从照片中选择一张含有二维码的图片。")
+                                .foregroundStyle(ChirpTheme.secondary)
+                        }
+                        Button(action: choosePhoto) {
+                            Label("从照片选择", systemImage: "photo.on.rectangle")
+                                .frame(maxWidth: .infinity).contentShape(.rect)
+                        }
+                        .buttonStyle(ChirpButtonStyle(shape: RoundedRectangle(cornerRadius: 16),
+                                                     tone: AVCaptureDevice.authorizationStatus(for: .video) == .denied ? .secondary : .primary,
+                                                     fullSize: true))
+                        .accessibilityIdentifier("camera-choose-photo")
+                        if AVCaptureDevice.authorizationStatus(for: .video) == .authorized {
+                            Button("重试") { retry += 1 }.phoneAction(.neutral, expand: true)
+                        }
+                        #else
+                        Image(systemName: "camera.fill").font(.largeTitle).foregroundStyle(ChirpTheme.accent)
+                            .frame(width: 68, height: 68).background(ChirpTheme.hero, in: .circle)
+                            .accessibilityHidden(true)
+                        Text("无法使用摄像头").font(.title2.bold())
+                        let denied = AVCaptureDevice.authorizationStatus(for: .video) == .denied
+                        if denied {
+                            MacPermissionHelp(message: "在「隐私与安全性」→「摄像头」中允许 Chirp 访问。")
+                        } else {
+                            Text("请检查摄像头是否已连接，或是否被其他应用占用。")
+                                .foregroundStyle(ChirpTheme.secondary)
+                        }
+                        Button("重试") { retry += 1 }.macAction(denied ? .neutral : .primary)
+                        #endif
+                    } else {
+                        ProgressView("正在准备摄像头…")
+                    }
+                }
+                .controlSize(.large)
+                .multilineTextAlignment(.center)
+                .padding(24)
+                #if os(iOS)
+                .frame(maxWidth: 460)
+                #endif
+                .frame(maxWidth: .infinity)
             }
-            .padding(.top, 24)
-            .messageNavigationTitle("扫描设备授权二维码")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button { dismiss() } label: { MessageText("取消") } } }
+            .defaultScrollAnchor(.center, for: .alignment)
+            .background(ChirpTheme.canvas)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .messageNavigationTitle("扫描二维码")
+            #if os(macOS)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                HStack {
+                    MacSheetMute()
+                    Spacer(minLength: 8)
+                    Button(action: {
+                        guard !delivered else { return }
+                        delivered = true
+                        camera.stop()
+                        choosePhoto()
+                    }) {
+                        Label("导入二维码图片", systemImage: "photo")
+                    }
+                    .macSecondaryAction()
+                    .accessibilityIdentifier("camera-import-code")
+                    Button("取消", role: .cancel) { dismiss() }
+                }.macSheetFooter()
+            }
+            #else
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) { PhoneSheetMute() }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { dismiss() } label: { MessageText("取消") }.keyboardShortcut(.cancelAction)
+                }
+            }
+            #endif
         }
         #if os(macOS)
-        .frame(minWidth: 520, minHeight: 440)
+        .frame(minWidth: 420, idealWidth: 480, minHeight: 400, idealHeight: 540)
         #endif
         // The system camera permission prompt can temporarily make the scene inactive.
-        .task(id: scenePhase == .background) {
+        .task(id: scenePhase == .background ? nil : retry) {
             guard scenePhase != .background else { camera.stop(); return }
             guard !delivered else { return }
             await camera.start { value in
@@ -50,25 +145,25 @@ struct DevicePairingCameraView: View {
 
 @MainActor @Observable
 private final class PairingCameraModel {
-    private(set) var failure: String?
+    private(set) var failed = false
     private(set) var session: AVCaptureSession?
     @ObservationIgnored private var capture: PairingCameraCapture?
     @ObservationIgnored private var generation = UUID()
 
     func start(onCode: @escaping @MainActor @Sendable (String) -> Void) async {
         guard capture == nil else { return }
+        failed = false
         let token = UUID()
         generation = token
         let allowed = await AVCaptureDevice.requestAccess(for: .video)
         guard !Task.isCancelled, generation == token else { return }
-        guard allowed else { failure = DevicePairingError.cameraUnavailable.localizedDescription; return }
+        guard allowed else { failed = true; return }
         let value = PairingCameraCapture { [weak self] value in
             Task { @MainActor [weak self] in
                 guard self?.generation == token else { return }
                 onCode(value)
             }
         }
-        failure = nil
         capture = value
         do {
             try await value.start()
@@ -79,7 +174,7 @@ private final class PairingCameraModel {
         } catch {
             guard generation == token else { return }
             if !Task.isCancelled {
-                failure = DevicePairingError.cameraUnavailable.localizedDescription
+                failed = true
             }
             stop()
         }
@@ -154,7 +249,7 @@ private final class PairingCameraCapture: NSObject, AVCaptureVideoDataOutputSamp
         do {
             try VNImageRequestHandler(cvPixelBuffer: image).perform([request])
             let values = (request.results ?? []).compactMap(\.payloadStringValue)
-            guard values.count == 1, let value = values.first, (try? DevicePairingRequest.parse(value)) != nil else { return }
+            guard values.count == 1, let value = values.first, value.utf8.count <= 4096, value.hasPrefix("chirp://") else { return }
             delivered = true; onCode(value)
         } catch { /* A blurred frame can be retried without authorizing anything. */ }
     }

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from xml.etree import ElementTree as XML
 
 ROOT = Path(__file__).resolve().parents[3]
 LICENSE_NAMES = ("license", "licence", "notice", "copying", "third-party-notices", "thirdpartynotices")
@@ -16,13 +17,19 @@ def licenses(folder):
 def go_packages(modfile):
     modules = subprocess.check_output(["go", "list", "-modfile=" + str(modfile), "-deps", "-f",
         "{{if .Module}}{{.Module.Path}}|{{.Module.Version}}|{{.Module.Dir}}{{end}}", "./Client/windows/engine"],
-        cwd=ROOT, text=True)
+        cwd=ROOT, encoding="utf-8")
     for row in sorted(set(modules.splitlines()) - {""}):
         name, version, directory = row.split("|")
         if version:
-            yield name + " " + version, licenses(Path(directory))
-    goroot = Path(subprocess.check_output(["go", "env", "GOROOT"], text=True).strip())
-    yield "Go standard library", licenses(goroot)
+            package = name + " " + version
+            if name == "github.com/livekit/server-sdk-go/v2":
+                package += " (Chirp changes to engine.go, localparticipant.go and transport.go for V6 signaling, cancellation, UDP and statistics)"
+            yield package, licenses(Path(directory))
+    goroot = Path(subprocess.check_output(["go", "env", "GOROOT"], encoding="utf-8").strip())
+    license_file = goroot / "LICENSE"
+    if not license_file.is_file() and goroot.name == "libexec":
+        license_file = goroot.parent / "LICENSE"
+    yield "Go standard library", [license_file]
 
 
 def dotnet_packages(assets):
@@ -39,11 +46,29 @@ def dotnet_packages(assets):
     for name, relative in sorted(packages.items()):
         folder = next(root / relative for root in roots if (root / relative).is_dir())
         files = licenses(folder)
-        if name.startswith("NAudio."):
-            files.append(ROOT / "Client/windows/Licenses/NAudio.txt")
-        if name.startswith("ZXing.Net/"):
-            files.append(ROOT / "Client/apple/MLS/Licenses/Apache-2.0.txt")
-        yield name, files
+        info = XML.parse(next(folder.glob("*.nuspec"))).find("{*}metadata")
+        license_node = info.find("{*}license")
+        details = info.findtext("{*}copyright") or info.findtext("{*}authors") or ""
+        if license_node is not None and license_node.text:
+            text = license_node.text.strip()
+            if license_node.get("type") == "file":
+                path = (folder / text).resolve()
+                if not path.is_relative_to(folder.resolve()):
+                    raise ValueError(f"Invalid license path for {name}")
+                if path not in files:
+                    files.append(path)
+            elif license_node.get("type") == "expression":
+                details += " [" + text + "]"
+                if text == "MIT" and not any(p.name.lower().startswith("licen") for p in files):
+                    if name.startswith("NAudio."):
+                        files.append(ROOT / "Client/windows/Licenses/NAudio.txt")
+                    else:
+                        files.append(ROOT / "Client/windows/Licenses/MIT.txt")
+                if text == "Apache-2.0":
+                    files.append(ROOT / "Client/apple/MLS/Licenses/Apache-2.0.txt")
+        elif url := info.findtext("{*}licenseUrl"):
+            details += " " + url
+        yield " ".join((name + " " + details).split()), files
 
 
 def write(packages, target):

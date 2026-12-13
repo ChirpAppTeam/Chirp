@@ -3,8 +3,9 @@ package httpapi
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"time"
+
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 )
 
 type fileAccess uint8
@@ -62,7 +63,7 @@ func (f *AttachmentStorage) release(id string, access fileAccess) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if err := f.removeInactive(ctx, id); err != nil {
-			slog.Warn("Deferred attachment cleanup failed", "event", "attachment.cleanup_pending", "error", err)
+			f.logger.Warn("Deferred attachment cleanup failed", "event", "attachment.cleanup_pending", "error_kind", logging.ErrorKind(err))
 		}
 	}
 }

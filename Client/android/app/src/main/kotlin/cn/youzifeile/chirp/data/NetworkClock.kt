@@ -69,11 +69,16 @@ internal class NetworkClock(
         val interval = if (manual) MANUAL_RETRY_MS else if (lastAttemptSucceeded) REFRESH_MS else RETRY_MS
         if (!measuring && due(now, interval)) {
             measuring = true
+            val previousAttempt = lastAttempt
             lastAttempt = now
             try {
                 publish(read())
                 val samples = try { query() }
-                catch (cancelled: CancellationException) { throw cancelled }
+                catch (cancelled: CancellationException) {
+                    // A suspended Activity did not complete a measurement. Retry on its next resume.
+                    lastAttempt = previousAttempt
+                    throw cancelled
+                }
                 catch (_: Exception) { emptyList() }
                 val end = elapsedMillis()
                 val selected = when (samples.size) {
@@ -91,7 +96,7 @@ internal class NetworkClock(
     }
 
     private companion object {
-        // A fresh device pairing code uses 297 seconds of a 300-second acceptance window.
+        // Match the clock tolerance used before native protocol operations.
         const val TOLERANCE_MS = 2_000L
         const val REFRESH_MS = 10 * 60_000L
         const val REFERENCE_LIFETIME_MS = 15 * 60_000L
@@ -159,16 +164,21 @@ internal object NtpTime {
             reply.get(1).toInt() !in 1..15 || nonce.indices.any { reply.get(24 + it) != nonce[it] }) return null
         val received = timestamp(reply, 32) ?: return null
         val sent = timestamp(reply, 40) ?: return null
+        // Compare the exact 32.32 timestamps first. Rounding each to milliseconds
+        // would accept a reversed server interval or an impossible transit time.
+        if (sent < received) return null
         val processing = sent - received
-        if (processing !in 0..roundTrip) return null
-        return sent + (roundTrip - processing) / 2
+        val roundTripUnits = roundTrip shl 32
+        if (processing > (roundTripUnits / 1000).toULong()) return null
+        val transitUnits = roundTripUnits - processing.toLong() * 1000
+        val sentFraction = (sent and 0xffff_ffffuL).toLong()
+        return (sent shr 32).toLong() * 1000 + ((sentFraction * 1000 + transitUnits / 2) ushr 32)
     }
 
-    private fun timestamp(reply: ByteBuffer, offset: Int): Long? {
-        if (reply.getLong(offset) == 0L) return null
+    private fun timestamp(reply: ByteBuffer, offset: Int): ULong? {
+        val bits = reply.getLong(offset).toULong()
+        if (bits == 0uL) return null
         // Unfold the 2036 era rollover into 1970–2106 without consulting the clock being checked.
-        val seconds = (reply.getInt(offset).toLong() - 2_208_988_800L) and 0xffff_ffffL
-        val fraction = reply.getInt(offset + 4).toLong() and 0xffff_ffffL
-        return seconds * 1_000 + ((fraction * 1_000) ushr 32)
+        return bits - (2_208_988_800uL shl 32)
     }
 }

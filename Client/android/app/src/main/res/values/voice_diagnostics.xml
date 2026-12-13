@@ -1,9 +1,0 @@
-<resources>
-    <string name="call_diagnostics">Call diagnostics</string>
-    <string name="diagnostics_export">Export anonymized diagnostics</string>
-    <string name="remote_track_unencrypted">The call ended because a microphone track was not encrypted.</string>
-    <string name="track_encryption_failed">The call ended because audio encryption failed.</string>
-    <string name="track_not_published">No microphone track published</string>
-    <string name="track_network_lost">Network connection lost</string>
-    <string name="track_subscription_failed">Microphone track subscription failed</string>
-</resources>

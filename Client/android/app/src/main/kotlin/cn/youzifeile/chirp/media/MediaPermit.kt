@@ -1,97 +1,113 @@
 package cn.youzifeile.chirp.media
 
-import android.os.SystemClock
-import cn.youzifeile.chirp.data.verify
+import cn.youzifeile.chirp.data.*
 
-internal class MediaPermit(
-    val groupID: String,
-    val wallDeadline: Long,
-    private val monotonicDeadline: Long,
-    val keyEpoch: ULong = 0UL,
-    val firstSlot: Int = 0,
-    val revision: ULong = 0UL,
+internal data class RoomAudioStatus(val microphone: Boolean, val listening: Boolean) {
+    val code get() = 1 + (if (microphone) 1 else 0) + (if (listening) 2 else 0)
+    companion object {
+        fun parse(code: Long): RoomAudioStatus {
+            verify(code in 1..4)
+            return RoomAudioStatus(code % 2 == 0L, code >= 3)
+        }
+    }
+}
+
+/** A schedule can remain useful while two sources of data catch up. It is never a grant. */
+internal enum class ScheduleMode { Confirmed, UpdatingReports, Previous }
+internal enum class KeyProgress { Preparing, Ready, Confirming, Waiting }
+internal data class KeySchedule(val sample: Rotation, val mode: ScheduleMode) {
+    val previous get() = mode == ScheduleMode.Previous
+    val progress get() = when {
+        mode != ScheduleMode.Confirmed || sample.candidate == null -> null
+        sample.accepted == sample.count -> KeyProgress.Waiting
+        sample.verifying -> KeyProgress.Confirming
+        sample.ready == sample.count -> KeyProgress.Ready
+        else -> KeyProgress.Preparing
+    }
+    fun countdown(now: Long) = if (previous) null else sample.remainingSeconds(now, sample.members)
+}
+
+internal data class Rotation(
+    val number: Long, val reason: String, val established: Long, val switched: Long, val interval: Long, val target: Long,
+    val members: Int, val candidate: String?, val kind: RoundKind?, val count: Int, val verifying: Boolean, val ready: Int,
+    val accepted: Int, val started: Long, val expires: Long,
 ) {
-    val slot get() = firstSlot xor (keyEpoch % 2UL).toInt()
-    fun remaining(): Long = remaining(System.currentTimeMillis(), SystemClock.elapsedRealtime())
+    fun remainingSeconds(now: Long, size: Int): Long? =
+        if (now in started until expires && members == size) ((target - now).coerceAtLeast(0) + 999) / 1000 else null
 
-    fun remaining(wall: Long, monotonic: Long): Long =
-        minOf(wallDeadline - wall, monotonicDeadline - monotonic).coerceAtLeast(0)
-}
+    fun current(state: GroupSnapshot, now: Long) = candidate == state.candidate && kind == state.kind &&
+        verifying == state.verifyReady && remainingSeconds(now, state.members.size) != null
 
-internal class MediaGate(groupID: String, private val wall: () -> Long = System::currentTimeMillis,
-    private val monotonic: () -> Long = { SystemClock.elapsedRealtime() },
-    private val authorizationDeadline: () -> Long = { Long.MAX_VALUE }) {
-    private val initialGroup = groupID
-    val groupID: String get() = leases?.current?.groupID ?: initialGroup
-    // Local packet epochs keep increasing across a membership handoff, even though MLS key_epoch resets to zero.
-    private data class Leases(val current: MediaPermit, val serial: Long, val previous: MediaPermit? = null, val overlapUntil: Long = 0)
-    @Volatile private var leases: Leases? = null
-    private var revoked = false
-    @Volatile var micAllowed = false
-    @Volatile var systemMuted = false
-
-    private fun usableMillis(permit: MediaPermit, now: Long, elapsed: Long): Long =
-        minOf(permit.remaining(now, elapsed), (authorizationDeadline() - elapsed).coerceAtLeast(0))
-
-    fun remainingIfGranted(): Long? = leases?.current?.let { usableMillis(it, wall(), monotonic()) }
-    fun remaining(): Long = remainingIfGranted() ?: 0
-
-    fun maySend(epoch: Long): Boolean {
-        val state = leases ?: return false
-        return state.serial == epoch && usableMillis(state.current, wall(), monotonic()) > 0
+    // Equal counts alone do not identify a roster. A join, removal or rebuild invalidates the bridge.
+    fun schedule(now: Long, size: Int, ordered: String?, orderedKind: RoundKind?, verifyReady: Boolean,
+                 permitted: Boolean, switching: Boolean): KeySchedule? {
+        if (remainingSeconds(now, size) == null) return null
+        val sameRoster = (kind == null || kind == RoundKind.rotate) &&
+            (orderedKind == null || orderedKind == RoundKind.rotate)
+        val mode = when {
+            !permitted -> if (switching && sameRoster) ScheduleMode.Previous else return null
+            candidate == ordered && kind == orderedKind && verifying == verifyReady -> ScheduleMode.Confirmed
+            sameRoster && (kind == RoundKind.rotate || orderedKind == RoundKind.rotate) -> ScheduleMode.UpdatingReports
+            else -> return null
+        }
+        return KeySchedule(this, mode)
     }
 
-    /** Queued frames may use the previous receive key only within its own lease and the one-second overlap. */
-    fun receiveEpoch(index: Int, voice: Boolean = false): Long? {
-        val state = leases ?: return null
-        val now = wall()
-        val elapsed = monotonic()
-        val current = state.current
-        if (usableMillis(current, now, elapsed) == 0L) return null
-        if (current.slot == index) return state.serial
-        val previous = state.previous ?: return null
-        return (state.serial - 1).takeIf {
-            (voice || current.groupID == previous.groupID) && previous.slot == index &&
-                elapsed < state.overlapUntil && usableMillis(previous, now, elapsed) > 0
+    companion object {
+        fun parse(row: Fields, round: String, started: Long, expires: Long): Rotation = row.run {
+            val first = long("established_at_ms")
+            val last = long("switched_at_ms")
+            val now = long("server_time_ms")
+            val interval = long("interval_ms")
+            val remaining = long("next_in_ms")
+            val members = int("members")
+            val number = long("number")
+            val reason = text("reason")
+            verify(members in 1..10 && number > 0 && reason in setOf("initial_connection", "members_changed", "scheduled_rotation", "recovery") &&
+                ((number == 1L) == (reason == "initial_connection" || reason == "members_changed")) &&
+                first > 0 && first <= last && last <= now && now < 253402300800000L && (number > 1 || first == last) &&
+                interval in 1000..86400000 && interval % 1000 == 0L && remaining <= interval)
+            val candidate = if ("candidate" in this) id("candidate") else null
+            var kind: RoundKind? = null
+            var count = members
+            var ready = 0
+            var accepted = 0
+            var checking = false
+            if (candidate != null) {
+                kind = RoundKind.entries.find { it.name == text("candidate_kind") } ?: invalid()
+                count = int("target_count")
+                ready = int("ready")
+                accepted = int("accepted")
+                checking = flag("verify_ready")
+                verify(candidate != round && id("base") == round && (kind == RoundKind.add || kind == RoundKind.rotate) &&
+                    count == members + (if (kind == RoundKind.add) 1 else 0) && count <= 10 && ready <= count && accepted <= ready &&
+                    if (checking) ready == count && (kind == RoundKind.add || remaining == 0L) else accepted == 0)
+            } else verify(keys.none { it in setOf("candidate_kind", "base", "target_count", "ready", "accepted", "verify_ready") })
+            Rotation(number, reason, first, last, interval, started + remaining, members, candidate, kind, count, checking,
+                ready, accepted, started, expires)
         }
     }
+}
 
-    @Synchronized fun grant(permit: MediaPermit) {
-        verify(permit.groupID == groupID && permit.firstSlot in 0..1, "GROUP_LEASE_LOST")
-        val now = wall()
-        val elapsed = monotonic()
-        val state = leases
-        verify(!revoked && (state?.current?.remaining(now, elapsed) ?: 1) > 0 && usableMillis(permit, now, elapsed) > 0,
-            "GROUP_LEASE_LOST")
-        if (state != null) verify(state.current.firstSlot == permit.firstSlot && state.current.revision == permit.revision, "GROUP_LEASE_LOST")
-        leases = when {
-            state == null -> {
-                verify(permit.keyEpoch == 0UL, "GROUP_LEASE_LOST")
-                Leases(permit, permit.firstSlot.toLong())
-            }
-            state.current.keyEpoch == permit.keyEpoch -> state.copy(current = permit)
-            else -> {
-                verify(state.current.keyEpoch < ULong.MAX_VALUE && permit.keyEpoch == state.current.keyEpoch + 1UL,
-                    "GROUP_LEASE_LOST")
-                Leases(permit, state.serial + 1, state.current, elapsed + 1_000)
-            }
+internal inline fun <T> permitFields(read: () -> T): T = try { read() } catch (e: ChirpException) {
+    if (e.code == "INVALID_RESPONSE") invalid("INVALID_MEDIA_LEASE")
+    throw e
+}
+
+internal data class MediaPermit(val deadline: Long, val ttl: Long, val boxes: List<Any?>, val rotation: Rotation) {
+    companion object {
+        fun parse(row: Fields, round: String, peers: Int, started: Long, now: Long): MediaPermit = permitFields {
+            val ttl = row.long("ttl_ms")
+            val boxes = row.items("audio_boxes")
+            verify(row.id("round") == round && row.long("refresh_ms") == 1000L && peers in 0..9 &&
+                boxes.size == peers && boxes.all { it == null || it is ByteArray && it.size == 37 } &&
+                started in 0..now && ttl in 1..3000 && started <= Long.MAX_VALUE - ttl, "INVALID_MEDIA_LEASE")
+            val deadline = started + ttl
+            verify(deadline > now, "GROUP_LEASE_EXPIRED")
+            MediaPermit(deadline, ttl, boxes, Rotation.parse(row["rotation"].obj(), round, started, deadline))
         }
     }
-
-    @Synchronized fun handoff(source: String, permit: MediaPermit) {
-        val state = leases
-        val now = wall()
-        val elapsed = monotonic()
-        verify(!revoked && state != null && state.current.groupID == source && permit.groupID != source &&
-            permit.keyEpoch == 0UL && permit.firstSlot == (state.current.slot xor 1) && permit.revision > state.current.revision &&
-            usableMillis(state.current, now, elapsed) > 0 && usableMillis(permit, now, elapsed) > 0, "GROUP_LEASE_LOST")
-        requireNotNull(state)
-        leases = Leases(permit, state.serial + 1, state.current, elapsed + 1000)
-    }
-
-    @Synchronized fun revoke() {
-        revoked = true
-        leases = null
-        micAllowed = false
-    }
 }
+
+internal fun captureAfterHandoff(boundary: Long, timestamp: Long, now: Long, firstFrame: Long, firstSafeFrame: Long) =
+    timestamp in boundary..now && firstSafeFrame > 0 && firstFrame >= firstSafeFrame

@@ -1,6 +1,17 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+private extension View {
+    /// On iOS the enclosing phoneAction provides the entire 44 pt target.
+    @ViewBuilder func attachmentActionLabel() -> some View {
+        #if os(macOS)
+        self.roomActionTarget()
+        #else
+        self
+        #endif
+    }
+}
+
 private extension AttachmentTransferState {
     var title: LocalizedMessage {
         switch phase {
@@ -33,26 +44,32 @@ struct AttachmentComposerStatus: View {
                     ProgressView().controlSize(.mini)
                     MessageText("正在准备或上传附件")
                     Spacer(minLength: 4)
-                    Button { attachments.cancelPreparation() } label: { MessageText("取消").roomActionTarget() }
-                        .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
+                    Button { attachments.cancelPreparation() } label: { MessageText("取消").attachmentActionLabel() }
+                        #if os(macOS)
+                        .macAction(.neutral, compact: true)
+                        #else
+                        .phoneAction(.neutral)
+                        #endif
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(ChirpTheme.surfaceSubtle.opacity(0.8), in: .rect(cornerRadius: 12, style: .continuous))
+                .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 12, style: .continuous))
             }
             ForEach(attachments.unpublished) { info in
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(verbatim: info.name).font(.caption.weight(.medium)).foregroundStyle(ChirpTheme.ink).lineLimit(1)
+                    Text(verbatim: info.name).font(.caption.weight(.medium)).foregroundStyle(ChirpTheme.ink)
+                        .lineLimit(2).truncationMode(.middle)
+                    if let state = attachments.states[info.id] { MessageText(state.title) }
                     AttachmentTransferActions(info: info, attachments: attachments)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(ChirpTheme.surfaceSubtle.opacity(0.8), in: .rect(cornerRadius: 12, style: .continuous))
+                .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 12, style: .continuous))
             }
             if attachments.states.values.contains(where: \.busy) {
                 if attachments.networkPolicy == .paused { MessageText("语音优先：附件传输已暂停") }
                 else if attachments.networkPolicy == .constrained { MessageText("语音优先：附件正在低速传输") }
             }
-            if let error = attachments.error { FailureText(error).foregroundStyle(ChirpTheme.warning) }
+            if let error = attachments.error { ChirpFailureNotice(error, dismiss: attachments.dismissError) }
         }
         .font(.caption).foregroundStyle(ChirpTheme.secondary)
     }
@@ -71,34 +88,96 @@ private struct AttachmentTransferActions: View {
                 HStack(spacing: 8) { buttons }.fixedSize(horizontal: true, vertical: false)
                 VStack(alignment: .leading, spacing: 6) { buttons }
             }
-            .font(.caption.weight(.medium))
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .controlSize(.small)
+            .font(.callout.weight(.medium))
+            #if os(macOS)
+            .macAction(.neutral, compact: true)
+            #else
+            .phoneAction(.neutral)
+            #endif
         }
     }
     @ViewBuilder private var buttons: some View {
-            if attachments.canRetry(info) {
-                Button { attachments.retry(info) } label: {
-                    MessageLabel(state?.outgoing == true ? "重试上传" : "继续下载", systemImage: "arrow.clockwise").roomActionTarget()
+        if attachments.canRetry(info) {
+            Button { attachments.retry(info) } label: {
+                MessageLabel(state?.outgoing == true ? "重试上传" : "继续下载", systemImage: "arrow.clockwise").attachmentActionLabel()
+            }
+        }
+        if attachments.canCancel(info) {
+            Button { attachments.cancelUpload(info) } label: {
+                MessageLabel(state?.phase == .cancelling ? "重试取消" : "取消上传", systemImage: "xmark").attachmentActionLabel()
+            }
+        }
+        if state?.outgoing != true, state?.busy == true {
+            Button { attachments.pauseDownload(info) } label: { MessageLabel("暂停下载", systemImage: "pause").attachmentActionLabel() }
+        }
+    }
+}
+
+struct AttachmentThumbnailButton: View {
+    let image: CGImage
+    let canOpen: Bool
+    let open: () -> Void
+    #if os(iOS)
+    private let style = ChirpInteractiveCardStyle(radius: 12, showsIdleBorder: true)
+    #endif
+
+    var body: some View {
+        Button(action: open) {
+            Image(decorative: image, scale: 1)
+                .resizable().scaledToFit()
+                #if os(macOS)
+                .clipShape(MacCardButtonStyle.shape)
+                #else
+                .clipShape(style.shape)
+                #endif
+                .overlay(alignment: .bottomTrailing) {
+                    if canOpen {
+                        ViewThatFits {
+                            expandIcon.fixedSize()
+                            Color.clear
+                        }
+                        .allowsHitTesting(false)
+                    }
                 }
-            }
-            if attachments.canCancel(info) {
-                Button { attachments.cancelUpload(info) } label: {
-                    MessageLabel(state?.phase == .cancelling ? "重试取消" : "取消上传", systemImage: "xmark").roomActionTarget()
-                }
-            }
-            if state?.outgoing != true, state?.busy == true {
-                Button { attachments.pauseDownload(info) } label: { MessageLabel("暂停下载", systemImage: "pause").roomActionTarget() }
-            }
+        }
+        #if os(macOS)
+        .buttonStyle(MacCardButtonStyle(surface: .thumbnail))
+        #else
+        .buttonStyle(style)
+        #endif
+        .disabled(!canOpen)
+        .messageAccessibilityLabel("查看图片")
+        .help("查看图片")
+    }
+
+    private var expandIcon: some View {
+        Image(systemName: "arrow.up.left.and.arrow.down.right")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(ChirpTheme.ink)
+            .frame(width: 26, height: 26)
+            .background(ChirpTheme.raised, in: .circle)
+            .overlay { Circle().strokeBorder(ChirpTheme.border) }
+            .padding(8)
+            .accessibilityHidden(true)
     }
 }
 
 struct RoomAttachmentRow: View {
+    private var detailFont: Font {
+        #if os(macOS)
+        .callout
+        #else
+        .footnote
+        #endif
+    }
+
     let info: AttachmentInfo
     @ObservedObject var attachments: RoomAttachmentController
     @State private var thumbnail: AttachmentImage?
     @State private var showsExportFolder = false
+    @State private var saving = false
+    @State private var saved = false
+    @State private var folderError: ClientFailure?
     private var state: AttachmentTransferState? { attachments.states[info.id] }
     private var number: Int { Int((state?.progress ?? 0) * 100) }
     private var canOpen: Bool {
@@ -121,68 +200,69 @@ struct RoomAttachmentRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             if let thumbnail, attachments.available(info) {
-                Button { Task { await attachments.showPreview(info) } } label: {
-                    Image(decorative: thumbnail.image, scale: 1)
-                        .resizable().scaledToFit().frame(maxWidth: 256, maxHeight: 184)
-                        .clipShape(.rect(cornerRadius: 12, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(ChirpTheme.border.opacity(0.55), lineWidth: 0.5)
-                                .allowsHitTesting(false)
-                        }
-                        .overlay(alignment: .bottomTrailing) {
-                            if canOpen {
-                                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(ChirpTheme.ink)
-                                    .frame(width: 26, height: 26)
-                                    .background(.ultraThinMaterial, in: .circle)
-                                    .padding(8)
-                                    .accessibilityHidden(true)
-                            }
-                        }
+                AttachmentThumbnailButton(image: thumbnail.image, canOpen: canOpen) {
+                    Task { await attachments.showPreview(info) }
                 }
-                .buttonStyle(ChirpInteractiveCardStyle()).disabled(!canOpen)
-                .messageAccessibilityLabel("查看图片")
+                // Limit the space offered to the button so its outline follows the fitted image.
+                .frame(maxWidth: 256, maxHeight: 184)
             }
             HStack(spacing: 11) {
                 Image(systemName: fileSymbol)
+                    #if os(iOS)
+                    .font(.body.weight(.semibold))
+                    #else
                     .font(.system(size: 16, weight: .semibold))
+                    #endif
                     .foregroundStyle(ChirpTheme.accent)
                     .frame(width: 38, height: 38)
-                    .background(ChirpTheme.accent.opacity(0.11), in: .rect(cornerRadius: 11, style: .continuous))
+                    .background(ChirpTheme.accentSubtle, in: .rect(cornerRadius: 11, style: .continuous))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: info.name)
+                        #if os(iOS)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        #else
                         .lineLimit(2)
+                        .truncationMode(.middle).textSelection(.enabled)
+                        #endif
+                        .help(Text(verbatim: info.name))
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(ChirpTheme.ink)
+                    #if os(iOS)
+                    Text(info.size, format: .byteCount(style: .file, spellsOutZero: false))
+                        .font(detailFont.monospacedDigit()).foregroundStyle(ChirpTheme.secondary)
+                    #else
                     Text(verbatim: ByteCountFormatter.string(fromByteCount: info.size, countStyle: .file))
-                        .font(.caption.monospacedDigit())
+                        .font(detailFont.monospacedDigit())
                         .foregroundStyle(ChirpTheme.secondary)
+                    #endif
                 }
                 Spacer(minLength: 0)
             }
             if let state {
                 let completedReady = state.phase == .completed && attachments.available(info)
                 MessageText(state.title)
-                    .font(.caption)
-                    .foregroundStyle(state.failed ? ChirpTheme.warning : (completedReady ? ChirpTheme.accent : ChirpTheme.secondary))
+                    .font(detailFont)
+                    .foregroundStyle(state.failed ? ChirpTheme.danger.foreground : (completedReady ? ChirpTheme.success.foreground : ChirpTheme.secondary))
                 if state.busy, state.phase != .cancelling {
                     VStack(alignment: .leading, spacing: 5) {
                         ProgressView(value: state.progress)
                             .tint(ChirpTheme.accent)
                         MessageText(state.outgoing ? "本机上传 · \(number)%" : "传输中 · \(number)%")
-                            .font(.caption2.monospacedDigit())
+                            #if os(macOS)
+                            .font(detailFont.monospacedDigit())
+                            #else
+                            .font(.caption.monospacedDigit())
+                            #endif
                             .foregroundStyle(ChirpTheme.secondary)
                     }
                 }
-                if state.delivery != nil || (state.remoteState?.distributionEnded == false && state.expiresAt != nil && attachments.serverTime != nil) {
+                if state.delivery != nil || (state.remoteState?.distributionEnded == false && state.expiresAt != nil) {
                     AttachmentDeliveryView(info: info, attachments: attachments, state: state)
                 }
             }
             if !attachments.available(info), state?.phase != .cancelled, state?.phase != .expired {
-                MessageText("附件缓存已清理").font(.caption).foregroundStyle(ChirpTheme.secondary)
+                MessageText("附件缓存已清理").font(detailFont).foregroundStyle(ChirpTheme.secondary)
             }
             AttachmentTransferActions(info: info, attachments: attachments)
             if canOpen {
@@ -190,30 +270,43 @@ struct RoomAttachmentRow: View {
                     HStack(spacing: 8) { openButtons }.fixedSize(horizontal: true, vertical: false)
                     VStack(alignment: .leading, spacing: 6) { openButtons }
                 }
-                .font(.caption.weight(.medium))
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .controlSize(.small)
+                .font(.callout.weight(.medium))
+                #if os(macOS)
+                .macAction(.secondary, compact: true)
+                #else
+                .phoneAction()
+                #endif
                 .tint(ChirpTheme.accent)
-            } else if attachments.available(info), state?.phase == .waiting, state?.outgoing != true {
-                Button { Task { _ = await attachments.prepareExport(info) } } label: {
-                    MessageLabel("下载附件", systemImage: "arrow.down").roomActionTarget()
+                if saving {
+                    ProgressView("正在保存…").controlSize(.small)
+                } else if saved {
+                    Label("已保存到所选文件夹", systemImage: "checkmark.circle")
+                        .font(detailFont).foregroundStyle(ChirpTheme.accent)
+                } else {
+                    Text("另存的文件不受房间加密保护，离开后仍会保留。")
+                        .font(detailFont).foregroundStyle(ChirpTheme.secondary)
                 }
-                .font(.caption.weight(.medium))
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .controlSize(.small)
+                if let folderError { ChirpFailureNotice(folderError) { self.folderError = nil } }
+            } else if attachments.available(info), state?.phase == .waiting, state?.outgoing != true {
+                Button { Task { await attachments.download(info) } } label: {
+                    MessageLabel("下载附件", systemImage: "arrow.down").attachmentActionLabel()
+                }
+                .font(.callout.weight(.medium))
+                #if os(macOS)
+                .macAction(.secondary, compact: true)
+                #else
+                .phoneAction()
+                #endif
                 .tint(ChirpTheme.accent)
             }
         }
         .padding(13)
-        .frame(minWidth: 196, maxWidth: 288, alignment: .leading)
-        .background(ChirpTheme.surface, in: .rect(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(ChirpTheme.border.opacity(0.78), lineWidth: 0.85)
-                .allowsHitTesting(false)
-        }
+        .frame(maxWidth: 310, alignment: .leading)
+        #if os(macOS)
+        .macPanel()
+        #else
+        .phonePanel(radius: 16)
+        #endif
         .task(id: attachments.revision) {
             thumbnail = nil
             guard info.hasThumbnail else { return }
@@ -222,8 +315,22 @@ struct RoomAttachmentRow: View {
             if !Task.isCancelled, attachments.revision == token, attachments.available(info) { thumbnail = image }
         }
         .onDisappear { thumbnail = nil }
+        #if os(iOS)
+        .preference(key: PhoneChatCover.self, value: showsExportFolder)
+        #endif
         .fileImporter(isPresented: $showsExportFolder, allowedContentTypes: [.folder]) { result in
-            if case let .success(directory) = result { Task { await attachments.export(info, to: directory) } }
+            switch result {
+            case .success(let directory):
+                saving = true
+                Task {
+                    saved = await attachments.export(info, to: directory)
+                    saving = false
+                }
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled {
+                    folderError = .capture(error, fallback: .attachmentTransferFailed)
+                }
+            }
         }
         .privacySensitive()
         .accessibilityElement(children: .contain)
@@ -233,14 +340,17 @@ struct RoomAttachmentRow: View {
     @ViewBuilder private var openButtons: some View {
         if info.isImage {
             Button { Task { await attachments.showPreview(info) } } label: {
-                MessageLabel("查看图片", systemImage: "arrow.up.left.and.arrow.down.right").roomActionTarget()
+                MessageLabel("查看图片", systemImage: "arrow.up.left.and.arrow.down.right").attachmentActionLabel()
             }
         }
         Button {
+            saved = false
+            folderError = nil
             Task { if await attachments.prepareExport(info) { showsExportFolder = true } }
         } label: {
-            MessageLabel("保存到文件夹", systemImage: "square.and.arrow.down").roomActionTarget()
+            MessageLabel("保存到文件夹", systemImage: "square.and.arrow.down").attachmentActionLabel()
         }
+        .disabled(saving)
     }
 }
 
@@ -255,10 +365,10 @@ private struct AttachmentDeliveryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if state.remoteState?.distributionEnded == false, let expires = state.expiresAt, let clock = attachments.serverTime {
-                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    let remaining = clock.remaining(until: expires)
-                    MessageText(remaining > 0 ? "附件有效期还剩 \(feedbackDuration(remaining, locale: locale))" : "已到有效期，等待更新")
+            if state.remoteState?.distributionEnded == false, let expires = state.expiresAt {
+                TimelineView(.periodic(from: .now, by: 1)) { time in
+                    let remaining = max(0, expires - Int64(time.date.timeIntervalSince1970))
+                    MessageText(remaining > 0 ? "附件有效期还剩 \(Duration.seconds(remaining).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated).locale(locale)))" : "已到有效期，等待更新")
                 }
             }
             if let delivery = state.delivery {
@@ -266,15 +376,18 @@ private struct AttachmentDeliveryView: View {
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 6) {
                         MessageText("确认表示接收端已校验并写入本机。离线或失去接收资格等情况会计入跳过。")
-                        if state.remoteState?.distributionEnded == true {
-                            MessageLabel(copyStatus, systemImage: "externaldrive")
-                        }
                     }
                     .fixedSize(horizontal: false, vertical: true)
                 } label: {
                     MessageText("已确认 \(String(delivery.received)) · 等待 \(String(delivery.pending)) · 跳过 \(String(delivery.skipped))")
                         .fixedSize(horizontal: false, vertical: true)
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        #endif
                 }
+                #if os(macOS)
+                .disclosureGroupStyle(MacFormDisclosureStyle())
+                #endif
                 .accessibilityIdentifier("attachment-delivery")
                 .task(id: reading) {
                     if reading { await attachments.watchDelivery(info) }
@@ -285,13 +398,6 @@ private struct AttachmentDeliveryView: View {
         .foregroundStyle(ChirpTheme.secondary)
     }
 
-    private var copyStatus: LocalizedMessage {
-        switch state.serverCopy {
-        case .cleanupPending: "服务端暂存目录待回收"
-        case .removed: "检查时服务端暂存目录已移除"
-        case .unknown, nil: "服务端回收状态暂时未知"
-        }
-    }
 }
 
 struct AttachmentPreviewPresenter: View {
@@ -299,7 +405,7 @@ struct AttachmentPreviewPresenter: View {
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
             .sheet(item: $attachments.preview) { preview in
-                AttachmentPreviewView(preview: preview)
+                AttachmentPreviewView(preview: preview).chirpSheet()
             }
     }
 }
@@ -307,50 +413,108 @@ struct AttachmentPreviewPresenter: View {
 private struct AttachmentPreviewView: View {
     let preview: AttachmentPreview
     @Environment(\.dismiss) private var dismiss
+    @State private var zoom: CGFloat = 1
+    @GestureState private var magnification: CGFloat = 1
+
+    private func bounded(_ scale: CGFloat) -> CGFloat { min(max(scale, 1), 6) }
+
+    #if os(macOS)
+    @ViewBuilder private var zoomControls: some View {
+        Button { zoom = bounded(zoom / 2) } label: {
+            Label("缩小", systemImage: "minus.magnifyingglass").labelStyle(.iconOnly).frame(width: 36, height: 36)
+        }
+        .buttonStyle(ChirpButtonStyle(shape: RoundedRectangle(cornerRadius: 10, style: .continuous), tone: .neutral))
+        .disabled(zoom == 1).help("缩小")
+        let scale = Text(bounded(zoom * magnification), format: .percent.precision(.fractionLength(0)))
+        scale
+            .monospacedDigit().foregroundStyle(ChirpTheme.secondary)
+            .frame(minWidth: 44)
+            .accessibilityLabel("相对窗口的缩放比例").accessibilityValue(scale)
+        Button("适合窗口") { zoom = 1 }
+            .disabled(zoom == 1).help("适合窗口")
+        Button { zoom = bounded(zoom * 2) } label: {
+            Label("放大", systemImage: "plus.magnifyingglass").labelStyle(.iconOnly).frame(width: 36, height: 36)
+        }
+        .buttonStyle(ChirpButtonStyle(shape: RoundedRectangle(cornerRadius: 10, style: .continuous), tone: .neutral))
+        .disabled(zoom == 6).help("放大")
+    }
+
+    private var done: some View {
+        Button("完成") { dismiss() }
+    }
+    #endif
+
     var body: some View {
         NavigationStack {
-            Image(decorative: preview.image.image, scale: 1).resizable().scaledToFit().padding()
-                .navigationTitle(Text(verbatim: preview.info.name))
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            GeometryReader { proxy in
+                let scale = bounded(zoom * magnification)
+                let image = preview.image.image
+                let fit = min(proxy.size.width / CGFloat(image.width), proxy.size.height / CGFloat(image.height))
+                ScrollView([.horizontal, .vertical]) {
+                    Image(decorative: image, scale: 1).resizable()
+                        .frame(width: CGFloat(image.width) * fit * scale, height: CGFloat(image.height) * fit * scale)
+                        .accessibilityLabel(Text(verbatim: preview.info.name))
+                        .onTapGesture(count: 2) { zoom = zoom == 1 ? 2 : 1 }
+                }
+                .defaultScrollAnchor(.center)
+                .simultaneousGesture(MagnifyGesture()
+                    .updating($magnification) { value, state, _ in state = value.magnification }
+                    .onEnded { zoom = bounded(zoom * $0.magnification) })
+            }
+            .navigationTitle(Text(verbatim: preview.info.name))
+            #if os(iOS)
+            .background(ChirpTheme.chatCanvas)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { PhoneSheetMute() }
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button("缩小", systemImage: "minus.magnifyingglass") { zoom = bounded(zoom / 2) }
+                        .disabled(zoom == 1).help("缩小")
+                    Spacer()
+                    let scale = Text(bounded(zoom * magnification), format: .percent.precision(.fractionLength(0)))
+                    Button { zoom = 1 } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            scale.monospacedDigit()
+                        }
+                        .font(.subheadline.weight(.medium))
+                    }
+                    .disabled(zoom == 1)
+                    .accessibilityLabel("适应屏幕")
+                    .accessibilityValue(scale)
+                    .help("适应屏幕")
+                    Spacer()
+                    Button("放大", systemImage: "plus.magnifyingglass") { zoom = bounded(zoom * 2) }
+                        .disabled(zoom == 6).help("放大")
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
+            #else
+            .background(ChirpTheme.chatCanvas)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                Text(verbatim: preview.info.name).font(.headline).lineLimit(2).truncationMode(.middle)
+                    .textSelection(.enabled).help(Text(verbatim: preview.info.name))
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(16).background(ChirpTheme.raised)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        MacSheetMute()
+                        zoomControls
+                        Spacer(minLength: 0)
+                        done
+                    }
+                    VStack(spacing: 12) {
+                        HStack(spacing: 10) { zoomControls }
+                        HStack { MacSheetMute(); Spacer(); done }
+                    }
+                }.macSheetFooter()
+            }
+            #endif
         }
-        .frame(minWidth: 300, minHeight: 300)
+        #if os(macOS)
+        .frame(minWidth: 360, idealWidth: 720, minHeight: 320, idealHeight: 540)
+        #endif
         .privacySensitive()
     }
 }
-
-#Preview("附件已清理") {
-    RoomAttachmentRow(info: AttachmentInfo(version: 1, id: String(repeating: "a", count: 32), roomID: "friends",
-        sender: "sample.login.entry", name: "weekend-plan.pdf", mimeType: "application/pdf", size: 2_048_000,
-        digest: String(repeating: "0", count: 64), hasThumbnail: false),
-        attachments: RoomAttachmentController(cache: AttachmentCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))))
-        .padding()
-}
-
-#if DEBUG
-struct AttachmentTransferReference: View {
-    @StateObject private var attachments: RoomAttachmentController
-    private let infos: [AttachmentInfo]
-    @State private var draft = ""
-    init() {
-        let fixture = RoomAttachmentController.transferReference()
-        _attachments = StateObject(wrappedValue: fixture.0); infos = fixture.1
-    }
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                MessageText("离线设计预览 · 示例数据").font(.headline)
-                RoomChatMessageRow(message: ChatMessage(messageID: UUID(), sender: "sample.login.entry", senderName: "Sample",
-                    text: "See you this weekend.", time: Date(), delivery: .failed), isOwn: true, canRestore: draft.isEmpty,
-                    restore: { draft = "See you this weekend." })
-                TextField("", text: $draft).textFieldStyle(.roundedBorder)
-                    .messageAccessibilityLabel("消息草稿")
-                ForEach(infos) { RoomAttachmentRow(info: $0, attachments: attachments) }
-            }
-            .padding(20).frame(maxWidth: 520, alignment: .leading)
-        }
-        .frame(minWidth: 300, minHeight: 500)
-        .background(ChirpTheme.canvas)
-    }
-}
-#Preview("附件状态") { AttachmentTransferReference() }
-#endif

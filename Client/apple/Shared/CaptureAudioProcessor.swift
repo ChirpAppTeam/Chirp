@@ -13,7 +13,7 @@ final class CaptureAudioProcessor: NSObject, AudioCustomProcessingDelegate, @unc
                           reusing processor: CaptureAudioProcessor?, authorization: MediaContentGate? = nil,
                           onFailure: @escaping @MainActor @Sendable (ClientFailure) -> Void) -> CaptureAudioProcessor {
         let next: CaptureAudioProcessor
-        if let processor, !processor.retired.load(ordering: .acquiring), processor.usesRNNoise == preset.usesRNNoise,
+        if let processor, processor.usesRNNoise == preset.usesRNNoise,
            processor.voiceActivation === voiceActivation, processor.authorization === authorization {
             next = processor
         } else {
@@ -52,20 +52,10 @@ final class CaptureAudioProcessor: NSObject, AudioCustomProcessingDelegate, @unc
     private let usesRNNoise: Bool
     private let voiceActivation: VoiceActivationControl
     private let authorization: MediaContentGate?
-    private let retired = Atomic(false)
-    private let drained = Atomic(false)
-    func retire() { retired.store(true, ordering: .releasing) }
-
-    func waitForRetiredCapture(until deadline: ContinuousClock.Instant) async throws {
-        while !drained.load(ordering: .acquiring) {
-            guard .now < deadline else { throw CancellationError() }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-    }
-
     private let resetGeneration = Atomic<UInt64>(0)
     private var appliedResetGeneration: UInt64 = 0
     private var pipeline: CaptureAudioPipeline?
+    private var lastCaptureWindow: MediaContentGate.CaptureWindow?
     private var channelCount = 0
     private var frameCount = 0
     private var didReportFailure = false
@@ -113,18 +103,21 @@ final class CaptureAudioProcessor: NSObject, AudioCustomProcessingDelegate, @unc
         // A blocked MainActor or sleeping device cannot keep capturing speech
         // under expired authorization. Local microphone tests have no network
         // publisher and deliberately use a separate processor with no gate.
-        if retired.load(ordering: .acquiring) {
-            silence()
-            // WebRTC serializes capture callbacks. This callback follows every old voiced buffer.
-            drained.store(true, ordering: .releasing)
-            return
-        }
-        if authorization?.permitsCapture() == false { silence(); return }
+        let window = authorization?.captureWindow()
+        if authorization != nil && window == nil { silence(); return }
         guard !didReportFailure, let pipeline,
               channels == channelCount, frames == frameCount else {
             silence()
             reportFailure(ClientFailure(usesRNNoise ? .noiseFormatInvalid : .audioProcessingFailed))
             return
+        }
+        if window !== lastCaptureWindow {
+            guard pipeline.resetCaptureHistory() else {
+                silence()
+                reportFailure(ClientFailure(.noiseProcessingFailed))
+                return
+            }
+            lastCaptureWindow = window
         }
         let generation = resetGeneration.load(ordering: .relaxed)
         if generation != appliedResetGeneration {
@@ -137,7 +130,7 @@ final class CaptureAudioProcessor: NSObject, AudioCustomProcessingDelegate, @unc
             reportFailure(ClientFailure(usesRNNoise ? .noiseProcessingFailed : .audioProcessingFailed))
             return
         }
-        if retired.load(ordering: .acquiring) || authorization?.permitsCapture() == false { silence(); return }
+        if authorization?.captureWindow() !== window { silence(); return }
         voiceActivation.publish(inputDBFS: reading.inputDBFS, isOpen: reading.isOpen)
     }
 

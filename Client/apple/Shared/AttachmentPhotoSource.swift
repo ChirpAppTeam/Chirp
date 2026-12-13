@@ -11,11 +11,12 @@ final class AttachmentPhotoSource: @unchecked Sendable {
     private var finished = false
 
     init(provider: NSItemProvider) { self.provider = provider }
+    var suggestedName: String? { provider.suggestedName.map { URL(fileURLWithPath: $0).lastPathComponent } }
 
-    func prepare(lease: AttachmentLease, admission: RoomAdmission) async throws -> AttachmentDescriptor {
+    func prepare(lease: AttachmentLease, admission: RoomAdmission, context: RoomAudience) async throws -> AttachmentDescriptor {
         guard let identifier = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true }),
               let type = UTType(identifier) else { throw ClientFailure(.attachmentInvalid) }
-        var name = provider.suggestedName.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Photo"
+        var name = suggestedName ?? "Photo"
         if (name as NSString).pathExtension.isEmpty, let ext = type.preferredFilenameExtension { name += "." + ext }
         let filename = name
         return try await withTaskCancellationHandler {
@@ -33,7 +34,7 @@ final class AttachmentPhotoSource: @unchecked Sendable {
                         guard let url else { throw ClientFailure(.attachmentInvalid) }
                         // Do not copy the provider's plaintext into Caches/tmp or load a full Data/UIImage.
                         var descriptor = try RoomAttachmentController.prepareFile(
-                            source: url, lease: lease, admission: admission, contentType: type, name: filename)
+                            source: url, lease: lease, admission: admission, context: context, contentType: type, name: filename)
                         if !finish(.success(descriptor)) {
                             lease.discard(descriptor.info)
                             descriptor.key.resetBytes(in: 0..<descriptor.key.count)

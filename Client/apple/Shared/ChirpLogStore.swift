@@ -78,8 +78,10 @@ final class ChirpLogStore {
         return try db.hasEvents()
     }
 
+    func close() { active = nil }
+
     func clear() throws {
-        active = nil
+        close()
         do { try files.removeItem(at: directory) }
         catch let error as CocoaError where error.code == .fileNoSuchFile { return }
     }

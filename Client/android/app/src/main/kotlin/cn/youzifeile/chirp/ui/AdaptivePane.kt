@@ -1,11 +1,14 @@
 package cn.youzifeile.chirp.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,5 +53,39 @@ internal fun FormPane(content: @Composable () -> Unit) {
         }
         val pane = children.single().measure(Constraints.fixed(right - left, bottom - top))
         layout(width, height) { pane.place(left, top) }
+    }
+}
+
+/** Prefer two useful panes. In book posture each side of the fold owns its own scroll area. */
+@OptIn(ExperimentalMaterial3AdaptiveApi::class)
+@Composable
+internal fun AdaptivePair(
+    showDetail: Boolean,
+    fraction: Float = .45f,
+    allowSplit: Boolean = true,
+    leading: @Composable (Boolean) -> Unit,
+    detail: @Composable (Boolean) -> Unit,
+) {
+    val hinges = currentWindowAdaptiveInfoV2().windowPosture.hingeList.filter { it.isSeparating || it.isOccluding }
+    var x by remember { mutableFloatStateOf(0f) }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    androidx.compose.foundation.layout.BoxWithConstraints(
+        Modifier.fillMaxSize().onGloballyPositioned { x = it.positionInWindow().x },
+    ) {
+        val fold = hinges.singleOrNull()?.takeIf { it.isVertical }
+        val first = if (fold == null) maxWidth * fraction else with(density) { (fold.bounds.left - x).toDp() } - 8.dp
+        val gap = if (fold == null) 12.dp else with(density) { fold.bounds.width.toDp() } + 16.dp
+        val threshold = if (density.fontScale > 1.4f) 420.dp else 320.dp
+        val split = allowSplit && maxHeight >= 360.dp && (hinges.isEmpty() || fold != null) &&
+            (maxWidth >= 800.dp || fold != null) && first >= threshold && maxWidth - first - gap >= threshold
+        if (!split) {
+            FormPane { if (showDetail) detail(false) else leading(false) }
+        } else {
+            androidx.compose.foundation.layout.Row(Modifier.fillMaxSize()) {
+                Box(Modifier.width(first).fillMaxHeight()) { leading(true) }
+                androidx.compose.foundation.layout.Spacer(Modifier.width(gap))
+                Box(Modifier.weight(1f).fillMaxHeight()) { detail(true) }
+            }
+        }
     }
 }

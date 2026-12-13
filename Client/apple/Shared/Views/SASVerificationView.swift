@@ -1,314 +1,369 @@
-import ChirpMLS
 import SwiftUI
+import UniformTypeIdentifiers
 
-enum SASVerificationStep: Equatable {
-    case preparation, invitation, waitingForPeer, exchanging, comparison, confirmation
-    case saving, syncPending, completed, ended(SASVerificationPresentation.EndReason)
+private struct PairingImageExport: Transferable {
+    weak var pairing: DevicePairingSession?
 
-    var progress: Int {
-        switch self {
-        case .preparation, .invitation, .waitingForPeer, .exchanging, .ended: 1
-        case .comparison: 2
-        case .confirmation, .saving, .syncPending, .completed: 3
-        }
-    }
-    var title: LocalizedMessage {
-        switch self {
-        case .preparation: "确认朋友，也确认设备"
-        case .invitation: "朋友邀请你核验设备"
-        case .waitingForPeer: "等待朋友接受邀请"
-        case .exchanging: "正在生成安全码"
-        case .comparison: "一起核对这三组数字"
-        case .confirmation: "你已确认，等待朋友"
-        case .saving: "正在保存设备信任"
-        case .syncPending: "设备信任尚未同步"
-        case .completed: "设备互认完成"
-        case .ended(let reason):
-            switch reason {
-            case .mismatch: "安全码不一致，已停止核验"
-            case .timedOut: "核验等待超时"
-            case .peerBusy: "对方正忙"
-            case .peerCancelled: "朋友已取消这次核验"
-            case .roomChanged: "房间成员已变化"
-            case .cancelled, .failed: "这次核验未完成"
-            }
-        }
-    }
-    var detail: LocalizedMessage {
-        switch self {
-        case .preparation: "用一次简短的安全码核对，确认正在与你相聚的是朋友的这台设备。"
-        case .invitation: "先确认你正在与本人联系，再接受邀请。接受邀请不会立即建立信任。"
-        case .waitingForPeer: "邀请已准备好。请提醒对方打开 Chirp，接受设备互认邀请；安全码会自动出现。"
-        case .exchanging: "双方正在交换核验信息，请保持 Chirp 打开，稍候片刻。"
-        case .comparison: "请按顺序比较你和朋友屏幕上的全部数字，三组都一致后再确认。"
-        case .confirmation: "请让朋友也点击「三组数字全部一致」。双方都确认后，才会保存设备信任。"
-        case .saving: "安全码已由双方确认，正在同步这台设备的信任记录。"
-        case .syncPending: "安全码已由双方确认，但信任记录尚未同步。请保持联网后重试同步，无需再次比较数字。"
-        case .completed: "你已信任朋友的当前设备。以后使用同一台设备相聚时，可复用这份信任。"
-        case .ended(let reason):
-            switch reason {
-            case .mismatch: "这次核验没有建立新的设备信任。请先通过可信渠道确认联系的是本人，再重新核验。"
-            case .timedOut: "对方可能暂时离开或网络不稳定。这次核验已结束，联系上对方后可以重新开始。"
-            case .peerBusy: "对方正在进行设备核验。你可以稍后重新邀请，或返回房间选择其他成员。"
-            case .peerCancelled: "这次核验没有建立新的设备信任。可以先联系对方，准备好后再试一次。"
-            case .roomChanged: "为确保核验的是当前参与的设备，这次核验已结束。请确认对方仍在房间后重新开始。"
-            case .cancelled: "这次核验已取消，没有建立新的设备信任。准备好后可以重新开始。"
-            case .failed: "核验遇到了问题，没有建立新的设备信任。请检查网络与对方的在线状态后重试。"
-            }
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .png) { item in
+            guard let pairing = item.pairing else { throw ClientFailure(.verificationEnded) }
+            return try await pairing.pairingPNG()
         }
     }
 }
 
-enum SASVerificationAction { case start, accept, confirm, mismatch, retry, sync, close, addFriend }
+struct VerificationQR: View {
+    let value: String
 
-struct SASVerificationView: View {
-    let room: RoomIdentity
-    let peer: MLSPeer
-    @Environment(\.dismiss) private var dismiss
-    @State private var isAddingFriend = false
-    @State private var friendFailure: String?
-
-    private var step: SASVerificationStep {
-        switch room.verificationPresentation?.phase {
-        case .preparation: return .preparation
-        case .savingTrust: return .saving
-        case .trustPending: return .syncPending
-        case .completed: return .completed
-        case .ended(let reason): return .ended(reason)
-        case .active:
-            guard let v = room.verification else { return .exchanging }
-            if !v.accepted { return .invitation }
-            if v.awaitingPeerAcceptance { return .waitingForPeer }
-            if v.decimals.count != 3 { return .exchanging }
-            return v.confirmed ? .confirmation : .comparison
-        case nil: return .ended(.cancelled)
-        }
-    }
-    private var isFriend: Bool {
-        room.social.friends.contains { $0.accountID == MemberProfile.memberID(for: peer.identity) && $0.accountKey == peer.binding?.device.accountKey }
-    }
-    private var trustsDevice: Bool {
-        peer.binding.map { room.social.trusts(accountID: MemberProfile.memberID(for: peer.identity), device: $0.device) } ?? false
-    }
-    private var error: String? {
-        if case .ended(.failed(let message)) = step { return message }
-        return step == .syncPending ? room.social.failure : friendFailure
+    private var image: Image? {
+        guard let png = try? DevicePairingImages.png(value) else { return nil }
+        #if os(iOS)
+        guard let image = UIImage(data: png) else { return nil }
+        return Image(uiImage: image)
+        #else
+        guard let image = NSImage(data: png) else { return nil }
+        return Image(nsImage: image)
+        #endif
     }
 
     var body: some View {
-        SASVerificationContent(name: peer.name, identity: peer.identity, device: peer.binding?.device,
-            step: step, decimals: room.verification?.decimals ?? [], trustsDevice: trustsDevice,
-            isFriend: isFriend, isAddingFriend: isAddingFriend, canRetry: room.canVerify(peer),
-            hasPendingTrustWrite: room.social.hasPendingTrustWrite, roomTrust: room.trust, failure: error, action: perform)
-    }
-
-    private func perform(_ action: SASVerificationAction) {
-        switch action {
-        case .start: Task { await room.startVerification(peer) }
-        case .accept: Task { await room.acceptVerification() }
-        case .confirm: Task { await room.confirmVerification(matches: true) }
-        case .mismatch: Task { await room.confirmVerification(matches: false) }
-        case .retry: room.prepareVerificationAgain()
-        case .sync: Task { await room.retryVerificationTrustSync() }
-        case .close: room.dismissVerification(); dismiss()
-        case .addFriend:
-            guard !isAddingFriend else { return }
-            isAddingFriend = true; friendFailure = nil
-            Task {
-                defer { isAddingFriend = false }
-                await room.addFriend(peer)
-                if !isFriend { friendFailure = room.social.failure }
-            }
+        if let image {
+            image.interpolation(.none).resizable().scaledToFit()
+                .frame(maxWidth: 280, maxHeight: 280)
+                .padding(8)
+                .background(.white, in: .rect(cornerRadius: 16))
+                .accessibilityLabel("核验二维码")
+                .privacySensitive()
+        } else {
+            FailureText(ClientFailure(.qrGenerationFailed)).foregroundStyle(ChirpTheme.danger.foreground)
         }
     }
 }
 
-/// The same content is used by the live flow and offline design previews.
-struct SASVerificationContent: View {
-    let name: String
-    let identity: String
-    let device: V5Device?
-    let step: SASVerificationStep
-    var decimals: [Int] = []
-    var trustsDevice = false
-    var isFriend = false
-    var isAddingFriend = false
-    var canRetry = true
-    var hasPendingTrustWrite = false
-    var roomTrust: RoomIdentity.VoiceTrust = .pending
-    var failure: String?
-    let action: (SASVerificationAction) -> Void
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @AccessibilityFocusState private var focusesHeading: Bool
+struct SASVerificationView: View {
+    let app: ApplicationSession
+    let pairing: DevicePairingSession
+    @State private var exporting = false
+    @State private var exportResult: Bool?
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    peerHeader
-                    if step != .ended(.peerBusy) { SASVerificationProgress(step: step) }
-                    mainCard
-                    if let failure { SettingsFailure(message: failure).accessibilityIdentifier("sas-failure") }
-                    if step == .preparation { friendAction }
-                    deviceDetails
+                VStack(alignment: .leading, spacing: 18) {
+                    if pairing.isDevicePairing { NetworkClockNotice(clock: app.networkClock) }
+                    if pairing.request?.room != nil {
+                        MessageText(pairing.roomProgress).font(.headline)
+                        if let call = app.call { VerificationExpiry(call: call, pairing: pairing) }
+                    }
+                    if let code = pairing.code {
+                        comparison(code)
+                    } else {
+                        if let qr = pairing.qr, pairing.phase == .waiting {
+                            Text("请用已登录的设备扫描此二维码").font(.title2.bold())
+                                #if os(iOS)
+                                .foregroundStyle(ChirpTheme.ink).accessibilityAddTraits(.isHeader)
+                                .multilineTextAlignment(.center).frame(maxWidth: .infinity)
+                                #endif
+                            #if os(macOS)
+                            Text("在已登录的设备上选择「授权新设备」，然后扫描下方的二维码。")
+                                .foregroundStyle(ChirpTheme.secondary)
+                            #else
+                            Text("在那台设备上打开「我的」，选择「授权新设备」。")
+                                .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                                .multilineTextAlignment(.center).frame(maxWidth: .infinity)
+                            #endif
+                            VerificationQR(value: qr).frame(maxWidth: .infinity)
+                            Button {
+                                guard pairing.phase == .waiting, .now < pairing.deadline else { return }
+                                exportResult = nil
+                                exporting = true
+                            } label: {
+                                Label("保存配对码为 PNG", systemImage: "square.and.arrow.down")
+                            }
+                            #if os(macOS)
+                            .macSecondaryAction()
+                            .frame(maxWidth: .infinity)
+                            #else
+                            .phoneAction(expand: true)
+                            #endif
+                            .accessibilityIdentifier("export-device-pairing-png")
+                            #if os(iOS)
+                            Text("图片仅供你自己的已登录设备使用，配对结束后失效。两台设备仍需核对三组数字。")
+                                .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            #else
+                            Text("请只将图片交给你自己的已登录设备。图片随本次配对失效，两台设备仍须核对三组数字。")
+                                .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                            #endif
+                            if let exportResult {
+                                if exportResult {
+                                    Label("配对码图片已保存", systemImage: "checkmark.circle")
+                                        .foregroundStyle(ChirpTheme.success.foreground)
+                                        .accessibilityIdentifier("pairing-image-saved")
+                                } else {
+                                    Label("未能保存图片，请检查保存位置后重试。", systemImage: "exclamationmark.triangle")
+                                        .foregroundStyle(ChirpTheme.danger.foreground)
+                                }
+                            }
+                        }
+                        #if os(iOS)
+                        if let request = pairing.request {
+                            VStack(alignment: .leading, spacing: 14) {
+                                HStack(spacing: 12) {
+                                    IdentityAvatar(identity: .pending(account: request.account, needsVerification: true))
+                                    FriendProfileHint(app: app, account: request.account)
+                                }
+                                Divider()
+                                MessageText("邀请编号 \(String(pairing.id.hexString.prefix(12)))")
+                                    .font(.subheadline.monospaced()).foregroundStyle(ChirpTheme.secondary)
+                                if request.invitationID == nil {
+                                    Text("等待回应期间无法核验其他设备。取消即可撤回邀请。")
+                                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(18).phonePanel().privacySensitive()
+                        }
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
+                            Text("等待对方设备").font(.subheadline.weight(.medium))
+                        }
+                        .foregroundStyle(ChirpTheme.secondary).frame(maxWidth: .infinity)
+                        #else
+                        if let request = pairing.request {
+                            FriendProfileHint(app: app, account: request.account)
+                            MessageText("邀请编号 \(String(pairing.id.hexString.prefix(12)))")
+                                .font(.caption.monospaced()).privacySensitive()
+                            if request.invitationID == nil {
+                                Text("等待回应期间无法核验其他设备。取消即可撤回邀请。")
+                            }
+                        }
+                        ProgressView("等待对方设备").controlSize(.small).frame(maxWidth: .infinity)
+                        #endif
+                    }
                 }
-                .frame(maxWidth: 560).padding(24).frame(maxWidth: .infinity)
+                #if os(iOS)
+                .foregroundStyle(ChirpTheme.ink)
+                #endif
+                .frame(maxWidth: 500, alignment: .leading)
+                .padding(20)
+                .frame(maxWidth: .infinity)
             }
-            .accessibilityIdentifier("sas-verification-scroll")
+            .defaultScrollAnchor(.center, for: .alignment)
+            .scrollDismissesKeyboard(.interactively)
             .background(ChirpTheme.canvas)
-            .safeAreaInset(edge: .bottom, spacing: 0) { actionBar }
-            .messageNavigationTitle("设备互认")
+            .safeAreaInset(edge: .bottom) {
+                if let failure = app.bannerFailure {
+                    #if os(iOS)
+                    PhoneFailureTray(failure: failure) { app.failure = nil }
+                    #else
+                    MacNoticeTray { ChirpFailureNotice(failure) { app.failure = nil } }
+                    #endif
+                }
+            }
+            .navigationTitle("设备核验")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
-            #endif
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                DeadlineLabel(deadline: pairing.deadline, purpose: .verification).phoneFooter()
+            }
             .toolbar {
+                if pairing.request?.room != nil {
+                    ToolbarItem(placement: .primaryAction) { collapse }
+                }
+                if let call = app.call {
+                    ToolbarItem(placement: .primaryAction) { CallMuteButton(call: call) }
+                }
                 ToolbarItem(placement: .cancellationAction) {
-                    Button { action(.close) } label: { MessageText(closeTitle) }
-                        .keyboardShortcut(.cancelAction)
-                        .accessibilityIdentifier("close-sas-verification")
+                    Button("取消", role: .cancel) { app.stopPairing(pairing) }
+                        .accessibilityLabel("取消核验")
+                        .accessibilityIdentifier("cancel-verification")
                 }
             }
-            .onChange(of: step, initial: true) { focusesHeading = true }
+            #else
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        DeadlineLabel(deadline: pairing.deadline, purpose: .verification).fixedSize()
+                        Spacer(minLength: 0)
+                        verificationActions.fixedSize()
+                    }
+                    VStack(alignment: .trailing, spacing: 10) {
+                        DeadlineLabel(deadline: pairing.deadline, purpose: .verification)
+                        verificationActions
+                    }
+                }.macSheetFooter()
+            }
+            #endif
         }
-        .tint(ChirpTheme.accent)
+        .fileExporter(isPresented: $exporting, item: PairingImageExport(pairing: pairing), contentTypes: [.png],
+                      defaultFilename: "Chirp-pairing.png") { result in
+            switch result {
+            case .success: exportResult = true
+            case .failure: exportResult = false
+            }
+        } onCancellation: {
+            exportResult = nil
+        }
+        .onChange(of: pairing.phase) { exporting = false; exportResult = nil }
         #if os(macOS)
-        .frame(minWidth: 480, idealWidth: 600, minHeight: 520, idealHeight: 760)
+        .frame(minWidth: 460, idealWidth: 540, minHeight: 400, idealHeight: 580)
         #endif
-        .accessibilityIdentifier("sas-verification-page")
     }
 
-    private var closeTitle: LocalizedMessage {
-        switch step {
-        case .invitation, .waitingForPeer, .exchanging, .comparison, .confirmation: "取消核验"
-        default: "关闭"
+    #if os(macOS)
+    private var verificationActions: some View {
+        HStack(spacing: 10) {
+            if pairing.request?.room != nil { collapse }
+            if let call = app.call { CallMuteButton(call: call) }
+            Button("取消核验", role: .cancel) { app.stopPairing(pairing) }
+                .accessibilityIdentifier("cancel-verification")
         }
     }
+    #endif
 
-    private var peerHeader: some View {
-        HStack(spacing: 16) {
-            IdentityAvatar(name: name, identity: identity, size: 56)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(verbatim: name).font(.system(.title2, design: .rounded, weight: .semibold))
-                    .foregroundStyle(ChirpTheme.ink).fixedSize(horizontal: false, vertical: true)
-                MessageText("核验朋友的当前设备").font(.subheadline).foregroundStyle(ChirpTheme.secondary)
-            }
-            Spacer(minLength: 0)
-        }
+    private var collapse: some View {
+        Button("收起核验") { app.pairingCollapsed = true }
+            .accessibilityHint("保留本次核验，可从候场继续。")
+            .accessibilityIdentifier("collapse-verification")
     }
 
-    private var mainCard: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            if step == .completed {
-                Image(systemName: "checkmark.shield.fill").font(.system(size: 36, weight: .medium))
-                    .foregroundStyle(ChirpTheme.accent).accessibilityHidden(true)
-            } else if case .ended = step {
-                let busy = step == .ended(.peerBusy)
-                Image(systemName: busy ? "clock" : "exclamationmark.shield").font(.system(size: 32, weight: .medium))
-                    .foregroundStyle(busy ? ChirpTheme.secondary : ChirpTheme.danger).accessibilityHidden(true)
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                MessageText(step.title).font(.system(.title2, design: .rounded, weight: .semibold))
-                    .foregroundStyle(ChirpTheme.ink).accessibilityAddTraits(.isHeader)
-                    .accessibilityFocused($focusesHeading).accessibilityIdentifier("sas-step-title")
-                MessageText(step.detail).font(.callout).foregroundStyle(ChirpTheme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            stageContent
+    @ViewBuilder private func comparison(_ code: String) -> some View {
+        Text("核对三组安全码").font(.system(.title, design: .rounded, weight: .bold))
+            .accessibilityAddTraits(.isHeader)
+        if pairing.friend != nil {
+            Text("请当面或通过已认证的通话逐组核对数字。")
+        } else {
+            Text("请对照两台设备的屏幕，逐组核对数字。")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .chirpSurface(padding: 24)
-    }
+        SASDecimalGroups(decimals: code.split(separator: "-").map(String.init))
+            .privacySensitive()
+        #if os(macOS)
+        if pairing.phase == .comparing {
+            Label("有任何一组不同，或无法核对，请取消核验。", systemImage: "exclamationmark.triangle")
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12).chirpNotice(ChirpTheme.warning)
+        }
+        #else
+        if pairing.phase == .comparing {
+            Button(role: .cancel) { app.stopPairing(pairing) } label: {
+                Text("数字不同或无法核对，取消核验")
+                    .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity)
+            }
+            .phoneAction(.quietDanger, expand: true)
+            .accessibilityIdentifier("reject-verification")
+        }
+        #endif
 
-    @ViewBuilder private var stageContent: some View {
-        switch step {
-        case .preparation, .invitation:
-            SASVerificationGuidance()
-        case .comparison, .confirmation:
-            SASDecimalGroups(decimals: decimals)
-            SASVerificationNotice(title: step == .confirmation ? "你已确认三组数字一致" : "请当面或通过另一条可信渠道核对",
-                detail: step == .confirmation ? "正在等待对方确认及身份密钥验证。" : "不要通过本房间或未经核验的聊天核对安全码。",
-                systemImage: step == .confirmation ? "checkmark.circle" : "person.wave.2")
-        case .waitingForPeer, .exchanging, .saving:
-            HStack(spacing: 12) {
-                ProgressView().controlSize(.small)
-                MessageText(step == .saving ? "正在同步，请稍候" : "保持此页面打开，准备好后会自动继续")
-                    .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
-            }.padding(.vertical, 12).accessibilityElement(children: .combine)
-        case .completed:
-            SASVerificationNotice(title: "仅信任这台设备", detail: "朋友更换设备后，需要重新核验。你可以在好友页面管理这份信任。", systemImage: "laptopcomputer.and.iphone")
-            MessageText(roomTrust == .pending ? "房间中还有设备等待互认，全部完成后才能恢复语音和聊天。" : "房间会在所有设备完成互认并建立安全连接后恢复语音和聊天。")
+        if pairing.friend == nil {
+            Text("确认后请保持两台设备在线，直到新设备保存成功。如果取消或超时，请在「个人设备」中核对登记结果。")
                 .font(.callout).foregroundStyle(ChirpTheme.secondary)
-        case .syncPending:
-            SASVerificationNotice(title: "设备信任待同步", detail: "请重试同步以保存信任记录。同步成功前不会新增设备信任。", systemImage: "arrow.triangle.2.circlepath")
-        case .ended:
-            if !canRetry {
-                MessageText("对方已离开或更换设备。请返回房间，点击对方当前的头像重新核验。")
-                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
-            }
+        }
+        if pairing.candidateID != nil {
+            Text("如果本机已有同账号身份，新身份登录并通过授权核验后会替换它。")
+                .font(.callout).foregroundStyle(ChirpTheme.warning.foreground)
+        }
+        if pairing.phase == .comparing {
+            VerificationConfirmation(app: app, pairing: pairing,
+                                     label: pairing.roomLabelDraft ?? app.trust.devices.first { $0.device == pairing.friend }?.label ?? "")
+                .id(ObjectIdentifier(pairing))
+        } else {
+            ProgressView("等待对方确认").controlSize(.small).frame(maxWidth: .infinity)
         }
     }
+}
 
-    private var friendAction: some View {
-        Group {
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 12) {
-                    friendExplanation
-                    addFriendButton
+private struct VerificationExpiry: View {
+    @ObservedObject var call: CallController
+    let pairing: DevicePairingSession
+
+    var body: some View {
+        if let target = pairing.request?.room,
+           let request = call.requests.first(where: { $0.id == target.localEntry || $0.id == target.peerEntry }) {
+            WaitingExpiry(request: request)
+        }
+    }
+}
+
+struct DeadlineLabel: View {
+    enum Purpose { case verification, confirmation, join }
+    let deadline: ContinuousClock.Instant
+    let purpose: Purpose
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let remaining = ContinuousClock.now.duration(to: deadline).components
+            let seconds = max(0, remaining.seconds + (remaining.attoseconds > 0 ? 1 : 0))
+            let clock = String(format: "%lld:%02lld", seconds / 60, seconds % 60)
+            let message: LocalizedMessage = switch purpose {
+            case .verification: "核验剩余 \(clock)"
+            case .confirmation: "确认剩余 \(clock)"
+            case .join: "申请剩余 \(clock)"
+            }
+            MessageLabel(message, systemImage: "clock")
+                .font(.callout.monospacedDigit())
+                #if os(iOS)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .accessibilityShowsLargeContentViewer()
+                #endif
+                .foregroundStyle(seconds <= 30 ? ChirpTheme.warning.foreground : ChirpTheme.secondary)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(seconds <= 30 ? ChirpTheme.warning.background : ChirpTheme.surfaceSubtle, in: .capsule)
+                .overlay { Capsule().strokeBorder(seconds <= 30 ? ChirpTheme.warning.border : ChirpTheme.separator) }
+        }
+    }
+}
+
+private struct VerificationConfirmation: View {
+    let app: ApplicationSession
+    let pairing: DevicePairingSession
+    @State var label: String
+
+    var body: some View {
+        let friend = pairing.friend
+        let name = friend == nil ? nil : FriendDevice.normalizedLabel(label)
+        if let friend {
+            VStack(alignment: .leading, spacing: 10) {
+                MessageText("设备指纹 \(friend.shortFingerprint)").font(.subheadline.monospaced())
+                FriendProfileHint(app: app, account: friend.account).font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+                Text("请按你实际核对的好友和设备填写备注。房间里会显示该备注，它会在你的设备间加密同步。")
+                    .font(.callout)
+                FriendLabelField(text: $label)
+                    .onChange(of: label) { if pairing.request?.room != nil { pairing.roomLabelDraft = label } }
+                if let nickname = app.profileName(friend.account), !nickname.isEmpty {
+                    Button("填入对方昵称", systemImage: "text.badge.plus") { label = nickname }
+                        #if os(iOS)
+                        .phoneAction(expand: true)
+                        #else
+                        .chirpBorderedButtons()
+                        #endif
+                        .disabled(app.busy || label == nickname)
+                        .accessibilityIdentifier("use-friend-nickname")
                 }
-            } else {
-                HStack(spacing: 12) {
-                    friendExplanation
-                    Spacer(minLength: 0)
-                    addFriendButton
-                }
             }
+            .padding(16)
+            #if os(iOS)
+            .phonePanel()
+            #else
+            .background(ChirpTheme.surface, in: .rect(cornerRadius: 16))
+            #endif
+            .privacySensitive()
         }
-    }
-
-    private var friendExplanation: some View {
-        HStack(spacing: 12) {
-            SettingsIcon(systemImage: isFriend ? "person.crop.circle.badge.checkmark" : "person.badge.plus")
-            VStack(alignment: .leading, spacing: 4) {
-                MessageText(isFriend ? "已在你的好友中" : "也可以先添加好友").font(.subheadline.weight(.medium)).foregroundStyle(ChirpTheme.ink)
-                MessageText("添加好友是单向操作，不代表已核验设备。")
-                    .font(.caption).foregroundStyle(ChirpTheme.secondary)
+        let replacing = app.replacingFingerprint
+        if let replacing { PendingIdentityWarning(fingerprint: replacing) }
+        let title: LocalizedStringKey = replacing == nil ? "三组数字一致，确认" : "三组数字一致，替换暂存身份"
+        Button {
+            app.run {
+                guard app.pairing === pairing else { return }
+                try await app.confirmPairing(friendLabel: name, replacing: replacing)
             }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder private var addFriendButton: some View {
-        if !isFriend {
-            Button { action(.addFriend) } label: {
-                if isAddingFriend { ProgressView().controlSize(.small).frame(minWidth: 44, minHeight: 44) }
-                else { MessageText("添加好友").frame(minHeight: 44).fixedSize(horizontal: true, vertical: false) }
-            }
-            .buttonStyle(.borderless).disabled(isAddingFriend)
-            .accessibilityIdentifier("sas-add-friend")
-        }
-    }
-
-    private var deviceDetails: some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(verbatim: MemberProfile.memberID(for: identity)).font(.caption).foregroundStyle(ChirpTheme.secondary).textSelection(.enabled)
-                if let device {
-                    IdentityFingerprint(key: device.accountKey, title: "账号指纹")
-                    IdentityFingerprint(key: device.leafKey, title: "当前设备指纹")
-                }
-            }.padding(.top, 12)
         } label: {
-            MessageLabel("账号与设备详情", systemImage: "info.circle")
-                .font(.subheadline).foregroundStyle(ChirpTheme.secondary).frame(minHeight: 44)
+            Text(title).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity)
         }
-        .accessibilityIdentifier("sas-device-details")
-    }
-
-    private var actionBar: some View {
-        SASVerificationActionBar(step: step, trustsDevice: trustsDevice, isAddingFriend: isAddingFriend,
-                                 canRetry: canRetry, hasPendingTrustWrite: hasPendingTrustWrite, action: action)
-            .frame(maxWidth: 560).padding(.horizontal, 24).padding(.vertical, 16)
-            .frame(maxWidth: .infinity).background(ChirpTheme.surface)
-            .overlay(alignment: .top) { Divider().overlay(ChirpTheme.border) }
+        .chirpPrimaryAction(destructive: replacing != nil)
+        .controlSize(.large)
+        .disabled(app.busy || (friend != nil && name == nil) || (pairing.isDevicePairing && app.networkClock.status != .ready))
+        .accessibilityIdentifier("confirm-verification")
     }
 }

@@ -37,3 +37,12 @@ __pycache__/
 *.xcarchive
 !deploy/.env.example
 deploy/.livekit.env
+
+deploy/.env
+deploy/livekit.yaml
+*.chirproot
+*.chirpkey
+root-backup
+.initializing
+root-password.txt
+.deploy.lock

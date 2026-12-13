@@ -16,6 +16,9 @@ internal sealed class AudioService : IDisposable
     [DllImport("chirp_windows_audio.dll", CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr chirp_aec_new();
     [DllImport("chirp_windows_audio.dll", CallingConvention = CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.I1)]
+    private static extern bool chirp_aec_set_max_gain(IntPtr state, int limitDb);
+    [DllImport("chirp_windows_audio.dll", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool chirp_aec_frame(IntPtr state, short[] render, short[] microphone, [Out] short[] output, int delayMs);
     [DllImport("chirp_windows_audio.dll", CallingConvention = CallingConvention.Cdecl)] private static extern void chirp_aec_free(IntPtr state);
     internal static long Now => (long)GetTickCount64();
@@ -25,7 +28,7 @@ internal sealed class AudioService : IDisposable
     private readonly Mixer mixer = new();
     private readonly Dictionary<string, IOpusDecoder> decoders = new();
     private readonly short[] frame = new short[960];
-    private readonly byte[] compressed = new byte[1275];
+    private readonly byte[] compressed = new byte[1070];
     private readonly float[] noiseIn = new float[480], noiseOut = new float[480];
     private readonly short[] speaker = new short[480], microphone = new short[480], processed = new short[480];
     private IOpusEncoder? encoder;
@@ -35,7 +38,7 @@ internal sealed class AudioService : IDisposable
     private IntPtr noise, echo;
     private readonly VoiceGate gate = new();
     private int filled;
-    private long lease, leaseRevision, captureVersion, testUntil;
+    private long lease, playbackLease, leaseRevision, captureVersion, testUntil;
     private string entry = "", group = "", captureGroup = "";
     private long captureAfterQpc;
     private MicrophoneClip? test;
@@ -48,6 +51,8 @@ internal sealed class AudioService : IDisposable
     internal string OutputId { get; set; } = "";
     // These IDs are also used by saved preferences and the voice processing picker.
     internal const int SystemCommunicationsPreset = 1;
+    internal const int MaximumAdaptiveGainDb = 50;
+    internal int AdaptiveGainDb { get; private set; } = MaximumAdaptiveGainDb;
     internal int Preset
     {
         get;
@@ -55,14 +60,32 @@ internal sealed class AudioService : IDisposable
     } = SystemCommunicationsPreset;
     internal bool Denoise => Preset != SystemCommunicationsPreset;
     internal bool Communications => Preset != 2;
-    internal bool Activation { get; set; }
-    internal int Threshold { get; set; } = -45;
-    internal int InputGain { get; set; } = 100;
+    private int observedPreset = -1;
+    internal bool ProcessingConfirmed { get { lock (sync) return input != null && observedPreset == Preset; } }
+    internal volatile bool Activation = false;
+    internal volatile int Threshold = -45;
+    internal volatile int InputGain = 100;
     internal int Master { get => mixer.Master; set => mixer.Master = value; }
     internal bool Listen { get => mixer.Listen; set => mixer.Listen = value; }
     internal double Level { get { lock (sync) return gate.Level; } }
+    internal bool PeerSpeaking(string peer) => mixer.Speaking(peer);
+    internal int RestoreVolume(string peer) => mixer.RestoreVolume(peer);
+    internal bool Speaking { get { lock (sync) return Activation ? gate.Open : gate.Level >= -45; } }
     internal double PeerVolume(string peer) => mixer.GetVolume(peer);
     internal void SetPeerVolume(string peer, double volume) => mixer.Volume(peer, (int)volume);
+    internal void RetainPeers(IEnumerable<string> members)
+    {
+        var peers = members.ToHashSet(StringComparer.Ordinal);
+        lock (sync)
+        {
+            mixer.RetainPeers(peers);
+            foreach (var id in decoders.Keys.Where(id => !peers.Contains(id)).ToArray())
+            {
+                decoders[id].Dispose();
+                decoders.Remove(id);
+            }
+        }
+    }
     internal static List<Endpoint> Endpoints(bool capture)
     {
         using var all = new MMDeviceEnumerator();
@@ -83,12 +106,36 @@ internal sealed class AudioService : IDisposable
         try { using var device = Device(capture, id); return device.State == DeviceState.Active ? device.ID : ""; }
         catch (COMException) { return ""; }
     }
-    internal static void ValidateProcessing(bool communications, bool denoise)
+    internal void SetAdaptiveGain(int value)
+    {
+        value = Math.Clamp(value, 0, MaximumAdaptiveGainDb);
+        lock (sync)
+        {
+            if (AdaptiveGainDb == value) return;
+            if (echo != IntPtr.Zero)
+            {
+                if (!chirp_aec_set_max_gain(echo, value)) throw new IOException("AUDIO_PROCESSING_FAILED");
+                observedPreset = -1;
+            }
+            AdaptiveGainDb = value;
+        }
+    }
+    private IntPtr CreateEchoProcessor()
+    {
+        var processor = chirp_aec_new();
+        if (processor == IntPtr.Zero) throw new IOException("AEC_UNAVAILABLE");
+        try
+        {
+            if (!chirp_aec_set_max_gain(processor, AdaptiveGainDb)) throw new IOException("AUDIO_PROCESSING_FAILED");
+            return processor;
+        }
+        catch { chirp_aec_free(processor); throw; }
+    }
+    internal void ValidateProcessing(bool communications, bool denoise)
     {
         if (!communications)
         {
-            var processor = chirp_aec_new();
-            if (processor == IntPtr.Zero) throw new IOException("AEC_UNAVAILABLE");
+            var processor = CreateEchoProcessor();
             chirp_aec_free(processor);
         }
         if (denoise)
@@ -103,10 +150,11 @@ internal sealed class AudioService : IDisposable
     internal bool HasInput { get { lock (sync) return input is not null; } }
     internal bool IsCurrentInput(long version) { lock (sync) return input is not null && captureVersion == version; }
     internal bool HasOutput { get { lock (sync) return output is not null; } }
+    internal bool Playing { get { lock (sync) return output?.PlaybackState == PlaybackState.Playing; } }
     internal void OpenOutput() { lock (sync) EnsureOutput(); }
-    internal static short[] ReadCue(bool joined)
+    internal static short[] ReadCue(bool? joined)
     {
-        var name = joined ? "JoinTheRoom.mp3" : "LeftTheRoom.mp3";
+        var name = joined switch { true => "JoinTheRoom.mp3", false => "LeftTheRoom.mp3", _ => "VerificationNeeded.m4a" };
         using var source = new MediaFoundationReader(Path.Combine(AppContext.BaseDirectory, "Sounds", name));
         using var converter = new MediaFoundationResampler(source, Format);
         using var pcm = new MemoryStream();
@@ -129,43 +177,63 @@ internal sealed class AudioService : IDisposable
     internal bool TestBusy { get { lock (sync) return testOwner is not null; } }
     internal bool OwnsTest(Guid owner) { lock (sync) return testOwner == owner; }
     internal bool IsTesting(Guid owner) { lock (sync) return testOwner == owner && testing; }
+    internal long TestRemaining(Guid owner)
+    {
+        lock (sync) return testOwner == owner && testing ? Math.Max(0, testUntil - Now) : 0;
+    }
     internal bool HasClip(Guid owner) { lock (sync) return testOwner == owner && testing && test?.Count > 0; }
     internal void UpdateTest(Guid owner)
     {
         if (OwnsTest(owner) && (IsTesting(owner) ? Now >= testUntil : !mixer.HasLocalPlayback)) CancelTest();
     }
-    internal bool Renew(string identity, string id, long deadline, long revision, string previousGroup = "")
+    internal bool Renew(string identity, string id, long deadline, long revision, string previousGroup = "", long? playbackDeadline = null)
     {
         lock (sync)
         {
             if (identity == "" || identity != entry || revision < leaseRevision) return false;
-            if (group != id && previousGroup.Length != 0 && group == previousGroup && lease > Now && deadline > Now && id.Length != 0)
+            long now = Now;
+            var receive = playbackDeadline ?? deadline;
+            if (input != null && !testing && captureGroup == group && CaptureTransition.CanKeep(
+                group, id, previousGroup, Math.Max(lease, playbackLease), Math.Max(deadline, receive), now))
             {
-                // Rebind the live recorder only across an authenticated addition.
-                // Drop partial and in-flight audio from before the new audience.
-                if (input is not null && !testing && captureGroup == previousGroup)
+                // A receive-only grace can retain the device, never the
+                // recording grant. Restart processing *at* the new grant,
+                // dropping WASAPI packets captured during the entire gap.
+                if (group != id || lease <= now && deadline > now)
                 {
                     captureGroup = "";
                     filled = 0;
                     Array.Clear(frame);
                     gate.Reset();
-                    captureAfterQpc = System.Diagnostics.Stopwatch.GetElapsedTime(0).Ticks;
-                    try
+                    observedPreset = -1;
+                    if (deadline > now)
                     {
                         ResetCaptureProcessors(false);
-                        captureGroup = id;
+                        captureAfterQpc = System.Diagnostics.Stopwatch.GetElapsedTime(0).Ticks;
                     }
-                    catch (Exception ex) { InputFailed(input, ex.Message); }
+                    captureGroup = id;
                 }
                 group = id;
             }
-            InstallLease(deadline > Now ? id : "", deadline, revision);
+            else if (input != null && !testing)
+            {
+                // No continuous binding, even if the same ID reappears.
+                captureGroup = "";
+                filled = 0;
+            }
+            // A verified replacement may keep the previous receive key briefly.
+            // Never let that window authorize capture or extend queued playback.
+            InstallLease(Math.Max(deadline, receive) > Now ? id : "", deadline, revision, receive);
             return true;
         }
     }
     internal bool Permitted(string identity, string id)
     {
         lock (sync) return identity != "" && identity == entry && id != "" && id == group && Now < lease;
+    }
+    internal bool CanPlay(string identity, string id)
+    {
+        lock (sync) return identity != "" && identity == entry && id != "" && id == group && Now < playbackLease;
     }
     internal void BeginEntry(string identity)
     {
@@ -175,10 +243,11 @@ internal sealed class AudioService : IDisposable
             entry = identity; InstallLease("", 0, 0);
         }
     }
-    private void InstallLease(string value, long deadline, long revision)
+    private void InstallLease(string value, long deadline, long revision, long receive = 0)
     {
         leaseRevision = revision;
-        mixer.SetDeadline(value == "" ? 0 : deadline);
+        playbackLease = value == "" ? 0 : receive;
+        mixer.SetDeadline(playbackLease);
         lease = deadline;
         if (group == value) return;
         group = value;
@@ -216,14 +285,14 @@ internal sealed class AudioService : IDisposable
     // AEC, denoiser and encoder retain samples from preceding frames.
     private void ResetCaptureProcessors(bool probe)
     {
+        observedPreset = -1;
         if (echo != IntPtr.Zero) { chirp_aec_free(echo); echo = IntPtr.Zero; }
         if (noise != IntPtr.Zero) { rnnoise_destroy(noise); noise = IntPtr.Zero; }
         encoder?.Dispose();
         encoder = null;
         if (!Communications)
         {
-            echo = chirp_aec_new();
-            if (echo == IntPtr.Zero) throw new IOException("AEC_UNAVAILABLE");
+            echo = CreateEchoProcessor();
             mixer.EnableReference(true);
         }
         if (Denoise)
@@ -239,15 +308,18 @@ internal sealed class AudioService : IDisposable
         {
             lock (sync)
             {
-                if (input != sender || (testing ? Now >= testUntil : captureGroup != group || Now >= lease)) { filled = 0; return; }
+                if (input != sender || (testing ? Now >= testUntil : captureGroup == "" || captureGroup != group || Now >= lease)) { filled = 0; return; }
                 if (captureAfterQpc != 0)
                 {
                     if (flags.HasFlag(AudioClientBufferFlags.TimestampError) || packetQpc < captureAfterQpc) return;
                     captureAfterQpc = 0;
                 }
+                // WASAPI marks a silent buffer independently of its contents.
+                if (flags.HasFlag(AudioClientBufferFlags.DataDiscontinuity)) filled = 0;
+                bool silent = flags.HasFlag(AudioClientBufferFlags.Silent);
                 foreach (var sample in MemoryMarshal.Cast<byte, short>(buffer))
                 {
-                    frame[filled++] = sample;
+                    frame[filled++] = silent ? (short)0 : sample;
                     if (filled != frame.Length) continue;
                     filled = 0;
                     for (int offset = 0; offset < frame.Length; offset += 480)
@@ -266,9 +338,11 @@ internal sealed class AudioService : IDisposable
                         rnnoise_process_frame(noise, noiseOut, noiseIn);
                         for (int i = 0; i < 480; i++) frame[offset + i] = (short)Math.Clamp(noiseOut[i], short.MinValue, short.MaxValue);
                     }
+                    var gain = InputGain;
                     for (int i = 0; i < frame.Length; i++)
-                        frame[i] = (short)Math.Clamp(frame[i] * InputGain / 100, short.MinValue, short.MaxValue);
+                        frame[i] = (short)Math.Clamp(frame[i] * gain / 100, short.MinValue, short.MaxValue);
                     var audioLevel = gate.Process(frame, Activation, Threshold);
+                    observedPreset = Preset;
                     if (testing && test is not null)
                     {
                         if (Now < testUntil) test.Append(frame);
@@ -293,14 +367,20 @@ internal sealed class AudioService : IDisposable
         lock (sync)
         {
             rec = input; input = null; captureVersion++; device = captureDevice; captureDevice = null;
+            observedPreset = -1;
             testing = false; captureAfterQpc = 0; filled = 0; captureGroup = ""; gate.Reset(); Array.Clear(frame);
+            Array.Clear(noiseIn); Array.Clear(noiseOut); Array.Clear(compressed);
+            Array.Clear(speaker); Array.Clear(microphone); Array.Clear(processed);
             mixer.EnableReference(false);
             if (echo != IntPtr.Zero) { chirp_aec_free(echo); echo = IntPtr.Zero; }
             encoder?.Dispose(); encoder = null;
             if (noise != IntPtr.Zero) { rnnoise_destroy(noise); noise = IntPtr.Zero; }
         }
-        if (rec is not null) { try { rec.StopRecording(); } finally { rec.Dispose(); } }
-        device?.Dispose();
+        try
+        {
+            if (rec is not null) { try { rec.StopRecording(); } finally { rec.Dispose(); } }
+        }
+        finally { device?.Dispose(); }
     }
     internal void StartTest(Guid owner)
     {
@@ -356,11 +436,11 @@ internal sealed class AudioService : IDisposable
     {
         lock (sync)
         {
-            if (identity == "" || identity != entry || id == "" || id != group || Now >= Math.Min(lease, deadline) || packet.Length is < 1 or > 1275 || !Listen) return;
+            if (identity == "" || identity != entry || id == "" || id != group || Now >= Math.Min(playbackLease, deadline) || packet.Length is < 1 or > 1275 || !Listen) return;
             EnsureOutput();
             if (!decoders.TryGetValue(peer, out var decoder)) decoders[peer] = decoder = OpusCodecFactory.CreateDecoder(48000, 1);
             var pcm = DecodePacket(decoder, packet);
-            if (pcm.Length > 0) mixer.Add(peer, pcm, Math.Min(deadline, lease));
+            if (pcm.Length > 0) mixer.Add(peer, pcm, Math.Min(deadline, playbackLease));
         }
     }
     internal static short[] DecodePacket(IOpusDecoder decoder, ReadOnlySpan<byte> packet)
@@ -379,7 +459,7 @@ internal sealed class AudioService : IDisposable
     {
         WasapiPlayer? player; MMDevice? device;
         lock (sync) { mixer.Clear(); player = output; output = null; device = renderDevice; renderDevice = null; }
-        player?.Dispose(); device?.Dispose();
+        try { player?.Dispose(); } finally { device?.Dispose(); }
     }
     internal void Reset()
     {
@@ -393,81 +473,8 @@ internal sealed class AudioService : IDisposable
     }
     public void Dispose() => Reset();
 
-    // WASAPI pulls the mix. Expired frames are discarded even if the UI or the
-    // protocol process was suspended while there was queued audio.
-    internal sealed class Mixer : IWaveProvider
+    internal sealed class Mixer() : AudioMix(() => Now), IWaveProvider
     {
-        private sealed record Block(short[] Samples, long Deadline) { public int Position; }
-        private readonly Dictionary<string, Queue<Block>> streams = new();
-        private readonly Queue<Block> cues = new();
-        private readonly Dictionary<string, int> volumes = new();
-        private readonly object guard = new();
-        private readonly Queue<short> reference = new(5760);
-        private bool referenceEnabled;
-        private long lease;
         public WaveFormat WaveFormat => Format;
-        public volatile int Master = 100;
-        public volatile bool Listen = true;
-        internal void Volume(string peer, int volume) { lock (guard) volumes[peer] = volume; }
-        internal int GetVolume(string peer) { lock (guard) return volumes.GetValueOrDefault(peer, 100); }
-        internal bool HasLocalPlayback { get { lock (guard) return streams.TryGetValue("local-test", out var q) && q.Count > 0 && q.Peek().Deadline > Now; } }
-        internal void ResetVolumes() { lock (guard) volumes.Clear(); }
-        internal void AddCue(short[] samples, long until) { lock (guard) cues.Enqueue(new Block(samples, until)); }
-        internal void ClearCues() { lock (guard) cues.Clear(); }
-        internal void Clear() { lock (guard) { foreach (var q in streams.Values) foreach (var b in q) Array.Clear(b.Samples); streams.Clear(); cues.Clear(); reference.Clear(); } }
-        internal void SetDeadline(long until) { lock (guard) lease = until; }
-        internal void EnableReference(bool enabled)
-        {
-            lock (guard) { reference.Clear(); referenceEnabled = enabled; }
-        }
-        internal void TakeReference(short[] samples)
-        {
-            lock (guard)
-                for (int i = 0; i < samples.Length; i++)
-                    samples[i] = reference.TryDequeue(out var sample) ? sample : (short)0;
-        }
-        internal void Add(string peer, short[] samples, long until)
-        {
-            lock (guard)
-            {
-                if (!streams.TryGetValue(peer, out var q)) streams[peer] = q = new Queue<Block>();
-                if (q.Count >= 8) q.Dequeue(); q.Enqueue(new Block(samples, until));
-            }
-        }
-        private static void Mix(Queue<Block> queue, Span<short> samples, long now, double gain, bool audible)
-        {
-            int offset = 0;
-            while (offset < samples.Length && queue.TryPeek(out var block))
-            {
-                if (!audible || now >= block.Deadline) { Array.Clear(block.Samples); queue.Dequeue(); continue; }
-                int count = Math.Min(samples.Length - offset, block.Samples.Length - block.Position);
-                for (int i = 0; i < count; i++)
-                    samples[offset + i] = (short)Math.Clamp(samples[offset + i] + block.Samples[block.Position + i] * gain, short.MinValue, short.MaxValue);
-                offset += count;
-                block.Position += count;
-                if (block.Position == block.Samples.Length) { Array.Clear(block.Samples); queue.Dequeue(); }
-            }
-        }
-        public int Read(Span<byte> bytes)
-        {
-            bytes.Clear(); var samples = MemoryMarshal.Cast<byte, short>(bytes);
-            lock (guard)
-            {
-                var now = Now;
-                foreach (var (peer, q) in streams)
-                {
-                    var gain = Master * volumes.GetValueOrDefault(peer, 100) / 10000d;
-                    Mix(q, samples, now, gain, peer == "local-test" || Listen && now < lease);
-                }
-                Mix(cues, samples, now, Math.Min(Master, 100) / 100d, Listen);
-                if (referenceEnabled)
-                    foreach (var sample in samples)
-                    {
-                        if (reference.Count == 5760) reference.Dequeue();
-                        reference.Enqueue(sample);
-                    }
-            }
-            return bytes.Length;
-        }
     }
 }

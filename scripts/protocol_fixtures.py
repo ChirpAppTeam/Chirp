@@ -1,7 +1,7 @@
 """Isolated services and synthetic identities for client protocol tests."""
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import hmac
 import json
@@ -75,30 +75,32 @@ def stop_process(process):
 
 
 @contextmanager
-def local_livekit(executable, work, *, node_ip):
+def local_livekit(executable, work, *, node_ip, port=None, issuer=None):
     if not executable:
         yield {}
         return
-    port = loopback_port(socket.SOCK_STREAM)
-    secret = secrets.token_hex(32)
+    port = loopback_port(socket.SOCK_STREAM) if port is None else port
+    api_key, secret = ("fixture", secrets.token_hex(32)) if issuer is None else issuer
     config = work / "livekit.yaml"
     # Android's virtual router maps 10.0.2.2 to the host loopback for UDP.
     # Signaling uses adb reverse; ICE must be reachable independently of ADB.
     write_config(config, {
-        "port": port, "bind_addresses": ["127.0.0.1"], "keys": {"fixture": secret},
+        "port": port, "bind_addresses": ["127.0.0.1"], "keys": {api_key: secret},
         "rtc": {"node_ip": node_ip, "udp_port": loopback_port(socket.SOCK_DGRAM), "tcp_port": 0,
                 "ips": {"includes": ["127.0.0.1/32"]}, "enable_loopback_candidate": True,
                 "use_external_ip": False, "allow_tcp_fallback": False, "allow_udp_unstable_fallback": False},
         "turn": {"enabled": False},
     })
-    log = work / "livekit.log"
-    with log.open("wb") as output, subprocess.Popen([str(executable), "--config", str(config)],
+    # The Android fixture uses real admission aliases. Never retain the SFU's raw participant log.
+    log = (work / "livekit.log").open("wb") if issuer is None else nullcontext(subprocess.DEVNULL)
+    with log as output, subprocess.Popen([str(executable), "--config", str(config)],
             cwd=work, env=fixture_env(work), stdout=output, stderr=subprocess.STDOUT) as media:
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             for _ in range(100):
                 if media.poll() is not None:
-                    raise RuntimeError("LiveKit exited during startup: " + log.read_text(errors="replace")[-2000:])
+                    # Keep config fragments and random test credentials out of the caller's logs.
+                    raise RuntimeError(f"Local LiveKit exited during startup (status {media.returncode})")
                 try:
                     with opener.open(f"http://127.0.0.1:{port}/", timeout=1) as response:
                         if response.status == 200:

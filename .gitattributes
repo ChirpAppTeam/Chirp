@@ -1,3 +1,7 @@
 # Unified diff context lines intentionally contain a space, including at EOF.
 *.patch whitespace=-blank-at-eol,-blank-at-eof
+# Unchanged Go lines in this patch have a context space before the tab.
+scripts/room-join-timing.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
 scripts/*.sh text eol=lf
+# Go compares these shared V6 wire samples byte for byte with json.MarshalIndent.
+internal/group/testdata/*.json text eol=lf

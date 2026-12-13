@@ -9,8 +9,6 @@ final class MicrophoneSample: @unchecked Sendable {
     private var count = 0
     private var sampleRate = 0
     private var closed = false
-    private var meter = 0.0
-    var level: Double { lock.withLock { meter } }
     var hasFrames: Bool { lock.withLock { !closed && count > 0 } }
 
     func append(_ input: [Float], sampleRate: Int) {
@@ -21,16 +19,12 @@ final class MicrophoneSample: @unchecked Sendable {
                 erase(); self.sampleRate = sampleRate
                 samples = Array(repeating: 0, count: sampleRate * 3)
             }
-            var energy = 0.0
             for sample in input {
                 let bounded = sample.isFinite ? min(1, max(-1, sample)) : 0
-                energy += Double(bounded * bounded)
                 samples[writeIndex] = Int16(bounded * 32_767)
                 writeIndex = (writeIndex + 1) % samples.count
                 count = min(count + 1, samples.count)
             }
-            let rms = sqrt(energy / Double(input.count))
-            meter = max(0, min(1, (20 * log10(max(rms, 0.001)) + 60) / 60))
         }
     }
 
@@ -57,6 +51,6 @@ final class MicrophoneSample: @unchecked Sendable {
 
     private func erase() {
         for index in samples.indices { samples[index] = 0 }
-        samples.removeAll(); count = 0; writeIndex = 0; sampleRate = 0; meter = 0
+        samples.removeAll(); count = 0; writeIndex = 0; sampleRate = 0
     }
 }
