@@ -152,8 +152,7 @@ public sealed partial class MainPage
         return tabs;
     }
 
-    // The ComboBox remains the source of truth for keyboard shortcuts and
-    // programmatic selection. Only one category control is visible at a time.
+    // The ComboBox tracks the selected category even when the tabs are visible.
     private static Grid DirectoryPage(FrameworkElement heading, ComboBox choices, TextBox query, ListView list, double breakpoint)
     {
         var id = AutomationProperties.GetAutomationId(choices);
@@ -373,10 +372,11 @@ public sealed partial class MainPage
         button.Style = Design("ChirpDestructiveButton");
         return button;
     }
-    private Button Tool(string glyph, string label, Func<Task> action)
+    private Button Tool(string glyph, string label, Func<Task> action) => Tool(Glyph(glyph), label, action);
+    private Button Tool(FrameworkElement icon, string label, Func<Task> action)
     {
         var button = ActionButton(label, action);
-        button.Content = Glyph(glyph);
+        button.Content = icon;
         button.Style = Design("ChirpTool");
         Label(button, label);
         return button;
@@ -399,7 +399,7 @@ public sealed partial class MainPage
         Notice(T("已复制到剪贴板", "Copied to clipboard"), InfoBarSeverity.Success);
         return Task.CompletedTask;
     });
-    private Border CodeField(string title, string value)
+    private Border CodeField(string title, string value, bool centerContent = false)
     {
         var copy = CopyButton(value);
         Label(copy, T($"复制{title}", $"Copy {title}"));
@@ -433,7 +433,14 @@ public sealed partial class MainPage
             code.HorizontalAlignment = HorizontalAlignment.Left;
             code.MaxWidth = 254;
         }
-        field.SizeChanged += (_, args) =>
+        // Measure the whole available width so a centered field can grow back to more groups per line.
+        var container = field;
+        if (centerContent)
+        {
+            field.HorizontalAlignment = HorizontalAlignment.Center;
+            container = new Grid { Children = { field } };
+        }
+        container.SizeChanged += (_, args) =>
         {
             var width = args.NewSize.Width;
             double scale = systemUI.TextScaleFactor;
@@ -452,7 +459,7 @@ public sealed partial class MainPage
                 Math.Clamp((int)(available / groupWidth), 1, 4);
             code.MaxWidth = groupWidth * groups;
         };
-        return new Border { Style = Design("ChirpInset"), Padding = new Thickness(14, 8, 14, 12), Child = field };
+        return new Border { Style = Design("ChirpInset"), Padding = new Thickness(14, 8, 14, 12), Child = container };
     }
     // The deadline stays in view while the user scrolls through identities
     // or fingerprints. Its changes shouldn't replace the accessible title.

@@ -118,13 +118,6 @@ public sealed partial class MainPage
         void Update() => button.Visibility = Visible(Open());
         button.Loaded += (_, _) => { microphoneChanged += Update; Update(); };
         button.Unloaded += (_, _) => microphoneChanged -= Update;
-        var shortcut = new Microsoft.UI.Xaml.Input.KeyboardAccelerator
-        {
-            Key = Windows.System.VirtualKey.M,
-            Modifiers = Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift
-        };
-        shortcut.Invoked += (_, args) => { args.Handled = true; Mute(); };
-        button.KeyboardAccelerators.Add(shortcut);
         Update();
         return button;
     }

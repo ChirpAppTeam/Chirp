@@ -70,11 +70,17 @@ internal fun qrPixels(text: String, size: Int): IntArray {
 
 internal fun isChirpQrPayload(text: String) = text.startsWith("chirp://") && text.utf8Length(4096) > 0
 
-internal fun decodeChirpQr(source: LuminanceSource): String? = try {
-    // Count all detected codes before filtering by scheme. A mixed frame is ambiguous.
+private fun readQrCodes(source: LuminanceSource) = try {
     QRCodeMultiReader().decodeMultiple(BinaryBitmap(HybridBinarizer(source)),
-        mapOf(DecodeHintType.TRY_HARDER to true)).singleOrNull()?.text?.takeIf(::isChirpQrPayload)
-} catch (_: ReaderException) { null }
+        mapOf(DecodeHintType.TRY_HARDER to true))
+} catch (_: ReaderException) { emptyArray() }
+
+internal fun decodeChirpQr(source: LuminanceSource): String? {
+    // Terminal themes can reverse the foreground and background of a printed invitation.
+    // Count both polarities before filtering by scheme, even when the first pass succeeds.
+    val codes = readQrCodes(source) + readQrCodes(source.invert())
+    return codes.singleOrNull()?.text?.takeIf(::isChirpQrPayload)
+}
 
 internal fun readPixels(pixels: IntArray, width: Int, height: Int): String {
     verify(width in 1..QR_DECODE_EDGE && height in 1..QR_DECODE_EDGE && width * height == pixels.size, "INVALID_CODE")

@@ -68,7 +68,9 @@ enum ChirpTheme {
     static let hero = adaptive(0xE2EFFB, 0x233951)
     static let welcomeSea = adaptive(0x06182E, 0x06182E)
     static let sea = adaptive(0x0D314E, 0x071B30)
-    static let chatCanvas = adaptive(0xF0F5F9, 0x18212D)
+    static let memberCanvas = adaptive(0xF0F4F8, 0x131A22)
+    static let chatCanvas = adaptive(0xF8FAFC, 0x18212D)
+    static let roomDetailCanvas = adaptive(0xF0F5F9, 0x18212D)
     #else
     static let canvas = adaptive(0xF3F6FA, 0x0E151F)
     static let surface = adaptive(0xFFFFFF, 0x1A2533)
@@ -117,6 +119,7 @@ enum ChirpTheme {
     static let hero = adaptive(0xE1EFFC, 0x233853)
     static let sea = adaptive(0x0B3050, 0x06182D)
     static let chatCanvas = adaptive(0xF1F5FA, 0x111C2A)
+    static let roomDetailCanvas = chatCanvas
     #endif
 
     static let chatOwnBubble = accent

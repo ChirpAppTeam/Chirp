@@ -46,6 +46,9 @@ internal sealed class LaunchLogin
 {
     private bool armed = true;
     private long? opened;
+    // Only the last signed-in device has a saved launch choice. A new
+    // selection defaults to on without overriding that device's opt-out.
+    internal static bool DefaultFor(JsonNode row) => !row.Bool("selected") || row.Bool("restore");
     internal void Disarm() => armed = false;
     internal void Clock(string status)
     {
@@ -64,6 +67,26 @@ internal sealed class LaunchLogin
         Disarm();
         return true;
     }
+}
+
+// Preserve verified results across page redraws for the lifetime of this client.
+internal sealed class ApplicationReceipts
+{
+    private readonly record struct Key(string Scope, string Account, string Fingerprint, string Request);
+    private readonly Dictionary<Key, string> results = new();
+    private static Key KeyFor(string scope, JsonNode row) =>
+        new(scope, row.Str("account"), row.Str("fingerprint"), row.Str("request"));
+
+    internal void Remember(string scope, JsonNode receipt)
+    {
+        var status = receipt.Str("state");
+        if (status is not ("pending" or "approved" or "rejected")) throw new IOException("REQUEST_FAILED");
+        results[KeyFor(scope, receipt)] = status;
+    }
+
+    internal string Status(string scope, JsonNode row) => results.GetValueOrDefault(KeyFor(scope, row), "");
+    internal void Forget(string scope, JsonNode row) => results.Remove(KeyFor(scope, row));
+    internal void Clear() => results.Clear();
 }
 
 internal static class DesktopText

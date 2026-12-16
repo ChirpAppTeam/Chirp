@@ -29,6 +29,51 @@ struct SettingLinkLabel: View {
     }
 }
 
+struct AboutChirpSection: View {
+    private static let repositoryURL = URL(string: "https://github.com/YouZiFeiLe/Chirp")!
+    @ScaledMetric(relativeTo: .body) private var markSize: CGFloat = 20
+
+    var body: some View {
+        Section(header: Text("关于 Chirp").foregroundStyle(ChirpTheme.secondary)) {
+            if let version = ClientVersion() {
+                LabeledContent("Chirp 版本") {
+                    Text(verbatim: "\(version.version) (\(version.build))").monospacedDigit().textSelection(.enabled)
+                        .foregroundStyle(ChirpTheme.secondary)
+                }
+            }
+            Link(destination: Self.repositoryURL) {
+                LabeledContent {
+                    HStack(spacing: 6) {
+                        Image(.gitHubMark)
+                            .resizable().scaledToFit()
+                            .frame(width: markSize, height: markSize)
+                            .foregroundStyle(ChirpTheme.ink)
+                            .accessibilityHidden(true)
+                        Text(verbatim: "Chirp")
+                            .font(.system(.body, design: .rounded, weight: .semibold))
+                            .foregroundStyle(ChirpTheme.link)
+                    }
+                } label: {
+                    Text("项目地址").foregroundStyle(ChirpTheme.ink)
+                }
+                #if os(iOS)
+                .frame(minHeight: 44)
+                #else
+                .frame(minHeight: 28)
+                #endif
+                .contentShape(.rect)
+            }
+            #if os(macOS)
+            .buttonStyle(.plain)
+            .chirpPlainHover(padding: 6)
+            .help(Text(verbatim: Self.repositoryURL.absoluteString))
+            #endif
+            .messageAccessibilityLabel("在 GitHub 上查看 Chirp")
+            .accessibilityIdentifier("project-repository-link")
+        }
+    }
+}
+
 struct AccountView: View {
     let app: ApplicationSession
     let audio: CallAudioController
@@ -115,12 +160,7 @@ struct AccountView: View {
                     #endif
                 }
                 Section(header: Text("存储与诊断").foregroundStyle(ChirpTheme.secondary)) { storageLinks }
-                if let version = ClientVersion() {
-                    LabeledContent("Chirp 版本") {
-                        Text(verbatim: "\(version.version) (\(version.build))").monospacedDigit().textSelection(.enabled)
-                            .foregroundStyle(ChirpTheme.secondary)
-                    }
-                }
+                AboutChirpSection()
                 Section {
                     Button(role: .destructive) {
                         confirmLogout = true

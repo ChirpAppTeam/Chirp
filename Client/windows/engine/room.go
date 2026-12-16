@@ -21,7 +21,7 @@ type timedEvent struct {
 type snapshot struct {
 	*group.State
 	received int64
-	retrying bool // applicant's own reservation only, never an admission condition
+	retrying []string // reservation IDs for display only, never an admission condition
 	// A membership switch omits pending requests until the next full state.
 	// Preserve only the IDs used for local reminder preferences.
 	reservations []string

@@ -57,9 +57,19 @@ struct ChirpThemeTests {
             #expect(ratio >= minimum, "\(foreground) on \(background), dark = \(dark)")
         }
 
-        let surfaces = [T.canvas, T.surface, T.raised, T.surfaceSubtle, T.hero, T.chatCanvas,
-                        T.accentSubtle, T.hover, T.selectedBackground, T.controlFill]
+        #if os(macOS)
+        let roomSurfaces = [T.memberCanvas, T.chatCanvas, T.roomDetailCanvas]
+        let members = try resolve(T.memberCanvas, dark: dark)
+        let chat = try resolve(T.chatCanvas, dark: dark)
+        let cards = try resolve(T.surface, dark: dark)
+        #expect(members.luminance < chat.luminance)
+        #expect(chat.luminance < cards.luminance)
+        #else
+        let roomSurfaces = [T.chatCanvas]
         try check(T.onAccent, T.chatOwnBubble)
+        #endif
+        let surfaces = [T.canvas, T.surface, T.raised, T.surfaceSubtle, T.hero,
+                        T.accentSubtle, T.hover, T.selectedBackground, T.controlFill] + roomSurfaces
         for bg in surfaces {
             for fg in [T.ink, T.secondary, T.muted, T.link, T.selectedForeground,
                        T.success.foreground, T.warning.foreground, T.danger.foreground, T.info.foreground] {

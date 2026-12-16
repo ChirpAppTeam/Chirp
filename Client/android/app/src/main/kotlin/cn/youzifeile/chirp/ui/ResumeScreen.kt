@@ -18,7 +18,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import cn.youzifeile.chirp.MainActivity
@@ -33,7 +32,7 @@ internal fun ResumeScreen(activity: ComponentActivity, cancellable: Boolean, man
         // Manual login abandons the saved session. Only an explicit tap should do that.
         onDismissRequest = {},
         properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false, usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false, securePolicy = SecureFlagPolicy.SecureOn),
+            decorFitsSystemWindows = false),
     ) {
         FullScreenDialogBars()
         val view = LocalView.current

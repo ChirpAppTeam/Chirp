@@ -134,8 +134,11 @@ def check_assets():
             continue
         require(data[:8] == b"\x89PNG\r\n\x1a\n", f"Invalid PNG: {name}")
         width, height = struct.unpack_from(">II", data, 16)
-        if name == "Art/Gulls.png":
+        if name in ("Art/Gulls.png", "Art/SettingsGulls.png"):
             require(width == height and width % 2 == 0 and data[25] == 6, "Expected a square 2×2 RGBA atlas")
+            continue
+        if name == "Art/Welcome.png":
+            require(width == height and height >= 1080, "Expected a high-resolution square welcome illustration")
             continue
         require(width == height == (256 if name == "Mark.png" else 512), f"Unexpected icon dimensions: {name}")
     publish = read(WINDOWS / "installer/payload.txt").splitlines()
@@ -143,6 +146,14 @@ def check_assets():
         require((APPLE / "Shared/Brand.xcassets/ChirpTidePanorama.imageset" / name).is_file()
                 and "Brand\\" + name in publish and "Brand/" + name in read(APP / "App.xaml"),
                 f"Missing welcome artwork: {name}")
+    mark = XML.parse(APP / "Chirp.csproj").find(".//EmbeddedResource[@LogicalName='Chirp.GitHubMark.svg']")
+    require(mark is not None, "Missing embedded GitHub mark")
+    outline = XML.parse(APP / mark.get("Include").replace("\\", "/")).findall(".//{*}path")
+    require(len(outline) == 1 and outline[0].get("d"), "The shared GitHub mark must contain one outline")
+    style = XML.parse(APP / "App.xaml").find(f".//{{*}}Style[@{XAML}Key='ChirpGitHubMark']")
+    require(style is not None and style.get("TargetType") == "Path" and
+            any(item.get("Property") == "Stretch" and item.get("Value") == "Uniform" for item in style),
+            "Fit the full GitHub outline to the link icon without clipping")
     for name in required:
         require("Assets\\" + name.replace("/", "\\") in publish, f"Missing installer asset check: {name}")
     for file in [*APP.glob("*.xaml"), *APP.glob("*.cs")]:
@@ -235,6 +246,8 @@ def check_palette():
         for tone in ("Iris", "Mint", "Rose", "Amber"):
             compare(app, f"Chirp{tone}InkBrush", f"Chirp{tone}Brush")
         compare(app, "ChirpSeaBrush", "ChirpTintBrush")
+        compare(app, "ChirpInkBrush", "ChirpTintBrush")
+        compare(app, "ChirpSurfaceBrush", "ChirpSeaBrush")
         compare(app, "ChirpDangerBrush", "ChirpCautionBrush")
         compare(app, "ChirpBrandInkBrush", "ChirpOwnChatBrush")
         for state in ("", "PointerOver", "Pressed"):

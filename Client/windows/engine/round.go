@@ -142,10 +142,8 @@ func (r *admission) failedCandidate(err error) error {
 	if c.kind != "add" {
 		return nil
 	}
-	if v := r.view.Load(); v != nil && find(v.Members, r.entry) == nil {
-		next := *v
-		next.retrying = true
-		r.view.Store(&next)
+	if v := r.view.Load(); v != nil {
+		r.view.Store(v.withFailedAddition())
 	}
 	q := group.Request{Room: r.room, Entry: r.entry, Round: c.name}
 	e := r.l.t.post(r.ctx, "/room/group/abort", q, nil)

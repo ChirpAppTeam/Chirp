@@ -4,21 +4,24 @@ using System.Text.Json.Nodes;
 namespace Chirp;
 
 // Preserve the editor across transport changes. Only a current, permitted
-// audience enables sending. A verified key switch can keep the same names
-// and draft binding on screen while the first permit is outstanding.
-internal readonly record struct ChatAccess(string Entry, string Audience, string Round, bool Switching)
+// audience enables sending. A verified key switch preserves the draft binding
+// while the first permit is outstanding.
+internal readonly record struct ChatAccess(string Entry, string Audience, string Round, bool Switching, bool HasRecipients)
 {
     internal bool CanEdit => Entry.Length > 0;
     internal bool CanSend => CanEdit && Audience.Length != 0 && Round.Length != 0 && !Switching;
+    internal static IEnumerable<JsonNode> Recipients(JsonNode? call) =>
+        call.Rows("peers").Where(p => p.Bool("formal") && !p.Bool("self"));
+
     internal static ChatAccess Read(JsonNode? call, long now, bool recovering)
     {
         var entry = call.Str("entry");
         var permitted = call.Bool("formal") && call.Bool("ready") && call.Num("deadline") > now;
-        // The signed audience remains inspectable while media connects. Only
-        // the current call can spend a step of its ordered message chain.
+        // A draft can bind to the signed audience while media connects.
         var ready = permitted && call.Bool("mediaReady");
         var switching = !recovering && call.Bool("formal") && RotationPresentation.Switching(call, now);
-        return new(entry, permitted || switching ? call.Str("audience") : "", ready ? call.Str("group") : "", switching);
+        return new(entry, permitted || switching ? call.Str("audience") : "", ready ? call.Str("group") : "",
+            switching, Recipients(call).Any());
     }
 }
 

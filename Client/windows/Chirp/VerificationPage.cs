@@ -198,17 +198,20 @@ public sealed partial class MainPage
             };
             var ttl = Secondary("");
             var body = flow.Body = Stack();
-            if (purpose == "candidate")
+            var pairingThisPC = purpose == "candidate";
+            if (pairingThisPC)
             {
                 var code = started.Str("qr");
                 var image = await Dialogs.Qr(code);
                 RequireSession(flow.Owner);
                 Label(image, T("本机配对码", "Pairing code for this device"));
-                var instructions = Secondary(T("打开本人已登录设备上的「授权新设备」扫描。仅和本人设备分享此码。", "Scan with Authorize new device on your signed-in device. Keep this code private."));
+                var instructions = Secondary(T("打开本人已登录设备上的「授权新设备」扫描。", "Scan with Authorize new device on your signed-in device."));
+                instructions.TextAlignment = TextAlignment.Center;
                 body.Children.Add(QrSurface(image, instructions));
-                body.Children.Add(Row(ActionButton(T("保存配对码为 PNG", "Save code as PNG"), () => SaveCode(code, true, flow), glyph: "\uE74E"),
-                    ActionButton(T("复制链接", "Copy link"), () => { Copy(code); return Task.CompletedTask; })));
-                body.Children.Add(CodeField(T("本机候选摘要", "This device's candidate digest"), started.Str("fingerprint")));
+                var saveButton = ActionButton(T("保存配对码为 PNG", "Save code as PNG"), () => SaveCode(code, true, flow), glyph: "\uE74E");
+                saveButton.HorizontalAlignment = HorizontalAlignment.Center;
+                body.Children.Add(saveButton);
+                body.Children.Add(CodeField(T("本机候选摘要", "This device's candidate digest"), started.Str("fingerprint"), centerContent: true));
             }
             else
             {
@@ -226,7 +229,9 @@ public sealed partial class MainPage
                 }
             }
             body.Children.Add(new ProgressBar { IsIndeterminate = true });
-            var dialog = flow.Dialog = Dialogs.Box(XamlRoot, title, body, T("取消核验", "Cancel verification"));
+            // Leave room for two rows of six digest groups even with short scan instructions.
+            var dialog = flow.Dialog = Dialogs.Box(XamlRoot, title, body, T("取消核验", "Cancel verification"),
+                minWidth: pairingThisPC ? 424 : Dialogs.DefaultMinWidth);
             TimedTitle(dialog, title, ttl);
             var boundEntry = started.Str("entry");
             var boundToken = started.Str("verification");

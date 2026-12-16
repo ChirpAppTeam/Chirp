@@ -1,6 +1,7 @@
 <Application x:Class="Chirp.App"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:local="using:Chirp"
+    xmlns:media="using:Microsoft.UI.Xaml.Media"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <Application.Resources>
     <ResourceDictionary>
@@ -13,13 +14,23 @@
           <BitmapImage x:Key="ChirpTide" UriSource="ms-appx:///Brand/ChirpTidePanorama.jpg" />
           <BitmapImage x:Key="ChirpContrastTide"/>
           <Thickness x:Key="ChirpContrastEdge">0</Thickness>
+          <SolidColorBrush x:Key="ChirpTideBackdropBrush" Color="#06182E"/>
+          <media:RadialGradientBrush x:Key="ChirpTideFade" Center="0,0.52" GradientOrigin="0,0.52" RadiusX="1" RadiusY="1.1">
+            <GradientStop Color="#0077CCE6" Offset="0.50"/>
+            <GradientStop Color="#0777CCE6" Offset="0.61"/>
+            <GradientStop Color="#267ED4EF" Offset="0.71"/>
+            <GradientStop Color="#619CDFF5" Offset="0.78"/>
+            <GradientStop Color="#B6D2F2FF" Offset="0.86"/>
+            <GradientStop Color="#EEF6FBFF" Offset="0.94"/>
+            <GradientStop Color="#FFFFFF" Offset="0.99"/>
+          </media:RadialGradientBrush>
           <LinearGradientBrush x:Key="ChirpTideShade" StartPoint="0,0" EndPoint="0,1">
-            <GradientStop Color="#ED06182E" Offset="0"/>
+            <GradientStop Color="#06182E" Offset="0.01"/>
             <GradientStop Color="#7006182E" Offset="0.17"/>
             <GradientStop Color="#0006182E" Offset="0.32"/>
             <GradientStop Color="#0006182E" Offset="0.56"/>
             <GradientStop Color="#C406182E" Offset="0.79"/>
-            <GradientStop Color="#FA06182E" Offset="1"/>
+            <GradientStop Color="#06182E" Offset="0.99"/>
           </LinearGradientBrush>
           <LinearGradientBrush x:Key="ChirpCoverShade" StartPoint="0,0.5" EndPoint="1,0.5">
             <GradientStop Color="#EB081E40" Offset="0"/>
@@ -40,6 +51,10 @@
           <SolidColorBrush x:Key="ChirpPaperBrush" Color="#F4F7FC" />
           <SolidColorBrush x:Key="ChirpSurfaceBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="ChirpSoftBrush" Color="#EDF3FB" />
+          <LinearGradientBrush x:Key="ChirpChatBackdrop" MappingMode="Absolute" StartPoint="0,0" EndPoint="36,0">
+            <GradientStop Color="#00F0F5FC" Offset="0"/>
+            <GradientStop Color="#FFF0F5FC" Offset="1"/>
+          </LinearGradientBrush>
           <SolidColorBrush x:Key="ChirpSeaBrush" Color="#195EB0" />
           <SolidColorBrush x:Key="ChirpTintBrush" Color="#E5F0FF" />
           <SolidColorBrush x:Key="ChirpOwnChatBrush" Color="#155EB2" />
@@ -63,13 +78,23 @@
           <BitmapImage x:Key="ChirpTide" UriSource="ms-appx:///Brand/ChirpTidePanorama-dark.jpg" />
           <BitmapImage x:Key="ChirpContrastTide"/>
           <Thickness x:Key="ChirpContrastEdge">0</Thickness>
+          <SolidColorBrush x:Key="ChirpTideBackdropBrush" Color="#06182E"/>
+          <media:RadialGradientBrush x:Key="ChirpTideFade" Center="0,0.52" GradientOrigin="0,0.52" RadiusX="1" RadiusY="1.1">
+            <GradientStop Color="#001A2739" Offset="0.50"/>
+            <GradientStop Color="#071A2739" Offset="0.61"/>
+            <GradientStop Color="#261A2739" Offset="0.71"/>
+            <GradientStop Color="#611A2739" Offset="0.78"/>
+            <GradientStop Color="#B61A2739" Offset="0.86"/>
+            <GradientStop Color="#EE1A2739" Offset="0.94"/>
+            <GradientStop Color="#1A2739" Offset="0.99"/>
+          </media:RadialGradientBrush>
           <LinearGradientBrush x:Key="ChirpTideShade" StartPoint="0,0" EndPoint="0,1">
-            <GradientStop Color="#A006182E" Offset="0"/>
-            <GradientStop Color="#7006182E" Offset="0.17"/>
-            <GradientStop Color="#0006182E" Offset="0.32"/>
-            <GradientStop Color="#0006182E" Offset="0.56"/>
-            <GradientStop Color="#C406182E" Offset="0.79"/>
-            <GradientStop Color="#DD06182E" Offset="1"/>
+            <GradientStop Color="#06182E" Offset="0.01"/>
+            <GradientStop Color="#9706182E" Offset="0.17"/>
+            <GradientStop Color="#3806182E" Offset="0.32"/>
+            <GradientStop Color="#3806182E" Offset="0.56"/>
+            <GradientStop Color="#DC06182E" Offset="0.79"/>
+            <GradientStop Color="#06182E" Offset="0.99"/>
           </LinearGradientBrush>
           <LinearGradientBrush x:Key="ChirpCoverShade" StartPoint="0,0.5" EndPoint="1,0.5">
             <GradientStop Color="#EB081E40" Offset="0"/>
@@ -90,6 +115,10 @@
           <SolidColorBrush x:Key="ChirpPaperBrush" Color="#101A29" />
           <SolidColorBrush x:Key="ChirpSurfaceBrush" Color="#1A2739" />
           <SolidColorBrush x:Key="ChirpSoftBrush" Color="#22334A" />
+          <LinearGradientBrush x:Key="ChirpChatBackdrop" MappingMode="Absolute" StartPoint="0,0" EndPoint="36,0">
+            <GradientStop Color="#00101A29" Offset="0"/>
+            <GradientStop Color="#FF101A29" Offset="1"/>
+          </LinearGradientBrush>
           <SolidColorBrush x:Key="ChirpSeaBrush" Color="#98CAFF" />
           <SolidColorBrush x:Key="ChirpTintBrush" Color="#213D60" />
           <SolidColorBrush x:Key="ChirpOwnChatBrush" Color="#23538F" />
@@ -111,8 +140,10 @@
         </ResourceDictionary>
         <ResourceDictionary x:Key="HighContrast">
           <BitmapImage x:Key="ChirpTide" UriSource="ms-appx:///Brand/ChirpTidePanorama.jpg"/>
-          <BitmapImage x:Key="ChirpContrastTide" UriSource="ms-appx:///Brand/ChirpTidePanorama.jpg"/>
+          <BitmapImage x:Key="ChirpContrastTide" UriSource="ms-appx:///Assets/Art/Welcome.png"/>
           <Thickness x:Key="ChirpContrastEdge">1</Thickness>
+          <SolidColorBrush x:Key="ChirpTideBackdropBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpTideFade" Color="{ThemeResource SystemColorWindowColor}" />
           <SolidColorBrush x:Key="ChirpTideShade" Color="{ThemeResource SystemColorWindowColor}" />
           <SolidColorBrush x:Key="ChirpCoverShade" Color="{ThemeResource SystemColorWindowColor}" />
           <SolidColorBrush x:Key="ChirpNarrowShade" Color="{ThemeResource SystemColorWindowColor}" />
@@ -124,6 +155,7 @@
           <SolidColorBrush x:Key="ChirpPaperBrush" Color="{ThemeResource SystemColorWindowColor}" />
           <SolidColorBrush x:Key="ChirpSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
           <SolidColorBrush x:Key="ChirpSoftBrush" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="ChirpChatBackdrop" Color="{ThemeResource SystemColorWindowColor}" />
           <SolidColorBrush x:Key="ChirpSeaBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
           <SolidColorBrush x:Key="ChirpTintBrush" Color="{ThemeResource SystemColorWindowColor}" />
           <SolidColorBrush x:Key="ChirpOwnChatBrush" Color="{ThemeResource SystemColorWindowColor}" />
@@ -157,6 +189,9 @@
       <Style x:Key="ChirpHeading" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
         <Setter Property="FontWeight" Value="Bold"/>
       </Style>
+      <DataTemplate x:Key="ChirpSettingsTitle">
+        <TextBlock Text="{Binding}" Style="{StaticResource ChirpHeading}" FontSize="22" Margin="3,0,0,0"/>
+      </DataTemplate>
       <Style x:Key="ChirpSecondary" TargetType="TextBlock" BasedOn="{StaticResource ChirpBody}">
         <Setter Property="Foreground" Value="{ThemeResource ChirpQuietBrush}"/>
       </Style>
@@ -209,6 +244,7 @@
         <TextBlock Text="{Binding}" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center"/>
       </DataTemplate>
       <Style x:Key="ChirpDialogButton" TargetType="Button" BasedOn="{StaticResource ChirpButton}">
+        <Setter Property="Background" Value="{ThemeResource ChirpSurfaceBrush}"/>
         <Setter Property="ContentTemplate" Value="{StaticResource ChirpDialogCaption}"/>
         <Setter Property="Padding" Value="8,7"/>
       </Style>
@@ -234,14 +270,34 @@
       <Style x:Key="ChirpToolIcon" TargetType="FontIcon">
         <Setter Property="Foreground" Value="{ThemeResource ChirpSeaBrush}"/>
       </Style>
+      <Style x:Key="ChirpQuietIcon" TargetType="FontIcon">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpQuietBrush}"/>
+      </Style>
+      <Style x:Key="ChirpTrayMenu" TargetType="MenuFlyoutPresenter">
+        <Setter Property="MinWidth" Value="136"/>
+        <Setter Property="Padding" Value="1,2"/>
+        <Setter Property="CornerRadius" Value="10"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpSurfaceBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpRuleBrush}"/>
+      </Style>
+      <Style x:Key="ChirpGitHubMark" TargetType="Path">
+        <Setter Property="Fill" Value="{ThemeResource ChirpInkBrush}"/>
+        <Setter Property="Stretch" Value="Uniform"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="AutomationProperties.AccessibilityView" Value="Raw"/>
+      </Style>
       <Style x:Key="ChirpMeterThreshold" TargetType="Border">
         <Setter Property="Background" Value="{ThemeResource ChirpInkBrush}"/>
         <Setter Property="Width" Value="3"/>
         <Setter Property="Height" Value="14"/>
         <Setter Property="CornerRadius" Value="1.5"/>
       </Style>
+      <Style x:Key="ChirpRotationRing" TargetType="ProgressRing">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpSeaBrush}"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpSkyBrush}"/>
+      </Style>
       <Style x:Key="ChirpVoiceRing" TargetType="Border">
-        <Setter Property="CornerRadius" Value="30"/>
+        <Setter Property="CornerRadius" Value="36"/>
         <Setter Property="BorderThickness" Value="2.5"/>
         <Setter Property="BorderBrush" Value="{ThemeResource ChirpMintInkBrush}"/>
       </Style>
@@ -262,6 +318,26 @@
       <Style x:Key="ChirpPanel" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
         <Setter Property="Padding" Value="0"/>
       </Style>
+      <Style x:Key="ChirpRoomPane" TargetType="Grid">
+        <Setter Property="Background" Value="{ThemeResource ChirpSurfaceBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpRuleBrush}"/>
+      </Style>
+      <Style x:Key="ChirpRoomWorkspace" TargetType="Grid" BasedOn="{StaticResource ChirpRoomPane}">
+        <Setter Property="CornerRadius" Value="8,0,0,0"/>
+        <Setter Property="BorderThickness" Value="1,1,0,0"/>
+      </Style>
+      <Style x:Key="ChirpChatPane" TargetType="Grid" BasedOn="{StaticResource ChirpRoomPane}">
+        <Setter Property="Background" Value="{ThemeResource ChirpPaperBrush}"/>
+      </Style>
+      <Style x:Key="ChirpWideChatPane" TargetType="Grid" BasedOn="{StaticResource ChirpChatPane}">
+        <Setter Property="Background" Value="{ThemeResource ChirpChatBackdrop}"/>
+        <Setter Property="BorderThickness" Value="{ThemeResource ChirpContrastEdge}"/>
+      </Style>
+      <Style x:Key="ChirpRoomSearch" TargetType="TextBox">
+        <Setter Property="Background" Value="{ThemeResource ChirpPaperBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpRuleBrush}"/>
+        <Setter Property="CornerRadius" Value="8"/>
+      </Style>
       <Style x:Key="ChirpInset" TargetType="Border">
         <Setter Property="BorderThickness" Value="{ThemeResource ChirpContrastEdge}"/>
         <Setter Property="BorderBrush" Value="{ThemeResource ChirpRuleBrush}"/>
@@ -269,10 +345,28 @@
         <Setter Property="Padding" Value="14,12"/>
         <Setter Property="CornerRadius" Value="10"/>
       </Style>
+      <Style x:Key="ChirpCaution" TargetType="Border" BasedOn="{StaticResource ChirpInset}">
+        <Setter Property="Background" Value="{ThemeResource ChirpCautionBrush}"/>
+        <Setter Property="Padding" Value="16,14"/>
+        <Setter Property="CornerRadius" Value="14"/>
+      </Style>
       <Style x:Key="ChirpRule" TargetType="Border">
         <Setter Property="Height" Value="1"/>
         <Setter Property="VerticalAlignment" Value="Center"/>
         <Setter Property="Background" Value="{ThemeResource ChirpRuleBrush}"/>
+      </Style>
+      <Style x:Key="ChirpCoastBackdrop" TargetType="Grid">
+        <Setter Property="Background" Value="#355E8C"/>
+      </Style>
+      <Style x:Key="ChirpCoastFade" TargetType="Grid">
+        <Setter Property="Background">
+          <Setter.Value>
+            <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+              <GradientStop Color="#355E8C" Offset="0"/>
+              <GradientStop Color="#00355E8C" Offset="0.38"/>
+            </LinearGradientBrush>
+          </Setter.Value>
+        </Setter>
       </Style>
       <Style x:Key="ChirpCover" TargetType="Grid">
         <Setter Property="Background" Value="{ThemeResource ChirpCoverShade}"/>
@@ -295,6 +389,15 @@
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="Padding" Value="4"/>
         <Setter Property="CornerRadius" Value="48"/>
+      </Style>
+      <Style x:Key="ChirpApprovalBadge" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource ChirpMintBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpSurfaceBrush}"/>
+        <Setter Property="BorderThickness" Value="3"/>
+        <Setter Property="CornerRadius" Value="16"/>
+        <Setter Property="Padding" Value="6"/>
+        <Setter Property="HorizontalAlignment" Value="Right"/>
+        <Setter Property="VerticalAlignment" Value="Bottom"/>
       </Style>
       <Style x:Key="ChirpMintTile" TargetType="Border" BasedOn="{StaticResource ChirpPill}">
         <Setter Property="Background" Value="{ThemeResource ChirpMintBrush}"/>
@@ -347,27 +450,70 @@
         <Setter Property="CornerRadius" Value="0"/>
         <Setter Property="Height" Value="5"/>
       </Style>
-      <Style x:Key="ChirpVoiceActive" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
+      <Style x:Key="ChirpCallGroup" TargetType="Grid">
+        <Setter Property="CornerRadius" Value="8"/>
+        <Setter Property="BorderThickness" Value="{ThemeResource ChirpContrastEdge}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpRuleBrush}"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpSoftBrush}"/>
+      </Style>
+      <Style x:Key="ChirpCallAction" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}">
+        <Setter Property="MinHeight" Value="42"/>
+        <Setter Property="HorizontalAlignment" Value="Stretch"/>
+        <Setter Property="VerticalAlignment" Value="Stretch"/>
+        <Setter Property="Padding" Value="4,4"/>
+        <Setter Property="CornerRadius" Value="8"/>
+        <Setter Property="Foreground" Value="{ThemeResource ChirpInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpMicAction" TargetType="Button" BasedOn="{StaticResource ChirpCallAction}">
+        <Setter Property="Foreground" Value="{ThemeResource ChirpSeaBrush}"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+      </Style>
+      <Style x:Key="ChirpLeaveCall" TargetType="Button" BasedOn="{StaticResource ChirpDestructiveButton}">
+        <Setter Property="MinHeight" Value="42"/>
+        <Setter Property="HorizontalAlignment" Value="Stretch"/>
+        <Setter Property="VerticalAlignment" Value="Stretch"/>
+        <Setter Property="Padding" Value="4,4"/>
+        <Setter Property="CornerRadius" Value="8"/>
+      </Style>
+      <Style x:Key="ChirpMemberRow" TargetType="Border">
+        <Setter Property="Padding" Value="16,10,12,10"/>
+        <Setter Property="BorderThickness" Value="0,0,0,1"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpRuleBrush}"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpSurfaceBrush}"/>
+      </Style>
+      <Style x:Key="ChirpVoiceSeat" TargetType="Border">
+        <Setter Property="CornerRadius" Value="10"/>
+        <Setter Property="BorderThickness" Value="{ThemeResource ChirpContrastEdge}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpRuleBrush}"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpPaperBrush}"/>
+      </Style>
+      <Style x:Key="ChirpVoiceActive" TargetType="Border" BasedOn="{StaticResource ChirpVoiceSeat}">
         <Setter Property="Background" Value="{ThemeResource ChirpMintBrush}"/>
-        <Setter Property="BorderBrush" Value="{ThemeResource ChirpMintInkBrush}"/>
+      </Style>
+      <Style x:Key="ChirpWaitingRow" TargetType="Border" BasedOn="{StaticResource ChirpMemberRow}">
+        <Setter Property="Background" Value="{ThemeResource ChirpAmberBrush}"/>
       </Style>
       <Style x:Key="ChirpWaiting" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
         <Setter Property="Background" Value="{ThemeResource ChirpAmberBrush}"/>
       </Style>
-      <Style x:Key="ChirpIncoming" TargetType="Border" BasedOn="{StaticResource ChirpCard}">
+      <Style x:Key="ChirpIncoming" TargetType="Border">
         <Setter Property="BorderThickness" Value="{ThemeResource ChirpContrastEdge}"/>
-        <Setter Property="Background" Value="{ThemeResource ChirpSoftBrush}"/>
-        <Setter Property="CornerRadius" Value="5,16,16,16"/>
-        <Setter Property="Padding" Value="14,10"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource ChirpRuleBrush}"/>
+        <Setter Property="Background" Value="{ThemeResource ChirpSurfaceBrush}"/>
+        <Setter Property="CornerRadius" Value="6"/>
+        <Setter Property="Padding" Value="12,8"/>
       </Style>
       <Style x:Key="ChirpOutgoing" TargetType="Border" BasedOn="{StaticResource ChirpIncoming}">
-        <Setter Property="CornerRadius" Value="16,5,16,16"/>
         <Setter Property="Background" Value="{ThemeResource ChirpOwnChatBrush}"/>
       </Style>
       <Style x:Key="ChirpListItem" TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
         <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
         <Setter Property="Padding" Value="4"/>
         <Setter Property="Margin" Value="0,3"/>
+      </Style>
+      <Style x:Key="ChirpRoomItem" TargetType="ListViewItem" BasedOn="{StaticResource ChirpListItem}">
+        <Setter Property="Padding" Value="0"/>
+        <Setter Property="Margin" Value="0,2"/>
       </Style>
     </ResourceDictionary>
   </Application.Resources>

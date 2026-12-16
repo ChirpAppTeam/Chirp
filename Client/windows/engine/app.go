@@ -282,54 +282,43 @@ func (e *application) applicationStatus(ctx context.Context, op string, a argume
 		return nil, err
 	}
 	r, err := e.t.receipt(ctx, d, false)
-	missing := missingApplication(err)
-	if op == "requestAgain" {
-		if err != nil && !missing {
-			return nil, err
-		}
-		if !missing && r.State != "rejected" {
-			return requestView(r), nil
-		}
-		// Always retry an ambiguous delivery byte-for-byte. An administrator's
-		// rejection ends a request, so resubmission needs a fresh ID.
-		name := strings.TrimSpace(a.Name)
-		if d.Kind == "register" && name == "" {
-			name = d.Name
-		}
-		if d.Kind == "register" && !validName(name) || d.Kind == "recover" && name != "" {
-			return nil, invalid
-		}
-		correcting := missing && d.Correctable
-		if correcting && name == d.Name || !correcting && name != d.Name {
-			return nil, invalid
-		}
-		if !missing || d.Correctable {
-			err = e.v.update(func(db *database) error {
-				v := db.slot(*e.site, d.Account).Pending
-				if v == nil || v.Request != a.Request {
-					return changed
-				}
-				if !missing {
-					v.Request = hx(id())
-				}
-				v.Correctable = false
-				v.Name = name
-				return nil
-			})
-			if err != nil {
-				return nil, err
-			}
-			d = e.v.snapshot().Accounts[e.site.slot(d.Account)].Pending
-		}
-		return e.submitApplication(ctx, d)
+	if err == nil {
+		return requestView(r), nil
 	}
-	if missing {
-		return nil, failure("APPLICATION_NOT_RECEIVED")
-	}
-	if err != nil {
+	// Only a confirmed missing application can be sent again. In particular,
+	// a decision made while the confirmation dialog was open is final.
+	if !missingApplication(err) {
 		return nil, err
 	}
-	return requestView(r), nil
+	if op != "requestAgain" {
+		return nil, failure("APPLICATION_NOT_RECEIVED")
+	}
+	name := strings.TrimSpace(a.Name)
+	if d.Kind == "register" && name == "" {
+		name = d.Name
+	}
+	if d.Kind == "register" && !validName(name) || d.Kind == "recover" && name != "" {
+		return nil, invalid
+	}
+	if d.Correctable != (name != d.Name) {
+		return nil, invalid
+	}
+	if d.Correctable {
+		err = e.v.update(func(db *database) error {
+			v := db.slot(*e.site, d.Account).Pending
+			if v == nil || v.Request != a.Request {
+				return changed
+			}
+			v.Correctable = false
+			v.Name = name
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		d = e.v.snapshot().Accounts[e.site.slot(d.Account)].Pending
+	}
+	return e.submitApplication(ctx, d)
 }
 func missingApplication(err error) bool {
 	return status(err, http.StatusNotFound) && errors.Is(err, failure("NOT_FOUND"))
@@ -340,8 +329,8 @@ func (e *application) forgetPending(ctx context.Context, a arguments) error {
 	if err != nil {
 		return err
 	}
-	// A backup cannot activate a new account. Keep its sole device until
-	// the site's receipt proves that no first activation is outstanding.
+	// Recheck after confirmation: an administrator may have approved the
+	// request while the dialog was open. Only the original device can activate it.
 	if d.Kind == "register" {
 		if err = e.open(ctx, *e.site); err != nil {
 			return err
@@ -351,7 +340,11 @@ func (e *application) forgetPending(ctx context.Context, a arguments) error {
 			return lookup
 		}
 		if lookup == nil && r.State != "rejected" {
-			return failure("ACTIVATION_REQUIRED")
+			// A pending request stays on the site. Only discard it locally
+			// after the user has explicitly accepted losing first activation.
+			if r.State != "pending" || a.Action != "discard-pending-registration" {
+				return failure("ACTIVATION_REQUIRED")
+			}
 		}
 	}
 	return e.v.update(func(db *database) error {

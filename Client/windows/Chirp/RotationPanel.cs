@@ -1,11 +1,31 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 
 namespace Chirp;
 
 public sealed partial class MainPage
 {
+    private static ProgressRing RotationRing(double size) => new()
+    {
+        Style = Design("ChirpRotationRing"), IsIndeterminate = false, IsActive = true,
+        Minimum = 0, Maximum = 1, Width = size, Height = size, IsHitTestVisible = false, IsTabStop = false
+    };
+
+    private RotationPresentation? RefreshRotation(long now)
+    {
+        var view = RotationPresentation.Read(call, now, routeSuspended || call.Bool("interrupted"));
+        if (stageCountdown is { } ring)
+        {
+            // Keep the button available while the next valid schedule is pending.
+            var fraction = view?.CountdownFraction;
+            ring.IsIndeterminate = !fraction.HasValue;
+            if (fraction.HasValue) ring.Value = fraction.Value;
+        }
+        return view;
+    }
+
     private string RotationTime(long milliseconds) => milliseconds is > 0 and < 253402300800000
         ? DateTimeOffset.FromUnixTimeMilliseconds(milliseconds).ToLocalTime().ToString("yyyy-MM-dd  HH:mm:ss", DisplayCulture) : "—";
 
@@ -14,18 +34,40 @@ public sealed partial class MainPage
         var subtitle = Secondary("");
         var title = Heading("", 26);
         var lease = Text("", 13, "ChirpAccent");
-        var badge = new ProgressRing { IsIndeterminate = false, IsActive = true, Minimum = 0, Maximum = 1, Width = 50, Height = 50 };
         subtitle.Style = title.Style = lease.Style = Design("ChirpOnCover");
         title.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
         var heading = Stack(subtitle, title, lease);
         heading.Spacing = 6;
         heading.VerticalAlignment = VerticalAlignment.Center;
-        var banner = Cover(SceneFor(call.Str("room")), heading, 134);
+        var banner = Cover(SceneFor(call.Str("room")), heading, 112);
+        banner.CornerRadius = new CornerRadius(8);
         banner.SizeChanged += (_, args) => heading.Margin = new Thickness(0, 0, args.NewSize.Width * .31, 0);
         var stateHint = Secondary("");
-        var estimate = Text("", 17, "ChirpAccent");
+
+        var ring = Identify(RotationRing(64), "RotationCountdown");
+        var seconds = Text("", 21, "ChirpAccent");
+        var unit = Secondary(T("秒", "sec"), 12);
+        // The progress ring already announces the remaining time as one phrase.
+        AutomationProperties.SetAccessibilityView(seconds, AccessibilityView.Raw);
+        AutomationProperties.SetAccessibilityView(unit, AccessibilityView.Raw);
+        seconds.HorizontalAlignment = unit.HorizontalAlignment = HorizontalAlignment.Center;
+        var digits = Stack(seconds, unit);
+        digits.Spacing = 0;
+        var center = new Viewbox
+        {
+            Child = digits, MaxWidth = 44, MaxHeight = 42, IsHitTestVisible = false,
+            StretchDirection = StretchDirection.DownOnly
+        };
+        var countdown = new Grid { Children = { ring, center } };
+        var switching = Tile("\uE72C");
+        switching.HorizontalAlignment = HorizontalAlignment.Center;
+        var clock = new Grid { Width = 64, Children = { countdown, switching } };
+        var estimate = Text("", 14, "ChirpAccent");
         var schedule = Secondary("");
-        var upcoming = Identify(Line(Stack(Heading(T("下次换钥", "Next key rotation"), 16), estimate, schedule), badge), "NextRotation");
+        var next = Stack(Heading(T("下次换钥", "Next key rotation"), 16), estimate, schedule);
+        next.Spacing = 4;
+        next.VerticalAlignment = VerticalAlignment.Center;
+        var upcoming = Identify(Line(next, clock), "NextRotation");
         var progress = Heading("", 15);
         var readiness = new ProgressBar();
         var confirmations = new ProgressBar();
@@ -36,22 +78,28 @@ public sealed partial class MainPage
             Report(T("密钥确认", "Key confirmations"), confirmedValue, confirmations),
             Secondary(T("这里显示服务器已收到的报告数。每台设备还需独立核验切换决定。",
                 "These are reports received by the server. Each device still checks the switch independently."))), "RotationReports");
+        static Grid History(string name, string glyph, Tone tone, TextBlock description, TextBlock time)
+        {
+            var copy = Stack(Heading(name, 16), description, time);
+            copy.Spacing = 3;
+            var icon = Tile(glyph, tone);
+            icon.HorizontalAlignment = HorizontalAlignment.Center;
+            return Line(copy, new Grid { Width = 64, Children = { icon } });
+        }
         var switched = Secondary("");
         var reason = Text("");
-        var last = Identify(Line(Stack(Heading(T("上次换钥", "Last rotation"), 16), reason, switched), Tile("\uE8D7", Tone.Iris)), "LastRotation");
+        var last = Identify(History(T("上次换钥", "Last rotation"), "\uE8D7", Tone.Iris, reason, switched), "LastRotation");
         var established = Secondary("");
         var origin = Text("");
-        var start = Identify(Line(Stack(Heading(T("建立安全连接", "Secure connection established"), 16), origin, established), Tile("\uE71B", Tone.Mint)), "RotationEstablished");
-        var details = Card(upcoming, reports, Rule(), last, start);
-        var identity = Mono("");
-        var encryption = Identify(Card(Line(Stack(Heading(T("端到端加密范围", "End-to-end encryption"), 16),
-                Text(T("语音、文字和附件内容", "Voice, text and attachment contents")),
-                Secondary(T("语音通过组内认证。发言提示不能单独证明说话人的身份。",
-                    "Voice is authenticated within the group. A speaking indicator alone cannot establish who is talking."))),
-                Tile("\uE72E", Tone.Mint)), Pill("Chirp V6 · MLS", Tone.Mint)), "EncryptionCoverage");
-        var round = new Expander { Header = T("本机已激活轮次编号", "Active round ID on this PC"), Content = identity,
-            HorizontalAlignment = HorizontalAlignment.Stretch };
-        var panel = Identify(Stack(banner, stateHint, details, encryption, round), "RotationDetails");
+        var start = Identify(History(T("建立安全连接", "Secure connection established"), "\uE71B", Tone.Mint, origin, established), "RotationEstablished");
+        var details = Stack(upcoming, reports, Rule(), last, start);
+        var coverage = Stack(Heading(T("端到端加密范围", "End-to-end encryption"), 16),
+            Text(T("语音、文字和附件内容", "Voice, text and attachment contents")),
+            Secondary(T("语音通过组内认证。发言提示不能单独证明说话人的身份。",
+                "Voice is authenticated within the group. A speaking indicator alone cannot establish who is talking.")));
+        coverage.Spacing = 4;
+        var encryption = Identify(Stack(coverage, Pill("Chirp V6 · MLS", Tone.Mint)), "EncryptionCoverage");
+        var panel = Identify(Stack(banner, stateHint, details, Rule(), encryption), "RotationDetails");
 
         void UpdateReport(ProgressBar bar, TextBlock caption, string name, long value, long count, bool current)
         {
@@ -63,15 +111,12 @@ public sealed partial class MainPage
         return ReadInCall(T("房间与换钥", "Room and keys"), panel, () =>
         {
             var now = AudioService.Now;
-            var view = RotationPresentation.Read(call, now, routeSuspended || call.Bool("interrupted"));
+            var view = RefreshRotation(now);
             var status = call.Str("status");
             var lifetime = Math.Max(0, call.Num("deadline") - now) / 1000d;
-            lease.Text = HasPermit ? T($"内容许可有效 · 余 {lifetime:0.0} 秒", $"Content permitted · {lifetime:0.0}s left") : Phase(status);
-            identity.Text = Group;
-            round.Visibility = Visible(Group != "");
+            lease.Text = HasPermit ? T($"内容许可有效 · 余 {lifetime:0.0} 秒", $"Content permitted · {lifetime:0.0}s left") : Phase(call);
             details.Visibility = Visible(view != null);
             stateHint.Visibility = Visible(view == null);
-            badge.Visibility = Visible(view is { Previous: false });
             if (view is not { } timeline)
             {
                 subtitle.Text = T("加密与换钥", "Encryption and keys");
@@ -91,11 +136,18 @@ public sealed partial class MainPage
             var interval = sample.Num("Interval") / 1000;
             subtitle.Text = timeline.Previous ? T("上次确认的密钥", "Last confirmed keys") : T("本机当前密钥", "Current local keys");
             title.Text = T($"第 {number} 轮 · {members} 人", $"Round {number} · {members} members");
-            estimate.Text = timeline.Previous ? T("正在换钥，等待新许可", "Switching keys. Waiting for a new permit.") :
-                timeline.Seconds == 0 ? T("等待切换", "Waiting for the switch") : T($"约 {timeline.Seconds} 秒后", $"In about {timeline.Seconds}s");
+            var fraction = timeline.CountdownFraction;
+            countdown.Visibility = Visible(fraction.HasValue);
+            estimate.Visibility = switching.Visibility = Visible(!fraction.HasValue);
+            if (fraction.HasValue)
+            {
+                seconds.Text = timeline.Seconds.ToString(DisplayCulture);
+                ring.Value = fraction.Value;
+                AutomationProperties.SetName(ring, T($"距下次换钥约 {timeline.Seconds} 秒", $"Next key rotation in about {timeline.Seconds}s"));
+            }
+            else estimate.Text = timeline.Previous ? T("正在换钥，等待新许可", "Switching keys. Waiting for a new permit.") :
+                T("等待切换", "Waiting for the switch");
             schedule.Text = T($"服务器计划每 {interval} 秒换钥一次", $"Scheduled every {interval} seconds");
-            badge.Value = Math.Clamp(1 - (double)timeline.Seconds / Math.Max(1, interval), 0, 1);
-            AutomationProperties.SetName(badge, estimate.Text);
             reports.Visibility = Visible(timeline.Reports);
             long target = sample.Num("TargetCount"), ready = sample.Num("Ready"), accepted = sample.Num("Accepted");
             progress.Text = !timeline.ConfirmedCounts ? T("正在同步换钥进度", "Updating rotation progress") :

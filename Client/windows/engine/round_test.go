@@ -126,34 +126,75 @@ func TestPreparationTracksRevision(t *testing.T) {
 
 func TestReservationRetryPresentation(t *testing.T) {
 	entry, session := hx(id()), id()
+	r := &admission{entry: entry, l: &login{}, ctx: t.Context()}
 	state := func(status, candidate string) *group.State {
-		s := &group.State{Session: session, Waiting: []group.WaitingEntry{{Place: store.Place{Entry: entry}, Status: status}}}
+		s := &group.State{Session: session, Waiting: []group.WaitingEntry{{Place: store.Place{Entry: entry}, Status: status, ExpiresInMS: 60000}}}
 		if candidate != "" {
 			s.CandidateKind, s.Candidate = "add", candidate
 		}
 		return s
 	}
-	first := orderedSnapshot(state("preparing", "A"), 10, nil, entry)
-	repeated := orderedSnapshot(state("preparing", "A"), 20, first, entry)
-	queued := orderedSnapshot(state("queued", ""), 30, repeated, entry)
-	retrying := orderedSnapshot(state("preparing", "B"), 40, queued, entry)
-	if first.retrying || repeated.retrying || !queued.retrying || !retrying.retrying {
-		t.Fatal("retry status must follow only the unchanged reservation")
+	checkView := func(v *snapshot, retry bool) {
+		t.Helper()
+		r.view.Store(v)
+		view := r.viewData()
+		rows := view["waiting"].([]obj)
+		if len(rows) != 1 || view["retrying"] != retry || rows[0]["retrying"] != retry || view["status"] != rows[0]["status"] {
+			t.Fatal("applicant's call status and waiting row must follow the same reservation")
+		}
 	}
-	if orderedSnapshot(state("verification", ""), 50, retrying, entry).retrying ||
-		orderedSnapshot(state("queued", ""), 50, retrying, hx(id())).retrying {
+	first := orderedSnapshot(state("preparing", "A"), ticks(), nil, entry)
+	repeated := orderedSnapshot(state("preparing", "A"), ticks(), first, entry)
+	queued := orderedSnapshot(state("queued", ""), ticks(), repeated, entry)
+	retrying := orderedSnapshot(state("preparing", "B"), ticks(), queued, entry)
+	checkView(first, false)
+	checkView(repeated, false)
+	checkView(queued, true)
+	checkView(retrying, true)
+	checkView(orderedSnapshot(state("verification", ""), ticks(), retrying, entry), false)
+	if len(orderedSnapshot(state("queued", ""), ticks(), retrying, hx(id())).retrying) != 0 {
 		t.Fatal("another request inherited the previous applicant's retry")
 	}
 	fresh := state("queued", "")
 	fresh.Session = id()
-	if orderedSnapshot(fresh, 50, retrying, entry).retrying {
-		t.Fatal("retry survived a new session")
-	}
+	checkView(orderedSnapshot(fresh, ticks(), retrying, entry), false)
 	other := state("queued", "")
 	other.Waiting[0].Entry = hx(id())
-	if orderedSnapshot(other, 50, retrying, other.Waiting[0].Entry).retrying {
+	if len(orderedSnapshot(other, ticks(), retrying, other.Waiting[0].Entry).retrying) != 0 {
 		t.Fatal("retry survived replacement of the reservation")
 	}
+}
+
+func TestMemberSeesOnlySelectedReservationRetry(t *testing.T) {
+	me := store.Place{Entry: hx(id()), Account: hx(id()), Device: id(), Admitted: true}
+	l := &login{own: &device{Account: key(me.Account), ID: me.Device}}
+	r := &admission{entry: me.Entry, l: l, ctx: t.Context()}
+	request := func(status string) group.WaitingEntry {
+		return group.WaitingEntry{Place: store.Place{Entry: hx(id()), Device: id(), Account: hx(id())},
+			Status: status, ExpiresInMS: 60000, Pairs: []group.PairView{{Peer: me.Entry, MemberResult: "trusted", WaitingResult: "trusted"}}}
+	}
+	a, b := request("queued"), request("preparing")
+	s := &group.State{Session: id(), Revision: 1, Members: []store.Place{me}, Waiting: []group.WaitingEntry{a, b}, CandidateKind: "add", Candidate: hx(id())}
+	first := orderedSnapshot(s, ticks(), nil, me.Entry)
+	checkView := func(v *snapshot, retry bool) {
+		t.Helper()
+		r.view.Store(v)
+		view := r.viewData()
+		rows := view["waiting"].([]obj)
+		if len(rows) != 2 || rows[0]["retrying"] != false || rows[1]["retrying"] != retry || view["retrying"] == true {
+			t.Fatal("member's negotiation status did not match the selected reservation")
+		}
+	}
+	checkView(first.withFailedAddition(), true)
+	checkView(first, false)
+	b.Status = "queued"
+	next := &group.State{Session: s.Session, Revision: s.Revision, Members: s.Members, Waiting: []group.WaitingEntry{a, b}}
+	queued := orderedSnapshot(next, ticks(), first, me.Entry)
+	checkView(queued, true)
+	checkView(newSnapshot(next, ticks(), queued), true)
+	revised := *next
+	revised.Revision++
+	checkView(orderedSnapshot(&revised, ticks(), queued, me.Entry), false)
 }
 
 func TestSwitchDuplicateAfterLaterDecision(t *testing.T) {

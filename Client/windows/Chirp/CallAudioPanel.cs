@@ -78,8 +78,8 @@ public sealed partial class MainPage
                 T("正在等待新的通话许可。", "Waiting for a fresh call permit."));
         else if (HasPermit && audio.Listen && !audio.Playing && (readiness.Started || readiness.Delayed))
             Show(T("扬声器尚未就绪", "Speakers unavailable"),
-                T("检查输出设备。可以继续查看成员和聊天。", "Check your output device. People and chat are still available."),
-                "options", T("声音设置", "Sound settings"), AudioOptions);
+                T("请在「系统设置 → 声音与麦克风」中检查输出设备。仍可查看成员和聊天。",
+                    "Check your output device in System settings → Sound and microphone. People and chat are still available."));
         else if (delayed.Length != 0 && (readiness.Started || readiness.Delayed))
         {
             var names = string.Join(T("、", ", "), delayed.Take(3).Select(MemberName));
@@ -87,10 +87,14 @@ public sealed partial class MainPage
             Show(T("部分语音接收延迟", "Some audio is delayed"), names, "retry",
                 T("重试接收", "Retry audio"), () => RetryReception());
         }
+        else if (readiness.Delayed && !MediaOpen)
+            Show(T("语音连接较慢", "Audio is taking longer to connect"),
+                T("已进入房间。语音通道就绪后即可开麦和发送消息。",
+                    "You’re in the room. You can unmute and send messages once audio connects."));
         else if (readiness.Delayed)
             Show(T("建立语音连接的时间较长", "Audio is taking longer to connect"),
-                T("可以继续等待，或检查声音设备。", "Keep waiting or check your audio devices."),
-                "options", T("声音设置", "Sound settings"), AudioOptions);
+                T("可以继续等待，或在「系统设置 → 声音与麦克风」中检查设备。",
+                    "You can wait or check your devices in System settings → Sound and microphone."));
         else audioNotice.IsOpen = false;
     }
 }

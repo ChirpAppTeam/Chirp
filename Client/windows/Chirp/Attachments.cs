@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 
@@ -34,9 +35,15 @@ public sealed partial class MainPage
         path[1] == ':' && path[2] == '\\' && !path.AsSpan(2).Contains(':') &&
         (File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) == 0;
 
-    private Button AttachmentPicker()
+    private FlyoutBase AttachmentFlyout(bool hasRecipients)
     {
-        var picker = new MenuFlyout();
+        if (!hasRecipients)
+        {
+            var hint = Identify(Text(T("其他成员加入后才能发送附件。", "You can send attachments once another member joins.")), "AttachmentHint");
+            hint.MaxWidth = 254;
+            return new Flyout { Content = hint, Placement = FlyoutPlacementMode.TopEdgeAlignedLeft };
+        }
+        var picker = new MenuFlyout { Placement = FlyoutPlacementMode.TopEdgeAlignedLeft };
         void Add(string caption, string glyph, bool photos)
         {
             var item = Identify(new MenuFlyoutItem { Text = caption, Icon = Glyph(glyph) }, photos ? "ChoosePhoto" : "ChooseFile");
@@ -45,19 +52,19 @@ public sealed partial class MainPage
         }
         Add(T("选择照片", "Choose a photo"), "\uEB9F", true);
         Add(T("选择文件", "Choose a file"), "\uE8A5", false);
-        var button = new Button { Style = Design("ChirpTool"), Content = Glyph("\uE723", 19), Flyout = picker };
-        Label(button, T("选择文件或照片", "Choose a file or photo"));
-        return button;
+        return picker;
     }
     private async Task PickFile(bool photos)
     {
-        if (pickingFile || !ChatAccessNow.CanSend || !Online || visibleAudience == "" || chat.Pending != null || chat.SendingFile) return;
+        // The last peer can leave while the menu is open.
+        var access = ChatAccessNow;
+        if (pickingFile || !Online || !access.CanSend || !access.HasRecipients || access.Audience != composerAudience ||
+            chat.Pending != null || chat.SendingFile) return;
         var owner = sessionNumber;
         var entry = Entry;
-        var audience = visibleAudience;
+        var audience = access.Audience;
         var maintenance = (lobby?["maintenance"]).Num("revision");
         int version = cacheGeneration;
-        var recipients = Recipients();
         bool Current() => version == cacheGeneration && call.Str("audience") == audience &&
             maintenance == (lobby?["maintenance"]).Num("revision") && !(lobby?["maintenance"]).Bool("active");
         void Check(bool sending = false)
@@ -87,12 +94,6 @@ public sealed partial class MainPage
             using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             long size = source.Length;
             if (size > 100L * 1024 * 1024) throw new IOException("FILE_TOO_LARGE");
-            if (recipients.Length == 0)
-            {
-                await ReadInCall(T("暂时没有接收人", "No recipients yet"),
-                    Text(T("至少有一位其他正式成员后，请重新选择并发送文件。", "Choose the file again once another member has joined.")));
-                return;
-            }
             var mime = size <= 20L << 20 ? MimeType(path) : "application/octet-stream";
             byte[]? data = null;
             try
@@ -109,16 +110,12 @@ public sealed partial class MainPage
                 var imageSource = photos || MimeType(path).StartsWith("image/", StringComparison.Ordinal);
                 if (imageSource && data == null) details.Children.Add(Secondary(T("无法生成预览，将按普通文件发送原件。", "No preview is available. The original will be sent as a file.")));
                 if (imageSource) details.Children.Add(Secondary(T("原件可能包含位置、作者和拍摄时间等信息。", "The original may contain location, author or time metadata.")));
-                details.Children.Add(Secondary(T("文件名和内容会发给下列设备。后来加入的成员无法领取此文件。", "The file and its name will be shared with these devices. Members who join later cannot collect it.")));
-                details.Children.Add(RecipientPanel(recipients));
                 var note = Secondary("");
                 details.Children.Add(note);
-                var confirm = recipients.Length == 1 ? T("发给这台设备", "Send to this device") :
-                    T($"发给 {recipients.Length} 台设备", $"Send to {recipients.Length} devices");
-                if (!await InCallDialog(T("确认发送附件", "Send attachment"), details, confirm, () =>
+                if (!await InCallDialog(T("确认发送附件", "Send attachment"), details, T("发送", "Send"), () =>
                 {
-                    var access = ChatAccessNow;
-                    note.Text = !access.CanSend && !access.Switching ? T("等待安全连接，恢复后请再次核对接收设备。", "Waiting for a secure connection. Check the recipients again when it resumes.") :
+                    var current = ChatAccessNow;
+                    note.Text = !current.CanSend && !current.Switching ? T("正在等待安全连接恢复。", "Waiting for the secure connection to resume.") :
                         chat.SendingFile || chat.Pending != null ? T("正在发送其他内容", "Another submission is in progress") : "";
                     note.Visibility = Visible(note.Text != "");
                 }, () => ChatAccessNow.CanSend && !chat.SendingFile && chat.Pending == null, Current)) return;

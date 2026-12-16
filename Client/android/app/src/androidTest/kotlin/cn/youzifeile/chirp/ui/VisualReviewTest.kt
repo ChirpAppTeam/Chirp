@@ -1471,7 +1471,9 @@ class VisualReviewTest {
         show("362-size-unavailable") { StorageSettingsForm(null, null, true, true, {}, {}) }
         home("363-clearing", active.copy(busy = Operation.ClearingFiles))
         home("364-before-cover", active)
-        val cover = compose.runOnIdle { TaskPreview(activity.window.decorView).apply { checkingOnWake(true) } }
+        val cover = compose.runOnIdle {
+            TaskPreview(activity.window.decorView, activity::setRecentsScreenshotEnabled).apply { checkingOnWake(true) }
+        }
         try {
             capture("365-task-cover")
             compose.runOnIdle { cover.checkingOnWake(false) }
@@ -2135,17 +2137,24 @@ class VisualReviewTest {
     @Test fun cameraPreparationAndFallback() {
         val purpose = label(R.string.scan_site)
         var failed by mutableStateOf(true)
+        var ready by mutableStateOf(false)
         var granted by mutableStateOf(true)
         var imported = false
         var closed = false
         show("514-camera-retry") {
-            PairingCameraDialog(purpose, { closed = true }, { imported = true }, failed, false,
+            PairingCameraDialog(purpose, { closed = true }, { imported = true }, failed, ready,
                 if (granted) ({ failed = false }) else null) {}
         }
         tap(R.string.scan_camera_retry)
         compose.onNodeWithText(label(R.string.scan_camera_hint)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.camera_preparing)).assertIsDisplayed()
         capture("515-camera-loading")
+        compose.runOnIdle { ready = true }
+        compose.onNodeWithText(label(R.string.pair_camera_help)).assertIsDisplayed()
+        compose.mainClock.advanceTimeBy(5_100)
+        compose.onNodeWithText(label(R.string.scan_camera_adjust)).assertIsDisplayed()
+        compose.runOnIdle { ready = false }
+        compose.onNodeWithText(label(R.string.scan_camera_adjust)).assertDoesNotExist()
         compose.runOnIdle { granted = false; failed = true }
         compose.onNodeWithText(label(R.string.scan_camera_retry)).assertDoesNotExist()
         capture("516-camera-import")

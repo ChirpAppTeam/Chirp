@@ -99,6 +99,42 @@ static async Task ExerciseProtocol()
     await Reject("chat", new { entry, group, audience, text }, "ROOM_UNAVAILABLE");
     var signOut = await pipe.Send("logout") ?? throw new InvalidDataException();
     Expect(order.Advance(signOut) && !signOut.Bool("restore") && signOut["me"] == null && signOut["site"] == null, "logout");
+
+    var reconnected = await pipe.Send("connect", new { scope = account.Str("scope") });
+    Expect(!LaunchLogin.DefaultFor(reconnected.Rows("accounts").Single()), "explicit sign-out keeps automatic sign-in off");
+    var documents = Directory.CreateTempSubdirectory("Chirp-Registration-");
+    try
+    {
+        var password = RegistrationBackup.GeneratePassword();
+        var registration = await pipe.Send("prepareIdentity", new { action = "register", name = "海风", secret = password })
+            ?? throw new InvalidDataException();
+        var files = new RegistrationBackup(documents.FullName, registration.Str("name"), DateTime.Today);
+        var request = registration.Str("request");
+        await files.SaveAndVerify(registration.Data(), password, (data, secret) =>
+            pipe.Send("readBack", new { request, secret, data }));
+        var receipt = await pipe.Send("submitIdentity", new { request });
+        Expect(receipt.Str("kind") == "register" && receipt.Str("state") == "pending" && receipt.Str("account") == registration.Str("account"),
+            "register using automatic backup");
+        var status = await pipe.Send("requestStatus", registration.Selector());
+        Expect(status.Str("kind") == "register" && status.Str("state") == "pending" && status.Str("request") == request,
+            "check pending registration");
+        var choices = (await pipe.Send("state")).Rows("accounts").ToArray();
+        Expect(LaunchLogin.DefaultFor(choices.Single(r => r.Str("request") == request)) &&
+            !LaunchLogin.DefaultFor(choices.Single(r => r.Str("id") == account.Str("id"))),
+            "new registration defaults on independently of the previous account's choice");
+        await Reject("discardPending", registration.Selector(), "ACTIVATION_REQUIRED");
+        var discard = registration.Selector(action: "discard-pending-registration");
+        var after = await pipe.Send("discardPending", discard);
+        Expect(after.Rows("accounts").All(row => row.Str("request") != request) &&
+            after.Rows("accounts").Any(row => row.Str("id") == account.Str("id") && !row.Bool("pending")),
+            "discard only the confirmed local registration");
+        Expect(File.Exists(files.KeyPath) && File.Exists(files.PasswordPath), "discard must not delete exported files");
+        await pipe.Send("lock");
+        var reopened = await pipe.Send("connect", new { scope = account.Str("scope") });
+        Expect(reopened.Rows("accounts").Single().Str("id") == account.Str("id"), "discard persisted across vault reload");
+        await Reject("discardPending", discard, "IDENTITY_CHANGED");
+    }
+    finally { documents.Delete(recursive: true); }
     await pipe.Send("shutdown");
     await reading.WaitAsync(TimeSpan.FromSeconds(5));
 }

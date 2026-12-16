@@ -1,9 +1,11 @@
 using System.Numerics;
+using System.Xml.Linq;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
@@ -15,7 +17,27 @@ public sealed partial class MainPage
     // Share the decoded atlases across the whole window, including virtualized rows.
     private static readonly Lazy<BitmapImage> coast = new(() => new BitmapImage(new Uri("ms-appx:///Assets/Art/Coast.jpg")));
     private static readonly Lazy<BitmapImage> gulls = new(() => new BitmapImage(new Uri("ms-appx:///Assets/Art/Gulls.png")));
+    private static readonly Lazy<BitmapImage> settingsGulls = new(() => new BitmapImage(new Uri("ms-appx:///Assets/Art/SettingsGulls.png")));
+    // Share the SVG path data, but give each visual its own WinUI geometry.
+    private static readonly Lazy<string> gitHubOutline = new(() =>
+    {
+        using var stream = typeof(App).Assembly.GetManifestResourceStream("Chirp.GitHubMark.svg")!;
+        var svg = XElement.Load(stream);
+        return svg.Descendants(svg.Name.Namespace + "path").Single().Attribute("d")!.Value;
+    });
+
+    private static Microsoft.UI.Xaml.Shapes.Path GitHubMark()
+    {
+        var size = 20 * systemUI.TextScaleFactor;
+        return new Microsoft.UI.Xaml.Shapes.Path
+        {
+            Style = Design("ChirpGitHubMark"), Width = size, Height = size,
+            Data = (Geometry)XamlBindingHelper.ConvertValue(typeof(Geometry), gitHubOutline.Value)
+        };
+    }
+
     private enum Gull { Search, Mail, Friends, Music }
+    private enum SettingsGull { Microphone, Key, Folder, Journal }
     private enum Coast { Beacon, Sail, Moon, Tide }
 
     private static Coast SceneFor(string room)
@@ -26,11 +48,15 @@ public sealed partial class MainPage
         return (Coast)((seed + 3) % 4);
     }
 
-    private static Canvas Illustration(Gull pose, double size = 100)
+    private static Canvas Illustration(Gull pose, double size = 100) => GullFrame(gulls.Value, (int)pose, size);
+
+    private static Canvas Illustration(SettingsGull pose, double size) => GullFrame(settingsGulls.Value, (int)pose, size);
+
+    private static Canvas GullFrame(BitmapImage sheet, int index, double size)
     {
-        var image = new Image { Source = gulls.Value, Width = size * 2, Height = size * 2, Stretch = Stretch.Fill };
-        Canvas.SetLeft(image, -((int)pose % 2) * size);
-        Canvas.SetTop(image, -((int)pose / 2) * size);
+        var image = new Image { Source = sheet, Width = size * 2, Height = size * 2, Stretch = Stretch.Fill };
+        Canvas.SetLeft(image, -(index % 2) * size);
+        Canvas.SetTop(image, -(index / 2) * size);
         var frame = Artwork(image);
         frame.Width = frame.Height = size;
         frame.VerticalAlignment = VerticalAlignment.Center;
@@ -81,14 +107,28 @@ public sealed partial class MainPage
         Child = Panorama(scene, true), VerticalAlignment = VerticalAlignment.Center
     };
 
-    private static Border Cover(Coast scene, FrameworkElement content, double height = 166, bool profile = false)
+    private static Grid RoomPanorama(Coast scene)
+    {
+        // Let the sky extend behind the title instead of zooming in on a thin
+        // slice of the painting when the banner spans a desktop window.
+        var art = new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Children = { Panorama(scene), new Grid { Style = Design("ChirpCoastFade") } }
+        };
+        var backdrop = new Grid { Style = Design("ChirpCoastBackdrop"), Children = { art } };
+        backdrop.SizeChanged += (_, args) => art.Width = Math.Min(args.NewSize.Width, args.NewSize.Height * 4.5);
+        return backdrop;
+    }
+
+    private static Border Cover(Coast scene, FrameworkElement content, double height = 166, bool profile = false, bool room = false)
     {
         var shade = new Grid { Style = Design("ChirpCover"), Children = { content }, Padding = new Thickness(24, 20, 24, 20) };
         if (profile) shade.SizeChanged += (_, args) => shade.Style = Design(args.NewSize.Width < 480 ? "ChirpNarrowCover" : "ChirpCover");
         return new Border
         {
             CornerRadius = new CornerRadius(16), MinHeight = height,
-            Child = new Grid { Children = { Panorama(scene), shade } }
+            Child = new Grid { Children = { room ? RoomPanorama(scene) : Panorama(scene), shade } }
         };
     }
 

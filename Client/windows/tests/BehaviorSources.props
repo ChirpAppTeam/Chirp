@@ -6,6 +6,7 @@
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/IdentityDirectory.cs" Link="IdentityDirectory.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)IdentityDirectoryChecks.cs" Link="IdentityDirectoryChecks.cs" Condition="'$(MSBuildProjectName)' == 'CoreChecks'" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/ProfileDraft.cs" Link="ProfileDraft.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/RegistrationBackup.cs" Link="RegistrationBackup.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/RotationPresentation.cs" Link="RotationPresentation.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/RoomDirectory.cs" Link="RoomDirectory.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/ProtocolClient.cs" Link="ProtocolClient.cs" />

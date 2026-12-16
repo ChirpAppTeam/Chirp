@@ -42,6 +42,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -188,9 +191,15 @@ internal fun PairingCameraDialog(
                         Glyph(R.drawable.ic_qr, Modifier.size(26.dp), tint = Color.White)
                     }
                 }
+                var showTip by remember(ready) { mutableStateOf(false) }
+                if (ready) LaunchedEffect(Unit) {
+                    delay(5_000)
+                    showTip = true
+                }
                 Text(stringResource(if (ready) R.string.scan_camera_hint else R.string.camera_preparing),
                     style = MaterialTheme.typography.labelLarge)
-                Text(stringResource(R.string.pair_camera_help))
+                Text(stringResource(if (showTip) R.string.scan_camera_adjust else R.string.pair_camera_help),
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
     }, confirmButton = { TextButton(chooseImage) { Text(stringResource(R.string.pair_choose_image)) } },

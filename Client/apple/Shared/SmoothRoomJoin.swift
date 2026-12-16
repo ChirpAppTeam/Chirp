@@ -17,7 +17,7 @@ struct RoomSwitchRequest {
     let password: String
 
     var confirmationMessage: LocalizedMessage {
-        "离开会清空本房聊天和草稿，并停止附件传输。随后会申请静音加入「\(target.name)」。若目标房满员、密码更改或站点开始维护，可能无法加入。离开后即使取消申请，返回原房也需重新加入。"
+        "离开会清空本房聊天和草稿，并停止附件传输。随后会申请静音加入「\(target.name)」。若目标房满员、密码更改或服务器开始维护，可能无法加入。离开后即使取消申请，返回原房也需重新加入。"
     }
 
     func validate(current: RoomAdmission?, destination: LobbyRoom?, maintenance: Bool) throws {

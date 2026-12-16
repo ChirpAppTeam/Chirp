@@ -6,6 +6,8 @@ using Concentus;
 using Concentus.Enums;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
+using Windows.System;
+using Windows.UI.Core;
 
 if (args.Contains("--smooth-join-capture"))
 {
@@ -28,6 +30,23 @@ static void Check(bool pass, string reason)
 {
     if (!pass) throw new InvalidOperationException(reason);
 }
+
+foreach (var keypad in new[] { false, true })
+{
+    var status = new CorePhysicalKeyStatus { ScanCode = 0x1C, IsExtendedKey = keypad, RepeatCount = 1 };
+    ChatKeyAction Enter(bool composing = false, VirtualKey modifier = VirtualKey.None) =>
+        ChatKeyboard.KeyDown(VirtualKey.Enter, status, composing, key => key == modifier);
+
+    Check(Enter(composing: true) == ChatKeyAction.PassThrough &&
+          Enter(composing: true, VirtualKey.Shift) == ChatKeyAction.PassThrough, "leave composition to the IME");
+    foreach (var modifier in new[] { VirtualKey.Shift, VirtualKey.Control, VirtualKey.Menu, VirtualKey.LeftWindows, VirtualKey.RightWindows })
+        Check(Enter(modifier: modifier) == ChatKeyAction.PassThrough, $"modified Enter should pass through ({modifier})");
+    Check(Enter() == ChatKeyAction.Send, "first Enter sends");
+    status.WasKeyDown = true;
+    Check(Enter() == ChatKeyAction.SuppressRepeat, "held Enter should neither send nor add a newline");
+    Check(Enter(modifier: VirtualKey.Shift) == ChatKeyAction.PassThrough, "Shift+Enter should still edit");
+}
+Console.WriteLine("PASS main and keypad Enter, repeats, modified keys and IME composition");
 
 using (var service = new AudioService())
 {

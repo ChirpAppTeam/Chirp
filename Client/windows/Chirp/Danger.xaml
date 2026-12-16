@@ -9,13 +9,7 @@
       <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#FFC7D1"/>
       <StaticResource x:Key="ButtonForegroundPressed" ResourceKey="ButtonForegroundPointerOver"/>
       <StaticResource x:Key="ButtonBorderBrushPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="AppBarButtonBorderBrushPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="AppBarButtonBackgroundPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="AppBarButtonForegroundPointerOver" ResourceKey="ButtonForegroundPointerOver"/>
       <StaticResource x:Key="ButtonBorderBrushPressed" ResourceKey="ButtonBackgroundPressed"/>
-      <StaticResource x:Key="AppBarButtonBorderBrushPressed" ResourceKey="ButtonBackgroundPressed"/>
-      <StaticResource x:Key="AppBarButtonBackgroundPressed" ResourceKey="ButtonBackgroundPressed"/>
-      <StaticResource x:Key="AppBarButtonForegroundPressed" ResourceKey="ButtonForegroundPressed"/>
     </ResourceDictionary>
     <ResourceDictionary x:Key="Dark">
       <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FFCCDA"/>
@@ -23,13 +17,7 @@
       <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#743648"/>
       <StaticResource x:Key="ButtonForegroundPressed" ResourceKey="ButtonForegroundPointerOver"/>
       <StaticResource x:Key="ButtonBorderBrushPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="AppBarButtonBorderBrushPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="AppBarButtonBackgroundPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="AppBarButtonForegroundPointerOver" ResourceKey="ButtonForegroundPointerOver"/>
       <StaticResource x:Key="ButtonBorderBrushPressed" ResourceKey="ButtonBackgroundPressed"/>
-      <StaticResource x:Key="AppBarButtonBorderBrushPressed" ResourceKey="ButtonBackgroundPressed"/>
-      <StaticResource x:Key="AppBarButtonBackgroundPressed" ResourceKey="ButtonBackgroundPressed"/>
-      <StaticResource x:Key="AppBarButtonForegroundPressed" ResourceKey="ButtonForegroundPressed"/>
     </ResourceDictionary>
     <ResourceDictionary x:Key="HighContrast"/>
   </ResourceDictionary.ThemeDictionaries>

@@ -19,7 +19,7 @@ public sealed partial class MainPage
     private Grid FriendsView()
     {
         if (peoplePage != null) { RefreshContacts(); return peoplePage; }
-        friendQuery = Identify(SearchBox(T("昵称、备注、编号或指纹", "Name, label, ID or fingerprint"), T("搜索联系人  Ctrl+F", "Find a contact  Ctrl+F")), "FriendsSearch");
+        friendQuery = Identify(SearchBox(T("昵称、备注、编号或指纹", "Name, label, ID or fingerprint"), T("搜索联系人", "Find a contact")), "FriendsSearch");
         friendQuery.SizeChanged += (sender, args) => ((TextBox)sender).PlaceholderText =
             args.NewSize.Width < 185 * systemUI.TextScaleFactor ? T("搜索", "Search") :
             args.NewSize.Width < 260 * systemUI.TextScaleFactor

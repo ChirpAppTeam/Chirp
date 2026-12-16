@@ -333,12 +333,12 @@ private struct MacWelcomeArtwork: View {
                 }
                 .font(.system(size: 27, weight: .semibold, design: .rounded))
                 Spacer(minLength: 8)
-                Text("和朋友聊一会儿。")
+                Text("为你的声音加一把锁。")
                     .font(.system(size: min(36, proxy.size.width * 0.08), weight: .semibold))
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1).minimumScaleFactor(0.85)
                 VStack(alignment: .leading, spacing: 9) {
-                    Label("语音和消息端到端加密", systemImage: "lock.shield")
-                    Label("加入房间时默认静音", systemImage: "mic.slash")
+                    Label("语音和消息端到端加密", systemImage: "lock")
+                    Label("基于后量子加密设计", systemImage: "shield")
                 }
                 .font(.body.weight(.medium))
                 .fixedSize(horizontal: false, vertical: true)
@@ -506,9 +506,9 @@ private struct PhoneLoginLayout<Settings: View, Form: View>: View {
         VStack(alignment: .leading, spacing: 12) {
             mark
             Spacer(minLength: 24)
-            Text("和朋友聊一会儿。")
+            Text("为你的声音加一把锁。")
                 .font(.system(.largeTitle, design: .rounded, weight: .bold))
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(1).minimumScaleFactor(0.6)
         }
         .foregroundStyle(.white)
         .padding(32)
@@ -522,8 +522,8 @@ private struct PhoneLoginLayout<Settings: View, Form: View>: View {
 
     private var privacy: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Label("语音和消息端到端加密", systemImage: "lock.shield")
-            Label("加入房间时默认静音", systemImage: "mic.slash")
+            Label("语音和消息端到端加密", systemImage: "lock")
+            Label("基于后量子加密设计", systemImage: "shield")
         }
         .font(.footnote.weight(.medium))
         .foregroundStyle(ChirpTheme.secondary)
@@ -667,10 +667,10 @@ struct LoginView: View {
         VStack(alignment: .leading, spacing: 8) {
             Group {
                 #if os(iOS)
-                Text(destination == nil ? "连接到空间" : "确认服务器")
+                Text(destination == nil ? "连接服务器" : "确认服务器")
                     .font(.system(.title, design: .rounded, weight: .bold))
                 #else
-                Text(destination == nil ? "连接到空间" : "确认服务器")
+                Text(destination == nil ? "连接服务器" : "确认服务器")
                     .font(.system(size: 29, weight: .semibold))
                 #endif
             }.foregroundStyle(ChirpTheme.ink).accessibilityAddTraits(.isHeader)
@@ -786,6 +786,7 @@ private struct LoginSettingsView: View {
                 #endif
                 Section { LanguagePicker().chirpSectionIcon() }
                 LogManagementSections()
+                AboutChirpSection()
                 Section {
                     Button(role: .destructive) { confirmingClear = true } label: {
                         #if os(iOS)
@@ -807,7 +808,7 @@ private struct LoginSettingsView: View {
                             .accessibilityIdentifier("confirm-clear-local-data")
                         Button("取消", role: .cancel) {}
                     } message: {
-                        Text("此操作无法撤销。将删除所有站点的连接码、钥匙串中的设备身份和信任记录、本机申请与配对记录及附件缓存。服务器上的账号和设备、其他设备、已导出的文件和本机日志会保留。")
+                        Text("此操作无法撤销。将删除所有服务器的连接码、钥匙串中的设备身份和信任记录、本机申请与配对记录及附件缓存。服务器上的账号和设备、其他设备、已导出的文件和本机日志会保留。")
                     }
                     if clearing { ProgressView("正在清空账号数据…") }
                 } footer: {
@@ -826,7 +827,7 @@ private struct LoginSettingsView: View {
             #endif
         }
         #if os(macOS)
-        .frame(minWidth: 440, idealWidth: 540, minHeight: 420, idealHeight: 580)
+        .frame(minWidth: 440, idealWidth: 540, minHeight: 420, idealHeight: 660)
         #endif
         .disabled(clearing)
         .interactiveDismissDisabled(clearing)

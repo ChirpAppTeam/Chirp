@@ -8,18 +8,8 @@
     Title="Chirp"
     mc:Ignorable="d">
     <Grid x:Name="ChromeRoot" Background="{ThemeResource ChirpChromeBrush}">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-        </Grid.RowDefinitions>
-
-        <TitleBar x:Name="AppTitleBar" Title="Chirp" IsPaneToggleButtonVisible="False"
-                  PaneToggleRequested="OnPaneToggleRequested">
-            <TitleBar.IconSource>
-                <BitmapIconSource UriSource="ms-appx:///Assets/App.png" ShowAsMonochrome="False" />
-            </TitleBar.IconSource>
-        </TitleBar>
-
-        <Frame x:Name="RootFrame" Grid.Row="1" />
+        <Frame x:Name="RootFrame" />
+        <Border x:Name="CaptionDragRegion" VerticalAlignment="Top" Height="32"
+                Background="Transparent" Visibility="Collapsed" />
     </Grid>
 </Window>

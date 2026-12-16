@@ -1,6 +1,9 @@
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace Chirp;
 
@@ -52,112 +55,153 @@ public sealed partial class MainPage
     private void ApplySettingsAppearance()
     {
         if (closed || stopped || locking || lockedByOS) return;
-        var draft = SiteCodeEditor?.Text;
-        ApplyAppearance();
-        if (draft is { Length: > 0 } && SiteCodeEditor is { } editor)
-        {
-            editor.Text = draft;
-            editor.SelectionStart = draft.Length;
-        }
+        ApplyAppearance(SiteCodeEditor?.Text ?? "");
         ResumeCallback();
     }
 
-    private static Grid ThemePicker(ComboBox choice)
-    {
-        var options = (string[])choice.ItemsSource;
-        var previews = new Grid { ColumnSpacing = 8 };
-        var panel = Identify(Stack(Text((string)choice.Header), previews), "ThemeOptions");
-        panel.Spacing = 6;
-        Coast[] scenes = [Coast.Tide, Coast.Beacon, Coast.Moon];
-        string[] ids = ["SystemTheme", "LightTheme", "DarkTheme"];
-        for (var i = 0; i < options.Length; i++)
-        {
-            var index = i;
-            var name = options[i];
-            var radio = Identify(new RadioButton
-            {
-                Content = Line(Text(name, 14), Thumbnail(scenes[i], 32)),
-                Padding = new Thickness(9, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
-                IsChecked = choice.SelectedIndex == i, HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Left, MinWidth = 0
-            }, ids[i]);
-            AutomationProperties.SetName(radio, name);
-            radio.Checked += (_, _) => choice.SelectedIndex = index;
-            choice.SelectionChanged += (_, _) => radio.IsChecked = choice.SelectedIndex == index;
-            previews.ColumnDefinitions.Add(new ColumnDefinition());
-            Grid.SetColumn(radio, i);
-            previews.Children.Add(radio);
-        }
-        var view = new Grid { Children = { choice, panel } };
-        view.SizeChanged += (_, args) =>
-        {
-            var compact = args.NewSize.Width < 450 * systemUI.TextScaleFactor;
-            panel.Visibility = Visible(!compact);
-            choice.Visibility = Visible(compact);
-        };
-        return view;
-    }
+    private string SystemSettingsTitle => T("系统设置", "System settings");
+    private string SettingsSignOutHint => T("退出登录后可在首页重新登录", "You can sign back in from the home screen.");
+    private string TrayLabel => T("关闭窗口时收起到托盘", "Keep running in the tray on close");
+    private string HelloAction => state.Bool("hello") ?
+        T("关闭 Windows Hello 登录保护", "Disable Windows Hello") : T("启用 Windows Hello 登录保护", "Enable Windows Hello");
 
-    private StackPanel Appearance(bool applyImmediately)
+    private (ComboBox Language, ComboBox Theme, ToggleSwitch Tray) AppearanceControls(DispatcherQueueHandler translate, ContentDialog? dialog = null)
     {
         var language = Choice(T("显示语言", "Language"), [T("跟随系统", "System"), "简体中文", "English"], DesktopStorage.GetInt("language", 0));
         var theme = Choice(T("主题", "Theme"), [T("跟随系统", "System"), T("浅色", "Light"), T("深色", "Dark")], DesktopStorage.GetInt("theme", 0));
-        var tray = Switch(T("关闭窗口时收起到托盘", "Keep running in the tray on close"), KeepInTray);
+        var tray = Switch(TrayLabel, KeepInTray);
         Identify(language, "LanguageChoice");
         Identify(theme, "ThemeChoice");
         Identify(tray, "CloseToTray");
+        tray.Header = null;
         tray.Toggled += (_, _) => DesktopStorage.Set("tray", tray.IsOn ? 1 : 0);
         void Changed(object sender, SelectionChangedEventArgs args)
         {
             if (theme.SelectedIndex < 0 || language.SelectedIndex < 0) return;
             if (theme.SelectedIndex == DesktopStorage.GetInt("theme", 0) && language.SelectedIndex == DesktopStorage.GetInt("language", 0)) return;
-            bool translate = language.SelectedIndex != DesktopStorage.GetInt("language", 0);
+            bool languageChanged = language.SelectedIndex != DesktopStorage.GetInt("language", 0);
             DesktopStorage.Set("theme", theme.SelectedIndex);
             DesktopStorage.Set("language", language.SelectedIndex);
-            if (applyImmediately)
+            if (languageChanged) DispatcherQueue.TryEnqueue(translate);
+            else
             {
-                if (translate) DispatcherQueue.TryEnqueue(ApplySettingsAppearance);
-                else ApplyTheme();
+                ApplyTheme();
+                if (dialog != null && XamlRoot.Content is FrameworkElement root) dialog.RequestedTheme = root.RequestedTheme;
             }
         }
         language.SelectionChanged += Changed;
         theme.SelectionChanged += Changed;
-        var choices = new Grid { ColumnSpacing = 20 };
-        choices.ColumnDefinitions.Add(new ColumnDefinition());
-        var second = new ColumnDefinition();
-        choices.ColumnDefinitions.Add(second);
-        FrameworkElement themePicker = applyImmediately ? ThemePicker(theme) : theme;
-        Grid.SetColumn(themePicker, 1);
-        choices.Children.Add(language);
-        choices.Children.Add(themePicker);
-        if (applyImmediately) choices.SizeChanged += (_, args) =>
-            second.Width = new GridLength(args.NewSize.Width >= 720 ? 1.8 : 1, GridUnitType.Star);
-        tray.Header = null;
-        var close = Caption(T("关闭窗口时收起到托盘", "Keep running in the tray on close"),
-            T("收起时静音并保留通话，可从托盘重新打开或退出。", "Hiding mutes your mic and keeps the call. Open or exit Chirp from the tray."), 14);
-        return Stack(choices, Rule(), Line(close, trailing: tray));
-    }
-    private Button HelloButton(Func<Task> action) => Identify(ActionButton(state.Bool("hello") ?
-        T("关闭 Windows Hello 登录保护", "Disable Windows Hello") : T("启用 Windows Hello 登录保护", "Enable Windows Hello"), action, glyph: "\uE72E"), "HelloProtection");
-    private static string VersionText()
-    {
-        var version = typeof(App).Assembly.GetName().Version;
-        return version == null ? "Chirp  ·  V6" : $"Chirp  {version.Major}.{version.Minor}.{version.Build}  ({version.Revision})  ·  V6";
+        return (language, theme, tray);
     }
 
-    private HyperlinkButton RepositoryLink()
+    private FrameworkElement AboutChirpSection(bool compact = false)
     {
+        var section = Stack(Identify(Heading(T("关于 Chirp", "About Chirp"), compact ? 15 : 17), "AboutTitle"));
+        if (typeof(App).Assembly.GetName().Version is { } version)
+        {
+            var value = $"{version.ToString(3)} ({version.Revision})";
+            var caption = T("Chirp 版本", "Chirp version");
+            var label = Identify(compact ? Secondary(caption) : Text(caption), "VersionLabel");
+            var number = Identify(Mono(value), "AppVersion");
+            number.Style = Design("ChirpSecondary");
+            if (compact) number.FontFamily = label.FontFamily;
+            section.Children.Add(compact ? Row(label, number) : WithActions(label, number, 250));
+        }
+
         const string address = "https://github.com/YouZiFeiLe/Chirp";
-        var title = T("项目地址", "Project URL");
+        var title = Identify(Text(T("项目地址", "Project link"), 14, compact ? "ChirpAccent" : "ChirpBody"), "ProjectLabel");
         var link = new HyperlinkButton
         {
-            NavigateUri = new Uri(address),
-            Content = Line(Text(title), Glyph("\uE8A7")),
+            NavigateUri = new Uri(address), MinHeight = 44, Padding = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch
         };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(link, title);
+        Identify(link, "ProjectRepository");
+        AutomationProperties.SetName(link, T("在 GitHub 上查看 Chirp", "View Chirp on GitHub"));
         ToolTipService.SetToolTip(link, address);
-        return Identify(link, "ProjectRepository");
+        if (compact)
+        {
+            var icon = new Image
+            {
+                Source = new BitmapImage(new Uri("ms-appx:///Assets/App.png")),
+                Width = 44, Height = 44
+            };
+            AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
+            section.Spacing = 3;
+            var projectLink = Line(title, GitHubMark(), Glyph("\uE8A7", 12));
+            projectLink.ColumnSpacing = 6;
+            link.Content = projectLink;
+            return Inset(WithActions(Line(section, icon), link, 360));
+        }
+        var project = Line(new TextBlock
+        {
+            Text = "Chirp", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center
+        }, GitHubMark());
+        project.ColumnSpacing = 6;
+        link.Content = WithActions(title, project, 190);
+        section.Children.Add(link);
+        return section;
+    }
+
+    private static FontIcon WelcomeIcon(string glyph)
+    {
+        var icon = Glyph(glyph, 18);
+        icon.Style = Design("ChirpToolIcon");
+        return icon;
+    }
+
+    private static Grid SettingLabel(FrameworkElement icon, string label, string hint = "")
+    {
+        var text = Stack(Text(label));
+        text.Spacing = 2;
+        text.VerticalAlignment = VerticalAlignment.Center;
+        if (hint.Length != 0) text.Children.Add(Secondary(hint));
+        var title = Line(text, icon);
+        title.VerticalAlignment = VerticalAlignment.Center;
+        return title;
+    }
+
+    private static Grid SettingChoice(FrameworkElement icon, ComboBox choice)
+    {
+        var label = (string)choice.Header;
+        choice.Header = null;
+        AutomationProperties.SetName(choice, label);
+        choice.MinWidth = 156;
+        return WithActions(SettingLabel(icon, label), choice, 284);
+    }
+
+    private Grid ProtectionSetting(FrameworkElement icon, Func<Task> change, Func<Task> lockNow, string hint = "")
+    {
+        var enabled = state.Bool("hello");
+        var hello = Identify(ActionButton(enabled ? T("关闭", "Disable") : T("启用", "Enable"), change), "HelloProtection");
+        Label(hello, HelloAction);
+        hello.MinWidth = 104;
+        var actions = Row(hello);
+        actions.VerticalAlignment = VerticalAlignment.Center;
+        if (hint.Length != 0) actions.HorizontalAlignment = HorizontalAlignment.Right;
+        if (enabled)
+            actions.Children.Add(Identify(ActionButton(T("立即锁定", "Lock now"), lockNow), "LockNow"));
+        var label = SettingLabel(icon, T("Windows Hello 登录保护", "Windows Hello sign-in protection"), hint);
+        var breakpoint = enabled ? (english ? 452 : 400) : 330;
+        return WithActions(label, actions, hint.Length == 0 ? breakpoint : breakpoint + 64);
+    }
+
+    private Grid WelcomeTools(Func<Task> diagnostics, Func<Task> licenses)
+    {
+        Button EntryButton(string label, string glyph, Func<Task> action)
+        {
+            var button = ActionButton(label, action);
+            button.Content = Line((FrameworkElement)button.Content, Glyph(glyph), Glyph("\uE76C", 12));
+            button.HorizontalAlignment = HorizontalAlignment.Stretch;
+            button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            button.MinHeight = 44;
+            return button;
+        }
+        var logs = Identify(EntryButton(T("日志管理", "Diagnostics"), "\uE9F9", diagnostics), "Diagnostics");
+        var notices = Identify(EntryButton(T("许可声明", "Licenses"), "\uE8A5", licenses), "Licenses");
+        var tools = WithActions(logs, notices, 350);
+        tools.ColumnDefinitions[1].Width = new GridLength(1, GridUnitType.Star);
+        return tools;
     }
 
     private async Task WelcomeOptions()
@@ -167,90 +211,149 @@ public sealed partial class MainPage
         int owner = sessionNumber;
         int language = DesktopStorage.GetInt("language", 0), theme = DesktopStorage.GetInt("theme", 0);
         Func<Task>? selected = null;
-        var choices = Stack(Appearance(false));
-        var box = Dialogs.Box(XamlRoot, T("设置", "Settings"), choices, T("完成", "Done"));
+        var choices = Stack();
+        var box = Dialogs.Box(XamlRoot, T("设置", "Settings"), choices, T("完成", "Done"), minWidth: 416);
+        box.Resources["ContentDialogPadding"] = new Thickness(20, 16, 20, 16);
+        box.Resources["ContentDialogTitleMargin"] = new Thickness(0, 0, 0, 8);
+        box.TitleTemplate = (DataTemplate)Application.Current.Resources["ChirpSettingsTitle"];
+        box.CloseButtonStyle = Design("ChirpDialogPrimary");
         Task Pick(Func<Task> command)
         {
             selected = command;
             box.Hide();
             return Task.CompletedTask;
         }
-        if (!state.Bool("locked") && !state.Bool("corrupt") && !state.Bool("reconnecting") && !state.Bool("expired"))
+        void TranslateDialog()
         {
-            choices.Children.Add(HelloButton(() => Pick(ToggleProtection)));
-            if (state.Bool("hello"))
-                choices.Children.Add(ActionButton(T("立即锁定", "Lock now"), () => Pick(() => EndSession("lock"))));
+            if (!box.IsLoaded || owner != sessionNumber || !CanShowDialog || Online) return;
+            language = DesktopStorage.GetInt("language", 0);
+            ApplySettingsAppearance();
+            box.Language = Language;
+            box.Title = T("设置", "Settings");
+            box.CloseButtonText = T("完成", "Done");
+            choices.Children.Clear();
+            Populate();
+            (Microsoft.UI.Xaml.Input.FocusManager.FindFirstFocusableElement(choices) as Control)?.Focus(FocusState.Keyboard);
         }
-        choices.Children.Add(Rule());
-        choices.Children.Add(Row(Identify(ActionButton(T("日志管理", "Diagnostics"), () => Pick(Diagnostics), glyph: "\uE9F9"), "Diagnostics"),
-            Identify(ActionButton(T("许可声明", "Licenses"), () => Pick(Licenses), glyph: "\uE8A5"), "Licenses")));
-        if (CanEraseAccounts)
-            choices.Children.Add(Identify(DestructiveButton(T("清空本机所有账号", "Clear all local accounts"), () => Pick(EraseAll), "\uE74D"), "EraseLocal"));
-        choices.Children.Add(Line(Secondary(VersionText()), trailing: RepositoryLink()));
+        void Populate()
+        {
+            var (languages, themes, tray) = AppearanceControls(TranslateDialog, box);
+            tray.MinWidth = 0;
+            var general = Stack(SettingChoice(WelcomeIcon("\uE774"), languages), SettingChoice(WelcomeIcon("\uE790"), themes),
+                WithActions(SettingLabel(WelcomeIcon("\uE73F"), TrayLabel), tray, 210));
+            general.Spacing = 8;
+            choices.Children.Add(general);
+
+            var accounts = Stack();
+            accounts.Spacing = 8;
+            if (!state.Bool("locked") && !state.Bool("corrupt") && !state.Bool("reconnecting") && !state.Bool("expired"))
+                accounts.Children.Add(ProtectionSetting(WelcomeIcon("\uE72E"), () => Pick(ToggleProtection), () => Pick(() => EndSession("lock"))));
+            if (CanEraseAccounts)
+            {
+                var erase = Identify(DestructiveButton(T("清空全部", "Clear all"), () => Pick(EraseAll)), "EraseLocal");
+                Label(erase, T("清空本机所有账号", "Clear all local accounts"));
+                erase.MinWidth = 104;
+                accounts.Children.Add(WithActions(SettingLabel(WelcomeIcon("\uE77B"), T("本机账号", "Local accounts")), erase, 240));
+            }
+            if (accounts.Children.Count != 0)
+            {
+                choices.Children.Add(Rule());
+                choices.Children.Add(accounts);
+            }
+            choices.Children.Add(Rule());
+            choices.Children.Add(WelcomeTools(() => Pick(Diagnostics), () => Pick(Licenses)));
+            choices.Children.Add(AboutChirpSection(compact: true));
+        }
+        Populate();
         await Dialogs.Show(box);
         RequireSession(owner);
         if (language != DesktopStorage.GetInt("language", 0) || theme != DesktopStorage.GetInt("theme", 0))
             ApplySettingsAppearance();
         if (selected != null) await AtAccess(selected);
     }
+
+    private const double SettingArtSize = 46;
+
+    private static Border SettingTile(string glyph, Tone tone)
+    {
+        var tile = Tile(glyph, tone);
+        tile.Width = tile.Height = SettingArtSize;
+        tile.Padding = new Thickness(0);
+        tile.VerticalAlignment = VerticalAlignment.Center;
+        return tile;
+    }
+
+    private static Border SettingTile(SettingsGull pose) => new()
+    {
+        Style = Design("ChirpInset"), CornerRadius = new CornerRadius(12), Padding = new Thickness(0),
+        Width = SettingArtSize, Height = SettingArtSize, VerticalAlignment = VerticalAlignment.Center,
+        Child = Illustration(pose, SettingArtSize)
+    };
+
+    private static Grid SettingSwitch(FrameworkElement icon, string label, string hint, ToggleSwitch toggle)
+    {
+        toggle.Header = toggle.OnContent = toggle.OffContent = null;
+        toggle.MinWidth = 0;
+        AutomationProperties.SetHelpText(toggle, hint);
+        return Line(SettingLabel(icon, label, hint), trailing: toggle);
+    }
+
+    private Button SettingLink(FrameworkElement icon, string label, Func<Task> open, string hint = "")
+    {
+        var button = QuietButton(label, open);
+        button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        button.Content = Line(SettingLabel(icon, label, hint), trailing: Glyph("\uE76C", 12));
+        if (hint.Length != 0) AutomationProperties.SetHelpText(button, hint);
+        return button;
+    }
+
+    private static StackPanel SettingsGroup(string title, params FrameworkElement[] rows)
+    {
+        var heading = Heading(title, 17);
+        heading.Margin = new Thickness(12, 0, 12, 4);
+        var group = Stack(heading);
+        group.Spacing = 0;
+        foreach (var row in rows)
+        {
+            row.MinHeight = 60;
+            if (row is Grid grid) grid.Padding = new Thickness(12, 4, 12, 4);
+            if (row is Button button) button.Padding = new Thickness(11, 3, 11, 3);
+            group.Children.Add(row);
+        }
+        return group;
+    }
+
     private ScrollViewer SettingsView()
     {
-        var protection = state.Bool("hello") ?
-            T("所有站点的身份都受 Windows Hello 保护。注销或 Windows 锁屏时会重新上锁。", "Windows Hello protects your saved identities. Signing out or locking Windows locks them again.") :
-            T("本机身份使用当前 Windows 用户的数据保护。可额外启用 Windows Hello。", "Saved identities use Windows user data protection. Add Windows Hello for another check.");
-        var actions = Row(HelloButton(ToggleProtection), Identify(ActionButton(T("退出登录", "Sign out"), ConfirmLogout, glyph: "\uE8A7"), "SettingsSignOut"));
-        if (state.Bool("hello")) actions.Children.Add(ActionButton(T("立即锁定", "Lock now"), () => EndSession("lock")));
-        var launchToggle = LaunchOption();
-        launchToggle.Header = null;
-        var keys = Stack();
-        void Key(string shortcut, string description)
-        {
-            var caps = Row();
-            foreach (var key in shortcut.Split(" + ", StringSplitOptions.None))
-            {
-                var cap = new Border
-                {
-                    Style = Design("ChirpPanel"), CornerRadius = new CornerRadius(6),
-                    BorderThickness = new Thickness(1, 1, 1, 2), Padding = new Thickness(9, 4, 9, 4),
-                    Child = Text(key, 13, "ChirpHeading")
-                };
-                caps.Children.Add(cap);
-            }
-            keys.Children.Add(WithActions(Text(description), caps, 400));
-        }
-        Key("Ctrl + 1 / 2 / 3 / 4", T("房间、当前通话、好友、我的账号", "Rooms, call, friends, my account"));
-        Key("Ctrl + ,", T("打开设置", "Open settings"));
-        Key("Ctrl + F", T("搜索", "Find"));
-        Key("Ctrl + Alt + I", T("房间详情", "Room details"));
-        Key("Ctrl + Enter", T("静音加入或切换房间", "Join muted or switch rooms"));
-        Key("Ctrl + Shift + M / D", T("麦克风、收听", "Microphone, listening"));
-        Key("Ctrl + Shift + B / C", T("展开或收起聊天、写消息", "Toggle chat, write message"));
-        Key("Ctrl + Shift + L", T("离开房间", "Leave room"));
-        var shortcutLabel = T("键盘快捷键", "Keyboard shortcuts");
-        var shortcuts = Identify(RecordDetails(shortcutLabel, Line(Heading(shortcutLabel, 16), Tile("\uE765", Tone.Iris)), keys, false), "KeyboardShortcuts");
-        var sound = Line(Caption(T("声音与麦克风", "Sound and microphone"),
-            T("选择设备、调节语音激活和提示音，或试听麦克风。", "Choose devices, adjust voice activation and cues or test the mic."), 19), Illustration(Gull.Music, 84));
-        var audioButton = Identify(ActionButton(T("调整声音", "Sound settings"), AudioOptions, true, "\uE9E9"), "OpenAudio");
-        audioButton.MinHeight = 44;
-        var storage = Line(Caption(T("存储与诊断", "Storage and diagnostics"),
-            T("离房时清除附件缓存。日志默认关闭，可单独导出或清除。", "Room files are cleared on leave. Logging is off by default. Export or clear logs separately.")),
-            Tile("\uE838", Tone.Amber));
-        var tools = Row(Identify(ActionButton(T("附件缓存", "Attachment cache"), CacheOptions, glyph: "\uE8B7"), "SettingsCache"),
-            Identify(ActionButton(T("日志管理", "Diagnostics"), Diagnostics, glyph: "\uE9F9"), "Diagnostics"));
-        tools.VerticalAlignment = VerticalAlignment.Center;
-        return Article(Heading(T("设置", "Settings"), 30),
-            Card(WithActions(sound, audioButton, english ? 590 : 495)),
-            Card(Line(Heading(T("外观与窗口", "Appearance and window"), 17), Tile("\uE790", Tone.Iris)), Appearance(true)),
-            Card(Line(Caption(T("登录保护", "Sign-in protection"), protection, 17), Tile("\uE72E", Tone.Mint)), actions, Rule(),
-                Line(Caption(LaunchLabel, LaunchHint, 14), trailing: launchToggle)),
-            Card(WithActions(storage, tools, english ? 770 : 640)),
-            shortcuts,
-            Card(Line(Caption(T("本机身份", "Local identities"),
-                T("退出登录后，可在登录页的「设置」中清空所有站点的本机账号。日志和已导出的文件会保留。",
-                    "Sign out, then open Settings on the sign-in screen to clear local accounts for all sites. Logs and exported files are kept.")), Tile("\uE77B"))),
-            Card(Line(Heading(VersionText(), 16), Thumbnail(Coast.Tide, 42), RepositoryLink()),
-                Row(Identify(ActionButton(T("许可声明", "Licenses"), Licenses, glyph: "\uE8A5"), "Licenses"),
-                    Identify(ActionButton(T("退出 Chirp", "Exit Chirp"), App.Quit, glyph: "\uE7E8"), "ExitApp"))));
+        var (language, theme, tray) = AppearanceControls(ApplySettingsAppearance);
+        var general = SettingsGroup(T("常规", "General"),
+            SettingChoice(SettingTile("\uE774", Tone.Blue), language),
+            SettingChoice(SettingTile("\uE790", Tone.Iris), theme),
+            Identify(SettingLink(SettingTile(SettingsGull.Microphone), T("声音与麦克风", "Sound and microphone"), AudioOptions,
+                T("切换设备、试听麦克风、调整提示音", "Choose devices, test your mic and adjust alerts")), "OpenAudio"));
+
+        var signIn = SettingsGroup(T("窗口与登录", "Window and sign-in"),
+            SettingSwitch(SettingTile("\uE73F", Tone.Mint), TrayLabel,
+                T("保留通话并将麦克风静音", "Stay in the call with your mic muted"), tray),
+            SettingSwitch(SettingTile("\uE77B", Tone.Amber), LaunchLabel,
+                T("账号已在其他设备登录时跳过", "Skip if signed in on another device"), LaunchOption()),
+            ProtectionSetting(SettingTile(SettingsGull.Key), ToggleProtection, () => EndSession("lock"), state.Bool("hello")
+                ? T("退出登录或锁屏时锁定本机所有账号", "Lock all saved accounts on sign-out or screen lock")
+                : T("为本机所有账号增加身份验证", "Require verification for all saved accounts")));
+
+        var tools = SettingsGroup(T("存储与支持", "Storage and support"),
+            Identify(SettingLink(SettingTile(SettingsGull.Folder), T("附件缓存", "Attachment cache"), CacheOptions,
+                T("离开房间时自动清除", "Cleared when you leave the room")), "SettingsCache"),
+            Identify(SettingLink(SettingTile(SettingsGull.Journal), T("日志管理", "Diagnostics"), Diagnostics,
+                T("默认关闭，可导出或清除日志", "Logging is off by default. Export or clear logs here.")), "Diagnostics"),
+            Identify(SettingLink(SettingTile("\uE8A5", Tone.Rose), T("许可声明", "Licenses"), Licenses), "Licenses"));
+
+        var signOut = Identify(ActionButton(T("退出登录", "Sign out"), ConfirmLogout, glyph: "\uE8A7"), "SettingsSignOut");
+        signOut.HorizontalAlignment = HorizontalAlignment.Right;
+        var footer = WithActions(Secondary(SettingsSignOutHint), signOut, english ? 410 : 300);
+        footer.Margin = new Thickness(12, 4, 12, 0);
+        return Article(Heading(SystemSettingsTitle, 30),
+            Card(general, Rule(), signIn, Rule(), tools, AboutChirpSection(compact: true), footer));
     }
     private async Task Diagnostics()
     {

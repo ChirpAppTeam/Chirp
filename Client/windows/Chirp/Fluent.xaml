@@ -67,22 +67,17 @@
       <SolidColorBrush x:Key="NavigationViewItemForegroundSelected" Color="#104F9B"/>
       <SolidColorBrush x:Key="ButtonForegroundDisabled" Color="#758398"/>
       <StaticResource x:Key="SubtleButtonForegroundDisabled" ResourceKey="ButtonForegroundDisabled"/>
-      <StaticResource x:Key="AppBarButtonForegroundDisabled" ResourceKey="ButtonForegroundDisabled"/>
       <SolidColorBrush x:Key="ButtonBackground" Color="#F3F7FD"/>
       <StaticResource x:Key="ComboBoxBackground" ResourceKey="ButtonBackground"/>
       <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#E6EFFB"/>
       <StaticResource x:Key="ComboBoxBackgroundPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
       <StaticResource x:Key="SubtleButtonBackgroundPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="AppBarButtonBackgroundPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
       <StaticResource x:Key="SubtleButtonForegroundPointerOver" ResourceKey="NavigationViewItemForegroundSelected"/>
-      <StaticResource x:Key="AppBarButtonForegroundPointerOver" ResourceKey="NavigationViewItemForegroundSelected"/>
       <StaticResource x:Key="NavigationViewItemBackgroundPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
       <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#D7E7FA"/>
       <StaticResource x:Key="ComboBoxBackgroundPressed" ResourceKey="ButtonBackgroundPressed"/>
       <StaticResource x:Key="SubtleButtonBackgroundPressed" ResourceKey="ButtonBackgroundPressed"/>
-      <StaticResource x:Key="AppBarButtonBackgroundPressed" ResourceKey="ButtonBackgroundPressed"/>
       <StaticResource x:Key="SubtleButtonForegroundPressed" ResourceKey="NavigationViewItemForegroundSelected"/>
-      <StaticResource x:Key="AppBarButtonForegroundPressed" ResourceKey="NavigationViewItemForegroundSelected"/>
       <StaticResource x:Key="NavigationViewItemBackgroundPressed" ResourceKey="ButtonBackgroundPressed"/>
       <SolidColorBrush x:Key="ButtonForeground" Color="#1B395D"/>
       <StaticResource x:Key="ButtonForegroundPointerOver" ResourceKey="ButtonForeground"/>
@@ -188,22 +183,17 @@
       <SolidColorBrush x:Key="NavigationViewItemForegroundSelected" Color="#C5E2FF"/>
       <SolidColorBrush x:Key="ButtonForegroundDisabled" Color="#8194AD"/>
       <StaticResource x:Key="SubtleButtonForegroundDisabled" ResourceKey="ButtonForegroundDisabled"/>
-      <StaticResource x:Key="AppBarButtonForegroundDisabled" ResourceKey="ButtonForegroundDisabled"/>
       <SolidColorBrush x:Key="ButtonBackground" Color="#26384F"/>
       <StaticResource x:Key="ComboBoxBackground" ResourceKey="ButtonBackground"/>
       <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#304561"/>
       <StaticResource x:Key="ComboBoxBackgroundPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
       <StaticResource x:Key="SubtleButtonBackgroundPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
-      <StaticResource x:Key="AppBarButtonBackgroundPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
       <StaticResource x:Key="SubtleButtonForegroundPointerOver" ResourceKey="NavigationViewItemForegroundSelected"/>
-      <StaticResource x:Key="AppBarButtonForegroundPointerOver" ResourceKey="NavigationViewItemForegroundSelected"/>
       <StaticResource x:Key="NavigationViewItemBackgroundPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
       <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#395273"/>
       <StaticResource x:Key="ComboBoxBackgroundPressed" ResourceKey="ButtonBackgroundPressed"/>
       <StaticResource x:Key="SubtleButtonBackgroundPressed" ResourceKey="ButtonBackgroundPressed"/>
-      <StaticResource x:Key="AppBarButtonBackgroundPressed" ResourceKey="ButtonBackgroundPressed"/>
       <StaticResource x:Key="SubtleButtonForegroundPressed" ResourceKey="NavigationViewItemForegroundSelected"/>
-      <StaticResource x:Key="AppBarButtonForegroundPressed" ResourceKey="NavigationViewItemForegroundSelected"/>
       <StaticResource x:Key="NavigationViewItemBackgroundPressed" ResourceKey="ButtonBackgroundPressed"/>
       <SolidColorBrush x:Key="ButtonForeground" Color="#E5EFFF"/>
       <StaticResource x:Key="ButtonForegroundPointerOver" ResourceKey="ButtonForeground"/>
@@ -250,7 +240,9 @@
   <CornerRadius x:Key="ControlCornerRadius">9</CornerRadius>
   <CornerRadius x:Key="OverlayCornerRadius">16</CornerRadius>
   <CornerRadius x:Key="ListViewItemCornerRadius">12</CornerRadius>
-  <CornerRadius x:Key="NavigationViewContentGridCornerRadius">18,0,0,0</CornerRadius>
+  <CornerRadius x:Key="NavigationViewContentGridCornerRadius">0</CornerRadius>
+  <Thickness x:Key="NavigationViewContentGridBorderThickness">0</Thickness>
+  <Thickness x:Key="NavigationViewMinimalContentGridBorderThickness">0</Thickness>
   <x:Double x:Key="NavigationViewItemOnLeftMinHeight">44</x:Double>
   <x:Double x:Key="TextControlThemeMinHeight">38</x:Double>
   <x:Double x:Key="ComboBoxMinHeight">38</x:Double>

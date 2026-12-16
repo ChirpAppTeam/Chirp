@@ -116,7 +116,7 @@ struct RoomRotationDetails: View {
         }
         .padding(.horizontal, 20).padding(.vertical, 15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ChirpTheme.chatCanvas, in: Rectangle())
+        .background(ChirpTheme.roomDetailCanvas, in: Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("room-encryption-coverage")
     }

@@ -11,6 +11,7 @@
   <Import Project="BehaviorSources.props" />
   <ItemGroup>
     <Compile Remove="CoreChecks/**/*.cs" />
+    <Compile Include="../Chirp/ChatKeyboard.cs" Link="ChatKeyboard.cs" />
     <Compile Include="../Chirp/WindowsHelloLoginKey.cs" Link="WindowsHelloLoginKey.cs" />
     <Compile Include="../Chirp/UninstallData.cs" Link="UninstallData.cs" />
     <Compile Include="../Chirp/Images.cs" Link="Images.cs" />

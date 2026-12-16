@@ -123,21 +123,45 @@ func TestApplicationRecovery(t *testing.T) {
 		t.Fatal("unexpected corrected application")
 	}
 	if err := e.forgetPending(t.Context(), sel); !errors.Is(err, failure("ACTIVATION_REQUIRED")) {
-		t.Fatal("discarded a pending first activation", err)
+		t.Fatal("discarded a pending first activation without explicit confirmation", err)
+	}
+	old := sel
+	old.Action = "discard-pending-registration"
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := e.forgetPending(cancelled, old); err == nil {
+		t.Fatal("discarded registration when the receipt could not be checked")
 	}
 	adminWrite(t, owner, adminForm{Action: "reject", Request: sel.Request, Fingerprint: sel.Fingerprint})
 	r = invoke(t, e, "requestAgain", sel)
-	if r["request"] == sel.Request || r["state"] != "pending" || r["fingerprint"] != sel.Fingerprint || r["name"] != "南海" {
-		t.Fatal("did not start a new application after an administrative rejection")
+	if r["request"] != sel.Request || r["state"] != "rejected" || r["fingerprint"] != sel.Fingerprint || r["name"] != "南海" {
+		t.Fatal("resubmission changed a rejected application")
 	}
-	sel.Request = r["request"].(string)
+	reload(false)
+	if rows := invoke(t, owner, "admin", arguments{})["requests"].([]obj); len(rows) != 0 {
+		t.Fatal("rejected request reappeared in the approval queue")
+	}
+	invoke(t, e, "discardPending", sel)
+	en = invoke(t, e, "prepareIdentity", arguments{Action: "register", Name: "南海", Secret: password})
+	sel = arguments{Request: en["request"].(string), Account: en["account"].(string), Device: en["id"].(string), Fingerprint: en["fingerprint"].(string)}
+	invoke(t, e, "readBack", arguments{Data: en["data"].([]byte), Request: sel.Request, Secret: password})
+	invoke(t, e, "submitIdentity", sel)
+	if err := e.forgetPending(t.Context(), old); !errors.Is(err, changed) {
+		t.Fatal("a stale confirmation targeted a new registration", err)
+	}
+	// The administrator approves while the discard dialog is open.
+	confirmed := sel
+	confirmed.Action = "discard-pending-registration"
 	adminWrite(t, owner, adminForm{Action: "approve", Request: sel.Request, Fingerprint: sel.Fingerprint})
-	if err := e.forgetPending(t.Context(), sel); !errors.Is(err, failure("ACTIVATION_REQUIRED")) {
+	if r = invoke(t, e, "requestAgain", sel); r["state"] != "approved" || r["request"] != sel.Request {
+		t.Fatal("resubmission changed an approved application")
+	}
+	if err := e.forgetPending(t.Context(), confirmed); !errors.Is(err, failure("ACTIVATION_REQUIRED")) {
 		t.Fatal("discarded an approved first activation", err)
 	}
 	invoke(t, e, "login", sel)
 	if e.l == nil {
-		t.Fatal("corrected application did not activate")
+		t.Fatal("approved application did not activate")
 	}
 }
 

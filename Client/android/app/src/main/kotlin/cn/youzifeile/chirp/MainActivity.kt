@@ -1,11 +1,11 @@
 package cn.youzifeile.chirp
 
+import android.app.ActivityManager.TaskDescription
 import android.app.LocaleManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -38,12 +38,18 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (model.state.value.checkingOnWake) taskPreview.checkingOnWake(true)
         model.enterForeground { cipher -> authenticateLogin(this, cipher) }
-        taskPreview.update()
+        taskPreview.setActive(true)
     }
 
     override fun onPause() {
+        taskPreview.setActive(false)
         model.leaveForeground()
         super.onPause()
+    }
+
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        taskPreview.setActive(isTopResumedActivity)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -96,12 +102,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Launchers may request a placeholder before the first covered frame is available.
+        setTaskDescription(TaskDescription.Builder()
+            .setLabel(getString(R.string.app_name))
+            .setIcon(R.drawable.chirp_locked_mark)
+            .setBackgroundColor(getColor(R.color.chirp_welcome_sky))
+            .build())
+        // FLAG_SECURE also suppresses the lock artwork. Permit Recents to capture only
+        // the committed cover, and turn it off before restoring any private window.
         setRecentsScreenshotEnabled(false)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         window.isNavigationBarContrastEnforced = false
         model = app.modelForTask(taskId)
-        taskPreview = TaskPreview(window.decorView)
+        taskPreview = TaskPreview(window.decorView, ::setRecentsScreenshotEnabled)
         receive(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {

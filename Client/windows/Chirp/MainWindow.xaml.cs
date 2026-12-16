@@ -38,11 +38,9 @@ public sealed partial class MainWindow : Window
     internal MainPage Page { get; }
     internal bool IsForeground { get; private set; }
 
-    internal bool CustomCaption { get; private set; }
+    internal double CaptionHeight => CaptionDragRegion.Visibility == Visibility.Visible ? CaptionDragRegion.Height : 0;
 
-    internal void SetWorkspaceChrome(bool inWorkspace) => AppTitleBar.IsPaneToggleButtonVisible = inWorkspace;
-
-    private void OnPaneToggleRequested(Microsoft.UI.Xaml.Controls.TitleBar sender, object args) => Page.TogglePane();
+    internal void SetCaptionLeftInset(double width) => CaptionDragRegion.Margin = new Thickness(width, 0, 0, 0);
 
     public MainWindow()
     {
@@ -56,15 +54,18 @@ public sealed partial class MainWindow : Window
         {
             SystemBackdrop = new Microsoft.UI.Xaml.Media.MicaBackdrop();
         }
-        CustomCaption = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) && AppWindowTitleBar.IsCustomizationSupported();
-        if (CustomCaption)
+        if (AppWindowTitleBar.IsCustomizationSupported())
         {
             ExtendsContentIntoTitleBar = true;
-            SetTitleBar(AppTitleBar);
-            ChromeRoot.ActualThemeChanged += (_, _) => MatchCaptionTheme();
-            MatchCaptionTheme();
+            CaptionDragRegion.Visibility = Visibility.Visible;
+            SetTitleBar(CaptionDragRegion);
+            // Windows 10 supports extending the title bar but controls the caption button colors.
+            if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
+            {
+                ChromeRoot.ActualThemeChanged += (_, _) => MatchCaptionTheme();
+                MatchCaptionTheme();
+            }
         }
-        else AppTitleBar.Visibility = Visibility.Collapsed;
         AppWindow.SetIcon(AppIconPath);
         hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         FitWindow(GetDpiForWindow(hwnd), initial: true);
@@ -107,6 +108,8 @@ public sealed partial class MainWindow : Window
         var dark = ChromeRoot.ActualTheme == ElementTheme.Dark;
         var contrast = new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast;
         var ink = dark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
+        title.ButtonBackgroundColor = contrast ? null : Microsoft.UI.Colors.Transparent;
+        title.ButtonInactiveBackgroundColor = contrast ? null : Microsoft.UI.Colors.Transparent;
         title.ButtonForegroundColor = contrast ? null : ink;
         title.ButtonInactiveForegroundColor = contrast ? null : Windows.UI.Color.FromArgb(165, ink.R, ink.G, ink.B);
         title.ButtonHoverForegroundColor = contrast ? null : ink;

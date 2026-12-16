@@ -55,6 +55,19 @@ class BrandMarkTest {
         }
     }
 
+    @Test fun taskMarkIncludesTheLockInTheLowerRightCorner() {
+        val activity = compose.activity
+        val mark = checkNotNull(activity.getDrawable(R.drawable.chirp_locked_mark)).toBitmap(200, 200)
+        verifyColor("Task icon", mark)
+        val badge = IntArray(48 * 48)
+        mark.getPixels(badge, 0, 48, 134, 134, 48, 48)
+        val accent = activity.getColor(R.color.chirp_accent_light)
+        val background = badge.count { it == accent }
+        val lock = badge.count { it == Color.WHITE }
+        assertTrue("Missing lock background ($background pixels)", background > 800)
+        assertTrue("Missing white lock ($lock pixels)", lock > 180)
+    }
+
     private fun verifyColor(name: String, bitmap: Bitmap) {
         val pixels = IntArray(bitmap.width * bitmap.height)
         bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)

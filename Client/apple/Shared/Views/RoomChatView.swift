@@ -87,10 +87,16 @@ struct RoomChatMessageRow: View, Equatable {
                     Text(verbatim: message.text)
                         #if os(macOS)
                         .font(.system(size: 14)).lineSpacing(3)
-                        .foregroundStyle(isOwn ? ChirpTheme.onAccent : ChirpTheme.ink)
+                        .foregroundStyle(ChirpTheme.ink)
                         .textSelection(.enabled)
                         .padding(.horizontal, 14).padding(.vertical, 10)
-                        .background(isOwn ? ChirpTheme.chatOwnBubble : ChirpTheme.surfaceSubtle, in: bubbleShape)
+                        .background(ChirpTheme.surface, in: bubbleShape)
+                        .overlay {
+                            bubbleShape
+                                .strokeBorder(isOwn ? ChirpTheme.chatOwnBubble.opacity(0.4) : ChirpTheme.separator,
+                                              lineWidth: isOwn ? 1 : 0.6)
+                                .allowsHitTesting(false)
+                        }
                         #else
                         .font(.body).lineSpacing(2)
                         .foregroundStyle(isOwn ? ChirpTheme.onAccent : ChirpTheme.ink)
@@ -250,6 +256,10 @@ struct RoomChatComposer: View {
     }
 
     #if os(macOS)
+    static let returnKeys: Set<KeyEquivalent> = [
+        .return, KeyEquivalent(Character(NSEvent.SpecialKey.enter.unicodeScalar))
+    ]
+
     static func handleReturn(modifiers: EventModifiers, editor: NSTextView?, send: () -> Void) -> KeyPress.Result {
         // An input method can clear marked text before onSubmit runs. Decide
         // while the key is still being handled, before the editor commits it.
@@ -415,7 +425,7 @@ struct RoomChatComposer: View {
                 .autocorrectionDisabled()
                 .disabled(!canEdit)
                 #if os(macOS)
-                .onKeyPress(.return, phases: .down) { key in
+                .onKeyPress(keys: Self.returnKeys, phases: .down) { key in
                     Self.handleReturn(modifiers: key.modifiers, editor: NSApp.keyWindow?.firstResponder as? NSTextView) {
                         call.sendChat(to: audience)
                     }
@@ -462,7 +472,7 @@ struct RoomChatComposer: View {
         }
         #if os(macOS)
         .padding(6)
-        .background(canEdit ? ChirpTheme.canvas : ChirpTheme.disabledBackground, in: .rect(cornerRadius: 14))
+        .background(canEdit ? ChirpTheme.surface : ChirpTheme.disabledBackground, in: .rect(cornerRadius: 14))
         .chirpInputOutline(radius: 14, focused: draftFocused && canEdit, invalid: invalid && canEdit)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: draftFocused)
         #endif
@@ -783,13 +793,11 @@ struct RoomChatPanel: View {
             RoomChatComposer(call: call, compact: compact, draftFocused: $draftFocused)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
+                #if os(iOS)
                 .background(ChirpTheme.surface)
+                #endif
         }
-        #if os(macOS)
-        .background(ChirpTheme.surface)
-        #else
         .background(ChirpTheme.chatCanvas)
-        #endif
     }
 }
 
@@ -971,7 +979,6 @@ private struct MacChatHistoryFooter: ViewModifier {
                 .accessibilityIdentifier("room-chat-latest")
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity)
-                .background(ChirpTheme.surface)
                 .overlay(alignment: .top) { Divider() }
             }
         }

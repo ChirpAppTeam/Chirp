@@ -1,5 +1,11 @@
 using System.Runtime.InteropServices;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Windows.Graphics;
 
 namespace Chirp;
 
@@ -10,6 +16,8 @@ public sealed partial class MainWindow
     private const uint TrayId = 1;
     private const uint NimAdd = 0, NimModify = 1, NimDelete = 2, NimSetFocus = 3, NimSetVersion = 4;
     private DispatcherQueueTimer? trayRetry;
+    private Window? trayHost;
+    private MenuFlyout? trayMenu;
     private bool trayAvailable;
 
     private NotifyIconData TrayData() => new()
@@ -54,6 +62,8 @@ public sealed partial class MainWindow
     private void RemoveTrayIcon()
     {
         trayRetry?.Stop();
+        trayHost?.Close();
+        trayHost = null;
         var icon = TrayData();
         Shell_NotifyIcon(NimDelete, ref icon);
     }
@@ -67,43 +77,96 @@ public sealed partial class MainWindow
                 BringToFront();
                 break;
             case 0x007B: // WM_CONTEXTMENU, including keyboard invocation
-                ShowTrayMenu();
+                DispatcherQueue.TryEnqueue(ShowTrayMenu);
                 break;
         }
     }
 
+    private Window CreateTrayHost()
+    {
+        // The main XamlRoot may be hidden, minimized or on another monitor.
+        // Give the flyout its own anchor at the shell icon without restoring Chirp.
+        var root = new Border();
+        var host = new Window { Content = root, Title = "Chirp" };
+        var presenter = OverlappedPresenter.CreateForContextMenu();
+        presenter.IsAlwaysOnTop = true;
+        presenter.SetBorderAndTitleBar(false, false);
+        host.AppWindow.SetPresenter(presenter);
+        host.AppWindow.IsShownInSwitchers = false;
+        // The first Activate returns before the anchor has a XamlRoot.
+        root.Loaded += (_, _) =>
+        {
+            if (!App.Exiting && trayMenu is { IsOpen: false } menu) menu.ShowAt(root);
+        };
+        host.Activated += (_, args) =>
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated) trayMenu?.Hide();
+        };
+        host.AppWindow.Closing += (_, args) =>
+        {
+            if (App.Exiting) return;
+            args.Cancel = true;
+            trayMenu?.Hide();
+        };
+        return host;
+    }
+
     private void ShowTrayMenu()
     {
+        if (App.Exiting || trayMenu != null) return;
         var id = new NotifyIconIdentifier { Size = (uint)Marshal.SizeOf<NotifyIconIdentifier>(), Window = hwnd, Id = TrayId };
         System.Drawing.Point anchor;
         if (Shell_NotifyIconGetRect(ref id, out var bounds) >= 0)
-            anchor = new(bounds.Right, bounds.Top);
+            anchor = new(bounds.Right - 1, bounds.Top);
         else if (!GetCursorPos(out anchor)) return;
 
-        const uint exit = 1, open = 2, mute = 3;
-        const uint rightButton = 2, rightAlign = 8, bottomAlign = 0x20, noNotify = 0x80, returnCommand = 0x100;
-        const uint flags = rightButton | rightAlign | bottomAlign | noNotify | returnCommand;
-        var menu = CreatePopupMenu();
-        if (menu == 0) return;
-        try
+        var host = trayHost ??= CreateTrayHost();
+        var root = (FrameworkElement)host.Content;
+        root.Language = Page.Language;
+        root.RequestedTheme = ChromeRoot.RequestedTheme;
+        var menu = new MenuFlyout
         {
-            if (!AppendMenu(menu, 0, open, Page.TrayOpenLabel)) return;
-            if (Page.CanMute) AppendMenu(menu, 0, mute, Page.TrayMuteLabel);
-            AppendMenu(menu, 0x800, 0, "");
-            if (!AppendMenu(menu, 0, exit, Page.TrayExitLabel)) return;
-            SetForegroundWindow(hwnd);
-            var command = TrackPopupMenu(menu, flags, anchor.X, anchor.Y, 0, hwnd, 0);
-            PostMessage(hwnd, 0, 0, 0); // Let the next tray menu dismiss normally.
-            if (command == exit) RequestQuit();
-            else if (command == open) BringToFront();
-            else if (command == mute) Page.MuteLocally();
-            else
+            ShouldConstrainToRootBounds = false, Placement = FlyoutPlacementMode.TopEdgeAlignedRight,
+            MenuFlyoutPresenterStyle = (Style)Application.Current.Resources["ChirpTrayMenu"]
+        };
+        Action? selected = null;
+        void AddItem(string name, string text, IconElement icon, Action command)
+        {
+            var item = new MenuFlyoutItem { Text = text, Icon = icon, MinHeight = 36 };
+            AutomationProperties.SetAutomationId(item, name);
+            item.Click += (_, _) => selected = command;
+            menu.Items.Add(item);
+        }
+        AddItem("TrayOpen", Page.TrayOpenLabel, new BitmapIcon
+        {
+            UriSource = new Uri("ms-appx:///Assets/App.png"), ShowAsMonochrome = false
+        }, BringToFront);
+        if (Page.CanMute) AddItem("TrayMute", Page.TrayMuteLabel, new FontIcon { Glyph = "\uEC54" }, Page.MuteLocally);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        AddItem("TrayExit", Page.TrayExitLabel, new FontIcon
+        {
+            Glyph = "\uE7E8", Style = (Style)Application.Current.Resources["ChirpRoseIcon"]
+        }, RequestQuit);
+
+        var handle = WinRT.Interop.WindowNative.GetWindowHandle(host);
+        menu.Closed += (_, _) =>
+        {
+            trayMenu = null;
+            if (App.Exiting) return;
+            var returnFocus = GetForegroundWindow() == handle;
+            host.AppWindow.Hide();
+            if (selected != null) selected();
+            else if (returnFocus)
             {
                 var icon = TrayData();
                 Shell_NotifyIcon(NimSetFocus, ref icon);
             }
-        }
-        finally { DestroyMenu(menu); }
+        };
+        trayMenu = menu;
+        host.AppWindow.MoveAndResize(new RectInt32(anchor.X, anchor.Y, 1, 1));
+        host.Activate();
+        SetForegroundWindow(handle);
+        if (root.IsLoaded && !menu.IsOpen) menu.ShowAt(root);
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -142,9 +205,4 @@ public sealed partial class MainWindow
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] private static extern bool DestroyIcon(nint icon);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out System.Drawing.Point point);
-    [DllImport("user32.dll")] private static extern nint CreatePopupMenu();
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenu(nint menu, uint flags, nuint command, string text);
-    [DllImport("user32.dll")] private static extern uint TrackPopupMenu(nint menu, uint flags, int x, int y, int reserved, nint owner, nint rect);
-    [DllImport("user32.dll")] private static extern bool DestroyMenu(nint menu);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool PostMessage(nint hwnd, uint message, nuint wParam, nint lParam);
 }

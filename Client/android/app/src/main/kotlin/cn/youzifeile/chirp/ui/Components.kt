@@ -80,6 +80,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -346,6 +347,7 @@ internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: Strin
     onClick: (() -> Unit)? = null, enabled: Boolean = true, expanded: Boolean? = null,
     destructive: Boolean = false, supportingColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     onClickLabel: String? = null, supportingSelectable: Boolean = false, fullColor: Boolean = false,
+    supportingStyle: TextStyle = MaterialTheme.typography.bodyMedium,
     avatar: (@Composable () -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     val disabledInk = colors.onSurface.copy(alpha = .38f)
@@ -366,7 +368,7 @@ internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: Strin
         content = { Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) },
         supportingContent = supporting?.let { value -> {
             val detail: @Composable () -> Unit = {
-                Text(value, Modifier.padding(top = 2.dp), style = MaterialTheme.typography.bodyMedium)
+                Text(value, Modifier.padding(top = 2.dp), style = supportingStyle)
             }
             if (supportingSelectable) SelectionContainer(content = detail) else detail()
         } },
