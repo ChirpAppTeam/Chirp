@@ -155,11 +155,22 @@ func (m *rtc) run(ctx context.Context, r *admission, conn *http2.ClientConn) err
 	if e != nil {
 		return mediaFailure
 	}
+	// The SFU can acknowledge AddTrack before the SDP exchange finishes.
+	// Register first so a fast answer cannot race the wait for the sender.
+	bound := make(chan struct{})
+	track.OnBind(sync.OnceFunc(func() { close(bound) }))
 	pub, e := local.PublishTrack(track, &lk.TrackPublicationOptions{Name: "Microphone", Source: livekit.TrackSource_MICROPHONE, Encryption: livekit.Encryption_GCM})
 	if e != nil || !microphoneInfo(pub.TrackInfo()) {
 		return mediaFailure
 	}
 	pub.SetMuted(true)
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-time.After(10 * time.Second):
+		return failure("MEDIA_NEGOTIATION_TIMEOUT")
+	case <-bound:
+	}
 	mic := &microphone{pub: pub, track: track}
 	m.mic.Store(mic)
 	defer m.mic.Store(nil)

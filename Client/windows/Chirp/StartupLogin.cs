@@ -5,14 +5,12 @@ namespace Chirp;
 
 public sealed partial class MainPage
 {
-    // Only an untouched launch can use a stored opt-in. A protocol link,
+    // Only an untouched launch can use the saved choice. A protocol link,
     // a user edit or a lock permanently disarms it for this process.
     private readonly LaunchLogin launch = new();
     internal void DisarmLaunch() => launch.Disarm();
     private bool resumingSaved, cancelledSaved;
-    private string LaunchLabel => T("启动时登录上次使用的空闲账号", "Sign in on launch if the last account is idle");
-    private string LaunchHint => T("只使用这台电脑上已保存的设备。不会替换其他登录或自动加入房间。退出登录会关闭此选项。",
-        "Uses this saved device only. Other sign-ins stay active and rooms never reopen automatically. Signing out turns this off.");
+    private string LaunchLabel => T("下次自动登录", "Sign in automatically next time");
 
     private void TryLaunchLogin()
     {
@@ -43,8 +41,8 @@ public sealed partial class MainPage
         catch (ProtocolException) when (cancelledSaved) { }
         catch (ProtocolException e) when (e.Message == "DENIED")
         {
-            Notice(T("无法恢复空闲账号。请检查其他设备的登录状态，或连接站点后手动登录。",
-                "Couldn't resume an idle account. Check other sign-ins or connect to the site to sign in manually."), InfoBarSeverity.Warning);
+            Notice(T("无法继续登录。请检查其他设备的登录状态，或点击「切换服务器或账号」重新连接。",
+                "Couldn't sign in. Check other devices or select “Switch server or account” to reconnect."), InfoBarSeverity.Warning);
         }
         finally
         {

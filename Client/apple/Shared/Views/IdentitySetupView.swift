@@ -288,7 +288,7 @@ struct IdentitySetupView: View {
                 Text("请输入 1 至 80 个字符的单行昵称。").font(helpFont).foregroundStyle(ChirpTheme.danger.foreground)
             }
             #if os(macOS)
-            Text("站内成员可以看到你的昵称。")
+            Text("这台服务器上的其他成员可以看到你的昵称。")
                 .font(helpFont).foregroundStyle(ChirpTheme.secondary)
             #endif
         }

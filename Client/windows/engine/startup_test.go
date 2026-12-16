@@ -12,7 +12,7 @@ func TestColdLaunch(t *testing.T) {
 	a := activeApp(t, g, nil, "Cold launch")
 	ctx := t.Context()
 	if v := invoke(t, a, "state", arguments{}); v["restore"] != false {
-		t.Fatal("auto sign-in must be opt in")
+		t.Fatal("login ignored the disabled automatic sign-in choice")
 	}
 	invoke(t, a, "setLaunch", arguments{Enabled: true})
 

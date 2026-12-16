@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/chirp_privacy_gradient"
+    android:gravity="center"
+    android:importantForAccessibility="noHideDescendants"
+    android:orientation="vertical">
+    <ImageView
+        android:layout_width="84dp"
+        android:layout_height="84dp"
+        android:contentDescription="@null"
+        android:scaleType="fitXY"
+        android:src="@drawable/chirp_locked_mark" />
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:includeFontPadding="false"
+        android:letterSpacing="-0.025"
+        android:text="@string/app_name"
+        android:textColor="@color/chirp_icon_ink"
+        android:textSize="36sp"
+        android:textStyle="bold" />
+</LinearLayout>

@@ -4,20 +4,40 @@ package main
 
 import (
 	"bytes"
+	"slices"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
-// When a preparation is superseded, the same applicant can remain queued
-// across a rotation. A fresh verification or another session starts over.
+// Only one reservation is part of an addition. Keep other applicants'
+// progress separate, including when a member sees several queued requests.
+func (v *snapshot) withFailedAddition() *snapshot {
+	if v.CandidateKind == "add" {
+		for _, w := range v.Waiting {
+			if w.Status == "preparing" && !slices.Contains(v.retrying, w.Entry) {
+				next := *v
+				next.retrying = append(slices.Clone(v.retrying), w.Entry)
+				return &next
+			}
+		}
+	}
+	return v
+}
+
 func orderedSnapshot(s *group.State, received int64, previous *snapshot, entry string) *snapshot {
 	v := newSnapshot(s, received, nil)
-	if previous != nil && bytes.Equal(previous.Session, s.Session) &&
-		len(previous.Waiting) == 1 && previous.Waiting[0].Entry == entry && len(s.Waiting) == 1 && s.Waiting[0].Entry == entry {
-		status := s.Waiting[0].Status
-		v.retrying = (status == "queued" || status == "preparing") &&
-			(previous.retrying || previous.CandidateKind == "add" && previous.Candidate != s.Candidate)
+	if previous == nil || !bytes.Equal(previous.Session, s.Session) || previous.Revision != s.Revision {
+		return v
+	}
+	if previous.Candidate != s.Candidate {
+		previous = previous.withFailedAddition()
+	}
+	formal := find(s.Members, entry) != nil
+	for _, w := range s.Waiting {
+		if (formal || w.Entry == entry) && (w.Status == "queued" || w.Status == "preparing") && slices.Contains(previous.retrying, w.Entry) {
+			v.retrying = append(v.retrying, w.Entry)
+		}
 	}
 	return v
 }
@@ -25,6 +45,10 @@ func orderedSnapshot(s *group.State, received int64, previous *snapshot, entry s
 func newSnapshot(s *group.State, received int64, previous *snapshot) *snapshot {
 	v := &snapshot{State: s, received: received, reservations: []string{}}
 	if previous != nil {
+		// A pure rotation preserves the same requests and verification results.
+		if previous.Revision == s.Revision {
+			v.retrying = previous.retrying
+		}
 		for _, id := range previous.reservations {
 			if find(s.Members, id) == nil {
 				v.reservations = append(v.reservations, id)
@@ -122,6 +146,7 @@ func (r *admission) viewData() obj {
 		}
 		v := row(w.Place)
 		v["status"] = w.Status
+		v["retrying"] = slices.Contains(s.retrying, w.Entry)
 		v["expiring"] = w.Expiring
 		v["remaining"] = max(0, w.ExpiresInMS-(now-s.received))
 		pairs := []obj{}
@@ -152,7 +177,7 @@ func (r *admission) viewData() obj {
 		waiting = append(waiting, v)
 		if w.Entry == r.entry {
 			out["status"] = w.Status
-			v["retrying"] = s.retrying
+			out["retrying"] = v["retrying"]
 		}
 	}
 	out["peers"] = members

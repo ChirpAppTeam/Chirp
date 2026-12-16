@@ -30,6 +30,8 @@ Assets\ChirpKey.png
 Assets\ChirpLog.png
 Assets\Art\Coast.jpg
 Assets\Art\Gulls.png
+Assets\Art\SettingsGulls.png
+Assets\Art\Welcome.png
 Brand\ChirpTidePanorama.jpg
 Brand\ChirpTidePanorama-dark.jpg
 Licenses\Rust.txt

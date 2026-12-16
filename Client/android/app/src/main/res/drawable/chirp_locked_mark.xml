@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android" android:paddingMode="stack">
+    <item android:gravity="fill" android:drawable="@drawable/ic_chirp_avatar" />
+    <item android:gravity="fill">
+        <inset android:insetLeft="58%" android:insetTop="58%">
+            <shape android:shape="oval">
+                <solid android:color="@color/chirp_accent_light" />
+                <stroke android:width="2dp" android:color="@color/chirp_welcome_surface" />
+            </shape>
+        </inset>
+    </item>
+    <item android:gravity="fill">
+        <inset android:insetLeft="67%" android:insetTop="67%"
+            android:insetRight="9%" android:insetBottom="9%" android:drawable="@drawable/ic_lock" />
+    </item>
+</layer-list>

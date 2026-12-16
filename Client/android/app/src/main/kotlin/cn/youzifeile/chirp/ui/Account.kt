@@ -2,6 +2,7 @@
 
 package cn.youzifeile.chirp.ui
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
 import androidx.activity.ComponentActivity
@@ -15,11 +16,14 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import cn.youzifeile.chirp.BuildConfig
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
+
+private const val PROJECT_REPOSITORY_URL = "https://github.com/YouZiFeiLe/Chirp"
 
 @Composable
 internal fun Account(
@@ -137,17 +141,30 @@ private fun PreferenceGroups(
             LocalNetworkRow(activity)
         }
     }
+    AboutChirpSection {
+        try {
+            activity.startActivity(Intent(Intent.ACTION_VIEW, PROJECT_REPOSITORY_URL.toUri())
+                .addCategory(Intent.CATEGORY_BROWSABLE))
+        } catch (_: ActivityNotFoundException) {
+            model.report("BROWSER_MISSING")
+        } catch (_: SecurityException) {
+            model.report("BROWSER_MISSING")
+        }
+    }
+}
+
+@Composable
+private fun AboutChirpSection(openProject: () -> Unit) {
+    val detail = MaterialTheme.typography.bodyMedium
     SettingsGroup(stringResource(R.string.about)) {
-        SettingRow(R.drawable.ic_chirp_avatar, stringResource(R.string.app_name),
-            "${BuildConfig.VERSION_NAME} (${BuildConfig.CLIENT_BUILD}) · " + stringResource(R.string.client_version),
-            supportingSelectable = true, fullColor = true)
+        SettingRow(R.drawable.ic_chirp_avatar, stringResource(R.string.client_version),
+            "${BuildConfig.VERSION_NAME} (${BuildConfig.CLIENT_BUILD})", supportingSelectable = true, fullColor = true,
+            supportingStyle = detail.copy(fontFeatureSettings = "tnum"))
         SettingsDivider()
-        SettingRow(R.drawable.ic_github, stringResource(R.string.project_link), "github.com/YouZiFeiLe/Chirp", onClick = {
-            try {
-                activity.startActivity(Intent(Intent.ACTION_VIEW, "https://github.com/YouZiFeiLe/Chirp".toUri())
-                    .addCategory(Intent.CATEGORY_BROWSABLE))
-            } catch (_: Exception) { model.report("BROWSER_MISSING") }
-        })
+        SettingRow(R.drawable.ic_github, stringResource(R.string.project_link), stringResource(R.string.app_name),
+            onClick = openProject, supportingColor = MaterialTheme.colorScheme.primary,
+            supportingStyle = detail.copy(fontWeight = FontWeight.SemiBold),
+            onClickLabel = stringResource(R.string.view_project_on_github))
     }
 }
 

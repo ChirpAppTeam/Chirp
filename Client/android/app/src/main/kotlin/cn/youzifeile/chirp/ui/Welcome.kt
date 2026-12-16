@@ -121,7 +121,7 @@ private fun SiteRow(site: Site, disconnect: () -> Unit, enabled: Boolean) {
     SettingsGroup {
         SettingRow(R.drawable.ic_lock, site.authority, stringResource(R.string.verified_site), onClick = { details = true })
     }
-    if (details) ChirpDialog({ details = false }, { Text(stringResource(R.string.verified_site)) }, text = {
+    if (details) ChirpDialog({ details = false }, { Text(stringResource(R.string.server_details)) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { SiteDetails(site) }
     }, confirmButton = { TextButton({ details = false }) { Text(stringResource(R.string.close)) } },
         dismissButton = { TextButton({ details = false; disconnect() }, enabled = enabled) { Text(stringResource(R.string.other_site)) } },

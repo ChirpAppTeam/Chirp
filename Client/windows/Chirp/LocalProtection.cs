@@ -85,7 +85,11 @@ public sealed partial class MainPage
         }
         if (closed || stopped) return;
         if (!lockedByOS) AcceptState(next);
-        if (command == "erase") await RemoveLoginKey();
+        if (command == "erase")
+        {
+            applicationReceipts.Clear();
+            await RemoveLoginKey();
+        }
     }
 
     private async Task RemoveLoginKey()
@@ -191,7 +195,7 @@ public sealed partial class MainPage
         var on = state.Bool("hello");
         if (!await Ask(T("Windows Hello 登录保护", "Windows Hello sign-in protection"),
             Text(on ? T("关闭后，此 Windows 用户无需再次验证即可使用本机保存的所有身份。", "This Windows user will be able to open all saved identities without a new verification.") :
-                T("为本机所有站点的身份加锁。请先确认有其他设备或可用的恢复文件。重置 Windows Hello 可能导致本机身份无法解锁。", "Lock identities for all sites on this PC. First check that you have another device or a working recovery file. Resetting Windows Hello can make local identities inaccessible.")),
+                T("为所有服务器的本机身份加锁。请先确认有其他设备或可用的恢复文件。重置 Windows Hello 可能导致本机身份无法解锁。", "Lock identities for all servers on this PC. First check that you have another device or a working recovery file. Resetting Windows Hello can make local identities inaccessible.")),
             on ? T("验证并关闭", "Verify and disable") : T("验证并启用", "Verify and enable"), true)) return;
         await WithHello(on ? "disable" : "enable");
         if (section == "settings") Navigate("settings", true);
@@ -200,7 +204,8 @@ public sealed partial class MainPage
     {
         if (!Online) return;
         var owner = sessionNumber;
-        var detail = Stack(Text(T("本机将保留账号身份，并关闭启动时自动登录。", "Your identity stays on this PC. Automatic sign-in on launch will be turned off.")));
+        var detail = Stack(Text(section == "settings" ? SettingsSignOutHint :
+            T("本机将保留账号身份，并关闭启动时自动登录。", "Your identity stays on this PC. Automatic sign-in on launch will be turned off.")));
         if (call != null) detail.Children.Insert(0, Text(LeaveWarning()));
         var title = call == null ? T("退出登录？", "Sign out?") : T("离房并退出登录？", "Leave and sign out?");
         if (!await Ask(title, detail, T("退出登录", "Sign out"), danger: true)) return;
@@ -215,8 +220,8 @@ public sealed partial class MainPage
         if (!CanEraseAccounts) return;
         var owner = sessionNumber;
         var entry = new TextBox { Header = T("请输入 Chirp 确认清空", "Type Chirp to confirm"), MaxLength = 5 };
-        var warning = Text(T("所有站点的本机身份、连接记录、待审申请和待领取的配对将被删除。未激活的注册可能无法恢复。站点上的设备、另存的文件和诊断日志仍保留。",
-            "This deletes saved identities, site records, applications and pending pairings for every site on this PC. An unactivated account may be lost. Registered devices, exported files and diagnostics are kept."));
+        var warning = Text(T("这会清空本机上所有服务器的身份、连接记录、待审申请和待领取的配对。未激活的注册可能无法恢复。服务器上的设备登记、另存的文件和诊断日志仍会保留。",
+            "This deletes local identities, connection records, applications and pending pairings for all servers on this PC. An unactivated account may be lost. Registered devices, exported files and diagnostics are kept."));
         var box = Dialogs.Box(XamlRoot, T("清空本机所有账号", "Clear all local accounts"), Stack(warning, entry),
             T("取消", "Cancel"), T("永久清空", "Clear permanently"), false, danger: true);
         box.IsPrimaryButtonEnabled = false;

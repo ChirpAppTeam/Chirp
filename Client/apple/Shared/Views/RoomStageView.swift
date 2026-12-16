@@ -87,7 +87,7 @@ struct RoomStageView: View {
                     .padding(.horizontal, 16).padding(.bottom, 12)
                     .background(ChirpTheme.surface)
             }
-            Divider()
+            Divider().overlay(ChirpTheme.separator)
             HStack(spacing: 0) {
                 if wide || !showingChat {
                     VStack(spacing: 0) {
@@ -95,15 +95,17 @@ struct RoomStageView: View {
                             MacCallSection(title: "成员 · \(call.members.count)", symbol: "person.2")
                         }
                         roster
-                    }.frame(maxWidth: .infinity)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .background(ChirpTheme.memberCanvas)
                 }
-                if wide && chatVisible { Divider() }
+                if wide && chatVisible { Divider().overlay(ChirpTheme.separator) }
                 if chatVisible {
                     RoomChatPanel(call: call, showsTitle: wide, compact: false, draftFocused: $composing)
                         .frame(width: wide ? min(540, geometry.size.width * 0.5) : nil)
                 }
             }.frame(maxHeight: .infinity)
-            Divider()
+            Divider().overlay(ChirpTheme.separator)
             controls(compact: geometry.size.width < 580)
         }
         .navigationTitle("当前通话")

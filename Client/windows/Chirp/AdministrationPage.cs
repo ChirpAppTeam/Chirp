@@ -43,13 +43,13 @@ public sealed partial class MainPage
         identity.Spacing = 4;
         var header = Line(identity, Tile("\uEA18", Tone.Iris),
             trailing: Identify(Tool("\uE72C", T("刷新管理数据", "Refresh administration"), ReloadAdministration), "RefreshAdministration"));
-        var list = adminList = Identify(ListBoxView(T("站点管理", "Site administration")), "AdminRecords");
+        var list = adminList = Identify(ListBoxView(T("服务器管理", "Server administration")), "AdminRecords");
         long expires = me.Num("expiry");
         if (DesktopText.CertificateDue(me.Bool("admin"), expires, UnixNow))
             list.Header = new InfoBar
             {
                 IsOpen = true, IsClosable = false, Severity = InfoBarSeverity.Warning, Margin = new Thickness(4, 0, 4, 10),
-                Message = T($"站点在线证书将于 {CertificateTime(expires)} 到期。请提前安排停机轮换。",
+                Message = T($"服务器在线证书将于 {CertificateTime(expires)} 到期。请提前安排停机轮换。",
                     $"The online certificate expires at {CertificateTime(expires)}. Schedule downtime for rotation in advance.")
             };
         void UpdateHint() => query.PlaceholderText = query.ActualWidth < 265 * systemUI.TextScaleFactor
@@ -155,11 +155,11 @@ public sealed partial class MainPage
                 list.Items.Add(MaintenancePanel(maintenance));
                 var expiry = data.Num("expiry");
                 var due = DesktopText.CertificateDue(true, expiry, UnixNow);
-                list.Items.Add(Card(Line(Caption(T("站点在线证书", "Online certificate"),
+                list.Items.Add(Card(Line(Caption(T("服务器在线证书", "Online certificate"),
                     T($"有效至 {CertificateTime(expiry)}", $"Valid until {CertificateTime(expiry)}"), 17),
                     Tile("\uE72E", due ? Tone.Amber : Tone.Mint)),
-                    Secondary(due ? T("请尽快与站点维护者安排续期。", "Arrange renewal with the site operator soon.") :
-                        T("证书由站点维护者续期。", "The site operator manages renewal."))));
+                    Secondary(due ? T("请尽快与服务器维护者安排续期。", "Arrange renewal with the server operator soon.") :
+                        T("证书由服务器维护者续期。", "The server operator manages renewal."))));
                 return;
         }
         if (rows.Length == 0)
@@ -226,7 +226,7 @@ public sealed partial class MainPage
         var isMine = account == CurrentUser;
         var buttons = Row(ActionButton(T("重置昵称", "Reset name"), () =>
             ChangeAdmin(new AdminChange("reset-name", Account: account), Stack(DeviceIdentity(row),
-                Text(T("站点会给整个账号分配随机的八位字母数字昵称。成员之后可以自行更改。", "The site will assign a random eight-character alphanumeric name. The member can change it later."))))));
+                Text(T("服务器会为该账号随机分配一个由 8 位字母或数字组成的昵称。成员之后可以自行更改。", "The server will assign a random eight-character alphanumeric name. The member can change it later."))))));
         if (!row.Bool("revoked") && !row.Bool("banned"))
             buttons.Children.Add(DestructiveButton(T("封禁设备", "Ban device"), () =>
                 ChangeAdmin(new AdminChange("ban-device", Account: account, Device: row.Str("id")), Stack(DeviceIdentity(row),
@@ -351,7 +351,7 @@ public sealed partial class MainPage
         {
             var warning = Text("", 13, "ChirpDanger");
             var box = Dialogs.Box(XamlRoot, T("设置密码", "Set room password"), Stack(RoomTarget(room), first, repeat, warning,
-                Secondary(T("使用 8～128 个字符，空格也算。下一步会将密码发给站点申请确认，请勿复用恢复密码。", "Use 8–128 characters, including spaces. The next step sends the password to the site for confirmation. Never reuse your recovery password."))),
+                Secondary(T("使用 8～128 个字符，空格也算。下一步会将密码发送到服务器进行确认，请勿复用恢复密码。", "Use 8–128 characters, including spaces. The next step sends the password to the server for confirmation. Never reuse your recovery password."))),
                 T("取消", "Cancel"), T("继续", "Continue"), false);
             bool ValidPassword() => first.Password == repeat.Password && first.Password.EnumerateRunes().Count() is >= 8 and <= 128 &&
                 !first.Password.EnumerateRunes().Any(Rune.IsControl);

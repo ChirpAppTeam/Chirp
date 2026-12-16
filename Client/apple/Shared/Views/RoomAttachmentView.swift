@@ -462,8 +462,8 @@ private struct AttachmentPreviewView: View {
                     .onEnded { zoom = bounded(zoom * $0.magnification) })
             }
             .navigationTitle(Text(verbatim: preview.info.name))
+            .background(ChirpTheme.roomDetailCanvas)
             #if os(iOS)
-            .background(ChirpTheme.chatCanvas)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { PhoneSheetMute() }
@@ -490,7 +490,6 @@ private struct AttachmentPreviewView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
             #else
-            .background(ChirpTheme.chatCanvas)
             .safeAreaInset(edge: .top, spacing: 0) {
                 Text(verbatim: preview.info.name).font(.headline).lineLimit(2).truncationMode(.middle)
                     .textSelection(.enabled).help(Text(verbatim: preview.info.name))

@@ -10,10 +10,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/livekit/protocol/codecs"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/signalling"
 	"github.com/pion/webrtc/v4"
@@ -142,7 +144,15 @@ func (p *rtcPeer) answer(r *admission, w http.ResponseWriter, req *http.Request)
 	var settings webrtc.SettingEngine
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	settings.SetIncludeLoopbackCandidate(true)
-	pc, e := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
+	// Match deploy/livekit.yaml. Pion defaults would accept video and mask
+	// a rejected m-section when we negotiate the microphone after joining.
+	var mediaEngine webrtc.MediaEngine
+	for _, codec := range []webrtc.RTPCodecParameters{codecs.OpusCodecParameters, codecs.RedCodecParameters} {
+		if err := mediaEngine.RegisterCodec(codec, webrtc.RTPCodecTypeAudio); err != nil {
+			return err
+		}
+	}
+	pc, e := webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithMediaEngine(&mediaEngine)).NewPeerConnection(webrtc.Configuration{})
 	if e != nil {
 		return e
 	}
@@ -177,6 +187,9 @@ func (p *rtcPeer) answer(r *admission, w http.ResponseWriter, req *http.Request)
 		return http.NewResponseController(w).Flush()
 	}
 	answer := func(offer *livekit.SessionDescription) error {
+		if strings.Contains(offer.Sdp, "\nm=video ") {
+			return fmt.Errorf("unexpected video section in a voice-only room")
+		}
 		remote, _, _ := signalling.FromProtoSessionDescription(offer)
 		if e := pc.SetRemoteDescription(remote); e != nil {
 			return fmt.Errorf("remote offer: %w", e)
@@ -227,6 +240,9 @@ func (p *rtcPeer) answer(r *admission, w http.ResponseWriter, req *http.Request)
 		}
 		switch v := msg.Message.(type) {
 		case *livekit.SignalRequest_Offer:
+			if p.stall == "bind" {
+				return p.pause(req.Context())
+			}
 			if e = answer(v.Offer); e != nil {
 				return e
 			}
@@ -308,19 +324,25 @@ func beginWebRTC(t *testing.T, stall string) (*admission, *rtcPeer, *roomTest, s
 	}
 	return r, m, other, group, down
 }
+
+func (p *rtcPeer) waitPaused(t *testing.T, r *admission) {
+	t.Helper()
+	select {
+	case <-p.paused:
+	case err := <-p.failure:
+		t.Fatal(err)
+	case <-r.ctx.Done():
+		t.Fatal(context.Cause(r.ctx))
+	case <-time.After(12 * time.Second):
+		t.Fatalf("did not reach %s stall", p.stall)
+	}
+}
+
 func TestCancelWebRTC(t *testing.T) {
-	for _, stall := range []string{"connect", "publish"} {
+	for _, stall := range []string{"connect", "publish", "bind"} {
 		t.Run(stall, func(t *testing.T) {
 			r, m, _, _, _ := beginWebRTC(t, stall)
-			select {
-			case e := <-m.failure:
-				t.Fatal(e)
-			case <-r.ctx.Done():
-				t.Fatal(context.Cause(r.ctx))
-			case <-m.paused:
-			case <-time.After(12 * time.Second):
-				t.Fatal("did not reach stall")
-			}
+			m.waitPaused(t, r)
 			started := time.Now()
 			check(t, r.leave(t.Context()))
 			if elapsed := time.Since(started); elapsed > 2*time.Second {
@@ -329,6 +351,23 @@ func TestCancelWebRTC(t *testing.T) {
 		})
 	}
 }
+
+func TestMicrophoneBindTimeout(t *testing.T) {
+	r, m, _, _, _ := beginWebRTC(t, "bind")
+	m.waitPaused(t, r)
+	if r.viewData()["mediaReady"] != false {
+		t.Fatal("publication acknowledgement enabled audio before the sender was bound")
+	}
+	select {
+	case <-r.ctx.Done():
+		if errorCode(context.Cause(r.ctx)) != "MEDIA_NEGOTIATION_TIMEOUT" {
+			t.Fatal(context.Cause(r.ctx))
+		}
+	case <-time.After(13 * time.Second):
+		t.Fatal("microphone negotiation did not time out")
+	}
+}
+
 func TestAdmittedWebRTC(t *testing.T) {
 	r, m, other, group, down := beginWebRTC(t, "")
 	entry, ctx := r.entry, t.Context()

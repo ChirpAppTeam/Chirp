@@ -117,7 +117,7 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                         CertificateNotice(user)
                                         if (!staleWindow) WindowEditor(data.maintenance, state, model)
-                                        SettingsCard(title = stringResource(R.string.verified_site)) { state.site?.let { SiteDetails(it) } }
+                                        SettingsCard(title = stringResource(R.string.server_details)) { state.site?.let { SiteDetails(it) } }
                                     }
                                 }
                             }

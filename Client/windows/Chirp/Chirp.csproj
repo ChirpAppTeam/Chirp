@@ -4,7 +4,7 @@
     <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <SupportedOSPlatformVersion>$(TargetPlatformMinVersion)</SupportedOSPlatformVersion>
-    <Version>2026.12.13.1</Version>
+    <Version>2026.12.16.8</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
     <Platforms>x64</Platforms>
@@ -34,6 +34,7 @@
     <PackageReference Include="ZXing.Net" />
     <EmbeddedResource Include="..\..\apple\Shared\Resources\zh-Hans.lproj\Errors.strings" LogicalName="Chirp.Errors.zh" />
     <EmbeddedResource Include="..\..\apple\Shared\Resources\en.lproj\Errors.strings" LogicalName="Chirp.Errors.en" />
+    <EmbeddedResource Include="..\..\apple\Shared\Brand.xcassets\GitHubMark.imageset\GitHub_Invertocat_Black.svg" LogicalName="Chirp.GitHubMark.svg" />
     <Content Include="Assets\**\*" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\apple\Shared\Brand.xcassets\ChirpTidePanorama.imageset\ChirpTidePanorama*.jpg" Link="Brand\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(NativeOutput)\Chirp.Protocol.exe;$(NativeOutput)\chirp_mls_native.dll;$(NativeOutput)\chirp_windows_audio.dll;$(NativeOutput)\Chirp.RNNoise.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />

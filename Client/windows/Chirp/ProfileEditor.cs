@@ -38,7 +38,7 @@ public sealed partial class MainPage
         var content = Stack(preview,
             Secondary(T("请选择小于 5 MB 的 JPEG、PNG 或 HEIC 图片。上传的是居中裁剪的方图，包含圆形预览外的四角。",
                 "Choose a JPEG, PNG or HEIC under 5 MB. The uploaded square includes the corners outside the circular preview.")),
-            name, invalid, Secondary(T("站点成员可以看到你的头像和昵称。", "Everyone on this site can see your picture and name.")), progress, discard);
+            name, invalid, Secondary(T("这台服务器上的成员可以看到你的头像和昵称。", "Everyone on this server can see your picture and name.")), progress, discard);
         var box = Dialogs.Box(XamlRoot, T("编辑个人资料", "Edit profile"), content, T("取消", "Cancel"), T("保存", "Save"));
         discard.ActionButton = DestructiveButton(T("放弃更改", "Discard changes"), () =>
         {

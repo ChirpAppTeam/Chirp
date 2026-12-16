@@ -55,6 +55,9 @@ def patch(name, source):
         source = source.replace(anchor, new)
 
     if name == "engine.go":
+        # The audio-only SFU rejects video m-lines without a MID. Pion then
+        # cannot create the follow-up offer that binds the microphone.
+        change("initialMediaSectionsVideo = 3", "initialMediaSectionsVideo = 0")
         change("type RTCEngine struct {", """type RTCEngine struct {
     chirpLifetime context.Context
     chirpDone <-chan struct{}

@@ -8,15 +8,62 @@ using Windows.Storage.Streams;
 
 namespace Chirp;
 
+internal sealed partial class ActionDialog : ContentDialog
+{
+    internal bool StretchCloseButton { get; set; }
+
+    protected override void OnApplyTemplate()
+    {
+        // WinUI reapplies AccentButtonStyle on focus changes. Keep the Enter
+        // default, but let each button's role determine its color and wrapping.
+        foreach (var name in new[] { "CloseAsDefaultButton", "PrimaryAsDefaultButton" })
+        {
+            if (GetTemplateChild(name) is VisualState state &&
+                state.Setters is [Setter { Target.Path.Path: nameof(Style) }])
+                state.Setters.Clear();
+        }
+        base.OnApplyTemplate();
+
+        // A single acknowledgement can use the whole command row, while
+        // keeping the native Close button's keyboard and dismissal behavior.
+        if (StretchCloseButton && PrimaryButtonText.Length == 0 && SecondaryButtonText.Length == 0 &&
+            GetTemplateChild("CommandSpace") is Grid bar && GetTemplateChild("CloseButton") is Button only)
+        {
+            Grid.SetColumn(only, 0);
+            Grid.SetColumnSpan(only, bar.ColumnDefinitions.Count);
+            return;
+        }
+        if (CloseButtonText.Length == 0 || (PrimaryButtonText.Length == 0 && SecondaryButtonText.Length == 0)) return;
+        if (GetTemplateChild("CommandSpace") is not Grid commands ||
+            commands.Children is not [
+                Button { Name: "PrimaryButton" } primary,
+                Button { Name: "SecondaryButton" } secondary,
+                Button { Name: "CloseButton" } close
+            ]) return;
+
+        // Mirror the outer columns, leaving any third action in the middle.
+        // Move the controls too so Tab and screen readers follow visual order.
+        var action = PrimaryButtonText.Length == 0 ? secondary : primary;
+        Grid.SetColumn(action, Grid.GetColumn(close));
+        Grid.SetColumn(close, 0);
+        commands.Children.Move(2, 0);
+        commands.Children.Move(1, 2);
+    }
+}
+
 internal static class Dialogs
 {
+    internal const double DefaultMinWidth = 406;
+
     // There is one desktop window. Invalidate results even if Windows locks
     // while ShowAsync is animating and Opened has not fired yet.
     private sealed record Presentation(InfoBar Notice, long Generation);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ContentDialog, Presentation> presentations = new();
     private static readonly Dictionary<XamlRoot, ContentDialog> dialogs = new();
     private static long generation;
-    public static ContentDialog Box(XamlRoot root, string title, FrameworkElement content, string close, string primary = "", bool defaultPrimary = true, double minWidth = 406, bool danger = false, SelectorBar? tabs = null, double preferredHeight = 0)
+    public static ActionDialog Box(XamlRoot root, string title, FrameworkElement content, string close, string primary = "",
+        bool defaultPrimary = true, double minWidth = DefaultMinWidth, bool danger = false, SelectorBar? tabs = null,
+        double preferredHeight = 0, Action<double>? fitContent = null, bool showMute = true)
     {
         var notice = new InfoBar { IsOpen = false, IsClosable = true };
         var layout = new Grid();
@@ -49,12 +96,11 @@ internal static class Dialogs
             // Leave clear space for the system caption buttons above a centered dialog.
             viewport.MaxHeight = Math.Max(100, sender.Size.Height - 244);
             if (preferredHeight > 0) viewport.Height = Math.Min(viewport.MaxHeight, preferredHeight);
+            fitContent?.Invoke(preferredHeight > 0 ? viewport.Height : viewport.MaxHeight);
         }
         Fit(root, null);
-        layout.Loaded += (_, _) => { Fit(root, null); root.Changed += Fit; };
-        layout.Unloaded += (_, _) => root.Changed -= Fit;
         layout.Children.Add(viewport);
-        if (App.Page is { } active && active.XamlRoot == root && active.DialogMute() is { } mute)
+        if (showMute && App.Page is { } active && active.XamlRoot == root && active.DialogMute() is { } mute)
         {
             mute.Margin = new Thickness(3, 8, 3, 0);
             Grid.SetRow(mute, 1);
@@ -64,11 +110,11 @@ internal static class Dialogs
         layout.Children.Add(notice);
         var defaultBtn = primary.Length == 0 ? ContentDialogButton.None :
             defaultPrimary ? ContentDialogButton.Primary : ContentDialogButton.Close;
-        var box = new ContentDialog
+        var box = new ActionDialog
         {
             XamlRoot = root, Title = title, Content = layout, CornerRadius = new CornerRadius(18),
-            PrimaryButtonStyle = (Style)Application.Current.Resources[danger ? "ChirpDialogDestructive" : defaultPrimary ? "ChirpDialogPrimary" : "ChirpDialogButton"],
-            CloseButtonStyle = (Style)Application.Current.Resources[defaultBtn == ContentDialogButton.Close ? "ChirpDialogPrimary" : "ChirpDialogButton"],
+            PrimaryButtonStyle = (Style)Application.Current.Resources[danger ? "ChirpDialogDestructive" : "ChirpDialogPrimary"],
+            CloseButtonStyle = (Style)Application.Current.Resources["ChirpDialogButton"],
             SecondaryButtonStyle = (Style)Application.Current.Resources["ChirpDialogButton"],
             CloseButtonText = close, PrimaryButtonText = primary, DefaultButton = defaultBtn
         };
@@ -76,7 +122,15 @@ internal static class Dialogs
         if (App.Page is { } page && page.XamlRoot == root) box.Language = page.Language;
         long stamp = generation;
         presentations.Add(box, new(notice, stamp));
-        box.Opened += (_, _) => { if (stamp != generation) box.Hide(); };
+        // WinUI can unload the content while moving it into the dialog popup.
+        // Keep tracking the window until the dialog itself closes.
+        box.Opened += (_, _) =>
+        {
+            if (stamp != generation) { box.Hide(); return; }
+            Fit(root, null);
+            root.Changed += Fit;
+        };
+        box.Closed += (_, _) => root.Changed -= Fit;
         return box;
     }
     internal static async Task<ContentDialogResult> Show(ContentDialog box, bool reusable = false)

@@ -13,6 +13,8 @@ internal static class BehaviorChecks
     internal static async Task Run()
     {
         IdentityDirectoryChecks.Run();
+        await CheckRegistrationBackup();
+        CheckApplicationReceipts();
         var centered = WindowPlacement.Fit(0, 0, 1920, 1040, 96);
         Check(centered == new WindowPlacement(368, 130, 1184, 780, 420, 420), "initial window size");
         var second = WindowPlacement.Fit(-1920, -50, 1860, 1080, 144);
@@ -63,6 +65,12 @@ internal static class BehaviorChecks
             Check(DesktopText.ActivationLink(invalid) == null, "accepted unexpected activation");
         Console.WriteLine("PASS external URI purposes, raw queries and invalid paths");
 
+        var newLogin = new JsonObject { ["pending"] = true, ["kind"] = "register", ["selected"] = false, ["restore"] = false };
+        Check(LaunchLogin.DefaultFor(newLogin), "new registration defaults to automatic sign-in");
+        var previousLogin = new JsonObject { ["selected"] = true, ["restore"] = false };
+        Check(!LaunchLogin.DefaultFor(previousLogin), "preserve the saved automatic sign-in opt-out");
+        previousLogin["restore"] = true;
+        Check(LaunchLogin.DefaultFor(previousLogin), "preserve the saved automatic sign-in preference");
         var launch = new LaunchLogin();
         Check(!launch.Take(25, false) && launch.Take(4300, true) && !launch.Take(4301, true), "launch only once");
         launch = new LaunchLogin();
@@ -132,14 +140,23 @@ internal static class BehaviorChecks
             """)!;
         Check(RotationPresentation.Read(rotationState, 600, false) is { Seconds: 2, ConfirmedCounts: true } &&
               RotationPresentation.Read(rotationState, 601, false) is { Seconds: 1 } &&
-              RotationPresentation.Read(rotationState, 1601, false) is { Seconds: 0, Previous: false }, "rotation estimate rounded too early");
+              RotationPresentation.Read(rotationState, 1601, false) is { Seconds: 0, Previous: false, CountdownFraction: null },
+            "rotation estimate rounded too early");
+        Check(RotationPresentation.Read(rotationState, 601, false)?.CountdownFraction == 1000d / 60000 &&
+              RotationPresentation.Read(rotationState, 851, false) is { Seconds: 1, CountdownFraction: 0.0125 },
+            "ring progress should advance between whole seconds");
+        var nextRotation = rotationState.DeepClone();
+        nextRotation["rotation"]!["Interval"] = 30000L;
+        nextRotation["rotationTarget"] = 15600L;
+        Check(RotationPresentation.Read(nextRotation, 600, false) is { Seconds: 15, CountdownFraction: 0.5 },
+            "new rotation did not use its own schedule");
         rotationState["rotationUpdating"] = true;
         Check(RotationPresentation.Read(rotationState, 800, false) is { Seconds: 1, Reports: true, ConfirmedCounts: false },
               "ordered stream race displayed stale progress");
         rotationState["rotationPrevious"] = true;
         rotationState["switchingKeys"] = true;
         rotationState["ready"] = false;
-        Check(RotationPresentation.Read(rotationState, 800, false) is { Seconds: 0, Previous: true, ConfirmedCounts: false } &&
+        Check(RotationPresentation.Read(rotationState, 800, false) is { Seconds: 0, Previous: true, ConfirmedCounts: false, CountdownFraction: null } &&
               !rotationState.Bool("ready"), "historical switch granted permission");
         Check(RotationPresentation.Read(rotationState, 800, true) == null &&
               RotationPresentation.Read(rotationState, 3100, false) == null &&
@@ -434,8 +451,18 @@ internal static class BehaviorChecks
         Check(ChatAccess.Read(room, 3000, false) is { CanEdit: true, CanSend: false, Audience: "same" },
             "unconnected media permitted publication or hid the signed roster");
         room["mediaReady"] = true;
-        Check(ChatAccess.Read(room, 3000, false) is { CanEdit: true, CanSend: true, Switching: false, Round: "next" } &&
+        room["peers"] = JsonNode.Parse("""[{"id":"here","formal":true,"self":true}]""");
+        room["waiting"] = JsonNode.Parse("""[{"id":"joining","formal":false}]""");
+        Check(ChatAccess.Read(room, 3000, false) is { CanEdit: true, CanSend: true, HasRecipients: false, Switching: false, Round: "next" } &&
               !ChatAccess.Read(room, 5000, false).CanSend, "stale send authorization");
+        var joining = room.List("waiting")[0]!;
+        room.List("waiting").Clear();
+        joining["formal"] = true;
+        room.List("peers").Add(joining);
+        Check(ChatAccess.Read(room, 3000, false).HasRecipients && ChatAccess.Recipients(room).Single() == joining,
+            "newly admitted member missing from attachment and message recipients");
+        room.List("peers").RemoveAt(1);
+        Check(!ChatAccess.Read(room, 3000, false).HasRecipients, "last peer left the attachment picker available");
         var member = JsonNode.Parse("""{"id":"peer","label":"Alice","fingerprint":"abc","diagnostic":{"packets":9}}""")!;
         var identity = ChatTimeline.SnapshotIdentity(member);
         member["label"] = "Alicia";
@@ -504,5 +531,95 @@ internal static class BehaviorChecks
         Check(!chat.Trimmed && !chat.Finish(pending, false) && !chat.Restore(attempt, "entry") && chat.Items.Count == 0 &&
             chat.Pending is null && chat.Unread == 0 && chat.Draft.Length == 0, "ended admission restored chat state");
         Console.WriteLine("PASS audience-bound drafts, delayed sends, attachment order, read visibility and admission reset");
+    }
+
+    private static void CheckApplicationReceipts()
+    {
+        var results = new ApplicationReceipts();
+        var row = new JsonObject { ["request"] = "r1", ["account"] = "a", ["fingerprint"] = "device" };
+        var receipt = row.DeepClone();
+        receipt["state"] = "pending";
+        results.Remember("site", receipt);
+        Check(results.Status("site", row) == "pending" && results.Status("other", row) == "", "site-scoped status");
+        receipt["state"] = "approved";
+        results.Remember("site", receipt);
+        Check(results.Status("site", row.DeepClone()) == "approved", "approval survives a new account list");
+        foreach (var key in new[] { "request", "account", "fingerprint" })
+        {
+            var other = row.DeepClone();
+            other[key] = "different";
+            Check(results.Status("site", other) == "", "approval leaked across " + key);
+        }
+        var rejected = row.DeepClone();
+        rejected["request"] = "r2";
+        rejected["state"] = "rejected";
+        results.Remember("site", rejected);
+        Check(results.Status("site", rejected) == "rejected", "declined application");
+        results.Forget("site", rejected);
+        Check(results.Status("site", rejected) == "" && results.Status("site", row) == "approved", "discard only the selected receipt");
+        results.Clear();
+        Check(results.Status("site", row) == "", "erase receipt history");
+        Console.WriteLine("PASS application decisions by site, account, request and device");
+    }
+
+    private static async Task CheckRegistrationBackup()
+    {
+        var folder = Directory.CreateTempSubdirectory("Chirp-Backup-");
+        try
+        {
+            var generated = new DateTime(2026, 12, 15, 7, 8, 9, DateTimeKind.Local);
+            var files = new RegistrationBackup(folder.FullName, "小满 🌊", generated);
+            Check(Path.GetFileName(files.KeyPath) == "Windows_小满 🌊_20261215.chirpkey" &&
+                Path.GetFileName(files.PasswordPath) == "Windows_小满 🌊_20261215.txt",
+                "both backup names must use the platform, nickname and local date without a time");
+            var unusual = new RegistrationBackup(folder.FullName, "南/海\\岛:<>?*|\"", generated);
+            Check(unusual.KeyPath == Path.Combine(folder.FullName, "Windows_南_海_岛________20261215.chirpkey"),
+                "invalid Windows filename characters escaped the backup directory");
+            var password = RegistrationBackup.GeneratePassword();
+            Check(password.Length == 20 && password.All(b => char.IsAsciiLetterOrDigit((char)b)) &&
+                !password.SequenceEqual(RegistrationBackup.GeneratePassword()), "expected 20 random ASCII characters");
+            byte[] key = [0, 1, 42, 255];
+            bool verified = false;
+            Task Verify(byte[] data, byte[] secret)
+            {
+                Check(data != key && secret != password && data.SequenceEqual(key) && secret.SequenceEqual(password),
+                    "verification must use both saved copies");
+                verified = true;
+                return Task.CompletedTask;
+            }
+
+            await File.WriteAllTextAsync(files.PasswordPath, "keep");
+            var next = new RegistrationBackup(folder.FullName, "小满 🌊", generated.AddHours(2));
+            Check(Path.GetFileName(next.KeyPath) == "Windows_小满 🌊_20261215 (2).chirpkey" &&
+                Path.GetFileName(next.PasswordPath) == "Windows_小满 🌊_20261215 (2).txt",
+                "an existing password file must reserve the whole pair for that date");
+            try { await files.SaveAndVerify(key, password, Verify); }
+            catch (IOException e) when (e.Message == "BACKUP_SAVE_FAILED") { }
+            Check(!verified && !File.Exists(files.KeyPath) && File.ReadAllText(files.PasswordPath) == "keep",
+                "password conflict overwrote a file or left a partial pair");
+            File.Delete(files.PasswordPath);
+
+            try { await files.SaveAndVerify(key, password, (_, _) => throw new OperationCanceledException()); }
+            catch (OperationCanceledException) { }
+            Check(!folder.EnumerateFiles().Any(), "interrupted verification left an unconfirmed backup");
+
+            await files.SaveAndVerify(key, password, Verify);
+            Check(verified && Path.ChangeExtension(files.KeyPath, ".txt") == files.PasswordPath &&
+                folder.EnumerateFiles("*.chirpkey").Single().FullName == files.KeyPath &&
+                File.ReadAllBytes(files.KeyPath).SequenceEqual(key) && File.ReadAllBytes(files.PasswordPath).SequenceEqual(password),
+                "saved recovery pair must contain only the original bytes");
+            verified = false;
+            try { await files.SaveAndVerify([1], RegistrationBackup.GeneratePassword(), Verify); }
+            catch (IOException e) when (e.Message == "BACKUP_SAVE_FAILED") { }
+            Check(!verified && File.ReadAllBytes(files.KeyPath).SequenceEqual(key) &&
+                File.ReadAllBytes(files.PasswordPath).SequenceEqual(password), "existing backup overwritten");
+            await next.SaveAndVerify(key, password, Verify);
+            var third = new RegistrationBackup(folder.FullName, "小满 🌊", generated.AddHours(3));
+            Check(Path.GetFileName(third.KeyPath) == "Windows_小满 🌊_20261215 (3).chirpkey" &&
+                Path.ChangeExtension(third.KeyPath, ".txt") == third.PasswordPath,
+                "same-day backups must advance both names together");
+            Console.WriteLine("PASS automatic registration backup, exact password text, readback, rollback and collision handling");
+        }
+        finally { folder.Delete(recursive: true); }
     }
 }

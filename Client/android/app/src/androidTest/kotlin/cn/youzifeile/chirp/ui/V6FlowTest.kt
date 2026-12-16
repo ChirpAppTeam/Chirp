@@ -1,5 +1,8 @@
 package cn.youzifeile.chirp.ui
 
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.Intent
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivityResultRegistryOwner
@@ -13,13 +16,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.text.intl.LocaleList
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.test.platform.app.InstrumentationRegistry
+import cn.youzifeile.chirp.BuildConfig
 import cn.youzifeile.chirp.ChirpApplication
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
 import cn.youzifeile.chirp.media.*
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -44,6 +54,62 @@ class V6FlowTest {
     }
     private fun label(id: Int) = compose.activity.getString(id)
     private fun button(id: Int) = compose.onNode(hasText(label(id)) and hasClickAction())
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun aboutChirpOpensTheSameProjectInBothLanguagesBeforeAndAfterSignIn() {
+        val session = mutableStateOf(state.copy(signed = null))
+        val language = mutableStateOf("zh-CN")
+        display { activity, model ->
+            DeviceConfigurationOverride(DeviceConfigurationOverride.Locales(LocaleList(language.value))) {
+                ChirpApp(activity, session.value, CallState(), model)
+            }
+        }
+        val opened = mutableListOf<Intent>()
+        val monitor = object : Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                if (intent.action != Intent.ACTION_VIEW) return null
+                opened += intent
+                return Instrumentation.ActivityResult(Activity.RESULT_OK, null)
+            }
+        }
+        fun checkAbout(title: String, version: String, link: String, action: String) {
+            compose.onNodeWithText(title).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(version).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("${BuildConfig.VERSION_NAME} (${BuildConfig.CLIENT_BUILD})")
+                .performScrollTo().assertIsDisplayed()
+            val row = compose.onNode(hasText(link) and hasText("Chirp") and hasClickAction())
+                .performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            assertEquals(action, row.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+            val before = opened.size
+            // Tap the empty space between the text and the chevron.
+            row.performTouchInput { click(center) }
+            compose.runOnIdle {
+                assertEquals(before + 1, opened.size)
+                assertEquals("https://github.com/YouZiFeiLe/Chirp", opened.last().dataString)
+                assertTrue(opened.last().hasCategory(Intent.CATEGORY_BROWSABLE))
+            }
+        }
+        fun checkBothLanguages() {
+            compose.runOnIdle { language.value = "zh-CN" }
+            checkAbout("关于 Chirp", "Chirp 版本", "项目地址", "在 GitHub 上查看 Chirp")
+            compose.runOnIdle { language.value = "en" }
+            checkAbout("About Chirp", "Chirp version", "Project link", "View Chirp on GitHub")
+        }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.addMonitor(monitor)
+        try {
+            compose.onNodeWithContentDescription("设置").performClick()
+            checkBothLanguages()
+            compose.runOnIdle {
+                val site = Site("https://example.test", "12".repeat(32), "13".repeat(48))
+                session.value = state.copy(connected = true, site = site)
+            }
+            compose.onNodeWithText("Account").performClick()
+            checkBothLanguages()
+        } finally {
+            instrumentation.removeMonitor(monitor)
+        }
+    }
 
     @Test fun anIncomingSiteFromSettingsOffersReviewWithoutConnectingOrDiscardingTheCurrentScreen() {
         val before = MainState(busy = null, clock = ClockReading(ClockStatus.Ready))
@@ -420,17 +486,19 @@ class V6FlowTest {
         display { _, model -> ChatPanel(session, chat, model, {}, obscured = covered.value) }
         val field = compose.onNode(hasSetTextAction())
         val review = compose.onNodeWithText(label(R.string.review_recipients))
-        field.performClick().performKeyInput { pressKey(Key.Enter) }
-        review.assertDoesNotExist()
-        compose.runOnIdle { covered.value = true }
-        field.performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.Enter) } }
-        review.assertDoesNotExist()
-        compose.runOnIdle { covered.value = false }
-        field.performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.Enter) } }
-        review.assertIsDisplayed()
-        button(R.string.cancel).performClick()
-        field.performClick().performKeyInput { withKeyDown(Key.MetaLeft) { pressKey(Key.Enter) } }
-        review.assertIsDisplayed()
+        for (key in listOf(Key.Enter, Key.NumPadEnter)) {
+            field.performClick().performKeyInput { pressKey(key) }
+            review.assertDoesNotExist()
+            compose.runOnIdle { covered.value = true }
+            field.performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(key) } }
+            review.assertDoesNotExist()
+            compose.runOnIdle { covered.value = false }
+            for (modifier in listOf(Key.CtrlLeft, Key.MetaLeft)) {
+                field.performClick().performKeyInput { withKeyDown(modifier) { pressKey(key) } }
+                review.assertIsDisplayed()
+                button(R.string.cancel).performClick()
+            }
+        }
     }
 
     @Test fun tappingTheEmptyTranscriptDismissesEditingWithoutChangingTheDraft() {

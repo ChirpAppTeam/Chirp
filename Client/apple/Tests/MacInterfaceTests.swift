@@ -1,5 +1,7 @@
 #if os(macOS) && !SWIFT_PACKAGE
 import AppKit
+import let Carbon.HIToolbox.kVK_ANSI_KeypadEnter
+import let Carbon.HIToolbox.kVK_Return
 import SwiftUI
 import Testing
 @testable import Chirp
@@ -177,6 +179,22 @@ import Testing
     }
 
     @Test(arguments: ["zh-Hans", "en"])
+    func projectLinkOpensChirpOnGitHub(language: String) throws {
+        var opened = [URL]()
+        let host = NSHostingView(rootView: ChirpForm { AboutChirpSection() }
+            .environment(\.locale, Locale(identifier: language))
+            .environment(\.openURL, OpenURLAction { url in
+                opened.append(url)
+                return .handled
+            }))
+        let window = showWindow(host, size: CGSize(width: 400, height: 200))
+        defer { window.orderOut(nil) }
+        // The space between the label and GitHub mark should activate the link too.
+        try click(CGPoint(x: 200, y: 80), in: window)
+        #expect(opened.map(\.absoluteString) == ["https://github.com/YouZiFeiLe/Chirp"])
+    }
+
+    @Test(arguments: ["zh-Hans", "en"])
     func joiningKeepsTheCancelActionBelowProgressAtNarrowWidths(language: String) {
         let joining = RoomJoinControls(call: nil, cancelling: false, cancel: {})
             .environment(\.locale, Locale(identifier: language))
@@ -185,12 +203,18 @@ import Testing
         #expect(narrow.fittingSize.height > wide.fittingSize.height + 15)
     }
 
-    @Test func chatReturnSendsOnceAndLeavesCompositionToTheInputMethod() throws {
+    @Test(arguments: [kVK_Return, kVK_ANSI_KeypadEnter])
+    func chatReturnSendsOnceAndLeavesCompositionToTheInputMethod(keyCode: Int) throws {
+        let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(keyCode), keyDown: true))
+        let character = try #require(NSEvent(cgEvent: event)?.charactersIgnoringModifiers?.first)
+        try #require(RoomChatComposer.returnKeys.contains(KeyEquivalent(character)))
+        let keyModifiers: EventModifiers = event.flags.contains(.maskNumericPad) ? .numericPad : []
+
         let editor = NSTextView()
         editor.string = "等你"
         var sent = [String]()
         func press(_ modifiers: EventModifiers = []) {
-            _ = RoomChatComposer.handleReturn(modifiers: modifiers, editor: editor) {
+            _ = RoomChatComposer.handleReturn(modifiers: keyModifiers.union(modifiers), editor: editor) {
                 sent.append(editor.string)
             }
         }

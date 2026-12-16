@@ -159,8 +159,11 @@ class ChatInteractionTest {
             }
         }
         field.assertTextContains("等你lai")
-        field.performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.Enter) } }
-        field.assertTextContains("等你lai")
+        val enterKeys = listOf(Key.Enter, Key.NumPadEnter)
+        for (key in enterKeys) {
+            field.performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(key) } }
+            field.assertTextContains("等你lai")
+        }
         compose.runOnIdle {
             assertEquals(0, requests)
             current = current.copy(phase = CallPhase.Securing, audience = null)
@@ -177,7 +180,18 @@ class ChatInteractionTest {
             current = current.copy(phase = CallPhase.Connected, audience = call.audience)
         }
         field.assertIsFocused().assertTextContains("等你来")
-        field.performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(Key.Enter) } }
-        compose.runOnIdle { assertEquals(1, requests) }
+        for ((index, key) in enterKeys.withIndex()) {
+            // Hold past the repeat threshold. Only the initial key down can send.
+            field.performKeyInput { withKeyDown(Key.CtrlLeft) { pressKey(key, pressDurationMillis = 700) } }
+            compose.runOnIdle {
+                assertEquals(index + 1, requests)
+                assertEquals("等你来", current.chat.draft)
+            }
+        }
+        for (key in enterKeys) field.performKeyInput { pressKey(key) }
+        compose.runOnIdle {
+            assertEquals(2, requests)
+            assertEquals("等你来\n\n", current.chat.draft)
+        }
     }
 }

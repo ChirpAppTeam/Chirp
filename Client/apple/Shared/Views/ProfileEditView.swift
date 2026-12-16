@@ -59,7 +59,7 @@ struct ProfileEditView: View {
                 Section {
                     nicknameField
                     #if os(macOS)
-                    Text("站内成员可以看到你的头像和昵称。")
+                    Text("这台服务器上的成员可以看到你的头像和昵称。")
                         .font(.callout).foregroundStyle(ChirpTheme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     #endif

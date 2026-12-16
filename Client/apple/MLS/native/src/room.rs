@@ -24,6 +24,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub const MAX_ROOM_MEMBERS: usize = 10;
 const SUITE: Ciphersuite = Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87;
 const MAX_PACKAGE: usize = 32 * 1024;
+const MAX_LEAF_LIFETIME_SECS: u64 = 120;
+const PEER_CLOCK_SKEW_SECS: u64 = 4;
 const MAX_CHAT: usize = 16 * 1024;
 
 // BTreeMap moves values when inserting, removing and dropping entries. Keep
@@ -414,8 +416,14 @@ impl Room {
         let mut signer = LeafSigner(Box::new(Zeroizing::new([0; 32])));
         getrandom::fill(signer.0.as_mut().as_mut()).map_err(|_| "random source unavailable")?;
         let pk = public(signer.0.as_slice())?;
-        let t = now()?;
-        let lifetime = Lifetime::init(t, t.checked_add(120).ok_or(STATE)?);
+        // Each device can pass the login clock check at +/-2 seconds. A
+        // slower peer must be able to validate both a fresh KeyPackage and
+        // the creator's leaf in Welcome. Keep the margin inside the 120s cap.
+        let start = now()?.saturating_sub(PEER_CLOCK_SKEW_SECS);
+        let lifetime = Lifetime::init(
+            start,
+            start.checked_add(MAX_LEAF_LIFETIME_SECS).ok_or(STATE)?,
+        );
         // Install the storage wipe guard before OpenMLS writes any private
         // material. Even a failed preparation drops the whole temporary store.
         let mut pending = Pending {
@@ -878,7 +886,7 @@ impl Pending {
                 || life
                     .not_after()
                     .checked_sub(life.not_before())
-                    .is_none_or(|d| d == 0 || d > 120)
+                    .is_none_or(|d| d == 0 || d > MAX_LEAF_LIFETIME_SECS)
                 || credential.identity() != e
                 || leaf.signature_key().as_slice() != m.pk
                 || leaf.capabilities().ciphersuites() != capabilities().ciphersuites()
@@ -2090,6 +2098,43 @@ mod tests {
         assert!(r[0].build(&c1, &packages).is_err());
         assert!(r[1].build(&c0, &vec![0; MAX_OBJECT + 1]).is_err());
         assert!(r[1].staged.is_none());
+    }
+    #[test]
+    fn a_peer_four_seconds_behind_can_validate_packages_and_welcome() {
+        let mut r = rooms(2);
+        let (offers, packages) = offers(&mut r, 0);
+        let encoded = decode(&packages).unwrap();
+        let [wire] = fields(&encoded).unwrap();
+        let package = KeyPackageIn::tls_deserialize_exact(bytes(wire).unwrap()).unwrap();
+        // Exercise the signed bytes at the peer's time without changing
+        // the system clock or the normal receive-side verification policy.
+        let peer_time = LeafNodeLifetimePolicy::VerifyAt(now().unwrap() - 4);
+        let verified = package
+            .validate_with_lifetime_policy(
+                r[0].pending.as_ref().unwrap().provider.crypto(),
+                ProtocolVersion::Mls10,
+                peer_time,
+            )
+            .unwrap();
+        let issued = verified.life_time();
+        assert_eq!(issued.not_after() - issued.not_before(), 120);
+
+        r[0].consent(&offers).unwrap();
+        let tags = r[1].consent(&offers).unwrap();
+        let result = decode(&r[0].build(&tags, &packages).unwrap()).unwrap();
+        let [wire, _, _] = fields(&result).unwrap();
+        let message = MlsMessageIn::tls_deserialize_exact(bytes(wire).unwrap()).unwrap();
+        let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
+            panic!("expected Welcome");
+        };
+        let provider = &r[1].pending.as_ref().unwrap().provider;
+        let config = MlsGroupJoinConfig::builder().max_past_epochs(0).build();
+        let staged = StagedWelcome::build_from_welcome(provider, &config, welcome)
+            .unwrap()
+            .leaf_node_lifetime_policy(peer_time)
+            .build()
+            .unwrap();
+        assert_eq!(staged.into_group(provider).unwrap().members().count(), 2);
     }
     #[test]
     fn signed_overlong_key_package_and_oversized_package_are_rejected() {

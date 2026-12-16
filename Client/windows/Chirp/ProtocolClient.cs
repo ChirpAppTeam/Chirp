@@ -250,9 +250,9 @@ internal sealed class ProtocolClient : IAsyncDisposable
 
 internal static class JsonValueAccess
 {
-    public static object Selector(this JsonNode row, string name = "", bool enabled = false) => new
+    public static object Selector(this JsonNode row, string name = "", bool enabled = false, string action = "") => new
     {
-        account = row.Str("account"), device = row.Str("id"), fingerprint = row.Str("fingerprint"), request = row.Str("request"), name, scope = row.Str("scope"), enabled
+        account = row.Str("account"), device = row.Str("id"), fingerprint = row.Str("fingerprint"), request = row.Str("request"), name, scope = row.Str("scope"), enabled, action
     };
     public static string Str(this JsonNode? node, string key) => node?[key]?.ToString() ?? "";
     public static bool Bool(this JsonNode? node, string key) => node?[key]?.GetValue<bool>() == true;

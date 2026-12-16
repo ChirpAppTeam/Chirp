@@ -28,7 +28,8 @@ public sealed partial class MainPage
             summaryHost,
             Line(Caption(T("个人设备", "My devices"), T("展开核对完整指纹，或撤销其他设备的登录权限。", "Expand to check full fingerprints or revoke another device."), 19),
                 trailing: Identify(Tool("\uE72C", T("刷新设备列表", "Refresh devices"), LoadDevices), "RefreshDevices")),
-            devicesHost);
+            devicesHost,
+            Card(AboutChirpSection()));
         RefreshProfile();
         _ = Run(LoadDevices, false);
         return accountPage;
@@ -75,7 +76,7 @@ public sealed partial class MainPage
         actions.Margin = new Thickness(18, 16, 18, 16);
         var identity = DeviceFields(me);
         if (state?["site"] is { } site) identity.Children.Add(SiteIdentity(site));
-        var title = T("本机身份与站点信息", "Identity and site details");
+        var title = T("本机身份与服务器信息", "Identity and server details");
         var header = Line(Caption(title, Short(CurrentUser, 16), 16), Tile("\uE72E", Tone.Iris));
         var credentials = Identify(RecordDetails(title, header, identity, false), "AccountDetails");
         var name = Heading(MemberName(profile), 28);

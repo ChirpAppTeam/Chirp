@@ -6,6 +6,42 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PairingFrameTest {
+    @Test fun lightAndDarkCodesWorkForAllThreeScanPurposesAndImageImport() {
+        val connect = "chirp://connect?v=6&origin=https%3A%2F%2Ffixture.test%3A443" +
+            "&sid=${fixture.invitationID}&root=${fixture.rootFingerprint}"
+        val session = ByteArray(32) { 7 }.url64()
+        val hash = ByteArray(48) { 8 }.url64()
+        val pair = fixture.code("pair", "session" to session, "hash" to hash)
+        val friend = alice.code(fixture)
+        val width = 960
+        val height = 720
+        val side = 512
+        val stretched = side * 9 / 8
+        for (code in listOf(connect, pair, friend)) {
+            val square = qrPixels(code, side)
+            for (inverted in listOf(false, true)) {
+                // A portrait screen seen by a landscape sensor, with non-square terminal cells.
+                val image = IntArray(width * height) { i ->
+                    val x = i / width - (height - side) / 2
+                    val y = ((width + stretched) / 2 - 1 - i % width) * side / stretched
+                    val ink = x in 0 until side && y in 0 until side && square[y * side + x] != -1
+                    if (ink xor inverted) 0xff252525.toInt() else 0xffdddddd.toInt()
+                }
+                val plane = ByteBuffer.wrap(ByteArray(image.size) { image[it].toByte() })
+                assertEquals(code, scanPairingFrame(plane, width, height, width, 1))
+                assertEquals(code, readPixels(image, width, height))
+            }
+        }
+        assertEquals(fixture, Site.parse(connect))
+        assertTrue(PeerTarget.parse(fixture, friend).matches(alice))
+        val fields = fixture.readCode(pair, "pair", "session", "hash")
+        assertEquals(session, fields["session"])
+        assertEquals(hash, fields["hash"])
+        rejects("INVALID_CODE") { Site.parse(pair) }
+        rejects("INVALID_CODE") { PeerTarget.parse(fixture, connect) }
+        rejects("INVALID_CODE") { fixture.readCode(friend, "pair", "session", "hash") }
+    }
+
     @Test fun cameraAndImageUseTheSameCodeAndTheCallerChecksPurpose() {
         val code = alice.code(fixture)
         val size = 512
@@ -38,7 +74,10 @@ class PairingFrameTest {
             other.copyInto(mixed, (2 * row + 1) * size, row * size, (row + 1) * size)
         }
         assertEquals("chirp://verify", readPixels(chirp, size, size))
-        for (image in listOf(other, IntArray(size * size) { -1 }, mixed)) {
+        // Do not accept the first match when a second code has the opposite polarity.
+        val opposite = IntArray(mixed.size) { if (it % (size * 2) < size) mixed[it] else mixed[it] xor 0xffffff }
+        val inverted = IntArray(opposite.size) { opposite[it] xor 0xffffff }
+        for (image in listOf(other, IntArray(size * size) { -1 }, mixed, opposite, inverted)) {
             val width = image.size / size
             val frame = ByteBuffer.wrap(ByteArray(image.size) { image[it].toByte() })
             assertNull(scanPairingFrame(frame, width, size, width, 1))

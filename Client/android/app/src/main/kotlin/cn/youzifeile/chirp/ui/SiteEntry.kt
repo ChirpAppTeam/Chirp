@@ -77,7 +77,7 @@ internal fun Connect(activity: ComponentActivity, state: MainState, model: MainV
     }
     Column(Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Note(R.drawable.ic_lock, stringResource(R.string.room_encryption))
-        Note(R.drawable.ic_mic_off, stringResource(R.string.join_muted_default))
+        Note(R.drawable.ic_shield, stringResource(R.string.post_quantum_encryption))
     }
 }
 
