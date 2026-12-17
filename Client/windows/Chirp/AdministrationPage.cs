@@ -65,7 +65,7 @@ public sealed partial class MainPage
         };
         query.TextChanged += (_, _) => RenderAdmin();
         RenderAdmin();
-        adminPage = DirectoryPage(header, selector, query, list, english ? 820 : 690);
+        adminPage = DirectoryPage(header, selector, list, english ? 820 : 690, query);
         adminPage.SizeChanged += (_, args) =>
         {
             if (english) title.Text = args.NewSize.Width < 345 * systemUI.TextScaleFactor ? "Admin" : "Administration";
@@ -118,6 +118,7 @@ public sealed partial class MainPage
             return;
         }
         var term = adminQuery.Text.Trim();
+        bool Matches(JsonNode item) => IdentityDirectory.Matches(item, term);
         JsonNode[] rows;
         switch (kind)
         {
@@ -130,21 +131,21 @@ public sealed partial class MainPage
                 var stateLabel = Line(Caption(T("新账号注册", "New registration"), open ? T("已开放", "Open") : T("已关闭", "Closed")),
                     Tile("\uE8FA", open ? Tone.Mint : Tone.Amber));
                 list.Items.Add(Card(WithActions(stateLabel, change, english ? 430 : 320)));
-                rows = data.Rows("requests").Where(r => r.Str("state") == "pending" && Matches(r, term)).ToArray();
+                rows = data.Rows("requests").Where(r => r.Str("state") == "pending" && Matches(r)).ToArray();
                 list.Items.Add(Caption(T($"待审批  {rows.Length}", $"Pending  {rows.Length}"),
                     rows.Length == 0 ? "" : T("批准前，请通过独立渠道和申请人核对申请编号和完整指纹。",
                         "Check the request ID and full fingerprint with the applicant through a separate channel before approval."), 18));
                 PageItems(list, rows, ApplicationCard);
                 break;
             case 1:
-                rows = data.Rows("rooms").Where(r => Matches(r, term) || r.Str("room").Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                rows = data.Rows("rooms").Where(r => Matches(r) || r.Str("room").Contains(term, StringComparison.OrdinalIgnoreCase) ||
                     r.Str("description").Contains(term, StringComparison.CurrentCultureIgnoreCase)).ToArray();
                 list.Items.Add(Line(Heading(T($"{rows.Length} 个房间", $"{rows.Length} rooms"), 18),
                     trailing: Identify(ActionButton(T("创建房间", "Create room"), () => NameRoom(null), true, "\uE710"), "CreateRoom")));
                 PageItems(list, rows, AdminRoom);
                 break;
             case 2:
-                rows = data.Rows("members").Where(p => Matches(p, term)).ToArray();
+                rows = data.Rows("members").Where(Matches).ToArray();
                 list.Items.Add(Line(Text(T($"{rows.Length} 台设备。封禁不可撤销。", $"{rows.Length} devices. Bans are permanent."), 14, "ChirpDanger"),
                     Glyph("\uE7BA", 15)));
                 PageItems(list, rows, AdminDevice);

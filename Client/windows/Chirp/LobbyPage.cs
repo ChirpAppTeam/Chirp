@@ -399,6 +399,8 @@ public sealed partial class MainPage
         !(lobby?["maintenance"]).Bool("active") && RoomCapacity.From(room).CanRequest
         && joining == null && exchange == null && (call == null || call.Bool("formal"));
 
+    private string JoinRoomLabel => T("加入房间", "Join room");
+
     private MenuFlyout RoomMenu(FrameworkElement item, string id)
     {
         var menu = new MenuFlyout();
@@ -411,7 +413,7 @@ public sealed partial class MainPage
         menu.Opening += (_, _) =>
         {
             current = call.Str("room") == id;
-            enter.Text = current ? T("返回通话", "Return to call") : T("进入房间", "Join room");
+            enter.Text = current ? T("返回通话", "Return to call") : JoinRoomLabel;
             enter.Icon = Glyph(current ? "\uE717" : "\uE72A");
             enter.IsEnabled = Available();
         };
@@ -468,7 +470,7 @@ public sealed partial class MainPage
         };
         var button = ActionButton(current ? T("返回通话", "Return to call") :
             protectedRoom ? T("输入房间密码", "Enter password") :
-            call != null ? T("切换到此房间", "Switch to this room") : T("加入房间", "Join room"),
+            call != null ? T("切换到此房间", "Switch to this room") : JoinRoomLabel,
             async () =>
             {
                 if (selectedRoom != id || roomDetailStamp != stamp) return;

@@ -94,8 +94,18 @@ func (l *login) avatar(ctx context.Context, account, revision string) (obj, erro
 	if e := l.t.post(ctx, "/profile/avatar", obj{"account": key(account), "revision": revision}, &b); e != nil {
 		return nil, e
 	}
-	if hx(digest(b)) != revision || !validAvatar(b) || l.profile(account).AvatarRevision != revision {
+	p := l.profile(account)
+	if hx(digest(b)) != revision || !validAvatar(b) || p.AvatarRevision != revision {
 		return nil, invalid
+	}
+	// Backfill older profiles on the normal authenticated read. A failed
+	// preview write must not prevent displaying the verified online photo.
+	if bytes.Equal(p.ID, l.own.Account) {
+		c := l.v.snapshot().Launch
+		if c.matches(l.t.site.slot(p.ID), hx(l.own.ID)) &&
+			(c.Avatar == nil || c.Avatar.Revision != revision || !bytes.Equal(c.Avatar.PNG, b)) {
+			_ = l.saveProfile(p, b)
+		}
 	}
 	return obj{"data": b}, nil
 }
@@ -122,23 +132,32 @@ func (l *login) editProfile(ctx context.Context, op, name string, image []byte) 
 	if e := l.t.post(ctx, "/profile/"+op, data, &v); e != nil {
 		return nil, e
 	}
-	if !bytes.Equal(v.ID, l.own.Account) || v.ProfileRevision < 0 || !validName(v.DisplayName) ||
-		v.AvatarRevision != "" && unhex(v.AvatarRevision, 48) == nil || op == "avatar/set" && v.AvatarRevision == "" || op == "avatar/delete" && v.AvatarRevision != "" {
+	if !bytes.Equal(v.ID, l.own.Account) || !validProfile(v) ||
+		op == "avatar/set" && v.AvatarRevision == "" || op == "avatar/delete" && v.AvatarRevision != "" {
 		return nil, changed
 	}
 	l.mergeProfiles([]store.MemberProfile{v}, false)
-	if e := l.v.update(func(db *database) error {
+	if op != "avatar/set" {
+		image = nil
+	}
+	if e := l.saveProfile(v, image); e != nil {
+		return nil, e
+	}
+	return profileView(v), nil
+}
+
+func (l *login) saveProfile(v store.MemberProfile, image []byte) error {
+	return l.v.update(func(db *database) error {
 		a := db.slot(l.t.site, v.ID)
 		if a.Active == nil || !bytes.Equal(a.Active.ID, l.own.ID) {
 			return changed
 		}
-		if a.Active.Name == v.DisplayName {
+		photoChanged := db.Launch.matches(l.t.site.slot(v.ID), hx(l.own.ID)) &&
+			db.Launch.updateAvatar(v.AvatarRevision, image)
+		if !photoChanged && a.Active.Name == v.DisplayName {
 			return unchanged
 		}
 		a.Active.Name = v.DisplayName
 		return nil
-	}); e != nil {
-		return nil, e
-	}
-	return profileView(v), nil
+	})
 }

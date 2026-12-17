@@ -2,13 +2,46 @@
 
 package main
 
-import "context"
+import (
+	"bytes"
+	"context"
+)
 
 // A launch preference lives inside the protected profile and identifies one
 // exact promoted device. No continuity marker or login proof goes to disk.
 type launchChoice struct {
 	Slot, Device string
 	Enabled      bool
+	Avatar       *savedAvatar `cbor:",omitempty"`
+}
+
+// Only the last successful sign-in gets a preview. The server re-encodes
+// uploads, so its revision can differ from the digest of the local PNG.
+type savedAvatar struct {
+	Revision string
+	PNG      []byte
+}
+
+func (c *launchChoice) matches(slot, device string) bool {
+	return c != nil && c.Slot == slot && c.Device == device
+}
+
+func (c *launchChoice) updateAvatar(revision string, png []byte) bool {
+	if png != nil {
+		c.Avatar = &savedAvatar{Revision: revision, PNG: bytes.Clone(png)}
+		return true
+	}
+	if c.Avatar != nil && c.Avatar.Revision != revision {
+		c.Avatar = nil
+		return true
+	}
+	return false
+}
+
+func (c *launchChoice) showAvatar(row obj) {
+	if a := c.Avatar; a != nil && unhex(a.Revision, 48) != nil && validAvatar(a.PNG) {
+		row["savedAvatar"] = a.PNG
+	}
 }
 
 func (db *database) lastIdentity() *device {
@@ -27,7 +60,7 @@ func (db *database) lastIdentity() *device {
 		return nil
 	}
 	d := acc.Active
-	if last.slot(d.Account) != choice.Slot || choice.Device != hx(d.ID) || d.Request != "" {
+	if !choice.matches(last.slot(d.Account), hx(d.ID)) || d.Request != "" {
 		return nil
 	}
 	return d
@@ -35,7 +68,7 @@ func (db *database) lastIdentity() *device {
 func (v *vault) changeLaunch(d *device, enabled bool) error {
 	return v.update(func(db *database) error {
 		choice := db.Launch
-		if d != nil && (choice == nil || choice.Device != hx(d.ID) || db.Last == nil || db.Last.slot(d.Account) != choice.Slot) {
+		if d != nil && (db.Last == nil || !choice.matches(db.Last.slot(d.Account), hx(d.ID))) {
 			return changed
 		}
 		if choice == nil || choice.Enabled == enabled {

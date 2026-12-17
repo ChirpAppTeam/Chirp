@@ -366,7 +366,7 @@ func (t *tunnel) authenticate(ctx context.Context, d *device, condition loginCon
 	}
 	return user, response.Marker, nil
 }
-func (v *vault) promote(s site, d *device, name string, remember *bool) error {
+func (v *vault) promote(s site, d *device, profile store.MemberProfile, remember *bool) error {
 	return v.update(func(db *database) error {
 		a := db.slot(s, d.Account)
 		if a.Pending != nil && bytes.Equal(d.ID, a.Pending.ID) {
@@ -379,12 +379,18 @@ func (v *vault) promote(s site, d *device, name string, remember *bool) error {
 		a.Active.Request = ""
 		a.Active.Correctable = false
 		a.Active.Kind = ""
-		a.Active.Name = name
+		a.Active.Name = profile.DisplayName
 		if attempt, ok := db.Attempts[s.scope()]; ok && attempt.matches(d) {
 			delete(db.Attempts, s.scope())
 		}
-		if remember != nil {
-			db.Launch = &launchChoice{Slot: s.slot(d.Account), Device: hx(a.Active.ID), Enabled: *remember}
+		slot, device := s.slot(d.Account), hx(a.Active.ID)
+		if db.Launch.matches(slot, device) {
+			db.Launch.updateAvatar(profile.AvatarRevision, nil)
+			if remember != nil {
+				db.Launch.Enabled = *remember
+			}
+		} else if remember != nil {
+			db.Launch = &launchChoice{Slot: slot, Device: device, Enabled: *remember}
 		}
 		return nil
 	})

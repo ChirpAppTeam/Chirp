@@ -74,6 +74,7 @@ func (e *application) state() obj {
 		out["restore"] = db.Launch.Enabled
 		if d := db.lastIdentity(); d != nil && e.site == nil && e.l == nil {
 			row := d.summary()
+			db.Launch.showAvatar(row)
 			row["scope"] = db.Last.scope()
 			row["origin"] = db.Last.Origin
 			out["lastLogin"] = row
@@ -97,7 +98,7 @@ func (e *application) state() obj {
 		s := *e.site
 		out["site"] = s.view()
 		out["scope"] = s.scope()
-		out["accounts"] = db.choices(s)
+		out["accounts"] = db.choices(s, e.l == nil)
 		out["pickup"] = db.Pickup[s.scope()] != nil
 		if attempt, ok := db.Attempts[s.scope()]; ok {
 			out["pairAttempt"] = attempt.view(db.Accounts[s.slot(attempt.Account)])

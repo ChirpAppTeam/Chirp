@@ -1,4 +1,5 @@
 """Release checks with synthetic PE headers. No compiler or system DLLs needed."""
+from hashlib import sha256
 from pathlib import Path, PureWindowsPath
 import json
 import runpy
@@ -59,8 +60,32 @@ class ReleaseFiles(unittest.TestCase):
         }}), encoding="utf-8")
         target = ".NETCoreApp,Version=v11.0/win-x64"
         self.deps.write_text(json.dumps({
-            "runtimeTarget": {"name": target}, "targets": {target: {"Chirp/1.0.0": {}}},
+            "runtimeTarget": {"name": target}, "targets": {target: {
+                "Chirp/1.0.0": {}, "runtimepack.Test.Runtime/2.0": {}, "Test.Package/1.2": {}}},
         }), encoding="utf-8")
+        digest = sha256(b"fixture").hexdigest()[:16]
+        for path in (self.folder / "Licenses").glob("*.txt"):
+            path.write_text(f"Test.Runtime/2.0\n  LICENSE: {digest}\nTest.Package/1.2\n  LICENSE: {digest}\n\n"
+                            + "=" * 72 + f"\n{digest}\n\nfixture\n", encoding="utf-8")
+
+    def test_runtime_notice_version(self):
+        path = self.folder / "Licenses/DotNet.txt"
+        path.write_text(path.read_text().replace("Test.Runtime/2.0", "Test.Runtime/1.0"))
+        with self.assertRaisesRegex(ValueError, "Test.Runtime/2.0"):
+            payload["check"](self.folder)
+
+    def test_missing_license_text(self):
+        for name in ("DotNet", "Rust", "Go", "RNNoise"):
+            path = self.folder / "Licenses" / (name + ".txt")
+            original = path.read_text()
+            with self.subTest(name=name):
+                path.write_text(original.partition("\n\n")[0])
+                with self.assertRaisesRegex(ValueError, "Incomplete license index"):
+                    payload["check"](self.folder)
+                path.write_text(original.replace("fixture", "truncated"))
+                with self.assertRaisesRegex(ValueError, "Invalid license text"):
+                    payload["check"](self.folder)
+                path.write_text(original)
 
     def test_upgrade_directories(self):
         # An upgrade can reuse every directory and replace the uninstall log.
@@ -81,12 +106,43 @@ class ReleaseFiles(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "directory"):
             payload["installer_dirs"](self.folder)
 
+    def test_retired_sdk_excludes_current_files(self):
+        cleanup = payload["retired_sdk_files"](self.folder)
+        self.assertIn("RemoveRetiredSdkFile('onnxruntime.dll', '", cleanup)
+        self.assertIn("RemoveRetiredSdkFile('Microsoft.Windows.Search.dll', '", cleanup)
+        self.assertNotIn("coreclr.dll", cleanup)
+        (self.folder / "Microsoft.Windows.Search.dll").write_bytes(image())
+        self.assertNotIn("Microsoft.Windows.Search.dll", payload["retired_sdk_files"](self.folder))
+
     def test_framework_dependent_publish(self):
         for name in ("framework", "frameworks"):
             with self.subTest(name=name):
                 self.config.write_text(json.dumps({"runtimeOptions": {"tfm": "net11.0", name: {}}}), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "self-contained"):
                     payload["check"](self.folder)
+
+    def test_no_bundled_core_runtime(self):
+        self.config.write_text(json.dumps({"runtimeOptions": {"tfm": "net11.0"}}))
+        with self.assertRaisesRegex(ValueError, "self-contained"):
+            payload["check"](self.folder)
+
+    def test_json_reflection_disabled(self):
+        config = json.loads(self.config.read_text())
+        config["runtimeOptions"]["configProperties"] = {
+            "System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault": False,
+        }
+        self.config.write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "JSON reflection"):
+            payload["check"](self.folder)
+
+    def test_unused_windows_ml_runtime(self):
+        for name in ("onnxruntime.dll", "DirectML.dll"):
+            with self.subTest(name=name):
+                extra = self.folder / name
+                extra.write_bytes(image())
+                with self.assertRaisesRegex(ValueError, name):
+                    payload["check"](self.folder)
+                extra.unlink()
 
     def test_missing_runtime_target(self):
         self.deps.write_text('{"runtimeTarget":{"name":"other/win-x64"},"targets":{}}', encoding="utf-8")

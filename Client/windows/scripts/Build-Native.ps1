@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Test, [string]$ProjectAssetsFile)
+param([switch]$Test, [string]$ProjectAssetsFile, [string]$Configuration = 'Debug')
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
@@ -15,6 +15,7 @@ try {
     $env:GOOS, $env:GOARCH, $env:CGO_ENABLED, $env:GOAMD64 = 'windows', 'amd64', '0', 'v1'
     & (Join-Path $PSScriptRoot 'Use-DevTools.ps1')
     & (Join-Path $PSScriptRoot 'Build-Audio.ps1') -Output $dest
+    python -X utf8 (Join-Path $PSScriptRoot 'Notices.py') rnnoise (Join-Path $dest 'rnnoise') (Join-Path $dest 'rnnoise-third-party.txt')
     # The offline notice collector needs the locked target metadata, including
     # optional manifests a normal incremental build might never download.
     foreach ($manifest in '../apple/MLS/native/Cargo.toml', 'audio/Cargo.toml') {
@@ -39,9 +40,10 @@ try {
 
     $modfile = Join-Path $dest 'windows.mod'
     python -X utf8 Client/windows/scripts/Prepare-LiveKit.py $modfile
-    python -X utf8 Client/windows/scripts/Notices.py go $modfile (Join-Path $dest 'go-third-party.txt')
-    go build -trimpath "-modfile=$modfile" -o (Join-Path $dest 'Chirp.Protocol.exe') ./Client/windows/engine
+    $linkFlags = @(if ($Configuration -eq 'Release') { '-ldflags=-s -w' })
+    go build -trimpath @linkFlags "-modfile=$modfile" -o (Join-Path $dest 'Chirp.Protocol.exe') ./Client/windows/engine
     if ($LASTEXITCODE) { throw 'Native protocol build failed' }
+    python -X utf8 Client/windows/scripts/Notices.py go $modfile (Join-Path $dest 'go-third-party.txt') (Join-Path $dest 'Chirp.Protocol.exe')
     if ($Test) {
         $tests = Join-Path $dest 'Chirp.Protocol.test.exe'
         go test "-modfile=$modfile" -c -o $tests ./Client/windows/engine

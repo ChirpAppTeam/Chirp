@@ -153,7 +153,7 @@ public sealed partial class MainPage
     }
 
     // The ComboBox tracks the selected category even when the tabs are visible.
-    private static Grid DirectoryPage(FrameworkElement heading, ComboBox choices, TextBox query, ListView list, double breakpoint)
+    private static Grid DirectoryPage(FrameworkElement heading, ComboBox choices, ListView list, double breakpoint, TextBox? query = null)
     {
         var id = AutomationProperties.GetAutomationId(choices);
         var tabs = Tabs(id + "Tabs", AutomationProperties.GetName(choices));
@@ -170,31 +170,38 @@ public sealed partial class MainPage
         };
         var selector = new Grid { Children = { choices, tabs } };
         tabs.Visibility = Visibility.Collapsed;
-        var search = SearchField(query);
-        var layout = Line(search, selector);
-        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        // Keep search outside the ListView. Rebuilding the results while a
-        // ListView header has focus can interrupt typing in the middle of a word.
+        var layout = selector;
+        Grid? search = null;
+        if (query != null)
+        {
+            // Keep search outside the ListView so rebuilding results never interrupts typing.
+            search = SearchField(query);
+            layout = Line(search, selector);
+            layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        }
         var toolbar = Stack(heading, layout);
         var page = CanvasPage(Split(toolbar, list));
         page.MaxWidth = 1100;
         void Fit()
         {
             var width = layout.ActualWidth;
-            var tight = page.ActualHeight < 280 * systemUI.TextScaleFactor;
             var wide = width >= breakpoint * systemUI.TextScaleFactor;
-            var stack = !tight && width < 350 * systemUI.TextScaleFactor;
             toolbar.Spacing = page.ActualHeight < 470 ? 8 : 18;
             var move = (wide ? (Control)choices : tabs).FocusState == FocusState.Keyboard;
             choices.Visibility = Visible(!wide);
             tabs.Visibility = Visible(wide);
-            choices.MaxWidth = stack || query.Visibility == Visibility.Collapsed ? width : width * (tight ? .56 : .48);
-            Grid.SetColumnSpan(selector, stack ? 2 : 1);
-            Grid.SetColumn(search, stack ? 0 : 1);
-            Grid.SetColumnSpan(search, stack ? 2 : 1);
-            Grid.SetRow(search, stack ? 1 : 0);
-            search.Margin = new Thickness(0, stack ? 8 : 0, 0, 0);
+            if (search != null)
+            {
+                var tight = page.ActualHeight < 280 * systemUI.TextScaleFactor;
+                var stack = !tight && width < 350 * systemUI.TextScaleFactor;
+                choices.MaxWidth = stack || search.Visibility == Visibility.Collapsed ? width : width * (tight ? .56 : .48);
+                Grid.SetColumnSpan(selector, stack ? 2 : 1);
+                Grid.SetColumn(search, stack ? 0 : 1);
+                Grid.SetColumnSpan(search, stack ? 2 : 1);
+                Grid.SetRow(search, stack ? 1 : 0);
+                search.Margin = new Thickness(0, stack ? 8 : 0, 0, 0);
+            }
             if (move) (wide ? (Control)tabs : choices).Focus(FocusState.Keyboard);
         }
         page.SizeChanged += (_, _) => Fit();
@@ -580,11 +587,19 @@ public sealed partial class MainPage
         };
         var avatar = new PersonPicture { Width = size, Height = size, Style = Design(style) };
         SetPortraitName(avatar, name);
-        if (revision.Length != 96 || account.Length != 64) return avatar;
+        var saved = p.Str("savedAvatar");
+        if (account.Length != 64 || (saved.Length == 0 && revision.Length != 96)) return avatar;
         var owner = sessionNumber;
         avatar.Loaded += async (_, _) =>
         {
             if (owner != sessionNumber || avatar.ProfilePicture is not null) return;
+            if (saved.Length != 0)
+            {
+                // The unlocked identity supplies its own preview before a session exists.
+                var preview = await Picture();
+                if (owner == sessionNumber && preview != null) avatar.ProfilePicture = preview;
+                return;
+            }
             var key = account + revision;
             if (!avatars.TryGetValue(key, out var task))
             {
@@ -604,6 +619,7 @@ public sealed partial class MainPage
             try
             {
                 if (owner != sessionNumber) return null;
+                if (saved.Length != 0) return await Dialogs.Bitmap(Convert.FromBase64String(saved));
                 var row = await Rpc("avatar", new { account, revision });
                 return await Dialogs.Bitmap(row.Data());
             }
