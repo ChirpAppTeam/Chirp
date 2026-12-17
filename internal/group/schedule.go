@@ -38,7 +38,7 @@ func (r *room) applicant(now time.Time) *store.Place {
 	var first *store.Place
 	for i := range r.waiting {
 		p := &r.waiting[i]
-		if len(r.members) != 0 && (r.streams[p.Entry] == nil || r.reportStatus(p.Entry) != "queued") {
+		if len(r.members) != 0 && (r.streams[p.Entry] == nil || !r.eligible(p.Entry)) {
 			continue
 		}
 		if now.Before(r.deadline(p.Entry)) && (first == nil || p.ReservationOrder < first.ReservationOrder) {
@@ -100,7 +100,7 @@ func (r *room) scheduleAddition(now time.Time) {
 			a.rotateFirst = true
 			return
 		}
-		if c.base == a.id && bytes.Equal(c.session, r.session) && r.reportStatus(c.joining) == "queued" {
+		if c.base == a.id && bytes.Equal(c.session, r.session) && r.eligible(c.joining) {
 			return // Freeze the target even when an earlier reservation qualifies.
 		}
 		r.dropCandidate()
@@ -122,6 +122,7 @@ func (r *room) scheduleAddition(now time.Time) {
 func (r *room) refreshRounds(now time.Time) {
 	if a := r.active; a != nil {
 		a.expireAudio(now)
+		a.expireTrust(now)
 		if !now.Before(a.start.Add(hardStop)) {
 			r.retire()
 		}
@@ -178,7 +179,7 @@ func (r *room) canCommit(c *candidate) bool {
 	case "rotate":
 		return a != nil && c.base == a.id && c.joining == ""
 	case "add":
-		return a != nil && c.base == a.id && r.requests[c.joining] != nil && r.reportStatus(c.joining) == "queued"
+		return a != nil && c.base == a.id && r.eligible(c.joining)
 	}
 	return false
 }

@@ -121,24 +121,48 @@ func TestStatusTargetsIncludeBansAndExcludeInactiveAccounts(t *testing.T) {
 	m := rootDevice(member, secret, seed(12))
 	r = member.register(m, "Member")
 	admin.admin("/admin/approve", fieldsMap{"request": r.ID, "fingerprint": r.Fingerprint})
+	// Only the fresh snapshot identifier varies. Compare all bytes of each
+	// deterministic item, including the counts and the end of the stream.
+	snapshots := make(map[[32]byte]bool)
+	verify := func(n *nativeTunnel, rows ...fieldsMap) {
+		t.Helper()
+		got := n.post(path, empty, 200)
+		var first struct {
+			Snapshot []byte `cbor:"snapshot"`
+		}
+		check(t, cbor.NewDecoder(bytes.NewReader(got)).Decode(&first))
+		if len(first.Snapshot) != 32 || snapshots[[32]byte(first.Snapshot)] {
+			t.Fatal("missing or reused directory snapshot")
+		}
+		snapshots[[32]byte(first.Snapshot)] = true
+		var want []byte
+		devices := 0
+		for i, row := range rows {
+			row["kind"], row["snapshot"], row["index"], row["offset"] = "account", first.Snapshot, i, 0
+			devices += len(row["devices"].([][]byte))
+			want = append(want, must(enc.Marshal(row))...)
+		}
+		want = append(want, must(enc.Marshal(fieldsMap{"kind": "end", "snapshot": first.Snapshot,
+			"index": len(rows), "accounts": len(rows), "devices": devices}))...)
+		equal(t, got, want)
+	}
 	adminRow := fieldsMap{"account": a.account, "root": a.root, "devices": [][]byte{a.id}}
-	equal(t, admin.post(path, empty, 200), pack(adminRow))
+	verify(admin, adminRow)
 	member.activate(m, secret)
 	member.login(m)
 	child := newDevice(member, m.account, m.root, seed(11), m.secret[:32], m.chain)
 	member.post("/pair", fieldsMap{"cert": child.chain[1], "box": sealForTest(seed(40), secret[32:64], child.id)}, 200)
 
-	// Match the entire CBOR response, including field set and wire order.
 	memberRow := fieldsMap{"account": m.account, "root": m.root, "devices": [][]byte{child.id, m.id}}
-	want := pack(memberRow, adminRow)
+	want := []fieldsMap{memberRow, adminRow}
 	if bytes.Compare(a.account, m.account) < 0 {
-		want = pack(adminRow, memberRow)
+		slices.Reverse(want)
 	}
-	equal(t, admin.post(path, empty, 200), want)
-	equal(t, member.post(path, empty, 200), want)
+	verify(admin, want...)
+	verify(member, want...)
 	admin.admin("/admin/ban-device", child.ids())
 	admin.admin("/admin/ban-account", fieldsMap{"account": m.account})
-	equal(t, admin.post(path, empty, 200), want)
+	verify(admin, want...)
 	member.post(path, empty, 403)
 	admin.snapshot(child, true, true, nil)
 }
@@ -242,7 +266,7 @@ func TestConcurrentProofAndIntentAreSingleUse(t *testing.T) {
 
 func TestLobbyDirectoryAndAttachmentCatalogStreams(t *testing.T) {
 	f := startGateway(t)
-	admin := &occupant{nativeTunnel: f.open(t, true), trusted: make(map[string][]byte)}
+	admin := &occupant{nativeTunnel: f.open(t, true), verified: make(map[string][]byte)}
 	adminRoot := admin.c.OK(1)
 	admin.d = rootDevice(admin.nativeTunnel, adminRoot, seed(92))
 	req := admin.register(admin.d, "Robin")
@@ -250,7 +274,7 @@ func TestLobbyDirectoryAndAttachmentCatalogStreams(t *testing.T) {
 	admin.activate(admin.d, adminRoot)
 	admin.login(admin.d)
 
-	member := &occupant{nativeTunnel: f.open(t, true), trusted: make(map[string][]byte)}
+	member := &occupant{nativeTunnel: f.open(t, true), verified: make(map[string][]byte)}
 	memberRoot := member.c.OK(1)
 	member.d = rootDevice(member.nativeTunnel, memberRoot, seed(94))
 	mReq := member.register(member.d, "Alice")
@@ -381,7 +405,7 @@ func TestLobbyDirectoryAndAttachmentCatalogStreams(t *testing.T) {
 		return r.WaitingCount == 1 && r.HasPlace && len(r.Members) == 1 && r.Members[0].EntryID == admin.entry
 	}, "own reservation in the default room")
 
-	round, _ := verifiedAddition(t, ps, 1)
+	round, _ := eligibleAddition(t, ps, 1)
 	awaitLobby(func(st httpapi.LobbyState) bool {
 		people := st.Rooms[0].Members
 		return st.Rooms[0].WaitingCount == 0 && st.Rooms[0].HasPlace && len(people) == 2 && slices.ContainsFunc(people, func(p store.RoomMember) bool {

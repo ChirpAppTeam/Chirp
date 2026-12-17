@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -10,6 +11,127 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
+
+// Exercise the Windows DLL calling convention and the actual six-buffer
+// permit path independently of the HTTP relay.
+func TestNativeSoloReports(t *testing.T) {
+	site := site{Origin: "https://fixture.test:443", SID: id()}
+	core, err := newCore(site)
+	check(t, err)
+	defer core.close()
+	call := func(op uint32, args ...[]byte) []byte {
+		t.Helper()
+		result, err := core.call(op, args...)
+		check(t, err)
+		return result
+	}
+	root := call(accountNew)
+	defer clear(root)
+	own, err := core.issueRoot(root)
+	check(t, err)
+	defer own.wipe()
+	session, entry, round := id(), id(), id()
+	roster := [][][]byte{{entry, own.Account, own.ID, own.fingerprint()}}
+	target := array("first", nil, 2)
+	call(roomEnter, []byte("friends"), session, entry, own.bundle())
+	call(authBegin)
+	call(authFinish, scalar(60000))
+	for _, tc := range []struct {
+		name string
+		wire []byte
+	}{
+		{"short", array("first", 2)},
+		{"long", array("first", nil, 2, 42)},
+		{"trailing", append(bytes.Clone(target), 0)},
+		{"wrong_type", array("first", nil, true)},
+		{"unknown_kind", array("other", nil, 2)},
+		{"first_base", array("first", id(), 2)},
+		{"first_revision", array("first", nil, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if core.run(roundStart, round, pack(roster), tc.wire) != invalid ||
+				core.run(trustSet, round, []byte{0, 0}) != invalid {
+				t.Fatal("invalid first target was accepted or left a candidate")
+			}
+		})
+	}
+	call(roundStart, round, pack(roster), target)
+	call(roundStart, round, pack(roster), target)
+	var offer [][]byte
+	var pkg []byte
+	check(t, fields(call(prepare, round, entry), &offer, &pkg))
+	consentTags := call(consent, round, array(offer))
+	empty := pack([][]byte{})
+	var welcome, confirmation, tags []byte
+	check(t, fields(call(build, round, consentTags, empty), &welcome, &confirmation, &tags))
+	if !bytes.Equal(call(trustSet, round, []byte{0, 0}), scalar(1)) || !bytes.Equal(call(trustReady, round), empty) {
+		t.Fatal("unexpected solo reports")
+	}
+	call(verifyReady, round, confirmation, tags, empty)
+	call(trustCheck, round)
+	if core.run(trustView, round) != invalid {
+		t.Fatal("candidate visible")
+	}
+	call(switchBegin, round)
+	call(activate, round, confirmation, tags, scalar(0))
+	var token []byte
+	var audio, trust [][]byte
+	check(t, fields(call(permitBegin, round, []byte{0}), &token, &audio, &trust))
+	if len(token) != 32 || !bytes.Equal(pack(audio), empty) || !bytes.Equal(pack(trust), empty) {
+		t.Fatal("expected two empty arrays")
+	}
+	if !bytes.Equal(call(permitFinish, round, token, scalar(3000), scalar(1000), pack(audio), pack(trust)), array([]any{}, false, []any{})) {
+		t.Fatal("permit reply")
+	}
+	s := []any{"chirp-room-security-v1", site.SID, site.Origin, "friends", session}
+	rh := digest(array("roster", s, 2, roster))
+	view := array(2, rh, []any{[]any{1, 0, 0, "local"}})
+	if !bytes.Equal(call(trustView, round), view) {
+		t.Fatal("wrong solo projection")
+	}
+	next := id()
+	call(roundStart, next, pack(roster), array("rotate", round, 2))
+	if core.run(roundStart, next, pack(roster), array("rotate", round, 1)) != invalid ||
+		core.run(trustSet, next, []byte{0, 0}) != invalid || !bytes.Equal(call(trustView, round), view) {
+		t.Fatal("conflicting retry replaced the candidate or changed the active round")
+	}
+	call(roomLeave)
+	if core.run(trustView, round) != invalid {
+		t.Fatal("view survived leave")
+	}
+}
+
+// Both sides use a null base in the add target. Only the incumbent sees
+// the previous round in its state and switch, and must check it in both.
+func TestAdditionBase(t *testing.T) {
+	member := store.Place{Entry: hx(bytes.Repeat([]byte{1}, 32)), Account: hx(id()), Device: id(), Admitted: true}
+	joining := store.Place{Entry: hx(bytes.Repeat([]byte{2}, 32)), Account: hx(id()), Device: id()}
+	waiting := group.WaitingEntry{Place: joining, Status: "preparing", Pairs: []group.PairView{
+		{Peer: member.Entry, MemberResult: "eligible", WaitingResult: "eligible"},
+	}}
+	s := group.State{VoiceProfile: group.VoiceProfile, Session: id(), Revision: 2, Members: []store.Place{member},
+		Waiting: []group.WaitingEntry{waiting}, Candidate: hx(id()), CandidateKind: "add", Creator: member.Entry,
+		Target: []string{member.Entry, joining.Entry}, Active: hx(id()), Hash: digest(id()), VerifyReady: true}
+	s.Base = s.Active
+	me := &device{Account: key(member.Account), ID: member.Device}
+	target, err := validateState(&s, member.Entry, me)
+	check(t, err)
+	c := newCandidate(&s, target)
+	c.checked, c.accepted, c.end, c.hash = true, true, ticks()+120000, digest(id())
+	committed := joining
+	committed.Admitted = true
+	event := group.Event{Kind: "switch", Session: s.Session, Round: c.name, CandidateKind: c.kind, Target: s.Target,
+		Members: []store.Place{member, committed}, Revision: 3, Hash: c.hash, Base: s.Active}
+	if !validSwitch(&s, c, event) {
+		t.Fatal("matching add base rejected")
+	}
+	for _, base := range []string{"", hx(id())} {
+		s.Base, event.Base = base, base
+		if _, err := validateState(&s, member.Entry, me); err == nil || c.preparing(&s, target) || validSwitch(&s, c, event) {
+			t.Fatal("incumbent accepted a missing or different add base")
+		}
+	}
+}
 
 func TestAcceptAfterRateLimit(t *testing.T) {
 	busy := serviceFailure(429, pack("BUSY"))
@@ -30,8 +152,25 @@ func TestAcceptAfterRateLimit(t *testing.T) {
 		}
 		return busy
 	})
-	if err != nil || !c.accepted || count != 2 {
+	if err != nil || !c.accepted || !c.uncertain || count != 2 {
 		t.Fatalf("lost a potential ordered switch after an ambiguous response: %v", err)
+	}
+	for _, failure := range []error{serviceFailure(409, pack("CONFLICT")), serviceFailure(502, pack("INTERNAL"))} {
+		c = &candidate{checked: true}
+		check(t, c.accept(func() error { return failure }))
+		if !c.uncertain || !c.accepted {
+			t.Fatal("ambiguous accept was cleared")
+		}
+		me := store.Place{Entry: hx(id()), Account: hx(id()), Device: id(), Admitted: true}
+		s := &group.State{VoiceProfile: group.VoiceProfile, Session: id(), Revision: 2, Members: []store.Place{me},
+			Waiting: []group.WaitingEntry{}, Active: hx(id()), Hash: digest(id())}
+		prior := *s
+		prior.Candidate, prior.VerifyReady = hx(id()), true
+		r := &admission{entry: me.Entry, l: &login{own: &device{Account: key(me.Account), ID: me.Device}}, next: c, current: &prior, replacing: &replacement{round: prior.Candidate}}
+		check(t, r.apply(s, ticks()))
+		if r.next != c || r.replacing == nil || !r.current.VerifyReady {
+			t.Fatal("lost a possible decision to an empty snapshot")
+		}
 	}
 	c = &candidate{checked: true}
 	if err := c.accept(func() error { return denied }); !errors.Is(err, denied) || c.accepted {
@@ -61,7 +200,7 @@ func TestScheduledPreparationFailure(t *testing.T) {
 			l := &login{own: &device{Account: id(), ID: id()}}
 			me := store.Place{Entry: hx(id()), Account: hx(l.own.Account), Device: l.own.ID, Admitted: true}
 			l.auth.Store(&directory{until: ticks() + 30000, wall: nowMS() + 30000,
-				peers: map[string]peer{hx(me.Device): {friend: friend{Account: l.own.Account, ID: me.Device}}}})
+				peers: map[string]peer{hx(me.Device): {friend: friend{Account: l.own.Account, ID: me.Device, Hash: l.own.fingerprint()}, bundle: l.own.bundle()}}})
 			members := []store.Place{me}
 			live := &activeRound{name: hx(id()), deadline: ticks() + 60000, members: members}
 			deadline := ticks() + 3000
@@ -151,7 +290,7 @@ func TestReservationRetryPresentation(t *testing.T) {
 	checkView(repeated, false)
 	checkView(queued, true)
 	checkView(retrying, true)
-	checkView(orderedSnapshot(state("verification", ""), ticks(), retrying, entry), false)
+	checkView(orderedSnapshot(state("checking", ""), ticks(), retrying, entry), false)
 	if len(orderedSnapshot(state("queued", ""), ticks(), retrying, hx(id())).retrying) != 0 {
 		t.Fatal("another request inherited the previous applicant's retry")
 	}
@@ -171,7 +310,7 @@ func TestMemberSeesOnlySelectedReservationRetry(t *testing.T) {
 	r := &admission{entry: me.Entry, l: l, ctx: t.Context()}
 	request := func(status string) group.WaitingEntry {
 		return group.WaitingEntry{Place: store.Place{Entry: hx(id()), Device: id(), Account: hx(id())},
-			Status: status, ExpiresInMS: 60000, Pairs: []group.PairView{{Peer: me.Entry, MemberResult: "trusted", WaitingResult: "trusted"}}}
+			Status: status, ExpiresInMS: 60000, Pairs: []group.PairView{{Peer: me.Entry, MemberResult: "eligible", WaitingResult: "eligible"}}}
 	}
 	a, b := request("queued"), request("preparing")
 	s := &group.State{Session: id(), Revision: 1, Members: []store.Place{me}, Waiting: []group.WaitingEntry{a, b}, CandidateKind: "add", Candidate: hx(id())}

@@ -42,6 +42,9 @@ func compareBoth(t *testing.T, x, y *application) {
 	for _, a := range []*application{x, y} {
 		v := a.sas.x
 		args := arguments{ID: hx(v.id), Code: "0000", Label: "朋友", Replace: v.replacing}
+		if v.room != nil {
+			args.Verification = v.room.token
+		}
 		if !errors.Is(a.confirmSAS(args), changed) {
 			t.Fatal("mismatch did not stop confirmation")
 		}
@@ -83,13 +86,30 @@ func TestVerificationCommands(t *testing.T) {
 	f := gateway(t)
 	a := activeApp(t, f, nil, "Alto")
 	b := activeApp(t, f, a.l, "Breeze")
-	self := func(a *application) friend {
-		return friend{Account: a.l.own.Account, ID: a.l.own.ID, Hash: a.l.own.fingerprint()}
+	peer := b.l.own
+	outside := arguments{Action: "friend", Account: hx(peer.Account), Device: hx(peer.ID), Fingerprint: hx(peer.fingerprint())}
+	if _, err := a.startSAS(t.Context(), outside); !errors.Is(err, verificationEnded) || a.sas != nil {
+		t.Fatal("opened a comparison outside a room", err)
+	}
+	link := f.s.link("verify", map[string][]string{"account": {b64(peer.Account)}, "device": {b64(peer.ID)}, "fingerprint": {b64(peer.fingerprint())}})
+	if _, err := a.command(t.Context(), command{1, "inspectPeer", arguments{Link: link}}); err == nil {
+		t.Fatal("accepted an out-of-room verification link")
+	}
+	join := func(app *application) *sasMember {
+		invoke(t, app, "enter", previewRoom(t, app, "friends", ""))
+		return &sasMember{roomTest: &roomTest{admission: app.room.Load()}, app: app}
+	}
+	ar := join(a)
+	ar.liveRound(t, 1)
+	br := join(b)
+	if br.liveRound(t, 2) != ar.liveRound(t, 2) || len(a.l.auth.Load().friends)+len(b.l.auth.Load().friends) != 0 {
+		t.Fatal("first contact required or produced a friendship")
 	}
 	invite := func(action string) arguments {
-		started := invoke(t, a, "startSAS", arguments{Action: "friend", Link: self(b).link(f.s)})
-		peer := self(a)
-		return arguments{Action: action, Account: hx(peer.Account), Device: hx(peer.ID), Fingerprint: hx(peer.Hash), ID: started["id"].(string)}
+		started := invoke(t, a, "startSAS", ar.target(t, br))
+		request := br.target(t, ar)
+		request.Action, request.ID = action, started["id"].(string)
+		return request
 	}
 	request := invite("decline")
 	swapped := request
@@ -109,14 +129,6 @@ func TestVerificationCommands(t *testing.T) {
 		t.Fatal("cancellation persisted trust")
 	}
 
-	join := func(a *application) *roomTest {
-		invoke(t, a, "enter", previewRoom(t, a, "friends", ""))
-		return &roomTest{admission: a.room.Load()}
-	}
-	ar := join(a)
-	ar.liveRound(t, 1)
-	br := join(b)
-	br.wait(t, func(v obj) bool { return v["status"] == "verification" })
 	request = invite("accept")
 	invoke(t, b, "startSAS", request)
 	compareBoth(t, a, b)
@@ -128,8 +140,7 @@ func TestVerificationCommands(t *testing.T) {
 			t.Fatal("missing trust")
 		}
 	}
-	peer := self(b)
-	edit := arguments{Action: "rename", Label: "新备注", Previous: "朋友", Account: hx(peer.Account), Device: hx(peer.ID), Fingerprint: hx(peer.Hash)}
+	edit := arguments{Action: "rename", Label: "新备注", Previous: "朋友", Account: outside.Account, Device: outside.Device, Fingerprint: outside.Fingerprint}
 	invoke(t, a, "friend", edit)
 	if a.l.changeFriend(t.Context(), edit) == nil {
 		t.Fatal("stale edit persisted")
@@ -137,38 +148,38 @@ func TestVerificationCommands(t *testing.T) {
 	edit.Action = "remove"
 	edit.Previous = edit.Label
 	invoke(t, a, "friend", edit)
-	if ar.viewData()["ready"] == true {
-		t.Fatal("permission survived removal")
-	}
-	select {
-	case <-ar.ctx.Done():
-	case <-time.After(3 * time.Second):
-		t.Fatal("room did not stop after lost trust")
+	if len(a.l.auth.Load().friends) != 0 || len(b.l.auth.Load().friends) != 1 || ar.liveRound(t, 2) != br.liveRound(t, 2) {
+		t.Fatal("removal affected the room or the other user's trust")
 	}
 }
 func TestCrossedAndBusyVerification(t *testing.T) {
 	f := gateway(t)
-	a := activeApp(t, f, nil, "Alto")
-	b := activeApp(t, f, a.l, "Breeze")
-	c := activeApp(t, f, a.l, "Cedar")
-	offer := invoke(t, a, "startSAS", arguments{Action: "friend", Account: hx(b.l.own.Account)})
-	invite := arguments{Action: "friend", Account: hx(a.l.own.Account)}
-	other := invoke(t, c, "startSAS", invite)
-	if other["conflict"] != 0 || other["incoming"] != nil || c.sas != nil {
+	a, _ := f.register(t, "Alto", nil)
+	b, _ := f.register(t, "Breeze", a)
+	c, _ := f.register(t, "Cedar", a)
+	x, y := sasPair(t, a, b)
+	z := sasClient(t, enterTest(t, c))
+	for _, p := range []*sasMember{x, y, z} {
+		p.liveRound(t, 3)
+	}
+	offer := invoke(t, x.app, "startSAS", x.target(t, y))
+	other := invoke(t, z.app, "startSAS", z.target(t, x))
+	if other["busy"] != true || other["incoming"] != nil || z.app.sas != nil {
 		t.Fatal("a busy peer was mistaken for a crossed invitation")
 	}
-	review := invoke(t, b, "startSAS", invite)
+	invite := y.target(t, x)
+	review := invoke(t, y.app, "startSAS", invite)
 	incoming, ok := review["incoming"].(obj)
 	if !ok || incoming["id"] != offer["id"] || incoming["account"] != invite.Account ||
-		incoming["device"] != hx(a.l.own.ID) || incoming["fingerprint"] != hx(a.l.own.fingerprint()) || b.sas != nil {
+		incoming["device"] != hx(a.own.ID) || incoming["fingerprint"] != hx(a.own.fingerprint()) || y.app.sas != nil {
 		t.Fatal("wrong sender or crossed invitation joined without confirmation")
 	}
-	invoke(t, a, "cancelSAS", arguments{ID: offer["id"].(string)})
-	retry := invoke(t, c, "startSAS", invite)
+	invoke(t, x.app, "cancelSAS", arguments{ID: offer["id"].(string)})
+	retry := invoke(t, z.app, "startSAS", z.target(t, x))
 	if retry["account"] != invite.Account || retry["id"] == offer["id"] {
 		t.Fatal("retry did not create a new invitation")
 	}
-	invoke(t, c, "cancelSAS", arguments{ID: retry["id"].(string)})
+	invoke(t, z.app, "cancelSAS", arguments{ID: retry["id"].(string)})
 }
 func TestDeviceCommands(t *testing.T) {
 	f := gateway(t)
@@ -239,7 +250,7 @@ func TestInterruptedCandidate(t *testing.T) {
 	}
 }
 
-func TestWaitingVerificationStopsWhenPeerLeaves(t *testing.T) {
+func TestWaitingVerificationTokenRejected(t *testing.T) {
 	f := gateway(t)
 	a := activeApp(t, f, nil, "山")
 	b := activeApp(t, f, a.l, "溪")
@@ -250,41 +261,21 @@ func TestWaitingVerificationStopsWhenPeerLeaves(t *testing.T) {
 	ar := join(a)
 	ar.liveRound(t, 1)
 	br := join(b)
-	br.wait(t, func(v obj) bool { return v["status"] == "verification" })
-	peer := friend{Account: b.l.own.Account, ID: b.l.own.ID, Hash: b.l.own.fingerprint()}
-	view := ar.wait(t, func(v obj) bool { return ar.verificationTarget(peer) != nil && len(v["waiting"].([]obj)) == 1 })
-	row := view["waiting"].([]obj)[0]
-	if row["confirmed"] == true || row["name"] != "" || row["avatar"] != "" || row["label"] != "" {
-		t.Fatal("directory information presented as a confirmed room identity")
+	br.liveRound(t, 2)
+	peer := b.l.own
+	request := arguments{Action: "friend", Account: hx(peer.Account), Device: hx(peer.ID), Fingerprint: hx(peer.fingerprint()), Verification: hx(digest(array(br.entry, ar.entry)))}
+	reject := func() {
+		if _, err := a.startSAS(t.Context(), request); !errors.Is(err, failure("VERIFICATION_ENDED")) || a.sas != nil {
+			t.Fatal("retired waiting token opened a general invitation", err)
+		}
 	}
-	token := row["verification"].(string)
-	request := arguments{Action: "friend", Account: hx(peer.Account), Device: hx(peer.ID), Fingerprint: hx(peer.Hash), Verification: token}
-	start := invoke(t, a, "startSAS", request)
-	joined := invoke(t, b, "startSAS", arguments{Action: "accept", ID: start["id"].(string), Account: hx(a.l.own.Account), Device: hx(a.l.own.ID), Fingerprint: hx(a.l.own.fingerprint())})
-	if start["account"] != request.Account || start["verification"] != token || start["accepted"] != false ||
-		joined["account"] != hx(a.l.own.Account) || joined["accepted"] != true || joined["id"] != start["id"] ||
-		b.sas.x.room == nil || joined["verification"] != b.sas.x.room.token() || joined["entry"] != br.entry {
-		t.Fatal("wrong identity, invitation or waiting request in verification progress")
-	}
-	advanceSAS(t, a, "exchanging", true)
-	advanceSAS(t, b, "exchanging", true)
-	if a.sas.x.room == nil || b.sas.x.room == nil {
-		t.Fatal("invitation lost its associated room")
-	}
+	reject()
 	invoke(t, b, "leave", arguments{Entry: br.entry})
-	ar.wait(t, func(v obj) bool { return len(v["waiting"].([]obj)) == 0 })
-	a.tick(t.Context())
-	b.tick(t.Context())
-	if a.sas != nil || b.sas != nil || len(a.l.auth.Load().friends) != 0 || len(b.l.auth.Load().friends) != 0 {
-		t.Fatal("verification survived departure")
+	ar.liveRound(t, 1)
+	next := join(b)
+	next.liveRound(t, 2)
+	if next.entry == br.entry || len(a.l.auth.Load().friends)+len(b.l.auth.Load().friends) != 0 {
+		t.Fatal("replacement place inherited an action or verification")
 	}
-	br = join(b)
-	br.wait(t, func(v obj) bool { return v["status"] == "verification" })
-	ar.wait(t, func(v obj) bool { return ar.verificationTarget(peer) != nil })
-	if _, err := a.startSAS(t.Context(), request); !errors.Is(err, failure("VERIFICATION_ENDED")) {
-		t.Fatal("reused an old room action", err)
-	}
-	if ar.verificationTarget(peer).token() == token {
-		t.Fatal("replacement place inherited token")
-	}
+	reject()
 }

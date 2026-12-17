@@ -1,13 +1,35 @@
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Chirp;
 
+if (args is ["--warning"] or ["--warning-en"])
+{
+    await WarningPipe.Run(args[0] == "--warning-en");
+    return;
+}
 if (args is ["--protocol"])
 {
     await ExerciseProtocol();
     return;
 }
 await BehaviorChecks.Run();
+CheckTrustVector();
+
+static void CheckTrustVector()
+{
+    var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "trust-store.json");
+    var vector = JsonNode.Parse(File.ReadAllBytes(path)) ?? throw new InvalidDataException();
+    byte[] Bytes(string name) => Convert.FromHexString(vector.Str(name + "_hex"));
+    var data = Bytes("sealed").AsSpan();
+    var plain = new byte[data.Length - 28];
+    using var gcm = new AesGcm(Bytes("sync_key"), 16);
+    gcm.Decrypt(data[..12], data[12..^16], data[^16..], plain, Bytes("aad"));
+    if (!plain.AsSpan().SequenceEqual(Bytes("plain")) || !data[..12].SequenceEqual(Bytes("nonce")) ||
+        !SHA384.HashData(data).AsSpan().SequenceEqual(Bytes("digest")))
+        throw new InvalidDataException("Trust store fixture drift");
+    Console.WriteLine("PASS independent trust store GCM and SHA-384 vector");
+}
 
 // Under TestDesktopPipe these two streams are the live engine's stdout
 // and stdin. Do not write test output to the command pipe.
@@ -62,6 +84,11 @@ static async Task ExerciseProtocol()
     var me = signedIn["me"];
     Expect(order.Advance(signedIn) && me.Bool("admin") && me.Str("id") == account.Str("id") &&
         me.Str("name") == "北海" && me.Str("fingerprint") == account.Str("fingerprint"), "idle login");
+    var usage = await pipe.Send("trustUsage");
+    Expect(usage.Num("limit") == 262080 &&
+        usage.Num("used") > 0 && usage.List("devices").Count == 0, "empty trust store");
+    await Reject("previewForget", new { devices = new[] { new { device = me.Str("id"), fingerprint = me.Str("fingerprint") } } }, "INVALID");
+    await Reject("forgetSeen", new { token = "expired", confirmed = true }, "TRUST_CHANGED");
     var device = (await pipe.Send("devices")).Rows("items").Single();
     Expect(device.Str("id") == me.Str("id") && device.Str("fingerprint") == me.Str("fingerprint"), "device");
     var name = "小屿 🐳";

@@ -154,6 +154,14 @@ func (e *application) leave(ctx context.Context) error {
 		reason = errorCode(context.Cause(r.ctx))
 	}
 	r.stop(context.Canceled)
+	if c := e.sas; c != nil && c.x.room != nil && c.x.room.r == r {
+		c.cancel()
+		result := <-c.done
+		if result.err == nil {
+			result.err = verificationEnded
+		}
+		e.nextSAS(result)
+	}
 	// Do not let an in-flight room snapshot arrive after its terminal event.
 	r.render.Lock()
 	e.notify("left", obj{"entry": r.entry, "reason": reason})

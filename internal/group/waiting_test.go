@@ -2,6 +2,7 @@ package group
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -52,18 +53,18 @@ func TestReportDirectionsAndAtomicUpdates(t *testing.T) {
 			t.Fatalf("wrong recipient view or status, expected %s with %d pairs", status, len(pairs))
 		}
 	}
-	send(d, result(a, 1, "unavailable"), result(b, 2, "trusted"), result(c, 1, "trusted"))
+	send(d, result(a, 1, "unavailable"), result(b, 2, "eligible"), result(c, 1, "eligible"))
 	view(a, "checking", PairView{Peer: a.Entry, WaitingResult: "unavailable"})
-	send(b, result(d, 2, "missing"))
-	send(c, result(d, 1, "missing"))
+	send(b, result(d, 2, "unavailable"))
+	send(c, result(d, 1, "unavailable"))
 	want := []PairView{
 		{Peer: a.Entry, WaitingResult: "unavailable"},
-		{Peer: b.Entry, MemberResult: "missing", WaitingResult: "trusted"},
-		{Peer: c.Entry, MemberResult: "missing", WaitingResult: "trusted"},
+		{Peer: b.Entry, MemberResult: "unavailable", WaitingResult: "eligible"},
+		{Peer: c.Entry, MemberResult: "unavailable", WaitingResult: "eligible"},
 	}
-	view(d, "verification", want...)
+	view(d, "checking", want...)
 	for i, p := range []store.Place{a, b, c} {
-		view(p, "verification", want[i])
+		view(p, "checking", want[i])
 		r.streams[p.Entry].changed = false
 	}
 	r.streams[d.Entry].changed = false
@@ -72,9 +73,9 @@ func TestReportDirectionsAndAtomicUpdates(t *testing.T) {
 	}
 
 	// Stale and identical transmissions do not even dirty a snapshot.
-	send(b, result(d, 1, "trusted"))
-	send(c, result(d, 1, "missing"))
-	send(d, result(b, 1, "missing"), result(c, 3, "trusted"))
+	send(b, result(d, 1, "eligible"))
+	send(c, result(d, 1, "unavailable"))
+	send(d, result(b, 1, "unavailable"), result(c, 3, "eligible"))
 	for _, s := range r.streams {
 		if s.changed {
 			t.Fatal("unchanged projection caused a notification")
@@ -85,35 +86,44 @@ func TestReportDirectionsAndAtomicUpdates(t *testing.T) {
 		q    Report
 		err  error
 	}{
-		{"same sequence conflict", reportFor(r, d, d, result(a, 2, "trusted"), result(b, 2, "missing")), store.ErrConflict},
-		{"duplicate", reportFor(r, d, d, result(a, 2, "trusted"), result(a, 3, "missing")), store.ErrInvalid},
-		{"wrong device", reportFor(r, d, d, result(a, 2, "trusted"), ReportResult{Peer: b.Entry, Device: c.Device, Seq: 3, Result: "trusted"}), store.ErrDenied},
-		{"another request", reportFor(r, e, d, result(a, 2, "trusted")), store.ErrDenied},
-		{"member to member", reportFor(r, a, d, result(b, 1, "trusted")), store.ErrDenied},
-		{"waiting to waiting", reportFor(r, d, d, result(e, 1, "trusted")), store.ErrDenied},
+		{"same sequence conflict", reportFor(r, d, d, result(a, 2, "eligible"), result(b, 2, "unavailable")), store.ErrConflict},
+		{"duplicate", reportFor(r, d, d, result(a, 2, "eligible"), result(a, 3, "unavailable")), store.ErrInvalid},
+		{"wrong device", reportFor(r, d, d, result(a, 2, "eligible"), ReportResult{Peer: b.Entry, Device: c.Device, Seq: 3, Result: "eligible"}), store.ErrDenied},
+		{"another request", reportFor(r, e, d, result(a, 2, "eligible")), store.ErrDenied},
+		{"member to member", reportFor(r, a, d, result(b, 1, "eligible")), store.ErrDenied},
+		{"waiting to waiting", reportFor(r, d, d, result(e, 1, "eligible")), store.ErrDenied},
 		{"unknown value", reportFor(r, b, d, result(d, 3, "unknown")), store.ErrInvalid},
-		{"zero sequence", reportFor(r, a, d, result(d, 0, "trusted")), store.ErrInvalid},
+		{"old verified", reportFor(r, b, d, result(d, 3, "trusted")), store.ErrInvalid},
+		{"old missing", reportFor(r, b, d, result(d, 3, "missing")), store.ErrInvalid},
+		{"invalid after block", reportFor(r, d, d, result(c, 4, "blocked"), result(a, 2, "unknown")), store.ErrInvalid},
+		{"zero sequence", reportFor(r, a, d, result(d, 0, "eligible")), store.ErrInvalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := r.report(tc.q, now); !errors.Is(err, tc.err) {
 				t.Fatalf("got %v, want %v", err, tc.err)
 			}
-			view(d, "verification", want...)
+			view(d, "checking", want...)
 		})
 	}
 
-	send(b, result(d, 3, "trusted"))
-	view(b, "verification", PairView{Peer: b.Entry, MemberResult: "trusted", WaitingResult: "trusted"})
-	send(c, result(d, 2, "trusted"))
+	send(b, result(d, 3, "eligible"))
+	view(b, "checking", PairView{Peer: b.Entry, MemberResult: "eligible", WaitingResult: "eligible"})
+	send(c, result(d, 2, "eligible"))
 	view(a, "checking", want[0])
-	send(a, result(d, 1, "trusted"))
-	view(a, "checking", PairView{Peer: a.Entry, MemberResult: "trusted", WaitingResult: "unavailable"})
-	send(d, result(a, 2, "trusted"))
-	view(a, "queued", PairView{Peer: a.Entry, MemberResult: "trusted", WaitingResult: "trusted"})
-	send(d, result(c, 4, "missing"))
-	view(c, "verification", PairView{Peer: c.Entry, MemberResult: "trusted", WaitingResult: "missing"})
-	send(d, result(c, 5, "unavailable"))
-	view(c, "checking", PairView{Peer: c.Entry, MemberResult: "trusted", WaitingResult: "unavailable"})
+	send(a, result(d, 1, "eligible"))
+	view(a, "checking", PairView{Peer: a.Entry, MemberResult: "eligible", WaitingResult: "unavailable"})
+	send(d, result(a, 2, "eligible"))
+	view(a, "queued", PairView{Peer: a.Entry, MemberResult: "eligible", WaitingResult: "eligible"})
+	send(d, result(c, 4, "unavailable"))
+	view(c, "checking", PairView{Peer: c.Entry, MemberResult: "eligible", WaitingResult: "unavailable"})
+	send(d, result(c, 5, "eligible"))
+	view(c, "queued", PairView{Peer: c.Entry, MemberResult: "eligible", WaitingResult: "eligible"})
+	send(d, result(c, 4, "blocked"))
+	view(c, "queued", PairView{Peer: c.Entry, MemberResult: "eligible", WaitingResult: "eligible"})
+	send(d, result(c, 6, "blocked"))
+	if r.eligible(d.Entry) || r.expired(r.waiting, now) == nil || r.expired(r.waiting, now).Entry != d.Entry {
+		t.Fatal("fresh block did not release just this request")
+	}
 }
 
 func TestReportInvalidation(t *testing.T) {
@@ -121,11 +131,11 @@ func TestReportInvalidation(t *testing.T) {
 	d, e := reportPlace(3, false), reportPlace(4, false)
 	r := rosterRoom(a, b, d, e)
 	now := time.Now()
-	original := reportFor(r, a, d, result(d, 1, "missing"))
+	original := reportFor(r, a, d, result(d, 1, "unavailable"))
 	if err := r.report(original, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.report(reportFor(r, a, e, result(e, 1, "missing")), now); err != nil {
+	if err := r.report(reportFor(r, a, e, result(e, 1, "unavailable")), now); err != nil {
 		t.Fatal(err)
 	}
 	d.Device = nonce()
@@ -134,12 +144,14 @@ func TestReportInvalidation(t *testing.T) {
 		t.Fatal("old device still accepted")
 	}
 	st := r.state(a.Entry, now)
-	if st.Revision != original.Revision || st.Waiting[0].Status != "checking" || st.Waiting[1].Status != "verification" {
+	if st.Revision != original.Revision || st.Waiting[0].Status != "checking" || st.Waiting[0].Pairs[0].MemberResult != "" ||
+		st.Waiting[1].Status != "checking" || st.Waiting[1].Pairs[0].MemberResult != "unavailable" {
 		t.Fatal("waiting replacement affected the wrong request")
 	}
 	b.Device = nonce()
 	r.updatePlaces([]store.Place{a, b, d, e})
-	if !errors.Is(r.report(original, now), store.ErrConflict) || r.state(e.Entry, now).Waiting[0].Status != "checking" {
+	row := r.state(e.Entry, now).Waiting[0]
+	if !errors.Is(r.report(original, now), store.ErrConflict) || row.Status != "checking" || row.Pairs[0].MemberResult != "" {
 		t.Fatal("formal replacement did not invalidate all directions")
 	}
 	// A new session can reuse the same revision number.
@@ -167,7 +179,7 @@ func TestReportFloodPreservesOrderedQueue(t *testing.T) {
 		r.startCandidate(now, nil)
 		active, next := r.active, r.next
 		for i := range uint64(4 * queueLimit) {
-			value := []string{"missing", "unavailable"}[i%2]
+			value := []string{"eligible", "unavailable"}[i%2]
 			if err := r.report(reportFor(r, d, d, result(a, i+1, value)), now); err != nil {
 				t.Fatal(err)
 			}
@@ -200,7 +212,7 @@ func TestReportFloodPreservesOrderedQueue(t *testing.T) {
 	})
 }
 
-// This is a reproducible Go wire sample for the Apple parser. All IDs are
+// This is a reproducible Go wire sample for the v1 parser. All IDs are
 // synthetic. In particular, unanswered directions are absent, never null.
 func TestReportWireSample(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -212,7 +224,7 @@ func TestReportWireSample(t *testing.T) {
 			id: hex.EncodeToString(bytes.Repeat([]byte{43}, 32)), kind: "first", joining: a.Entry, members: []store.Place{a},
 			start: now, hash: bytes.Repeat([]byte{44}, 48),
 		}, now)
-		q := reportFor(r, a, d, result(d, 1, "missing"))
+		q := reportFor(r, a, d, result(d, 1, "unavailable"))
 		if err := r.report(q, now); err != nil {
 			t.Fatal(err)
 		}
@@ -282,8 +294,8 @@ func checkWireSample(t *testing.T, path string, values map[string]any) {
 	}
 }
 
-// Shared with the Apple transport tests. All identities, digests and
-// clocks are synthetic. The HTTP handler returns the typed error as CBOR.
+// All identities, digests and clocks are synthetic. The HTTP handler
+// returns the typed error as CBOR.
 func TestSwitchWireSample(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d, a, b, c, e := reportPlace(1, false), reportPlace(2, true), reportPlace(3, true), reportPlace(4, true), reportPlace(5, false)
@@ -300,11 +312,19 @@ func TestSwitchWireSample(t *testing.T) {
 		next.hash = bytes.Repeat([]byte{45}, 48)
 		next.readyCount, next.accepted = 4, 3
 		r.refreshRounds(now)
-		request := func(entry, round string, n int) Request {
+		request := func(entry, round string, n int) ReportRequest {
 			boxes := make([][]byte, n)
-			return Request{Room: "friends", Entry: entry, Session: r.session, Round: round, AudioBoxes: &boxes}
+			trust := make([][]byte, n)
+			for i := range trust {
+				trust[i] = binary.BigEndian.AppendUint64(nil, 1)
+				trust[i] = append(trust[i], bytes.Repeat([]byte{byte(i + 1)}, 34)...)
+			}
+			return ReportRequest{
+				Request:    Request{Room: "friends", Entry: entry, Session: r.session, Round: round, AudioBoxes: &boxes},
+				TrustBoxes: trust,
+			}
 		}
-		permit := func(q Request) any {
+		permit := func(q ReportRequest) any {
 			p, err := r.permit(q, time.Now())
 			if err != nil {
 				t.Fatal(err)
@@ -312,9 +332,9 @@ func TestSwitchWireSample(t *testing.T) {
 			return p
 		}
 		old := request(a.Entry, r.active.id, 2)
-		if _, err := r.active.audioSnapshot(b.Entry, &[][]byte{make([]byte, 37), make([]byte, 37)}, now, 3*time.Second); err != nil {
-			t.Fatal(err)
-		}
+		fromB := request(b.Entry, r.active.id, 2)
+		fromB.AudioBoxes = &[][]byte{make([]byte, 37), make([]byte, 37)}
+		permit(fromB)
 		sample := map[string]any{
 			"member_state": r.state(a.Entry, now), "selected_state": r.state(d.Entry, now), "other_state": r.state(e.Entry, now),
 			"permit_request": old, "permit_before": permit(old),

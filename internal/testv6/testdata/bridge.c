@@ -4,11 +4,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #ifdef __APPLE__
 #include "tone.h"
 #endif
 
 _Static_assert(CHIRP_VERIFY_STATUS == 27, "status ABI operation number");
+
+_Static_assert(CHIRP_ACTIVATE == 53 && CHIRP_VERIFY_READY == 60 && CHIRP_ROUND_START == 63 &&
+               CHIRP_PERMIT_BEGIN == 64 && CHIRP_PERMIT_FINISH == 65, "round ABI");
+_Static_assert(CHIRP_TRUST_SET == 70 && CHIRP_TRUST_READY == 71 &&
+               CHIRP_TRUST_CHECK == 72 && CHIRP_TRUST_VIEW == 73, "report ABI");
 
 static uint32_t read32(void) {
     uint8_t b[4];
@@ -27,6 +36,10 @@ static ChirpBytes read_bytes(void) {
     return (ChirpBytes){p,n};
 }
 int main(void) {
+#ifdef _WIN32
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1 ||
+        _setmode(_fileno(stdout), _O_BINARY) == -1) return 2;
+#endif
     ChirpBytes sid=read_bytes(),origin=read_bytes();
     ChirpMLSContext *ctx=chirp_mls_new(sid,origin);
     free((void*)sid.ptr); free((void*)origin.ptr);
@@ -71,6 +84,8 @@ int main(void) {
         else status=chirp_mls_call(ctx,op,args,n,&out);
         if(status==0 && op==CHIRP_ACTIVATE && n==4 && args[0].len==sizeof active_round)
             memcpy(active_round,args[0].ptr,sizeof active_round);
+        if(status==0 && (op==CHIRP_ROOM_LEAVE || op==CHIRP_RETIRE))
+            memset(active_round,0,sizeof active_round);
         for(uint32_t i=0;i<n;i++){
             volatile uint8_t *p=(volatile uint8_t*)args[i].ptr;
             for(size_t j=0;j<args[i].len;j++) p[j]=0;

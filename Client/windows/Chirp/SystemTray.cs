@@ -25,6 +25,16 @@ public sealed partial class MainWindow
         Size = (uint)Marshal.SizeOf<NotifyIconData>(), Window = hwnd, Id = TrayId
     };
 
+    private string lastTip = "";
+    internal void UpdateTrayStatus()
+    {
+        if (!trayAvailable || App.Exiting || lastTip == Page.TrayStatus) return;
+        var icon = TrayData();
+        icon.Flags = 4 | 0x80; // NIF_TIP | NIF_SHOWTIP
+        icon.Tip = Page.TrayStatus;
+        if (Shell_NotifyIcon(NimModify, ref icon)) lastTip = icon.Tip!;
+    }
+
     private void ShowTrayIcon()
     {
         trayRetry?.Stop();
@@ -35,7 +45,7 @@ public sealed partial class MainWindow
         const uint nifMessage = 1, nifIcon = 2, nifTip = 4, nifShowTip = 0x80;
         icon.Flags = nifMessage | nifIcon | nifTip | nifShowTip;
         icon.Callback = TrayCallback;
-        icon.Tip = "Chirp";
+        icon.Tip = lastTip = Page.TrayStatus;
         icon.Version = 4; // The callback packs the icon ID above the event in lParam.
         const int smCxSmIcon = 49, smCySmIcon = 50;
         const uint imageIcon = 1, loadFromFile = 0x10;
@@ -141,7 +151,6 @@ public sealed partial class MainWindow
         {
             UriSource = new Uri("ms-appx:///Assets/App.png"), ShowAsMonochrome = false
         }, BringToFront);
-        if (Page.CanMute) AddItem("TrayMute", Page.TrayMuteLabel, new FontIcon { Glyph = "\uEC54" }, Page.MuteLocally);
         menu.Items.Add(new MenuFlyoutSeparator());
         AddItem("TrayExit", Page.TrayExitLabel, new FontIcon
         {

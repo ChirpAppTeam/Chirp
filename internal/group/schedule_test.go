@@ -30,24 +30,24 @@ func reportOne(t *testing.T, r *room, from, request, peer store.Place, seq uint6
 func qualify(t *testing.T, r *room, p store.Place, now time.Time) {
 	t.Helper()
 	for _, m := range r.members {
-		reportOne(t, r, m, p, p, 1, "trusted", now)
-		reportOne(t, r, p, p, m, 1, "trusted", now)
+		reportOne(t, r, m, p, p, 1, "eligible", now)
+		reportOne(t, r, p, p, m, 1, "eligible", now)
 	}
 }
 
-func TestAdditionSkipsMissingAndFreezesOnlyOneTarget(t *testing.T) {
+func TestAdditionSkipsUnavailableAndFreezesOnlyOneTarget(t *testing.T) {
 	e, a, b, d := reportPlace(1, false), reportPlace(2, true), reportPlace(3, true), reportPlace(4, false)
 	a.Alias = "media"
 	d.ReservationOrder, e.ReservationOrder = 1, 2
 	r := liveRoom(e, a, b, d)
 	now := time.Now()
 	old := r.current()
-	reportOne(t, r, a, d, d, 1, "trusted", now)
-	reportOne(t, r, d, d, a, 1, "trusted", now)
-	reportOne(t, r, b, d, d, 1, "missing", now)
-	reportOne(t, r, d, d, b, 1, "trusted", now)
+	reportOne(t, r, a, d, d, 1, "eligible", now)
+	reportOne(t, r, d, d, a, 1, "eligible", now)
+	reportOne(t, r, b, d, d, 1, "unavailable", now)
+	reportOne(t, r, d, d, b, 1, "eligible", now)
 	if r.next != nil {
-		t.Fatal("partial trust occupied the slot")
+		t.Fatal("partial eligibility occupied the slot")
 	}
 	qualify(t, r, e, now)
 	c := r.next
@@ -57,7 +57,7 @@ func TestAdditionSkipsMissingAndFreezesOnlyOneTarget(t *testing.T) {
 		selected.Candidate != c.id || !slices.Equal(selected.Target, member.Target) || selected.Base != "" ||
 		selected.Active != "" || selected.Hash != nil || selected.Members[0].Alias != "" || len(selected.Waiting) != 1 ||
 		selected.Waiting[0].Status != "preparing" || other.Candidate != "" || other.Base != "" || other.Target != nil ||
-		len(other.Waiting) != 1 || other.Waiting[0].Status != "verification" {
+		len(other.Waiting) != 1 || other.Waiting[0].Status != "checking" {
 		t.Fatal("wrong creator, target or recipient visibility")
 	}
 	// The original ordered decision cannot describe a later preparation.
@@ -68,7 +68,7 @@ func TestAdditionSkipsMissingAndFreezesOnlyOneTarget(t *testing.T) {
 		next.State == nil || next.State.Candidate != c.id || next.State.Waiting[0].Status != "preparing" {
 		t.Fatal("later selection crossed the queued decision")
 	}
-	reportOne(t, r, b, d, d, 2, "trusted", now)
+	reportOne(t, r, b, d, d, 2, "eligible", now)
 	if r.next != c || r.waitingStatus(d.Entry) != "queued" {
 		t.Fatal("earlier request displaced an ongoing addition")
 	}
@@ -108,19 +108,19 @@ func TestQueuedOrderAndRecheckAfterRosterGrowth(t *testing.T) {
 	if r.next.joining != d.Entry || r.next.base != rotation.id {
 		t.Fatal("did not choose earliest reservation on the new base")
 	}
-	stale := reportFor(r, e, e, result(a, 2, "trusted"))
+	stale := reportFor(r, e, e, result(a, 2, "eligible"))
 	r.commit(r.next, now)
 	r.refreshRounds(now)
 	if !errors.Is(r.report(stale, now), store.ErrConflict) || r.waitingStatus(e.Entry) != "checking" || r.next != nil {
 		t.Fatal("stale answers applied to the larger roster")
 	}
-	reportOne(t, r, e, e, a, 1, "trusted", now)
-	reportOne(t, r, a, e, e, 1, "trusted", now)
-	reportOne(t, r, d, e, e, 1, "trusted", now)
+	reportOne(t, r, e, e, a, 1, "eligible", now)
+	reportOne(t, r, a, e, e, 1, "eligible", now)
+	reportOne(t, r, d, e, e, 1, "eligible", now)
 	if r.next != nil {
 		t.Fatal("new pair was only checked one way")
 	}
-	reportOne(t, r, e, e, d, 1, "trusted", now)
+	reportOne(t, r, e, e, d, 1, "eligible", now)
 	if r.next == nil || r.next.joining != e.Entry || len(r.next.members) != 3 {
 		t.Fatal("fresh results did not schedule the larger roster")
 	}
@@ -172,7 +172,7 @@ func TestAdditionReservesRotationAndHonorsKeyAge(t *testing.T) {
 		start := r.active.switched
 		qualify(t, r, d, start)
 		c := r.next
-		reportOne(t, r, d, d, a, 2, "trusted", start.Add(addIdle-time.Nanosecond))
+		reportOne(t, r, d, d, a, 2, "eligible", start.Add(addIdle-time.Nanosecond))
 		if r.next != c {
 			t.Fatal("addition ended before idle deadline")
 		}
@@ -181,7 +181,7 @@ func TestAdditionReservesRotationAndHonorsKeyAge(t *testing.T) {
 			t.Fatal("idle candidate retained or immediately reacquired slot")
 		}
 		for i := range 12 {
-			reportOne(t, r, a, d, d, uint64(i+2), "trusted", start.Add(addIdle+time.Duration(i)*time.Second))
+			reportOne(t, r, a, d, d, uint64(i+2), "eligible", start.Add(addIdle+time.Duration(i)*time.Second))
 		}
 		r.refreshRounds(start.Add(Rotate - prepareAhead))
 		rotate := r.next
@@ -215,6 +215,160 @@ func TestAdditionReservesRotationAndHonorsKeyAge(t *testing.T) {
 			t.Fatal("hard stop did not retire the old roster before rebuilding")
 		}
 	})
+}
+
+// Start at publication and drive the relay's ready and accept barriers.
+// The caller controls when a changed roster becomes visible to the scheduler.
+func confirmTarget(t *testing.T, r *room, kind string) *candidate {
+	t.Helper()
+	c := r.next
+	if c == nil || c.kind != kind {
+		t.Fatalf("expected %s candidate", kind)
+	}
+	c.published = true
+	count := len(c.members) - 1
+	for _, p := range c.members {
+		c.rows[p.Entry] = &material{consented: true}
+		q := ReportRequest{
+			Request:    Request{Entry: p.Entry, Round: c.id, Hash: bytes.Repeat([]byte{byte(count)}, 48), Data: make([]byte, count*32)},
+			TrustBoxes: make([][]byte, count),
+		}
+		for i := range q.TrustBoxes {
+			q.TrustBoxes[i] = bytes.Repeat([]byte{p.Device[0]}, candidateBoxSize)
+		}
+		if _, err := c.handle("ready", q, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range c.members {
+		q := ReportRequest{Request: Request{Entry: p.Entry, Round: c.id, Hash: c.hash}}
+		if _, err := c.handle("accept", q, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r.next != c || !r.canCommit(c) || !time.Now().Before(r.commitDeadline(c)) {
+		t.Fatal("target no longer eligible for commit")
+	}
+	return c
+}
+
+func TestAdditionRotationOrder(t *testing.T) {
+	for _, name := range []string{"addition-first", "rotation-first"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				places := make([]store.Place, store.MaxRoomMembers)
+				for i := range places {
+					places[i] = reportPlace(byte(i+1), i < len(places)-1)
+				}
+				d := places[len(places)-1]
+				r := liveRoom(places...)
+				old, revision := r.active, r.revision
+				for _, p := range r.members {
+					r.poll(r.streams[p.Entry], time.Now()) // Initial decision.
+				}
+				time.Sleep(48 * time.Second)
+				r.refreshRounds(time.Now())
+				rotation := r.next
+				if rotation == nil || rotation.kind != "rotate" {
+					t.Fatal("missing scheduled preparation")
+				}
+				// One nanosecond separates the last opportunity to preempt
+				// preparation from the eight seconds reserved for rotation.
+				delay := 4 * time.Second
+				if name == "addition-first" {
+					delay -= time.Nanosecond
+				}
+				time.Sleep(delay)
+				qualify(t, r, d, time.Now())
+				base := old.id
+				if name == "rotation-first" {
+					if r.next != rotation || r.waitingStatus(d.Entry) != "queued" || r.state(d.Entry, time.Now()).Candidate != "" {
+						t.Fatal("newcomer displaced or saw the reserved rotation")
+					}
+					time.Sleep(8 * time.Second)
+					r.commit(confirmTarget(t, r, "rotate"), time.Now())
+					r.refreshRounds(time.Now())
+					base = rotation.id
+				}
+				if r.next == nil || r.next.base != base || r.revision != revision || r.content(d.Entry, base, time.Now()) != nil {
+					t.Fatal("wrong base or premature admission")
+				}
+				add := confirmTarget(t, r, "add")
+				r.commit(add, time.Now())
+				r.refreshRounds(time.Now())
+				if r.next != nil || len(r.requests) != 0 || len(r.waiting) != 0 || r.revision != revision+1 {
+					t.Fatal("stale candidate, reservation or revision after promotion")
+				}
+				for _, p := range places {
+					s := r.streams[p.Entry]
+					wantBase := base
+					if p.Entry == d.Entry {
+						wantBase = ""
+					} else if name == "rotation-first" {
+						if e, ok := r.poll(s, time.Now()); !ok || e.Kind != "switch" || e.Round != rotation.id ||
+							e.Base != old.id || e.Revision != revision || !slices.Equal(e.Target, old.entries) {
+							t.Fatal("lost the original roster decision")
+						}
+					}
+					e, ok := r.poll(s, time.Now())
+					if !ok || e.Kind != "switch" || e.Round != add.id || e.Base != wantBase || e.Revision != revision+1 ||
+						!slices.Equal(e.Target, ids(places)) || r.content(p.Entry, add.id, time.Now()) == nil {
+						t.Fatal("wrong addition decision or inactive admitted member")
+					}
+					if e, ok := r.poll(s, time.Now()); !ok || e.State == nil || e.State.Active != add.id || len(s.queue) != 0 {
+						t.Fatal("duplicate or stale decision after promotion")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestAdditionDepartureOrder(t *testing.T) {
+	for _, name := range []string{"departure-first", "addition-first"} {
+		t.Run(name, func(t *testing.T) {
+			a, b, d := reportPlace(1, true), reportPlace(2, true), reportPlace(3, false)
+			r := liveRoom(a, b, d)
+			old, revision := r.active.id, r.revision
+			qualify(t, r, d, time.Now())
+			add := confirmTarget(t, r, "add")
+			if name == "addition-first" {
+				r.commit(add, time.Now())
+				d.Admitted = true
+			}
+			// One original member leaves before anybody reads the decision.
+			r.updatePlaces([]store.Place{a, d})
+			r.refreshRounds(time.Now())
+			if r.active != nil || r.canCommit(add) || r.streams[b.Entry] != nil || r.next == nil ||
+				r.next.kind != "rebuild" || r.next.includes(d.Entry) != d.Admitted || r.next.includes(b.Entry) {
+				t.Fatal("departure did not isolate the surviving roster")
+			}
+			for _, p := range []store.Place{a, d} {
+				s := r.streams[p.Entry]
+				if e, ok := r.poll(s, time.Now()); !ok || e.State == nil || e.State.Active != "" || len(s.queue) != 0 {
+					t.Fatal("superseded decision survived departure")
+				}
+			}
+			rebuild := confirmTarget(t, r, "rebuild")
+			r.commit(rebuild, time.Now())
+			r.refreshRounds(time.Now())
+			if r.current() == nil || r.content(a.Entry, old, time.Now()) != nil || r.content(a.Entry, add.id, time.Now()) != nil ||
+				r.content(b.Entry, rebuild.id, time.Now()) != nil || r.active.base != "" || !r.active.grace.IsZero() || r.next != nil {
+				t.Fatal("stale authority after rebuild")
+			}
+			if !d.Admitted {
+				if r.waitingStatus(d.Entry) != "checking" {
+					t.Fatal("rebuild reused earlier eligibility")
+				}
+				qualify(t, r, d, time.Now())
+				r.commit(confirmTarget(t, r, "add"), time.Now())
+			}
+			if a2 := r.current(); a2 == nil || !slices.Equal(a2.entries, []string{a.Entry, d.Entry}) ||
+				r.revision != revision+2 || len(r.requests) != 0 {
+				t.Fatal("survivors failed to resume or release the reservation")
+			}
+		})
+	}
 }
 
 func flightData(t *testing.T, step int, marker byte) []byte {
@@ -272,11 +426,11 @@ func TestPairCancellationAndFinalWake(t *testing.T) {
 		send(three, nil) // Queued does not prove receipt by D.
 		send(packet(d, b, 1, 1), nil)
 		r.streams[a.Entry].send(Event{Kind: "chat", Round: r.active.id})
-		reportOne(t, r, d, d, a, 2, "missing", time.Now())
-		if r.next != nil || r.waitingStatus(d.Entry) != "verification" {
-			t.Fatal("lost trust did not cancel the candidate")
+		reportOne(t, r, d, d, a, 2, "unavailable", time.Now())
+		if r.next != nil || r.waitingStatus(d.Entry) != "checking" {
+			t.Fatal("lost eligibility did not cancel the candidate")
 		}
-		reportOne(t, r, d, d, a, 3, "trusted", time.Now())
+		reportOne(t, r, d, d, a, 3, "eligible", time.Now())
 		if r.next == nil || r.next == initial || r.next.id == initial.id || len(r.next.flights) != 0 {
 			t.Fatal("retry inherited relay state")
 		}
@@ -315,7 +469,7 @@ func TestPairCancellationAndFinalWake(t *testing.T) {
 			t.Fatal(err)
 		}
 		offer := func() error {
-			_, err := r.next.handle("offer", Request{Entry: a.Entry, Data: wire}, r)
+			_, err := r.next.handle("offer", ReportRequest{Request: Request{Entry: a.Entry, Data: wire}}, r)
 			return err
 		}
 		if !errors.Is(offer(), store.ErrConflict) || r.streams[a.Entry].changed {

@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"time"
 
@@ -56,13 +57,14 @@ func (r rotation) valid(round string, count int) bool {
 }
 
 type permit struct {
-	Session  []byte   `cbor:"session"`
-	Entry    string   `cbor:"entry_id"`
-	Round    string   `cbor:"round"`
-	TTL      int64    `cbor:"ttl_ms"`
-	Refresh  int64    `cbor:"refresh_ms"`
-	Boxes    [][]byte `cbor:"audio_boxes"`
-	Rotation rotation `cbor:"rotation"`
+	Session    []byte   `cbor:"session"`
+	Entry      string   `cbor:"entry_id"`
+	Round      string   `cbor:"round"`
+	TTL        int64    `cbor:"ttl_ms"`
+	Refresh    int64    `cbor:"refresh_ms"`
+	Boxes      [][]byte `cbor:"audio_boxes"`
+	TrustBoxes [][]byte `cbor:"trust_boxes"`
+	Rotation   rotation `cbor:"rotation"`
 }
 type audioStatus struct {
 	code  int
@@ -87,6 +89,9 @@ func (r *admission) activateRound(c *candidate, e group.Event, received int64) e
 		return err
 	}
 	core := r.l.t.core
+	if err := r.setCandidateTrustLocked(c); err != nil {
+		return err
+	}
 	if err := core.run(switchBegin, c.round); err != nil {
 		return err
 	}
@@ -137,27 +142,33 @@ func (r *admission) activateRound(c *candidate, e group.Event, received int64) e
 	}
 	r.prior = e.Base
 	r.txExhausted = false
-	r.live = &activeRound{peers: c.peers, name: c.name, deadline: c.end, session: e.Session, hash: c.hash, members: e.Members, audience: rosterHash(e.Members)}
+	r.live = &activeRound{peers: c.peers, name: c.name, deadline: c.end, session: e.Session, hash: e.Hash,
+		members: e.Members, audience: rosterHash(e.Members), rosterRevision: e.Revision, scopeHash: c.scopeHash}
 	r.replacing = nil
 	r.suspended = false
 	r.grant = 0
 	r.rearmExpiry()
 	r.audio = nil
 	r.revision++
-	if abiIntent(r.voice, r.mic && !r.interrupted, r.listen && !r.interrupted) != frameOK {
-		return nativeError
+	if err := r.applyIntent(); err != nil {
+		return err
 	}
-	return nil
+	if c.revision != e.Revision {
+		r.security.warning, r.security.waitUntil = 0, 0
+	}
+	return r.sampleSecurity()
 }
 func (r *admission) allowed() bool {
-	return !r.suspended && ticks() < r.grant && r.trustedRound()
+	return !r.suspended && ticks() < r.grant && r.authorizedRound()
 }
 
 // A local unmute during the first-permit gap is only intent. The recorder
 // and the final frame handoff each still require the new sending permit.
 func (r *admission) canPrepareMic() bool {
-	return !r.interrupted && !r.txExhausted && (r.allowed() ||
-		!r.suspended && r.prior != "" && r.grant == 0 && r.playbackDeadline() > ticks())
+	if r.interrupted || r.txExhausted || r.forcedMute {
+		return false
+	}
+	return r.allowed() || !r.suspended && r.prior != "" && r.grant == 0 && r.playbackDeadline() > ticks()
 }
 
 // While a verified switch is in flight, receive can outlive the old
@@ -168,13 +179,13 @@ func (r *admission) playbackDeadline() int64 {
 	if !r.suspended {
 		until = max(until, r.grant)
 	}
-	if until <= ticks() || !r.trustedRound() {
+	if until <= ticks() || !r.authorizedRound() {
 		return 0
 	}
 	return min(until, r.live.deadline, ticks()+r.l.auth.Load().remaining())
 }
 
-func (r *admission) trustedRound() bool {
+func (r *admission) authorizedRound() bool {
 	if r.ctx.Err() != nil || r.live == nil || r.deniedAt != 0 || ticks() >= r.live.deadline {
 		return false
 	}
@@ -187,11 +198,22 @@ func (r *admission) intent(groupID, op string, enable bool) error {
 		return noRoom
 	}
 	switch op {
+	case "forceMute":
+		// Reject even an unmute already on its way from the desktop.
+		// The desktop acknowledges the stop with the existing mute command.
+		r.wantMic, r.forcedMute = false, true
 	case "mute":
-		if !enable && (!r.canPrepareMic() || r.live.name != groupID) {
-			return noPermit
+		if enable {
+			r.forcedMute = false
+		} else {
+			if !r.canPrepareMic() || r.live.name != groupID {
+				return noPermit
+			}
+			if r.media != nil && !r.media.available() {
+				return noPermit
+			}
 		}
-		r.mic = !enable
+		r.wantMic = !enable
 	case "listening":
 		if r.media != nil && r.listen != enable {
 			r.media.resetReception()
@@ -203,17 +225,27 @@ func (r *admission) intent(groupID, op string, enable bool) error {
 		}
 		r.interrupted = enable
 		if enable {
-			r.mic = false
+			r.wantMic = false
 		}
 	default:
 		return invalid
 	}
-	if r.voice != nil && abiIntent(r.voice, r.mic && !r.interrupted, r.listen && !r.interrupted) != frameOK {
+	r.revision++
+	return r.applyIntent()
+}
+
+// Caller holds gate. A switch, suspension or retirement disables the
+// sender without discarding the choice. Never restore from a permit request's
+// old audio report: a mute can arrive while that request is in flight.
+func (r *admission) applyIntent() error {
+	canSend := r.wantMic && !r.interrupted && !r.txExhausted && r.allowed()
+	r.mic = canSend && (r.media == nil || r.media.available())
+	if r.voice != nil && abiIntent(r.voice, r.mic, r.listen && !r.interrupted) != frameOK {
 		r.stop(nativeError)
 		return nativeError
 	}
 	if r.media != nil {
-		r.media.mute(!r.mic || r.interrupted)
+		r.media.mute(!r.mic)
 	}
 	return nil
 }
@@ -241,7 +273,7 @@ func (r *admission) permits() {
 			}
 		}
 		timer.Reset(time.Duration(max(150, 1000-(ticks()-start))) * time.Millisecond)
-		r.publish()
+		r.requestView()
 	}
 }
 func (r *admission) renewPermit() error {
@@ -252,6 +284,10 @@ func (r *admission) renewPermit() error {
 		return nil
 	}
 	if _, err := r.timeLeft(); err != nil {
+		r.gate.Unlock()
+		return err
+	}
+	if _, err := r.syncLocalMask(); err != nil {
 		r.gate.Unlock()
 		return err
 	}
@@ -266,16 +302,27 @@ func (r *admission) renewPermit() error {
 		return e
 	}
 	var token []byte
-	var boxes [][]byte
-	if fields(data, &token, &boxes) != nil || len(token) != 32 || boxes == nil || len(boxes) != len(a.members)-1 {
+	var boxes, trust [][]byte
+	if fields(data, &token, &boxes, &trust) != nil || trust == nil || len(trust) != len(boxes) || len(token) != 32 || boxes == nil || len(boxes) != len(a.members)-1 {
 		return invalid
 	}
 	defer clear(token)
 	defer clear(data)
-	q := group.Request{Room: r.room, Entry: r.entry, Round: a.name, Session: a.session, AudioBoxes: &boxes}
+	for _, box := range trust {
+		if len(box) != 42 || binary.BigEndian.Uint64(box) == 0 {
+			return invalid
+		}
+	}
+	q := group.ReportRequest{Request: group.Request{Room: r.room, Entry: r.entry, Round: a.name, Session: a.session, AudioBoxes: &boxes}, TrustBoxes: trust}
 	ctx, cancel := context.WithTimeout(r.ctx, 3*time.Second)
 	defer cancel()
 	var p permit
+	r.gate.Lock()
+	current := a == r.live && !r.suspended && r.authorizedRound()
+	r.gate.Unlock()
+	if !current {
+		return nil
+	}
 	e = r.l.t.post(ctx, "/room/group/permit", q, &p)
 	r.gate.Lock()
 	defer r.gate.Unlock()
@@ -290,7 +337,7 @@ func (r *admission) renewPermit() error {
 			var se *serviceError
 			var next group.RoundReplaced
 			expected := r.replacing
-			if expected == nil || !r.trustedRound() || !r.trustsRoster(expected.roster, expected.peers) || !errors.As(e, &se) || unpack(se.wire, &next) != nil || next.Code != "ROUND_REPLACED" ||
+			if expected == nil || !r.authorizedRound() || !r.trustsRoster(expected.roster, expected.peers) || !errors.As(e, &se) || unpack(se.wire, &next) != nil || next.Code != "ROUND_REPLACED" ||
 				!bytes.Equal(next.Session, a.session) || next.Entry != r.entry || next.Round != a.name || next.Replacement != expected.round || !bytes.Equal(next.Hash, expected.hash) {
 				return invalid
 			}
@@ -309,11 +356,11 @@ func (r *admission) renewPermit() error {
 		}
 		return invalid
 	}
-	if !r.trustedRound() {
-		return changed
+	if _, err := r.syncLocalMask(); err != nil {
+		return err
 	}
 	if !bytes.Equal(p.Session, a.session) || p.Entry != r.entry || p.Round != a.name || p.TTL < 1 || p.TTL > 3000 || p.Refresh != 1000 ||
-		p.Boxes == nil || len(p.Boxes) != len(boxes) || !p.Rotation.valid(a.name, len(a.members)) {
+		!validTrustBoxes(p.TrustBoxes, len(boxes), true) || p.Boxes == nil || len(p.Boxes) != len(boxes) || !p.Rotation.valid(a.name, len(a.members)) {
 		return invalid
 	}
 	for _, box := range p.Boxes {
@@ -326,7 +373,7 @@ func (r *admission) renewPermit() error {
 	if now >= until {
 		return offline
 	}
-	result, e := r.l.t.core.call(permitFinish, key(a.name), token, scalar(uint64(p.TTL)), scalar(uint64(p.Refresh)), pack(p.Boxes))
+	result, e := r.l.t.core.call(permitFinish, key(a.name), token, scalar(uint64(p.TTL)), scalar(uint64(p.Refresh)), pack(p.Boxes), pack(p.TrustBoxes))
 	if e != nil {
 		if e != nativeError && ticks() >= until {
 			return offline
@@ -354,10 +401,19 @@ func (r *admission) renewPermit() error {
 		}
 		audio[m.Entry] = audioStatus{int(row[0]), min(until, now+row[1])}
 	}
+	if !r.authorizedRound() || ticks() >= until {
+		return stale
+	}
+	if err := r.sampleSecurity(); err != nil {
+		return err
+	}
 	r.grant = until
 	r.rearmExpiry()
 	r.audio = audio
 	r.rotation = &rotationSample{rotation: p.Rotation, requested: start, expires: until}
 	r.revision++
+	if r.wantMic && !r.mic {
+		return r.applyIntent()
+	}
 	return nil
 }

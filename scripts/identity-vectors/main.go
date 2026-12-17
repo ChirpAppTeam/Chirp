@@ -87,8 +87,12 @@ func roomIntent(room string, cert []byte) []byte {
 	creator := seed(2)
 	offer := []any{creator, seed(3), signing(53), []byte{}}
 	join := pack("chirp-voice-tree-v1", site.SID[:], site.Origin, room, seed(1), seed(7), []any{[]any{creator, seed(5), identity.Hash(cert)}})
+	s := []any{"chirp-room-security-v1", site.SID[:], site.Origin, room, seed(1)}
+	r := []any{[]any{creator, seed(4), seed(5), identity.Hash(cert)}}
+	t := []any{"first", nil, 2}
+	binding := identity.Hash(pack("round", s, seed(7), t, r, identity.Hash(join)))
 	return identity.Hash(bytes.Join([][]byte{
-		[]byte("chirp-v6-intent-voice-tree-v1"), identity.Hash(join), creator, pack(identity.Hash(cert)), pack(offer),
+		[]byte("chirp-room-security-v1/intent"), binding, creator, pack(identity.Hash(cert)), pack(offer),
 	}, nil))
 }
 

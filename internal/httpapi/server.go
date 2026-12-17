@@ -27,6 +27,10 @@ import (
 	"golang.org/x/time/rate"
 )
 
+// ApplicationProfile is the only application protocol carried over V6 TLS.
+const ApplicationProfile = "chirp-room-security-v1"
+const ProfilePath = "/session/profile"
+
 type Server struct {
 	sas              sasRelay
 	groups           *group.Hub
@@ -100,6 +104,7 @@ type Tunnel struct {
 	endSession context.CancelFunc
 	proof      *store.LoginProof
 	intent     *adminhttp.Intent
+	profiled   bool
 	closed     bool
 
 	queries, reports, invitations, heartbeats *rate.Limiter
@@ -125,17 +130,22 @@ func (t *Tunnel) Close() error {
 	t.authMu.Lock()
 	defer t.authMu.Unlock()
 	t.mu.Lock()
-	login, p, end := t.login, t.proof, t.endSession
+	login, p, end, profiled := t.login, t.proof, t.endSession, t.profiled
 	t.proof, t.session, t.endSession = nil, nil, nil
-	t.server.sas.prune(time.Now(), login)
+	t.profiled = false
 	t.mu.Unlock()
+	clear(t.binding)
+	if !profiled {
+		// An undeclared peer could never have touched a login or SAS relay.
+		return nil
+	}
+	t.server.sas.prune(time.Now(), login)
 	if end != nil {
 		end()
 	}
 	if p != nil {
 		p.Clear()
 	}
-	clear(t.binding)
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	return t.server.store.Disconnect(ctx, login)
@@ -277,9 +287,51 @@ func (s *Server) internalError(w http.ResponseWriter, r *http.Request, operation
 	http.Error(w, "INTERNAL", http.StatusInternalServerError)
 }
 
+func profileError(w http.ResponseWriter, code string) {
+	data, _ := httprequest.Encode(code)
+	w.Header().Set("Content-Type", "application/cbor")
+	w.WriteHeader(http.StatusConflict)
+	_, _ = w.Write(data)
+}
+
+func (t *Tunnel) declareProfile(w http.ResponseWriter, r *http.Request) {
+	if len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/cbor" {
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
+	defer interruptStream(r.Context(), w)()
+	// Only one canonical request exists. Read through EOF, including one
+	// possible trailing byte, without holding the tunnel lock over I/O.
+	const profileBytes = 32
+	var declaration struct {
+		Profile string `cbor:"profile"`
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, profileBytes+1))
+	if err != nil || len(body) != profileBytes || httprequest.Decode(body, &declaration) != nil || declaration.Profile != ApplicationProfile {
+		profileError(w, "PROFILE_MISMATCH")
+		return
+	}
+	t.mu.Lock()
+	if t.closed || r.Context().Err() != nil {
+		t.mu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	t.profiled = true
+	t.mu.Unlock()
+	w.Header().Set("Content-Type", "application/cbor")
+	_, _ = w.Write(body)
+}
+
 func (t *Tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/status/targets" {
+		// Include upload, session checks, SQL, encoding and all writes.
+		ctx, cancel := context.WithTimeout(r.Context(), DirectoryTimeout)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != "POST" || r.URL.RawQuery != "" || r.URL.RawPath != "" {
+	if r.Method != "POST" || r.URL.ForceQuery || r.URL.RawQuery != "" || r.URL.RawPath != "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -290,14 +342,24 @@ func (t *Tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t.active.Add(1)
-	login, session := t.login, t.session
+	login, session, profiled := t.login, t.session, t.profiled
 	t.mu.Unlock()
 	defer t.active.Done()
+	// Snapshot at handler entry. Neither a delayed request body nor the
+	// signal and event fast paths may inherit a later profile declaration.
+	if !profiled && r.URL.Path != ProfilePath {
+		profileError(w, "PROFILE_REQUIRED")
+		return
+	}
 	ctx, cancel := context.WithCancel(r.Context())
 	stop := context.AfterFunc(t.lifetime, cancel)
 	defer stop()
 	defer cancel()
 	r = r.WithContext(ctx)
+	if r.URL.Path == ProfilePath {
+		t.declareProfile(w, r)
+		return
+	}
 	if r.URL.Path == "/room/signal" {
 		t.proxySignal(w, r)
 		return
@@ -318,11 +380,13 @@ func (t *Tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		limit = 8 << 10
 	case "/sas/send":
 		limit = 5 << 10
-	case "/sas/next", "/sas/join", "/sas/cancel", "/sas/decline":
+	case "/sas/join":
+		limit = 512 // invitation ID and the complete formal pair context
+	case "/sas/next", "/sas/cancel", "/sas/decline":
 		limit = 256
 	case "/room/group/chat":
 		limit = (16 << 10) + 1024
-	case "/room/group/report":
+	case "/room/group/report", "/room/group/ready", "/room/group/readies", "/room/group/permit":
 		limit = 4 << 10
 	case "/room/group/pair":
 		limit = (4 << 10) + 1024
@@ -357,6 +421,10 @@ func (t *Tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := t.handle(r.Context(), login, r.URL.Path, r.Header.Get("Chirp-Intent"), wire)
+	if seq, ok := out.(directorySequence); ok && err == nil {
+		writeDirectory(ctx, w, seq)
+		return
+	}
 	code := http.StatusOK
 	var replaced *group.RoundReplaced
 	switch {
@@ -390,6 +458,9 @@ func (t *Tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrAttachmentQuota):
 		code = http.StatusRequestEntityTooLarge
 		out = "ATTACHMENT_QUOTA"
+	case errors.Is(err, store.ErrDirectoryLimit):
+		code = http.StatusRequestEntityTooLarge
+		out = "DIRECTORY_LIMIT"
 	case errors.Is(err, store.ErrNotFound):
 		code = http.StatusNotFound
 		out = "NOT_FOUND"
@@ -505,6 +576,7 @@ func (t *Tunnel) handle(ctx context.Context, login, path, confirm string, wire [
 		return nil, err
 	}
 	if op, ok := strings.CutPrefix(path, "/room/group/"); ok {
+		var q group.ReportRequest
 		switch op {
 		case "report":
 			var q group.Report
@@ -512,14 +584,17 @@ func (t *Tunnel) handle(ctx context.Context, login, path, confirm string, wire [
 				return nil, err
 			}
 			return nil, s.groups.Report(ctx, m, q)
+		case "ready", "permit":
+			if err := decode(&q); err != nil {
+				return nil, err
+			}
 		case "state", "pair", "abort", "offer", "offers", "consent", "consents",
-			"packages", "publish", "welcome", "ready", "readies", "accept", "chat", "permit":
+			"packages", "publish", "welcome", "readies", "accept", "chat":
+			if err := decode(&q.Request); err != nil {
+				return nil, err
+			}
 		default:
 			return nil, store.ErrNotFound
-		}
-		var q group.Request
-		if err := decode(&q); err != nil {
-			return nil, err
 		}
 		return s.groups.Handle(ctx, m, op, q)
 	}
@@ -574,7 +649,11 @@ func (t *Tunnel) handle(ctx context.Context, login, path, confirm string, wire [
 		if err = decode(&struct{}{}); err != nil {
 			return nil, err
 		}
-		return db.StatusTargets(ctx, login)
+		targets, err := db.StatusTargets(ctx, login)
+		if err != nil {
+			return nil, err
+		}
+		return encodeDirectory(ctx, targets)
 	case "/status":
 		var a struct {
 			Account []byte `cbor:"account"`

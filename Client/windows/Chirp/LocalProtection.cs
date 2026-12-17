@@ -39,6 +39,7 @@ public sealed partial class MainPage
         if (closed || stopped) return;
         DisarmLaunch();
         InterruptUnlock();
+        RevokeEntryMic();
         MuteLocally();
         if (!locking && protocol != null) _ = EndSession("lock");
     }

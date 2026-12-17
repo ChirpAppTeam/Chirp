@@ -1,8 +1,8 @@
 #define AppVersion GetVersionNumbersString(ChirpSourceDir + "\Chirp.dll")
 #define Scheme "chirp"
 #define AppDataPublisher "cn.youzifeile.Chirp"
-#define LocalSettingsKey "Software\" + AppDataPublisher + "\Windows\V6"
-#define DataDirectory "{localappdata}\" + AppDataPublisher + "\Windows\V6"
+#define LocalSettingsKey "Software\" + AppDataPublisher + "\Windows\RoomSecurityV1"
+#define DataDirectory "{localappdata}\" + AppDataPublisher + "\Windows\RoomSecurityV1"
 #define RunningMutex "Local\cn.youzifeile.Chirp.Desktop.Running"
 
 [Setup]
@@ -24,6 +24,8 @@ AppMutex={#RunningMutex}
 RestartApplications=no
 ChangesAssociations=yes
 SetupIconFile=..\Chirp\Assets\AppIcon.ico
+; Keep registry cleanup entries from earlier profile formats out of this log.
+UninstallLogMode=overwrite
 UninstallDisplayName=Chirp
 UninstallDisplayIcon={app}\Chirp.exe
 OutputBaseFilename=Chirp-Windows-{#AppVersion}-x64-Setup
@@ -44,6 +46,11 @@ chinesesimp.UninstallAppRunningError=%1 正在运行。请从托盘退出 Chirp�
 [CustomMessages]
 english.CleanupFailed=Chirp could not finish removing its Windows Hello key and local data. Close Chirp and retry, or cancel the uninstall.
 chinesesimp.CleanupFailed=未能完整清除 Chirp 的 Windows Hello 密钥和本机数据。请关闭 Chirp 后重试，或取消卸载。
+
+; Re-register only the shipped directories, including those already present
+; when replacing an older uninstall log. Never recursively remove user files.
+[Dirs]
+#include ChirpDirectories
 
 [Files]
 Source: "{#ChirpSourceDir}\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -118,7 +125,7 @@ var
   ResultCode: Integer;
 begin
   if CurUninstallStep = usPostUninstall then begin
-    { Remove parent keys only after the uninstaller has removed V6. }
+    { Remove parent keys only after the uninstaller has removed RoomSecurityV1. }
     RegDeleteKeyIfEmpty(HKCU, 'Software\{#AppDataPublisher}\Windows');
     RegDeleteKeyIfEmpty(HKCU, 'Software\{#AppDataPublisher}');
     Exit;

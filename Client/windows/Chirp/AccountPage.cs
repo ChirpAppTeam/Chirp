@@ -28,8 +28,7 @@ public sealed partial class MainPage
             summaryHost,
             Line(Caption(T("个人设备", "My devices"), T("展开核对完整指纹，或撤销其他设备的登录权限。", "Expand to check full fingerprints or revoke another device."), 19),
                 trailing: Identify(Tool("\uE72C", T("刷新设备列表", "Refresh devices"), LoadDevices), "RefreshDevices")),
-            devicesHost,
-            Card(AboutChirpSection()));
+            devicesHost);
         RefreshProfile();
         _ = Run(LoadDevices, false);
         return accountPage;
@@ -70,9 +69,8 @@ public sealed partial class MainPage
         if (stamp == profileStamp) return;
         profileStamp = stamp;
         var actions = Row(
-            Identify(NeedsTime(ActionButton(T("授权新设备", "Authorize new device"), () => ReceiveCode(true), true, "\uE8CC")), "AuthorizeDevice"),
-            Identify(ActionButton(T("编辑头像与昵称", "Edit photo and name"), EditProfile, glyph: "\uE70F"), "EditProfile"),
-            Identify(ActionButton(T("我的核验码", "My verification code"), MyCode, glyph: "\uED14"), "AccountVerificationCode"));
+            Identify(ActionButton(T("编辑个人资料", "Edit profile"), EditProfile, true, "\uE70F"), "EditProfile"),
+            Identify(NeedsTime(ActionButton(T("授权新设备", "Authorize new device"), ReceivePairingCode, glyph: "\uE8CC")), "AuthorizeDevice"));
         actions.Margin = new Thickness(18, 16, 18, 16);
         var identity = DeviceFields(me);
         if (state?["site"] is { } site) identity.Children.Add(SiteIdentity(site));

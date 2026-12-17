@@ -9,7 +9,7 @@ import (
 )
 
 // Roster checks at the handoff boundary cannot rely on the event loop having
-// consumed the latest trust update. Pin the verified certificate bundles from
+// consumed the latest trust update. Check the frozen certificate bundles from
 // the actual MLS exchange. A directory may contain other devices of that user.
 func (r *admission) trustsRoster(members []store.Place, pins map[string]peer) bool {
 	d := r.l.auth.Load()
@@ -21,16 +21,15 @@ func (r *admission) trustsRoster(members []store.Place, pins map[string]peer) bo
 		if r.withdrawn(m.Entry) {
 			return false
 		}
-		p, status := d.lookup(m.Account, m.Device)
 		if m.Entry == r.entry {
-			if status == "unavailable" || !bytes.Equal(p.ID, r.l.own.ID) || !bytes.Equal(p.Account, r.l.own.Account) {
+			if _, ok := r.self(d, m); !ok || own {
 				return false
 			}
 			own = true
 			continue
 		}
 		pin, ok := pins[m.Entry]
-		if !ok || status != "trusted" || !pin.same(p.friend) || !bytes.Equal(pin.bundle, p.bundle) {
+		if !ok || m.Account != hx(pin.Account) || !bytes.Equal(m.Device, pin.ID) || !d.pinned(pin) {
 			return false
 		}
 	}
@@ -94,6 +93,7 @@ func (r *admission) withdraw(matches func(store.Place) bool) {
 			r.stop(err)
 		}
 	}
+	r.recheckVerification()
 	r.gate.Unlock()
 	if changedView {
 		select {

@@ -13,16 +13,55 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
+func relayMember(account string) store.Member {
+	return store.Member{ID: account, LoginID: account, Device: make([]byte, 32)}
+}
+
+func relayRoom(login string, account byte, target string) (FriendInvitation, *group.FormalPair) {
+	scope := &SASRoomContext{Room: "friends", Session: make([]byte, 32), FromEntry: fmt.Sprintf("%064x", 1),
+		ToEntry: fmt.Sprintf("%064x", 2), FromHash: make([]byte, 48), ToHash: make([]byte, 48)}
+	sender := FriendInvitation{Account: []byte{account}, Device: make([]byte, 32), Fingerprint: scope.FromHash, RoomContext: scope}
+	pair := &group.FormalPair{
+		From: store.Place{Entry: scope.FromEntry, Account: fmt.Sprintf("%02x", account), Login: login,
+			Device: sender.Device, Fingerprint: scope.FromHash, Admitted: true},
+		To: store.Place{Entry: scope.ToEntry, Account: target, Login: target,
+			Device: relayMember(target).Device, Fingerprint: scope.ToHash, Admitted: true},
+		FromDone: make(chan struct{}), ToDone: make(chan struct{}),
+	}
+	return sender, pair
+}
+
+func inviteInRoom(r *sasRelay, login string, account byte, target string) ([]byte, error) {
+	sender, pair := relayRoom(login, account, target)
+	return r.open(login, []byte("bundle"), sender, pair)
+}
+
+func TestSASRequiresRoomForFriends(t *testing.T) {
+	var r sasRelay
+	sender, pair := relayRoom("a", 0xaa, "bb")
+	if _, err := r.open("a", []byte("bundle"), sender, nil); !errors.Is(err, store.ErrInvalid) {
+		t.Fatal("accepted an invitation without formal positions", err)
+	}
+	sender.RoomContext = nil
+	if _, err := r.open("a", []byte("bundle"), sender, nil); !errors.Is(err, store.ErrInvalid) {
+		t.Fatal("treated an unbound invitation as device pairing", err)
+	}
+	if _, err := r.open("a", []byte("bundle"), sender, pair); !errors.Is(err, store.ErrDenied) || len(r.active) != 0 {
+		t.Fatal("accepted an invitation without a room context", err)
+	}
+}
+
 func TestSASRelayLimitsScopeAndExpiry(t *testing.T) {
 	var r sasRelay
 	start := time.Now()
 	for i := range maxExchanges {
 		login := fmt.Sprint(i)
-		var target string
+		var sender FriendInvitation
+		var pair *group.FormalPair
 		if i%2 == 0 {
-			target = "friend"
+			sender, pair = relayRoom(login, byte(i), "friend")
 		}
-		ticket, err := r.open(login, FriendInvitation{Account: []byte(login)}, target, nil, []byte("public"), nil)
+		ticket, err := r.open(login, []byte("public"), sender, pair)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -30,14 +69,14 @@ func TestSASRelayLimitsScopeAndExpiry(t *testing.T) {
 		if _, err := r.next(t.Context(), id, "stranger", false); !errors.Is(err, store.ErrDenied) {
 			t.Fatal("foreign read", err)
 		}
-		if _, err := r.open(login, FriendInvitation{Account: []byte(login)}, target, nil, nil, nil); !errors.Is(err, group.ErrBusy) {
+		if _, err := r.open(login, []byte("public"), sender, pair); !errors.Is(err, group.ErrBusy) {
 			t.Fatal("duplicate", err)
 		}
-		if _, err := r.join(t.Context(), id, "guest", store.Member{ID: "other"}, nil, nil); !errors.Is(err, store.ErrDenied) {
+		if _, err := r.join(id, "guest", store.Member{ID: "other"}, nil, nil, nil); !errors.Is(err, store.ErrDenied) {
 			t.Fatal("wrong account or missing QR hash", err)
 		}
 	}
-	if _, err := r.open("overflow", FriendInvitation{}, "", nil, nil, nil); !errors.Is(err, group.ErrBusy) {
+	if _, err := r.open("overflow", []byte("candidate"), FriendInvitation{}, nil); !errors.Is(err, group.ErrBusy) {
 		t.Fatal(err)
 	}
 	r.prune(start.Add(5*time.Minute+time.Second), "")
@@ -52,17 +91,17 @@ func TestSASRelayLimitsScopeAndExpiry(t *testing.T) {
 func TestSASPeerBusyOnlyWhileParticipating(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var r sasRelay
-		if _, err := r.open("a", FriendInvitation{Account: []byte{0xaa}}, "bb", nil, nil, nil); err != nil {
+		if _, err := inviteInRoom(&r, "a", 0xaa, "bb"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.open("c", FriendInvitation{Account: []byte{0xcc}}, "aa", nil, nil, nil); !errors.Is(err, errSASPeerBusy) {
+		if _, err := inviteInRoom(&r, "c", 0xcc, "aa"); !errors.Is(err, errSASPeerBusy) {
 			t.Fatal("initiator should be busy", err)
 		}
-		if _, err := r.open("d", FriendInvitation{Account: []byte{0xdd}}, "bb", nil, nil, nil); err != nil {
+		if _, err := inviteInRoom(&r, "d", 0xdd, "bb"); err != nil {
 			t.Fatal("receiving an invitation alone must not block others", err)
 		}
 		time.Sleep(10 * time.Minute)
-		if _, err := r.open("c", FriendInvitation{Account: []byte{0xcc}}, "aa", nil, nil, nil); err != nil {
+		if _, err := inviteInRoom(&r, "c", 0xcc, "aa"); err != nil {
 			t.Fatal("expired exchange blocked retry", err)
 		}
 	})
@@ -74,7 +113,7 @@ func TestCrossedFriendInvitations(t *testing.T) {
 		// Leave just one slot. The loser must still discover the winner's
 		// invitation, which can be accepted without allocating another slot.
 		for i := range maxExchanges - 1 {
-			if _, err := r.open(fmt.Sprint(i), FriendInvitation{}, "", nil, nil, nil); err != nil {
+			if _, err := r.open(fmt.Sprint(i), []byte("candidate"), FriendInvitation{}, nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -87,7 +126,7 @@ func TestCrossedFriendInvitations(t *testing.T) {
 		start := make(chan struct{})
 		open := func(from, to string, account byte) {
 			<-start
-			id, err := r.open(from, FriendInvitation{Account: []byte{account}}, to, nil, nil, nil)
+			id, err := inviteInRoom(&r, from, account, to)
 			results <- result{from, to, id, err}
 		}
 		go open("bb", "dd", 0xbb)
@@ -100,32 +139,32 @@ func TestCrossedFriendInvitations(t *testing.T) {
 		if win.err != nil || !errors.Is(busy.err, errSASPeerBusy) || busy.id != nil {
 			t.Fatal("expected one invitation and one busy response")
 		}
-		list := r.incoming(store.Member{ID: busy.sender})
-		if len(list) != 1 || [32]byte(list[0].ID) != [32]byte(win.id) || len(r.incoming(store.Member{ID: win.sender})) != 0 {
+		list := r.incoming(relayMember(busy.sender))
+		if len(list) != 1 || [32]byte(list[0].ID) != [32]byte(win.id) || len(r.incoming(relayMember(win.sender))) != 0 {
 			t.Fatal("refresh did not find the original invitation")
 		}
 		id := [32]byte(win.id)
 		if err := r.decline(id, store.Member{ID: "cc"}); !errors.Is(err, store.ErrDenied) {
 			t.Fatal("unrelated account declined an invitation")
 		}
-		if err := r.decline(id, store.Member{ID: win.recipient}); err != nil {
+		if err := r.decline(id, relayMember(win.recipient)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := r.next(t.Context(), id, win.sender, false); !errors.Is(err, store.ErrDenied) {
 			t.Fatal("decline did not end the original exchange")
 		}
-		next, err := r.open("bb", FriendInvitation{Account: []byte{0xbb}}, "dd", nil, nil, nil)
+		next, err := inviteInRoom(&r, "bb", 0xbb, "dd")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.join(t.Context(), id, "dd", store.Member{ID: "dd"}, nil, nil); !errors.Is(err, store.ErrDenied) {
+		if _, err := r.join(id, "dd", relayMember("dd"), nil, nil, nil); !errors.Is(err, store.ErrDenied) {
 			t.Fatal("late join reused the replacement")
 		}
 		time.Sleep(10 * time.Minute)
-		if err := r.decline([32]byte(next), store.Member{ID: "dd"}); !errors.Is(err, store.ErrDenied) || len(r.incoming(store.Member{ID: "dd"})) != 0 {
+		if err := r.decline([32]byte(next), relayMember("dd")); !errors.Is(err, store.ErrDenied) || len(r.incoming(relayMember("dd"))) != 0 {
 			t.Fatal("expired invite was actionable")
 		}
-		if _, err := r.join(t.Context(), [32]byte(next), "dd", store.Member{ID: "dd"}, nil, nil); !errors.Is(err, store.ErrDenied) {
+		if _, err := r.join([32]byte(next), "dd", relayMember("dd"), nil, nil, nil); !errors.Is(err, store.ErrDenied) {
 			t.Fatal("accepted expired invite")
 		}
 	})
@@ -133,10 +172,10 @@ func TestCrossedFriendInvitations(t *testing.T) {
 
 func TestFriendInvitationStaysOnSelectedDevice(t *testing.T) {
 	var r sasRelay
-	selected := store.Member{ID: "dd", Device: make([]byte, 32)}
-	other := store.Member{ID: "dd", Device: make([]byte, 32)}
+	selected := relayMember("dd")
+	other := relayMember("dd")
 	other.Device[31] = 1
-	ticket, err := r.open("b", FriendInvitation{Account: []byte{0xbb}}, "dd", selected.Device, nil, nil)
+	ticket, err := inviteInRoom(&r, "b", 0xbb, "dd")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,25 +186,25 @@ func TestFriendInvitationStaysOnSelectedDevice(t *testing.T) {
 	if err := r.decline(id, other); !errors.Is(err, store.ErrDenied) {
 		t.Fatal("different device declined", err)
 	}
-	if _, err := r.join(t.Context(), id, "other", other, nil, nil); !errors.Is(err, store.ErrDenied) {
+	if _, err := r.join(id, "dd", other, nil, nil, r.active[id].sender.RoomContext); !errors.Is(err, store.ErrDenied) {
 		t.Fatal("different device joined", err)
 	}
-	if _, err := r.join(t.Context(), id, "selected", selected, nil, nil); err != nil {
+	if _, err := r.join(id, "dd", selected, nil, nil, r.active[id].sender.RoomContext); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestSASRelayRejectsExtraFieldsAndCancellation(t *testing.T) {
 	var r sasRelay
-	b, _ := r.open("new", FriendInvitation{}, "", nil, []byte("candidate"), nil)
+	b, _ := r.open("new", []byte("candidate"), FriendInvitation{}, nil)
 	id := [32]byte(b)
 	if err := r.decline(id, store.Member{ID: "member"}); !errors.Is(err, store.ErrDenied) {
 		t.Fatal("friend decline ended a device pairing")
 	}
-	if _, err := r.join(t.Context(), id, "old", store.Member{ID: "member"}, identity.Hash([]byte("candidate")), []byte("bundle")); err != nil {
+	if _, err := r.join(id, "old", store.Member{ID: "member"}, identity.Hash([]byte("candidate")), []byte("bundle"), nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.open("third", FriendInvitation{Account: []byte{1}}, "member", nil, nil, nil); !errors.Is(err, errSASPeerBusy) {
+	if _, err := inviteInRoom(&r, "third", 1, "member"); !errors.Is(err, errSASPeerBusy) {
 		t.Fatal("device pairing should occupy the authorizing account", err)
 	}
 	if err := r.send(id, "old", sasMessage{"claim", make([]byte, 32)}); !errors.Is(err, store.ErrDenied) {
@@ -193,7 +232,7 @@ func TestInvitationWakesOnlyRecipientAndCleansUp(t *testing.T) {
 	other, stopOther := r.watchIncoming("cd")
 	defer stopOther()
 	for _, disconnect := range []bool{false, true} {
-		if _, err := r.open("owner", FriendInvitation{Account: []byte{0xff}}, "ab", nil, nil, nil); err != nil {
+		if _, err := inviteInRoom(&r, "owner", 0xff, "ab"); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -226,12 +265,12 @@ func TestInvitationWakesOnlyRecipientAndCleansUp(t *testing.T) {
 func TestSASWatchPreservesMessagesAndWakesOnCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var r sasRelay
-		b, err := r.open("owner", FriendInvitation{Account: []byte{0xff}}, "ab", nil, nil, nil)
+		b, err := inviteInRoom(&r, "owner", 0xff, "ab")
 		if err != nil {
 			t.Fatal(err)
 		}
 		id := [32]byte(b)
-		if _, err := r.join(t.Context(), id, "guest", store.Member{ID: "ab"}, nil, []byte("bundle")); err != nil {
+		if _, err := r.join(id, "ab", relayMember("ab"), nil, []byte("bundle"), r.active[id].sender.RoomContext); err != nil {
 			t.Fatal(err)
 		}
 		if m, err := r.next(t.Context(), id, "owner", true); err != nil || m.Kind != "wait" {
@@ -246,9 +285,69 @@ func TestSASWatchPreservesMessagesAndWakesOnCancellation(t *testing.T) {
 		if m, err := r.next(t.Context(), id, "owner", false); err != nil || m.Kind != "peer" {
 			t.Fatal("regular read failed during watch", m.Kind, err)
 		}
-		r.prune(time.Now(), "guest")
+		r.prune(time.Now(), "ab")
 		if err := <-done; !errors.Is(err, store.ErrDenied) {
 			t.Fatal("watch missed cancellation", err)
 		}
 	})
+}
+
+func TestSASRoomLifetime(t *testing.T) {
+	for _, name := range []string{"from leaves", "to leaves", "timeout"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var r sasRelay
+				left, right := make(chan struct{}), make(chan struct{})
+				sender, pair := relayRoom("a", 0xab, "cd")
+				pair.FromDone, pair.ToDone = left, right
+				pair.To.Login = "b"
+				scope := sender.RoomContext
+				raw, err := r.open("a", []byte("bundle"), sender, pair)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id := [32]byte(raw)
+				replacement := relayMember("cd")
+				replacement.LoginID = "later"
+				if len(r.incoming(replacement)) != 0 || r.decline(id, replacement) == nil {
+					t.Fatal("replacement login inherited the invitation")
+				}
+				if _, err = r.join(id, "later", replacement, nil, nil, scope); err == nil {
+					t.Fatal("replacement login joined the exchange")
+				}
+				guest := relayMember("cd")
+				guest.LoginID = "b"
+				time.Sleep(9*time.Minute + 59*time.Second)
+				if _, err = r.join(id, "b", guest, nil, nil, scope); err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := r.next(t.Context(), id, "b", true)
+					done <- err
+				}()
+				synctest.Wait()
+				switch name {
+				case "from leaves":
+					close(left)
+				case "to leaves":
+					close(right)
+				case "timeout":
+					time.Sleep(time.Second)
+				}
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if !errors.Is(err, store.ErrDenied) {
+						t.Fatal(err)
+					}
+				default:
+					t.Fatal("comparison survived departure or original deadline")
+				}
+				if _, err := inviteInRoom(&r, "a", 0xab, "cd"); err != nil {
+					t.Fatal("dead exchange kept a busy slot", err)
+				}
+			})
+		})
+	}
 }

@@ -73,18 +73,15 @@ func validateWaiting(w group.WaitingEntry, visible []store.Place, total int, pre
 	if len(w.Pairs) != len(visible) || w.Pairs == nil || w.ExpiresInMS < 0 || w.ExpiresInMS > math.MaxInt64/1000000 || (w.Status == "preparing") != preparing {
 		return invalid
 	}
-	complete, missing := total > 0, false
+	complete := total > 0
 	for i, p := range w.Pairs {
 		if p.Peer != visible[i].Entry {
 			return invalid
 		}
 		for _, s := range []string{p.WaitingResult, p.MemberResult} {
 			switch s {
-			case "trusted":
-			case "missing":
-				missing = true
-				complete = false
-			case "", "unavailable":
+			case "eligible":
+			case "", "unavailable", "blocked":
 				complete = false
 			default:
 				return invalid
@@ -100,12 +97,8 @@ func validateWaiting(w group.WaitingEntry, visible []store.Place, total int, pre
 		if !complete {
 			return invalid
 		}
-	case "verification":
-		if !missing && len(visible) >= total {
-			return invalid
-		}
 	case "checking":
-		if missing || complete && len(visible) >= total {
+		if complete && len(visible) >= total {
 			return invalid
 		}
 	default:

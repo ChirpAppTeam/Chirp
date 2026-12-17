@@ -101,11 +101,8 @@ func startFile(t *testing.T, f *gatewayFixture, ps []*occupant, a *occupant, rou
 func TestContentAcrossAdmission(t *testing.T) {
 	f := startGateway(t)
 	all := enrollRoom(t, f, 4)
-	for i, p := range all {
-		for _, peer := range all[i+1:] {
-			sas(t, p, peer)
-		}
-	}
+	// A and B have verified each other. C and D join without any SAS.
+	sas(t, all[0], all[1])
 	abc, d := all[:3:3], all[3]
 	old, _ := admitInTurn(t, abc)
 	a := abc[0]

@@ -23,11 +23,6 @@ public sealed partial class MainWindow : Window
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out int process);
     [DllImport("wtsapi32.dll")] private static extern bool WTSRegisterSessionNotification(nint hwnd, uint flags);
     [DllImport("wtsapi32.dll")] private static extern bool WTSUnRegisterSessionNotification(nint hwnd);
-    [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(nint hwnd, uint attribute, in int value, int size);
-    [DllImport("dwmapi.dll")] private static extern int DwmSetIconicThumbnail(nint hwnd, nint bitmap, uint flags);
-    [DllImport("dwmapi.dll")] private static extern int DwmSetIconicLivePreviewBitmap(nint hwnd, nint bitmap, nint position, uint flags);
-    [DllImport("gdi32.dll")] private static extern nint CreateBitmap(int width, int height, uint planes, uint depth, in uint pixel);
-    [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint handle);
 
     private const nuint WindowSubclass = 2;
     private static readonly string AppIconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
@@ -73,13 +68,10 @@ public sealed partial class MainWindow : Window
         RootFrame.Content = Page;
         windowProcedure = HandleWindowMessage;
         subclassed = SetWindowSubclass(hwnd, windowProcedure, WindowSubclass, 0);
+        ProtectWindowPreview();
         if (subclassed)
         {
             sessionNotifications = WTSRegisterSessionNotification(hwnd, 0);
-            const int enabled = 1;
-            DwmSetWindowAttribute(hwnd, 7, enabled, sizeof(int));  // DWMWA_FORCE_ICONIC_REPRESENTATION
-            DwmSetWindowAttribute(hwnd, 10, enabled, sizeof(int)); // DWMWA_HAS_ICONIC_BITMAP
-            DwmSetWindowAttribute(hwnd, 11, enabled, sizeof(int)); // DWMWA_DISALLOW_PEEK
             ShowTrayIcon();
         }
         if (!sessionNotifications)
@@ -96,6 +88,7 @@ public sealed partial class MainWindow : Window
             desktopWatch.Tick -= CheckDesktop;
             if (sessionNotifications) WTSUnRegisterSessionNotification(hwnd);
             if (subclassed) RemoveWindowSubclass(hwnd, windowProcedure, WindowSubclass);
+            previewArt?.Dispose();
             Page.Detach();
         };
     }
@@ -227,17 +220,9 @@ public sealed partial class MainWindow : Window
             MainPage.LeftForeground();
         if (message == 0x0005 /* WM_SIZE */ && wParam == 1 /* SIZE_MINIMIZED */)
             MainPage.UpdateUnlockActivity();
-        if (message is 0x0323 or 0x0326) // DWM iconic thumbnail / live preview
+        if (message is WmDwmSendIconicThumbnail or WmDwmSendIconicLivePreviewBitmap)
         {
-            // Supply an opaque brand-tinted thumbnail even while a popup or a call is visible.
-            uint pixel = 0xff101b17;
-            var bitmap = CreateBitmap(1, 1, 1, 32, pixel);
-            if (bitmap != 0)
-            {
-                if (message == 0x0323) DwmSetIconicThumbnail(hwnd, bitmap, 0);
-                else DwmSetIconicLivePreviewBitmap(hwnd, bitmap, 0, 0);
-                DeleteObject(bitmap);
-            }
+            SendWindowPreview(message, lParam);
             return 0;
         }
         return DefSubclassProc(hwnd, message, wParam, lParam);

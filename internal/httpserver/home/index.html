@@ -6,10 +6,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   {{if $zh}}
-  <meta name="description" content="Chirp 是为朋友们准备的自托管语音房间。查看 iPhone 和 Mac 加入指南，从连接站点、注册账号到第一次开麦。">
+  <meta name="description" content="Chirp 是为朋友们准备的自托管语音房间。查看 Windows x64 测试版加入指南，从连接站点、注册账号到第一次开麦。">
   <title>Chirp · 和朋友聊一会儿</title>
   {{else}}
-  <meta name="description" content="Chirp brings friends together in self-hosted voice rooms. Learn how to connect, register, and join your first call on iPhone or Mac.">
+  <meta name="description" content="Chirp brings friends together in self-hosted voice rooms. Learn how to connect, register, and join your first call on Windows x64.">
   <title>Chirp · Catch up with friends</title>
   {{end}}
   <link rel="icon" href="assets/chirp.png" type="image/png">
@@ -60,26 +60,12 @@
 
   <main class="wrap">
     <section id="join" aria-labelledby="join-title" tabindex="-1">
-      <div class="guide-heading">
-        <h2 id="join-title">{{if $zh}}加入这个站点{{else}}Join this server{{end}}</h2>
-        <fieldset class="platform">
-          <legend class="sr-only">{{if $zh}}选择使用 Chirp 的设备{{else}}Choose your device{{end}}</legend>
-          <label>
-            <input type="radio" name="platform" value="iphone" checked>
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="5.5" y="2" width="13" height="20" rx="3"/>
-              <path d="M10.5 18.5h3"/>
-            </svg>iPhone
-          </label>
-          <label>
-            <input type="radio" name="platform" value="mac">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="3.5" y="4" width="17" height="13" rx="1.5"/>
-              <path d="M2 17h20v1a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z"/>
-            </svg>Mac
-          </label>
-        </fieldset>
-      </div>
+      <h2 id="join-title">{{if $zh}}用 Windows x64 测试版加入{{else}}Join with the Windows x64 test build{{end}}</h2>
+      {{if $zh}}
+      <p>旧版软件无法连接。Android、iPhone、iPad 和 Mac 客户端尚未适配，当前不可用。</p>
+      {{else}}
+      <p>Older versions cannot connect. The Android, iPhone, iPad and Mac apps do not yet support this server.</p>
+      {{end}}
 
       <ol class="steps" role="list">
         <li>
@@ -91,13 +77,10 @@
           </div>
           {{if $zh}}
           <h3>连接服务器</h3>
-          <p>向管理员索取连接码。<span class="iphone">在 iPhone 上打开 Chirp，扫码或点「输入连接码」粘贴。</span><span class="mac">在 Mac 上打开 Chirp，点「粘贴连接码」或「导入二维码图片」。</span>与管理员核对服务器地址和根指纹后再连接。</p>
+          <p>向管理员索取「服务器连接码」，通过可信渠道核对地址和根指纹。粘贴完整连接码，再点「检查连接码」。检查通过后会自动连接。</p>
           {{else}}
-          <h3>Connect to Chirp</h3>
-          <p>Ask your admin for a connection link.
-            <span class="iphone">On iPhone, open Chirp and scan the QR code or tap <strong>Enter Link</strong> to paste the link.</span>
-            <span class="mac">On Mac, open Chirp and choose <strong>Paste Connection Link</strong> or <strong>From Image</strong>.</span>
-            Check the server address and root fingerprint with your admin before connecting.</p>
+          <h3>Connect to the server</h3>
+          <p>Ask your admin for the <strong>Server connection code</strong>. Confirm the address and root fingerprint through a trusted channel. Paste the entire code and select <strong>Check code</strong> to connect.</p>
           {{end}}
         </li>
         <li>
@@ -109,10 +92,10 @@
           </div>
           {{if $zh}}
           <h3>注册账号</h3>
-          <p>设置昵称和恢复密码，导出 <code>.chirpkey</code> 恢复文件，再从保存位置打开并校验。提交申请后，私下与管理员核对申请编号和完整设备指纹。</p>
+          <p>选「注册新账号」，填昵称，点「生成离线备份」。把文档文件夹里的 .chirpkey 和明文密码文件分开保管。点「提交注册申请」，私下与管理员核对申请编号和完整设备指纹。</p>
           {{else}}
-          <h3>Create an account</h3>
-          <p>Choose a nickname and recovery password. Export your <code>.chirpkey</code> recovery file, then reopen it to verify the backup. Submit your request and privately confirm the request ID and full device fingerprint with your admin.</p>
+          <h3>Register</h3>
+          <p>Select <strong>Create an account</strong>, enter your display name and select <strong>Create offline backup</strong>. Store the .chirpkey and plain-text password files from Documents separately. Select <strong>Submit registration</strong> and privately check the request ID and full device fingerprint with your admin.</p>
           {{end}}
         </li>
         <li>
@@ -124,13 +107,10 @@
           </div>
           {{if $zh}}
           <h3>加入房间</h3>
-          <p>获批后在原设备登录，打开「好友」。<span class="iphone">在 iPhone 上点「出示核验码」。</span><span class="mac">在 Mac 上点「我的核验码」。</span>朋友扫码后，双方逐组核对安全码。确认后选同一房间，点「静音加入」，通话就绪后再开麦。</p>
+          <p>获批后在原电脑点「登录」。双击房间或右键选「进入房间」。麦克风默认开启，只想听可在加入过程中取消本次开麦。通话时点「查看安全状态」，就能看到谁还需要核对安全码。请等大家确认彼此的身份后再讨论敏感内容。</p>
           {{else}}
           <h3>Join a room</h3>
-          <p>Once approved, sign in on the same device and open <strong>Friends</strong>.
-            <span class="iphone">On iPhone, tap <strong>Show Code</strong>.</span>
-            <span class="mac">On Mac, click <strong>My verification code</strong>.</span>
-            Have your friend scan it, then compare each group of digits. Once you both confirm, pick the same room and select <strong>Join muted</strong>. Unmute when the call is ready.</p>
+          <p>Once approved, select <strong>Sign in</strong> on the same PC. Double-click a room or right-click it and choose <strong>Join room</strong>. Your mic turns on by default. You can mute it while joining. Select <strong>View security status</strong> to see who still needs to compare security codes. Save sensitive topics until everyone has confirmed each other’s identity.</p>
           {{end}}
         </li>
       </ol>
@@ -142,33 +122,30 @@
         <details>
           {{if $zh}}
           <summary>能直接在网页上通话吗？</summary>
-          <p>请在 iPhone 或 Mac 上使用 Chirp 客户端注册、登录和通话。这个页面只提供使用说明，无需输入连接码、密码或上传恢复文件。</p>
+          <p>请用配套的 Windows 应用。这个页面仅提供说明，请勿在网页上提交连接码、恢复文件或密码。</p>
           {{else}}
           <summary>Can I join a call in my browser?</summary>
-          <p>Use the Chirp app on iPhone or Mac to register, sign in, and make calls. This page is a guide. You won’t need to enter a connection link or password here, or upload a recovery file.</p>
+          <p>Use the matching Windows app. This page is a guide. Keep connection codes, recovery files and passwords out of the browser.</p>
           {{end}}
         </details>
         <details>
           {{if $zh}}
           <summary>已有账号，换设备怎么登录？</summary>
-          <p>新设备连接同一站点后，选「由已有设备授权本机」。用旧设备的「授权新设备」扫码，双方核对数字并确认。旧设备无法使用时，选「恢复账号」，用恢复文件和密码申请登记，等待管理员审批。</p>
-          <p>同一账号只能在一台设备上登录。新设备登录后，旧设备会退出，正在进行的通话也会结束。</p>
+          <p>在同一测试站，新机选「配对这台电脑」，原机选「授权新设备」，扫描并核对数字。无法使用原机时，可用本站的备份和密码「恢复账号」，等待审批。新机登录会让旧机退出，其他人要单独核验新设备。</p>
           {{else}}
-          <summary>How do I sign in on a new device?</summary>
-          <p>Connect the new device to the same server and choose <strong>Authorize with an Existing Device</strong>. On your old device, choose <strong>Authorize a new device</strong> and scan the code. Compare the numbers and confirm on both devices.</p>
-          <p>If you no longer have access to the old device, choose <strong>Recover account</strong>. Use your recovery file and password to request approval from your admin.</p>
-          <p>You can only be signed in on one device at a time. Signing in on the new device signs you out on the old one and ends any call in progress there.</p>
+          <summary>How do I switch devices?</summary>
+          <p>On the same test server, select <strong>Pair this PC</strong> on the new device and <strong>Authorize new device</strong> on the original one. Scan and compare the digits. If you lost the original, choose <strong>Recover account</strong> with this server’s backup and password and request approval. Signing in ends the previous session. Others must verify the new device separately.</p>
           {{end}}
         </details>
         <details>
           {{if $zh}}
-          <summary>进房后一直在等待，怎么办？</summary>
-          <p>在「候场」查看还有哪些设备待核验，逐一发起或接受核验。异地也可以直接在「好友」中选择对方发起核验，无需扫码。</p>
-          <p>请当面或通过其他可信的通话方式比对三组四位安全码，保留开头的零。任何一组不符就取消核验。全部确认后，等应用完成配钥即可通话。</p>
+          <summary>正在加入和安全等级受限有什么区别？</summary>
+          <p>候场期间应用自动检查资格、排队和建立密钥，暂时不能听说或收发消息。长时间无进展可取消，检查授权、网络、密码和空位再试。</p>
+          <p>受限时已可在许可内加密通话。有人加入时先停下敏感话题。警告播完前新人就可能听见你。选正式成员逐对核对三组四位数字，保留开头的零。房内其他人也能听见，优先使用独立可信渠道。双方分别确认保存。若数字不同，选「数字不一致」。通话继续，请核实身份后再试。</p>
           {{else}}
-          <summary>Why am I still waiting to join a room?</summary>
-          <p>Open <strong>Waiting</strong> to see which devices still need verification. Send or accept a request for each one. If you’re apart, select the person in <strong>Friends</strong> to start verification without scanning a code.</p>
-          <p>Compare all three groups of four digits in person or over a separate call you trust. Include any leading zeros. Cancel if any digits differ. Once everyone confirms, Chirp sets up encryption and connects the call.</p>
+          <summary>What’s the difference between waiting and limited security?</summary>
+          <p>While waiting, the app checks eligibility, queues and sets up keys. You cannot hear the call or exchange messages yet. If stalled, cancel and check authorization, connectivity, the password and capacity.</p>
+          <p>Limited security allows encrypted calls with valid permissions. Pause sensitive topics when someone joins. They may hear you before the warning ends. Compare all three groups of four digits with each participant, including leading zeros. Others in the room can hear you, so prefer a separate trusted channel. Both people must confirm and save. If the digits differ, select <strong>Numbers differ</strong>. The call continues. Check the other person’s identity before trying again.</p>
           {{end}}
         </details>
         <details>

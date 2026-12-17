@@ -72,6 +72,10 @@ func (l *login) validateLobby(state httpapi.LobbyState) error {
 			bytes.Equal(inv.Account, l.own.Account) || invitations[hx(inv.ID)] {
 			return invalid
 		}
+		if c := inv.RoomContext; !c.Valid() || !bytes.Equal(c.FromHash, inv.Fingerprint) ||
+			!bytes.Equal(c.ToHash, l.own.fingerprint()) {
+			return invalid
+		}
 		invitations[hx(inv.ID)] = true
 	}
 	return nil

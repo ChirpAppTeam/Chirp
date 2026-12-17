@@ -185,6 +185,59 @@ func TestLobbyPlacesFollowCapacityAndRelease(t *testing.T) {
 	check(m, 7, 0, false)
 }
 
+// Both writers see the free seat. Exercise each serialization as well as
+// the actual race in TestReserveLastPlaceAcrossWriters.
+func TestReserveLastPlaceOrder(t *testing.T) {
+	for first, name := range []string{"local-first", "other-first"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s := openTestStore(t)
+			people := roomMembers(t, s, MaxRoomMembers+1)
+			other, err := Open(ctx, s.Path())
+			requireOK(t, err)
+			defer other.Close()
+			const room = DefaultRoomID
+			for _, m := range people[:MaxRoomMembers-1] {
+				reservePlace(t, s, m)
+				requireOK(t, s.AdmitRound(ctx, room, roomPlaces(t, s), time.Now().Add(time.Minute)))
+			}
+			writers := []*Store{s, other}
+			peers := people[MaxRoomMembers-1:]
+			var rev [2]int64
+			for i, db := range writers {
+				rev[i], err = db.Preflight(ctx, peers[i], room, "")
+				requireOK(t, err)
+			}
+			last := 1 - first
+			reserve := func(i int) (string, error) {
+				return writers[i].Reserve(ctx, peers[i], room, rev[i])
+			}
+			entry, err := reserve(first)
+			requireOK(t, err)
+			if _, err = reserve(last); !errors.Is(err, ErrRoomFull) {
+				t.Fatal("second writer did not see full room", err)
+			}
+			requireOccupancy(t, s, MaxRoomMembers-1, 1)
+			if result, err := writers[first].Leave(ctx, peers[first], room, entry); err != nil || result != "reservation" {
+				t.Fatal("failed to release last seat", result, err)
+			}
+			replacement, err := reserve(last)
+			requireOK(t, err)
+			if result, err := writers[first].Leave(ctx, peers[first], room, entry); err != nil || result != "absent" {
+				t.Fatal("stale leave affected replacement", result, err)
+			}
+			target := roomPlaces(t, s)
+			if !slices.ContainsFunc(target, func(p Place) bool {
+				return p.Entry == replacement && p.Account == peers[last].ID && !p.Admitted
+			}) {
+				t.Fatal("replacement missing")
+			}
+			requireOK(t, s.AdmitRound(ctx, room, target, time.Now().Add(time.Minute)))
+			requireOccupancy(t, other, MaxRoomMembers, 0)
+		})
+	}
+}
+
 func TestReserveLastPlaceAcrossWriters(t *testing.T) {
 	ctx := t.Context()
 	s := openTestStore(t)

@@ -4,6 +4,7 @@ mod crypto;
 mod ffi;
 mod identity;
 mod recovery;
+mod reports;
 mod room;
 mod security;
 mod tunnel;

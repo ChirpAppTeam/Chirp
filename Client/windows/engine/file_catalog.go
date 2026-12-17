@@ -240,7 +240,7 @@ func (f *library) waitRound(ctx context.Context, d *descriptor) (string, error) 
 		live := r.live
 		matches := d.matches(r, live, r.entry)
 		ok := matches && r.chatReady()
-		wait := matches && r.trustedRound() && (r.grant == 0 || r.suspended && r.replacing != nil ||
+		wait := matches && r.authorizedRound() && (r.grant == 0 || r.suspended && r.replacing != nil ||
 			bounded && !r.suspended && ticks() < r.grant)
 		r.gate.Unlock()
 		if ok {

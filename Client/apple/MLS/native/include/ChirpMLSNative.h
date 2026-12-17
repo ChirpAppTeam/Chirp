@@ -102,7 +102,7 @@ enum ChirpOperation {
   CHIRP_CONSENT=51, /* round, [all offers] -> outbound consent row */
   CHIRP_BUILD=52, /* round, inbound consent row, [noncreator package bytes] (creator) or Welcome bytes (joiner)
                     -> [Welcome bytes or empty, confirmation hash, outbound ready row] */
-  CHIRP_ACTIVATE=53, /* round, confirmation hash, inbound ready row, remaining grace ms (0..1000), after VERIFY_READY and ordered switch.
+  CHIRP_ACTIVATE=53, /* round, confirmation hash, inbound ready row, remaining grace ms (0..1000), after TRUST_CHECK, ordered switch and SWITCH_BEGIN.
                        Same roster or one addition keeps existing bindings and intents. Only previous
                        members may receive delayed voice. Every new round needs its own permit. */
   CHIRP_DISCARD=54, /* round, drop matching candidate and unfinished handshakes. Keep established pairs.
@@ -111,24 +111,41 @@ enum ChirpOperation {
   CHIRP_CHAT_TEXT=57, /* UTF-8 text -> packet */
   CHIRP_CHAT_FILE=58, /* file descriptor -> packet */
   CHIRP_CHAT_OPEN=59, /* packet -> sender entry || kind byte (0 text, 1 descriptor) || plaintext */
-  CHIRP_VERIFY_READY=60, /* round, confirmation hash, inbound ready row, before accept */
+  CHIRP_VERIFY_READY=60, /* round, confirmation hash, inbound ready row, [inbound 26-byte trust boxes] */
   /* 61 and 62 retired permanently. No standalone host-supplied progress. */
-  CHIRP_ROUND_START=63, /* round, [[entry, locally verified device ID, certificate hash], ...] including self.
+  CHIRP_ROUND_START=63, /* round, CBOR(R), CBOR(T). R = [[entry, account, device, certificate hash], ...].
+                           Include self. Entry order is strictly increasing, each ID column unique.
+                           T = [kind, base, roster_revision] (exactly three items).
+                           Only rotate has a base (active round), first/add/rebuild use null.
+                           Existing members check the actual add base in state and switch.
                            Authorize first. Only this frozen list selects pairs and tag order.
                            An unchanged or single-addition roster keeps the valid active round.
                            Use REMOVE immediately on loss of peer trust. The 120 s hard deadline
                            starts here. Repeats, readiness and activation never reset it. */
-  CHIRP_PERMIT_BEGIN=64, /* round, state byte (0..4) -> [single-use ticket, audio_boxes].
-                           At status sequence exhaustion, repeat only the final ciphertext for that peer. */
-  CHIRP_PERMIT_FINISH=65, /* verified response round, ticket, ttl_ms, refresh_ms, encoded audio_boxes
+  CHIRP_PERMIT_BEGIN=64, /* round, state byte (0..4) -> [single-use ticket, audio_boxes, trust_boxes].
+                           Trust boxes are 42 bytes even before the first grant.
+                           Audio sequence exhaustion repeats that peer's final audio packet.
+                           Trust sequence exhaustion stops generation and requires a new round. */
+  CHIRP_PERMIT_FINISH=65, /* verified response round, ticket, ttl_ms, refresh_ms, encoded audio_boxes, encoded trust_boxes
                            -> [[null or [state, remaining_ms], ...], false, []].
                            Echo freshness limits UI only. Authenticated monotone progress prunes Rx.
                            The last two positions are reserved and constant. */
   CHIRP_AUTH_BEGIN=66, /* sample before measuring remaining verified identity authorization */
   CHIRP_AUTH_FINISH=67, /* remaining milliseconds, rounded down. Required before ROUND_START. */
   CHIRP_SWITCH_BEGIN=68, /* round. Sample before measuring remaining grace for ACTIVATE. */
-  CHIRP_SUSPEND=69 /* active round, keep existing audio receive grant (one byte, 0 or 1).
+  CHIRP_SUSPEND=69, /* active round, keep existing audio receive grant (one byte, 0 or 1).
                      Permanently stop sending and renewing this base. Keep ordered chat input. */
+
+  /* chirp-room-security-v1. All box arrays omit self, in R order, [] for solo.
+   * Only inbound permit trust boxes allow null slots. Outbound audio boxes
+   * are all null before the first grant. No report key leaves the core. */
+  CHIRP_TRUST_SET=70, /* round, two-byte big-endian verified mask -> uint64 row revision.
+                        Bit i refers to R[i]. Self and unused bits must be zero. */
+  CHIRP_TRUST_READY=71, /* round -> [26-byte boxes], after BUILD and TRUST_SET. Cached across retries. */
+  CHIRP_TRUST_CHECK=72, /* round, after VERIFY_READY, immediately before accept */
+  CHIRP_TRUST_VIEW=73 /* active round -> [roster_revision, roster_hash,
+                       [[max_seen, mask or null, remaining_ms, local/fresh/pending/conflict], ...]].
+                       Includes self. Never conveys media permission. */
 };
 ChirpMLSContext *chirp_mls_new(ChirpBytes sid, ChirpBytes origin);
 /* Permit and chat calls may run concurrently with room preparation on the same context.

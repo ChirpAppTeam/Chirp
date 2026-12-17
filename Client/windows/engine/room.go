@@ -22,11 +22,10 @@ type snapshot struct {
 	*group.State
 	received int64
 	retrying []string // reservation IDs for display only, never an admission condition
-	// A membership switch omits pending requests until the next full state.
-	// Preserve only the IDs used for local reminder preferences.
-	reservations []string
 }
 type activeRound struct {
+	rosterRevision          uint64
+	scopeHash               []byte
 	peers                   map[string]peer
 	name                    string
 	deadline                int64
@@ -49,37 +48,41 @@ type contentHandler interface {
 	close()
 }
 type admission struct {
-	withdrawals   sync.Map // entry IDs withdrawn outside the ordered stream
-	l             *login
-	room, entry   string
-	notify        eventSink
-	ctx           context.Context
-	stop          context.CancelCauseFunc
-	streamCancel  context.CancelFunc
-	wg            sync.WaitGroup
-	released      sync.Once
-	leaveError    error
-	events        chan timedEvent
-	save          chan savePoint
-	renew, expiry chan struct{}
-	view          atomic.Pointer[snapshot]
-	media         roomMedia
-	files         contentHandler
-	mediaStarted  bool
+	withdrawals          sync.Map // entry IDs withdrawn outside the ordered stream
+	l                    *login
+	room, entry          string
+	notify               eventSink
+	ctx                  context.Context
+	stop                 context.CancelCauseFunc
+	streamCancel         context.CancelFunc
+	wg                   sync.WaitGroup
+	released             sync.Once
+	leaveError           error
+	events               chan timedEvent
+	renew, expiry, dirty chan struct{}
+	view                 atomic.Pointer[snapshot]
+	media                roomMedia
+	files                contentHandler
+	mediaStarted         bool
 	// Owned exclusively by the event loop.
-	current     *group.State
-	next        *candidate
-	entered     bool
-	retired     string
-	links       map[string][]byte
-	reports     map[string]*report
-	pending     map[string]string
-	lastRefresh int64
-	decisions   map[string]struct{}
+	current *group.State
+	next    *candidate
+	entered bool
+	retired string
+	links   map[string][]byte
+	// The login owns an immutable device. Encode it once, never on the
+	// audio path for every frame received from every participant.
+	ownProof           sync.Once
+	ownBundle, ownHash []byte
+	reports            map[string]*report
+	lastRefresh        int64
+	decisions          map[string]struct{}
 	// Admission, media and native handoff are guarded together. Never hold
 	// gate over HTTP. An old permit response can only affect its own round.
 	gate                                  sync.Mutex
 	live                                  *activeRound
+	verifying                             *roomVerification
+	security                              securityState
 	replacing                             *replacement
 	suspended                             bool
 	grant, grace                          int64
@@ -92,6 +95,7 @@ type admission struct {
 	rx                                    map[string]handle
 	deniedAt                              int64
 	render                                sync.Mutex
+	wantMic, forcedMute                   bool // admission choice, independent of the current sender
 	mic, listen, interrupted, txExhausted bool
 	sender                                sync.Mutex
 }
@@ -119,8 +123,8 @@ func (l *login) preflight(ctx context.Context, room, password string, reserve bo
 func (l *login) admission(room, entry string, media roomMedia, notify eventSink) *admission {
 	ctx, stop := context.WithCancelCause(l.ctx)
 	return &admission{l: l, room: room, entry: entry, notify: notify, ctx: ctx, stop: stop,
-		events: make(chan timedEvent, 32), save: make(chan savePoint), renew: make(chan struct{}, 1), expiry: make(chan struct{}, 1), media: media,
-		links: map[string][]byte{}, reports: map[string]*report{}, pending: map[string]string{}, listen: true}
+		events: make(chan timedEvent, 32), renew: make(chan struct{}, 1), expiry: make(chan struct{}, 1), dirty: make(chan struct{}, 1), media: media,
+		links: map[string][]byte{}, reports: map[string]*report{}, listen: true}
 }
 func (r *admission) address() obj { return obj{"room": r.room, "entry_id": r.entry} }
 func (r *admission) start() {
@@ -128,7 +132,9 @@ func (r *admission) start() {
 	stream, cancel := context.WithCancel(r.l.ctx)
 	r.streamCancel = cancel
 	r.wg.Go(func() {
-		err := readEvents(stream, r.l.t, "/room/events", r.address(), func(e group.Event) error {
+		request := r.address()
+		request["platform"] = "windows"
+		err := readEvents(stream, r.l.t, "/room/events", request, func(e group.Event) error {
 			select {
 			case <-r.ctx.Done():
 				return nil
@@ -143,6 +149,7 @@ func (r *admission) start() {
 	r.wg.Go(r.logVoice)
 	r.wg.Go(r.heartbeat)
 	r.wg.Go(r.watchExpiry)
+	r.wg.Go(r.publishUpdates)
 	r.wg.Go(r.permits)
 	r.wg.Go(r.loop)
 }
@@ -197,8 +204,9 @@ func (r *admission) leave(ctx context.Context) error {
 			abiRevoke(r.voice)
 		}
 		r.live = nil
+		r.security = securityState{}
 		r.grant, r.grace = 0, 0
-		r.mic = false
+		r.wantMic, r.mic = false, false
 		r.gate.Unlock()
 		// Keep the subscription until the removal transaction has identified the
 		// exact entry, even if an application turned formal while cancelling.
@@ -243,9 +251,6 @@ func (r *admission) loop() {
 				continue
 			}
 			err = r.updateTrust()
-		case p := <-r.save:
-			p.done <- r.requireSave(p)
-			continue
 		}
 		if err == nil && r.next != nil && r.ctx.Err() == nil && !r.awaitingRemoval() {
 			err = r.progress()
@@ -296,21 +301,33 @@ func (r *admission) receive(item timedEvent) error {
 	}
 	return invalid
 }
-func (r *admission) authorized(p store.Place) (peer, bool) {
+func (r *admission) self(d *directory, p store.Place) (peer, bool) {
+	r.ownProof.Do(func() {
+		r.ownBundle, r.ownHash = r.l.own.bundle(), r.l.own.fingerprint()
+	})
+	v, ok := d.authorized(p.Account, p.Device)
+	_, blocked := d.blocked[hx(v.ID)]
+	return v, ok && bytes.Equal(v.ID, r.l.own.ID) && bytes.Equal(v.Account, r.l.own.Account) &&
+		!blocked && !d.conflicts[hx(v.ID)] && !d.conflicts["account/"+p.Account] &&
+		bytes.Equal(v.bundle, r.ownBundle) && bytes.Equal(v.Hash, r.ownHash)
+}
+
+func (r *admission) authorized(d *directory, p store.Place) (peer, bool) {
 	if r.withdrawn(p.Entry) {
 		return peer{}, false
 	}
-	d := r.l.auth.Load()
-	v, state := d.lookup(p.Account, p.Device)
 	if p.Entry == r.entry {
-		return v, state != "unavailable" && bytes.Equal(v.bundle, r.l.own.bundle())
+		return r.self(d, p)
 	}
-	return v, state == "trusted" && (r.links[p.Entry] == nil || bytes.Equal(v.bundle, r.links[p.Entry])) && r.pending[p.Entry] == ""
+	v, state := d.eligibility(p.Account, p.Device)
+	link := r.links[p.Entry]
+	return v, state == "eligible" && (link == nil || bytes.Equal(v.bundle, link) && d.pinned(v))
 }
 func (r *admission) checkFormal(s *group.State) error {
 	if find(s.Members, r.entry) != nil {
+		d := r.l.auth.Load()
 		for _, p := range s.Members {
-			if _, ok := r.authorized(p); !ok {
+			if _, ok := r.authorized(d, p); !ok || p.Entry != r.entry && r.links[p.Entry] == nil {
 				if r.entered {
 					_ = r.l.t.core.run(removeEntry, key(p.Entry))
 				}
@@ -341,6 +358,18 @@ func (r *admission) updateTrust() error {
 	if e := r.authorize(); e != nil {
 		return e
 	}
+	r.gate.Lock()
+	if r.live != nil && !r.suspended {
+		updated, err := r.syncLocalMask()
+		if err != nil {
+			r.gate.Unlock()
+			return err
+		}
+		if updated {
+			r.wakePermit()
+		}
+	}
+	r.gate.Unlock()
 	if r.next != nil && !r.trustsCandidate(r.next) {
 		if e := r.failedCandidate(changed); e != nil {
 			return e
@@ -355,9 +384,11 @@ func (r *admission) clearActive() error {
 		return nil
 	}
 	r.retired = r.live.name
+	r.security.rows = nil
+	r.security.expires = 0
+	r.security.warning, r.security.waitUntil = 0, 0
 	r.unbind()
 	r.live = nil
-	r.mic = false
 	r.prior = ""
 	r.grant, r.grace = 0, 0
 	r.rotation = nil
@@ -366,11 +397,10 @@ func (r *admission) clearActive() error {
 	r.replacing = nil
 	r.suspended = false
 	r.deniedAt = 0
-	if r.voice != nil {
-		abiIntent(r.voice, false, r.listen && !r.interrupted)
-	}
-	if r.media != nil {
-		r.media.mute(true)
+	// Publish the withdrawal before the actor waits on any rebuild I/O.
+	r.requestView()
+	if err := r.applyIntent(); err != nil {
+		return err
 	}
 	return r.l.t.core.run(retire)
 }
@@ -405,11 +435,20 @@ func (r *admission) apply(s *group.State, received int64) error {
 		r.entered = false
 		r.next = nil
 		r.decisions = nil
+		r.gate.Lock()
+		r.security = securityState{}
+		r.gate.Unlock()
 		r.links = map[string][]byte{}
-		r.pending = map[string]string{}
 	}
 	if old == nil && formal {
 		return changed
+	}
+	// Retire before REMOVE invalidates native bindings. A concurrent old
+	// permit response can no longer touch a partially removed roster.
+	if s.Active == "" {
+		if e = r.clearActive(); e != nil {
+			return e
+		}
 	}
 	if old != nil {
 		wasFormal := find(old.Members, r.entry) != nil
@@ -418,6 +457,13 @@ func (r *admission) apply(s *group.State, received int64) error {
 		}
 		if old.Active != "" && s.Active == old.Active && (!bytes.Equal(s.Hash, old.Hash) || old.Revision != s.Revision) {
 			return changed
+		}
+		// An empty snapshot cannot resolve an ambiguous accept. Keep the
+		// checked materials for the ordered switch. Actual membership loss,
+		// a new candidate or an ended stream are handled independently.
+		if c := r.next; c != nil && c.uncertain && s.Candidate == "" &&
+			s.Active == old.Active && s.Revision == old.Revision {
+			return nil
 		}
 		for _, p := range s.Members {
 			last := find(old.Members, p.Entry)
@@ -454,11 +500,7 @@ func (r *admission) apply(s *group.State, received int64) error {
 	if old == nil || old.Revision != s.Revision {
 		r.reports = map[string]*report{}
 	}
-	if s.Active == "" {
-		if e = r.clearActive(); e != nil {
-			return e
-		}
-	} else {
+	if s.Active != "" {
 		r.gate.Lock()
 		match := r.live != nil && r.live.name == s.Active && bytes.Equal(s.Hash, r.live.hash) && sameRoster(r.live.members, s.Members)
 		r.gate.Unlock()
@@ -476,16 +518,16 @@ func (r *admission) apply(s *group.State, received int64) error {
 		}
 	}
 	r.current = s
+	r.gate.Lock()
 	r.view.Store(orderedSnapshot(s, received, r.view.Load(), r.entry))
+	r.recheckVerification()
+	r.gate.Unlock()
 	r.pruneReports(s, formal)
 	if e = r.checkFormal(s); e != nil {
 		return e
 	}
 	if formal && r.media != nil {
 		r.media.roster(s.Members)
-	}
-	if e = r.reportWaiting(); e != nil {
-		return e
 	}
 	if len(target) > 0 {
 		if r.next != nil {
@@ -494,13 +536,21 @@ func (r *admission) apply(s *group.State, received int64) error {
 			}
 		} else {
 			r.next = newCandidate(s, target)
+			// Freeze every identity before further I/O, including a
+			// refresh triggered by another waiting applicant.
+			d := r.l.auth.Load()
+			for _, m := range target {
+				if m.Entry != r.entry {
+					r.next.peers[m.Entry] = d.peers[hx(m.Device)]
+				}
+			}
 		}
 	}
-	return nil
+	return r.reportWaiting()
 }
 func (r *admission) switchTo(e group.Event, received int64) error {
 	c := r.next
-	if !validSwitch(r.current, c, e) || !r.trustsCandidate(c) {
+	if !validSwitch(r.current, c, e) || !c.pinned || !r.trustsCandidate(c) {
 		return changed
 	}
 	r.gate.Lock()
@@ -509,8 +559,9 @@ func (r *admission) switchTo(e group.Event, received int64) error {
 		return changed
 	}
 	err := r.activateRound(c, e, received)
-	r.gate.Unlock()
 	if err != nil {
+		r.stop(err)
+		r.gate.Unlock()
 		return err
 	}
 	if e.Base != "" {
@@ -530,7 +581,17 @@ func (r *admission) switchTo(e group.Event, received int64) error {
 	}
 	r.current = s
 	r.view.Store(newSnapshot(s, received, r.view.Load()))
+	r.recheckVerification()
+	// The grade, reliable notification and voice barrier now belong to
+	// this exact roster. Permit renewal must never wait for the UI.
+	r.requestView()
+	r.gate.Unlock()
 	r.wakePermit()
+	// The lobby stream can deliver an invitation before this process sees
+	// the switch. Project it again only after verifying the new roster.
+	if lobby := r.l.lobby.Load(); lobby != nil && len(lobby.Invitations) != 0 {
+		r.notify("lobby", r.l.lobbyView())
+	}
 	if r.media != nil {
 		r.media.roster(s.Members)
 		if !r.mediaStarted {

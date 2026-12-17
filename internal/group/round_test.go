@@ -87,36 +87,36 @@ func TestRelaySizeAndRecipientBounds(t *testing.T) {
 		return encode([][]byte{id, challenge, bytes.Repeat(challenge[:1], 2592), ref})
 	}
 	me := Request{Entry: a, Data: offer(first, first, []byte{})}
-	if _, err := c.handle("offer", me, r); err != nil {
+	if _, err := c.handle("offer", ReportRequest{Request: me}, r); err != nil {
 		t.Fatal(err)
 	}
 	pkg := make([]byte, (32<<10)+1)
 	copy(pkg, []byte{0, 1, 0, 0x22})
 	other := Request{Entry: b, Data: offer(second, second, make([]byte, 48)), Package: pkg}
-	if _, err := c.handle("offer", other, r); !errors.Is(err, store.ErrInvalid) {
+	if _, err := c.handle("offer", ReportRequest{Request: other}, r); !errors.Is(err, store.ErrInvalid) {
 		t.Fatal("oversized KeyPackage", err)
 	}
 	other.Package = pkg[:32<<10]
-	if _, err := c.handle("offer", other, r); err != nil {
+	if _, err := c.handle("offer", ReportRequest{Request: other}, r); err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range []string{a, b} {
-		if _, err := c.handle("consent", Request{Entry: e, Data: make([]byte, 32)}, r); err != nil {
+		if _, err := c.handle("consent", ReportRequest{Request: Request{Entry: e, Data: make([]byte, 32)}}, r); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := c.handle("packages", Request{Entry: b}, r); !errors.Is(err, store.ErrDenied) {
+	if _, err := c.handle("packages", ReportRequest{Request: Request{Entry: b}}, r); !errors.Is(err, store.ErrDenied) {
 		t.Fatal("noncreator package read", err)
 	}
 	w := make([]byte, (256<<10)+1)
 	copy(w, []byte{0, 1, 0, 3, 0, 0x22})
-	if _, err := c.handle("publish", Request{Entry: a, Data: w}, r); !errors.Is(err, store.ErrInvalid) {
+	if _, err := c.handle("publish", ReportRequest{Request: Request{Entry: a, Data: w}}, r); !errors.Is(err, store.ErrInvalid) {
 		t.Fatal("oversized Welcome", err)
 	}
-	if _, err := c.handle("publish", Request{Entry: a, Data: w[:256<<10]}, r); err != nil {
+	if _, err := c.handle("publish", ReportRequest{Request: Request{Entry: a, Data: w[:256<<10]}}, r); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.handle("publish", Request{Entry: a, Data: w[:256<<10]}, r); !errors.Is(err, store.ErrConflict) {
+	if _, err := c.handle("publish", ReportRequest{Request: Request{Entry: a, Data: w[:256<<10]}}, r); !errors.Is(err, store.ErrConflict) {
 		t.Fatal("second Welcome", err)
 	}
 	hash := make([]byte, 48)

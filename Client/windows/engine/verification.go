@@ -16,72 +16,77 @@ import (
 
 type verification struct {
 	room                                           *roomVerification
+	saved                                          bool
+	invited                                        *directory
 	t                                              *tunnel
 	login                                          *login
 	vault                                          *vault
 	purpose                                        string // friend, candidate (new device), issuer (old device)
 	id, initial, candidate, issuer, secret, device []byte
-	expected, other                                friend
+	other                                          friend
 	qr, code, replacing, replacingPending          string
 	until                                          int64
 }
 
-func (l *login) startFriend(ctx context.Context, want friend, invitation []byte) (*verification, error) {
-	if len(want.Account) != 32 || bytes.Equal(want.Account, l.own.Account) || want.ID != nil && len(want.ID) != 32 || want.Hash != nil && len(want.Hash) != 48 {
-		return nil, invalid
-	}
-	v := &verification{t: l.t, vault: l.v, login: l, purpose: "friend", expected: want, until: ticks() + 600000}
+func (room *roomVerification) startFriend(ctx context.Context, invitation []byte) (*verification, error) {
+	l := room.r.l
+	v := &verification{t: l.t, vault: l.v, login: l, purpose: "friend", room: room, invited: l.auth.Load(), until: ticks() + 600000}
 	if invitation != nil {
-		if len(invitation) != 32 || len(want.ID) != 32 || len(want.Hash) != 48 {
+		if len(invitation) != 32 {
 			return nil, invalid
 		}
 		v.id = invitation
-		if e := l.t.post(ctx, "/sas/join", obj{"id": v.id}, &v.initial); e != nil {
-			return nil, e
+		form := obj{"id": v.id, "room_context": room.wire(true)}
+		if err := l.t.post(ctx, "/sas/join", form, &v.initial); err != nil {
+			return nil, err
+		}
+		if len(v.initial) == 0 {
+			v.end(true)
+			return nil, invalid
 		}
 	} else {
-		form := obj{"target": want.Account}
-		if want.ID != nil {
-			form["target_device"] = want.ID
-		}
-		if e := l.t.post(ctx, "/sas/open", form, &v.id); e != nil {
-			return nil, e
+		form := obj{"target": room.other.Account, "target_device": room.other.ID, "room_context": room.wire(false)}
+		if err := l.t.post(ctx, "/sas/open", form, &v.id); err != nil {
+			return nil, err
 		}
 	}
 	if len(v.id) != 32 {
 		return nil, invalid
 	}
+	if err := room.bind(v.id); err != nil {
+		v.end(true)
+		return nil, err
+	}
 	return v, nil
 }
-func (l *login) invitation(ctx context.Context, target string, want friend) (httpapi.FriendInvitation, error) {
-	matches, err := l.matchingInvitations(ctx, target, want)
-	if err != nil {
-		return httpapi.FriendInvitation{}, err
-	}
-	if len(matches) != 1 {
-		return httpapi.FriendInvitation{}, failure("VERIFICATION_ENDED")
-	}
-	return matches[0], nil
+
+func (room *roomVerification) matches(v httpapi.FriendInvitation) bool {
+	return room.wire(true).Equal(v.RoomContext) && bytes.Equal(room.other.Account, v.Account) &&
+		bytes.Equal(room.other.ID, v.Device) && bytes.Equal(room.other.Hash, v.Fingerprint)
 }
-func (l *login) matchingInvitations(ctx context.Context, target string, want friend) ([]httpapi.FriendInvitation, error) {
+
+// A refresh checks this exact peer without overwriting newer lobby events.
+func (room *roomVerification) findInvitation(ctx context.Context) (*httpapi.FriendInvitation, error) {
+	l := room.r.l
 	var snap httpapi.LobbyState
-	if e := l.t.post(ctx, "/state", nil, &snap); e != nil {
-		return nil, e
+	if err := l.t.post(ctx, "/state", nil, &snap); err != nil {
+		return nil, err
 	}
-	if e := l.validateLobby(snap); e != nil {
-		return nil, e
+	if err := l.validateLobby(snap); err != nil {
+		return nil, err
 	}
-	// An explicit refresh is only used to check this invitation. It must not
-	// overwrite a more recent lobby event from the subscribed stream.
-	var matches []httpapi.FriendInvitation
+	var match *httpapi.FriendInvitation
 	for _, v := range snap.Invitations {
-		if (target == "" || hx(v.ID) == target) && (want.Account == nil || bytes.Equal(want.Account, v.Account)) &&
-			(want.ID == nil || bytes.Equal(want.ID, v.Device)) && (want.Hash == nil || bytes.Equal(want.Hash, v.Fingerprint)) {
-			matches = append(matches, v)
+		if room.matches(v) {
+			if match != nil {
+				return nil, verificationEnded
+			}
+			match = &v
 		}
 	}
-	return matches, nil
+	return match, nil
 }
+
 func (t *tunnel) startDevice(ctx context.Context, vault *vault) (*verification, error) {
 	if e := t.clock.require(); e != nil {
 		return nil, e
@@ -167,7 +172,12 @@ func (x *verification) next(ctx context.Context, kind string) ([]byte, error) {
 		if m.Kind == "wait" {
 			continue
 		}
-		if kind == "watch" || m.Kind != kind || len(m.Wire) == 0 || ticks() >= x.until {
+		if kind == "watch" || m.Kind != kind || ticks() >= x.until {
+			return nil, invalid
+		}
+		// confirm checks the exact tag length and fails verification even
+		// when the relay returned a tag envelope without a payload.
+		if kind != "tag" && len(m.Wire) == 0 {
 			return nil, invalid
 		}
 		return m.Wire, nil
@@ -175,31 +185,68 @@ func (x *verification) next(ctx context.Context, kind string) ([]byte, error) {
 	return nil, failure("VERIFICATION_ENDED")
 }
 func (x *verification) send(ctx context.Context, kind string, wire []byte) error {
+	if err := x.awaitRoom(ctx); err != nil {
+		return err
+	}
 	if ticks() >= x.until || len(wire) == 0 || len(wire) > 4096 {
 		return invalid
 	}
 	return x.t.post(ctx, "/sas/send", obj{"id": x.id, "kind": kind, "wire": wire}, nil)
 }
 func (x *verification) checkPeer(ctx context.Context, b []byte) error {
+	if x.purpose == "friend" && (x.room == nil || !bytes.Equal(b, x.room.other.bundle)) {
+		return changed
+	}
+	var a, root []byte
+	var chain [][]byte
+	if fields(b, &a, &root, &chain) != nil || len(a) != 32 || len(root) != 2592 || len(chain) == 0 {
+		return invalid
+	}
+	if x.purpose == "friend" {
+		if !bytes.Equal(x.room.other.Account, a) {
+			return changed
+		}
+		l := x.login
+		l.refreshMu.Lock()
+		defer l.refreshMu.Unlock()
+		if _, err := l.loadTrust(ctx); err != nil {
+			return err
+		}
+		if h := l.auth.Load().book.roots[hx(a)]; h != nil && !bytes.Equal(h, digest(root)) {
+			return l.conflict(a, nil)
+		}
+	} else if x.purpose == "candidate" {
+		if acc := x.vault.snapshot().Accounts[x.t.site.slot(a)]; acc != nil {
+			for _, known := range []*device{acc.Active, acc.Pending} {
+				if known != nil && !bytes.Equal(known.Root, root) {
+					return changed
+				}
+			}
+		}
+	}
 	c, e := x.t.core.verify(b)
 	if e != nil {
 		return e
 	}
-	var a, root []byte
-	var chain [][]byte
-	if fields(b, &a, &root, &chain) != nil {
-		return invalid
+	if !bytes.Equal(c.Account, a) || !bytes.Equal(c.Hash, digest(chain[len(chain)-1])) {
+		return changed
 	}
 	x.other = friend{Account: a, Root: root, ID: c.ID, Hash: c.Hash}
 	switch x.purpose {
 	case "friend":
-		w := x.expected
-		if !bytes.Equal(w.Account, a) || w.ID != nil && !bytes.Equal(w.ID, c.ID) || w.Hash != nil && !bytes.Equal(w.Hash, c.Hash) || w.Root != nil && !bytes.Equal(w.Root, root) {
+		if err := x.login.compareIdentity(x.login.auth.Load().book, x.other); err != nil {
+			return err
+		}
+		if !x.other.same(x.room.other.friend) {
 			return changed
 		}
-		x.login.refreshMu.Lock()
-		defer x.login.refreshMu.Unlock()
-		return x.login.require(ctx, x.other)
+		if err := x.login.require(ctx, x.other); err != nil {
+			return err
+		}
+		if !x.trustUnchanged() {
+			return trustChanged
+		}
+		return nil
 	case "candidate":
 		d := x.vault.snapshot()
 		h := d.History[x.t.site.slot(a)]
@@ -287,7 +334,7 @@ func (x *verification) exchange(ctx context.Context) error {
 		return invalid
 	}
 	x.code = string(code)
-	return nil
+	return x.awaitRoom(ctx)
 }
 func (x *verification) compareView() obj {
 	name := ""
@@ -320,6 +367,9 @@ func (x *verification) confirm(ctx context.Context, code, label, replace string)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := x.awaitRoom(ctx); err != nil {
+		return nil, err
+	}
 	tag, e := x.t.core.call(sasConfirm, []byte(code))
 	if e != nil {
 		return nil, e
@@ -332,11 +382,11 @@ func (x *verification) confirm(ctx context.Context, code, label, replace string)
 		return nil, e
 	}
 	if len(peerTag) != 48 {
-		return nil, invalid
+		return nil, x.badTag(invalid)
 	}
 	proof, e := x.t.core.call(sasFinish, peerTag)
 	if e != nil {
-		return nil, e
+		return nil, x.badTag(e)
 	}
 	defer clear(proof)
 	if ctx.Err() != nil {
@@ -345,12 +395,9 @@ func (x *verification) confirm(ctx context.Context, code, label, replace string)
 	switch x.purpose {
 	case "friend":
 		if len(proof) != 48 || !bytes.Equal(proof, x.other.Hash) {
-			return nil, changed
+			return nil, x.badTag(changed)
 		}
-		if err := x.room.check(); err != nil {
-			return nil, err
-		}
-		if e = x.login.updateFriend(ctx, "verify", x.other, label, x.room); e != nil {
+		if e = x.saveVerified(ctx, label); e != nil {
 			return nil, e
 		}
 		return obj{"saved": true}, nil
@@ -386,6 +433,14 @@ func (x *verification) confirm(ctx context.Context, code, label, replace string)
 		return x.issueChild(ctx, proof)
 	}
 	return nil, invalid
+}
+
+// The confirmation authenticates this SAS exchange, independently of MLS.
+func (x *verification) badTag(err error) error {
+	if x.purpose != "friend" {
+		return err
+	}
+	return failure("SAS_TAG_INVALID")
 }
 func (x *verification) issueChild(ctx context.Context, proof []byte) (obj, error) {
 	if e := x.t.clock.require(); e != nil {

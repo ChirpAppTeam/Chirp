@@ -4,7 +4,7 @@
     <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <SupportedOSPlatformVersion>$(TargetPlatformMinVersion)</SupportedOSPlatformVersion>
-    <Version>2026.12.16.8</Version>
+    <Version>2026.12.17.6</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
     <Platforms>x64</Platforms>
@@ -30,6 +30,7 @@
     <!-- Concentus loads opus.dll from this package to decode DTX frames after speech. -->
     <PackageReference Include="OpusSharp.Natives" />
     <PackageReference Include="QRCoder" />
+    <PackageReference Include="System.Drawing.Common" />
     <Manifest Include="$(ApplicationManifest)" />
     <PackageReference Include="ZXing.Net" />
     <EmbeddedResource Include="..\..\apple\Shared\Resources\zh-Hans.lproj\Errors.strings" LogicalName="Chirp.Errors.zh" />
@@ -42,7 +43,8 @@
     <Content Include="$(NativeOutput)\mls-third-party.txt" Link="Licenses\Rust.txt" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(NativeOutput)\go-third-party.txt" Link="Licenses\Go.txt" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(NativeOutput)\dotnet-third-party.txt" Link="Licenses\DotNet.txt" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="..\..\apple\Shared\Resources\Sounds\*.mp3;..\..\apple\Shared\Resources\Sounds\*.m4a" Link="Sounds\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\VoiceFiles\**\*.mp3" Link="Assets\Sounds\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\apple\Shared\Resources\Sounds\VerificationNeeded.m4a" Link="Sounds\VerificationNeeded.m4a" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <!-- The unpackaged MRT target embeds the compiled XAML in Chirp.pri,
        but does not add the application PRI to the .NET publish list. -->

@@ -2,12 +2,64 @@ package testv6
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// Like independent clients, do not serialize the first media permits of
+// continuous senders behind a different endpoint's HTTP round trip.
+func grantVoiceRound(ctx context.Context, callers []*occupant, round string) []error {
+	errs := make([]error, len(callers))
+	var wg sync.WaitGroup
+	for i, p := range callers {
+		wg.Go(func() {
+			start, _, lease, _, err := p.renew(ctx, round)
+			if err == nil && (!lease.valid(p, round) || time.Since(start) >= time.Duration(lease.TTL)*time.Millisecond) {
+				err = fmt.Errorf("invalid or expired first voice permit for caller %d", i)
+			}
+			errs[i] = err
+		})
+	}
+	wg.Wait()
+	return errs
+}
+
+// Pausing one local caller must not prevent another from obtaining its
+// own grant. Both responses go through the gateway and the native core.
+func TestIndependentVoicePermits(t *testing.T) {
+	ps := enrollRoom(t, startGateway(t), 2)
+	for _, p := range ps {
+		p.audio = 4
+	}
+	round, _ := admitInTurn(t, ps)
+	first, second := ps[0], ps[1]
+	before := second.permitUntil
+	first.permitMu.Lock()
+	done := make(chan []error, 1)
+	go func() { done <- grantVoiceRound(t.Context(), ps, round) }()
+	var renewed bool
+	for until := time.Now().Add(time.Second); time.Now().Before(until); {
+		second.permitMu.Lock()
+		renewed = second.permitUntil.After(before)
+		second.permitMu.Unlock()
+		if renewed {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	first.permitMu.Unlock()
+	for _, err := range <-done {
+		check(t, err)
+	}
+	if !renewed {
+		t.Fatal("first caller stalled another caller's grant")
+	}
+}
 
 type waitingVoice struct {
 	// Even between rotations, odd from the last confirmation until all

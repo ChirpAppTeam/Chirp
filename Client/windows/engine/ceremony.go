@@ -27,7 +27,7 @@ func (c *ceremony) run(stage string, fn func(context.Context) (obj, error)) {
 		parent = c.x.login.ctx
 	}
 	if c.x.room != nil {
-		parent = c.x.room.room.ctx
+		parent = c.x.room.ctx
 	}
 	ctx, cancel := context.WithTimeout(parent, time.Duration(max(0, c.x.until-ticks()))*time.Millisecond)
 	done := make(chan outcome, 1)
@@ -43,32 +43,31 @@ func (e *application) cancelSAS() {
 		e.sas = nil
 		c.cancel()
 		result := <-c.done
-		c.x.end(c.stage != "confirming" || result.err != nil)
-		e.notify("verification", obj{"id": hx(c.x.id), "stage": "cancelled", "purpose": c.x.purpose})
+		e.finishSAS(c.x, c.stage != "confirming" || result.err != nil, c.x.event("cancelled", nil))
 	}
 }
 
-func target(a arguments) (friend, error) {
-	var v friend
-	if a.Account != "" {
-		v.Account = key(a.Account)
-		if v.Account == nil {
-			return v, invalid
-		}
+func (x *verification) event(stage string, view obj) obj {
+	if view == nil {
+		view = obj{}
 	}
-	if a.Device != "" {
-		v.ID = key(a.Device)
-		if v.ID == nil {
-			return v, invalid
-		}
+	view["stage"], view["id"], view["purpose"] = stage, hx(x.id), x.purpose
+	view["source"], view["saved"] = x.purpose, x.saved
+	if x.room != nil {
+		x.room.describe(view)
 	}
-	if a.Fingerprint != "" {
-		v.Hash = unhex(a.Fingerprint, 48)
-		if v.Hash == nil {
-			return v, invalid
-		}
+	return view
+}
+
+// Preserve the local decision even if a leave or cancel races the watch.
+// A mismatch ends only this exchange and never writes to the trust book.
+func (e *application) finishSAS(x *verification, cancel bool, view obj) {
+	if x.room != nil && x.room.release() {
+		cancel = true
+		view = x.event("failed", obj{"error": "SAS_MISMATCH"})
 	}
-	return v, nil
+	x.end(cancel)
+	e.notify("verification", view)
 }
 
 func (e *application) startSAS(ctx context.Context, a arguments) (obj, error) {
@@ -76,9 +75,11 @@ func (e *application) startSAS(ctx context.Context, a arguments) (obj, error) {
 		return nil, busy
 	}
 	var x *verification
-	var binding *roomVerification
 	var err error
 	l := e.l
+	if a.Verification != "" && (a.Link != "" || a.Action == "candidate" || a.Action == "issuer") {
+		return nil, invalid
+	}
 	switch a.Action {
 	case "candidate":
 		if err = e.clock.require(); err != nil {
@@ -100,62 +101,53 @@ func (e *application) startSAS(ctx context.Context, a arguments) (obj, error) {
 		if l == nil {
 			return nil, noLogin
 		}
-		want, parseErr := target(a)
-		if parseErr != nil {
-			return nil, parseErr
+		if a.Link != "" || a.Verification == "" {
+			return nil, verificationEnded
 		}
-		if a.Link != "" {
-			want, parseErr = l.t.site.verifyLink(strings.TrimSpace(a.Link))
-			if parseErr != nil {
-				return nil, parseErr
-			}
+		want := friend{Account: key(a.Account), ID: key(a.Device), Hash: unhex(a.Fingerprint, 48)}
+		if want.Account == nil || want.ID == nil || want.Hash == nil {
+			return nil, invalid
 		}
-		binding = e.room.Load().verificationTarget(want)
-		if a.Verification != "" && (binding == nil || a.Verification != binding.token()) {
-			return nil, failure("VERIFICATION_ENDED")
-		}
-		if binding != nil {
-			want = binding.peer
+		room, lookupErr := e.room.Load().verificationFor(want, a.Verification)
+		if lookupErr != nil || room.r.l != l || !room.site.same(*e.site) {
+			return nil, verificationEnded
 		}
 		if a.Action == "friend" {
-			if want.Account == nil {
+			if a.ID != "" {
 				return nil, invalid
 			}
-			x, err = l.startFriend(ctx, want, nil)
+			x, err = room.startFriend(ctx, nil)
 			if status(err, 409) && errors.Is(err, failure("SAS_PEER_BUSY")) {
-				matches, check := l.matchingInvitations(ctx, "", want)
+				invite, check := room.findInvitation(ctx)
 				if check != nil {
 					return nil, check
 				}
-				if err := binding.check(); err != nil {
-					return nil, err
-				}
 				// Offer a unique crossed invitation, never auto-join or
 				// silently retry an invitation to a busy device.
-				if len(matches) != 1 {
-					return obj{"conflict": len(matches)}, nil
+				if invite == nil {
+					return obj{"busy": true}, nil
 				}
-				incoming := l.invitationView(matches[0])
-				if binding != nil {
-					incoming["verification"] = binding.token()
+				incoming := l.invitationView(*invite)
+				if incoming == nil {
+					return nil, verificationEnded
 				}
 				return obj{"incoming": incoming}, nil
 			}
 		} else {
-			if key(a.ID) == nil || want.Account == nil || want.ID == nil || want.Hash == nil {
+			if key(a.ID) == nil {
 				return nil, invalid
 			}
-			v, e := l.invitation(ctx, a.ID, want)
-			if e != nil {
-				return nil, e
+			v, lookupErr := room.findInvitation(ctx)
+			if lookupErr != nil {
+				return nil, lookupErr
 			}
-			if err := binding.check(); err != nil {
-				return nil, err
+			if v == nil || hx(v.ID) != a.ID || l.invitationView(*v) == nil {
+				return nil, verificationEnded
 			}
 			if a.Action == "decline" {
 				return obj{}, l.t.post(ctx, "/sas/decline", obj{"id": v.ID}, nil)
 			}
-			x, err = l.startFriend(ctx, want, v.ID)
+			x, err = room.startFriend(ctx, v.ID)
 		}
 	default:
 		return nil, invalid
@@ -163,26 +155,16 @@ func (e *application) startSAS(ctx context.Context, a arguments) (obj, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = binding.check(); err != nil {
-		x.end(true)
-		return nil, err
-	}
-	x.room = binding
 	c := &ceremony{x: x}
 	e.sas = c
-	c.run("exchanging", func(ctx context.Context) (obj, error) { return nil, x.exchange(ctx) })
-	view := obj{"stage": "exchanging", "id": hx(x.id), "purpose": x.purpose, "qr": x.qr, "deadline": x.until}
-	if binding != nil {
-		view["entry"] = binding.room.entry
-		view["verification"] = binding.token()
-	}
+	view := x.event("exchanging", obj{"deadline": x.until})
 	if x.purpose == "friend" {
-		view["account"] = hx(x.expected.Account)
 		view["accepted"] = x.initial != nil
 	}
 	if x.purpose == "candidate" {
-		view["fingerprint"] = hx(digest(x.candidate))
+		view["qr"], view["fingerprint"] = x.qr, hx(digest(x.candidate))
 	}
+	c.run("exchanging", func(ctx context.Context) (obj, error) { return nil, x.exchange(ctx) })
 	return view, nil
 }
 
@@ -192,6 +174,12 @@ func (e *application) confirmSAS(a arguments) error {
 		return invalid
 	}
 	x := c.x
+	if x.room != nil && x.room.token != a.Verification || x.room == nil && a.Verification != "" {
+		return verificationEnded
+	}
+	if err := x.checkRoom(); err != nil && err != roomChanging {
+		return err
+	}
 	if x.purpose != "friend" {
 		if err := e.clock.require(); err != nil {
 			return err
@@ -204,54 +192,30 @@ func (e *application) confirmSAS(a arguments) error {
 	if x.purpose == "friend" && !validLabel(label) {
 		return failure("INVALID_LABEL")
 	}
-	if err := x.room.check(); err != nil {
-		e.cancelSAS()
-		return err
+	if !x.room.compare(0) {
+		return verificationEnded
 	}
 	c.cancel()
 	result := <-c.done
 	if result.err != nil && !errors.Is(result.err, context.Canceled) {
-		e.sas = nil
-		x.end(true)
-		e.notify("verification", obj{"id": a.ID, "stage": "failed", "error": errorCode(result.err), "purpose": x.purpose})
-		return failure("VERIFICATION_ENDED")
-	}
-	// A general exchange can become relevant to a waiting request while
-	// the users are comparing. Never replace an existing room binding.
-	if x.room == nil && x.purpose == "friend" {
-		x.room = e.room.Load().verificationTarget(x.other)
+		e.nextSAS(result)
+		return verificationEnded
 	}
 	c.run("confirming", func(ctx context.Context) (obj, error) {
-		if x.room != nil {
-			if !x.room.peer.same(x.other) {
-				return nil, changed
-			}
-			if err := x.room.saveTrust(ctx, a.ID, false); err != nil {
-				return nil, err
-			}
-		}
-		data, err := x.confirm(ctx, a.Code, label, a.Replace)
-		if err == nil && x.purpose == "friend" {
-			if x.room != nil {
-				err = x.room.saveTrust(ctx, a.ID, true)
-			}
-			if err == nil {
-				err = x.login.refreshTrust(ctx)
-			}
-		}
-		return data, err
+		return x.confirm(ctx, a.Code, label, a.Replace)
 	})
 	return nil
 }
 func (e *application) nextSAS(result outcome) {
 	c := e.sas
 	x := c.x
-	if result.err == nil && c.stage == "exchanging" {
-		result.err = x.room.check()
+	if result.err == nil {
+		if err := x.checkRoom(); err != nil && err != roomChanging {
+			result.err = err
+		}
 	}
-	if result.err == nil && c.stage == "exchanging" && ticks() < x.until {
-		view := x.compareView()
-		view["stage"] = "compare"
+	if result.err == nil && c.stage == "exchanging" && ticks() < x.until && x.room.compare(x.until) {
+		view := x.event("compare", x.compareView())
 		view["deadline"] = x.until
 		c.run("compare", func(ctx context.Context) (obj, error) { _, err := x.next(ctx, "watch"); return nil, err })
 		e.notify("verification", view)
@@ -259,17 +223,18 @@ func (e *application) nextSAS(result outcome) {
 	}
 	e.sas = nil
 	ok := result.err == nil && c.stage == "confirming"
-	x.end(!ok)
-	data := obj{"id": hx(x.id), "purpose": x.purpose, "stage": "complete", "result": result.value}
+	data := x.event("complete", obj{"result": result.value})
 	if !ok {
 		data["stage"] = "failed"
-		if result.err == nil || (ticks() >= x.until && errors.Is(result.err, context.DeadlineExceeded)) {
+		if ticks() >= x.until {
+			data["error"] = "VERIFICATION_EXPIRED"
+		} else if result.err == nil || errors.Is(result.err, context.Canceled) {
 			data["error"] = "VERIFICATION_ENDED"
 		} else {
 			data["error"] = errorCode(result.err)
 		}
 	}
-	e.notify("verification", data)
+	e.finishSAS(x, !ok, data)
 	if e.l != nil {
 		e.notify("friends", e.l.friendsView())
 		e.notify("identity", e.l.identityView())

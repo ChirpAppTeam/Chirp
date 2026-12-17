@@ -31,7 +31,7 @@ func TestReservedAttachmentRebind(t *testing.T) {
 		l := &login{own: &device{ID: id(), Account: id()}, t: &tunnel{site: site{SID: id()}}}
 		self := store.Place{Entry: hx(id()), Account: hx(l.own.Account), Device: l.own.ID}
 		l.auth.Store(&directory{until: ticks() + 30000, wall: nowMS() + 30000, peers: map[string]peer{
-			hx(self.Device): {friend: friend{Account: l.own.Account, ID: self.Device}},
+			hx(self.Device): {friend: friend{Account: l.own.Account, ID: self.Device, Hash: l.own.fingerprint()}, bundle: l.own.bundle()},
 		}})
 		m := &rebindingMedia{readyAt: time.Now().Add(180 * time.Millisecond)}
 		a := &activeRound{name: hx(id()), deadline: ticks() + 30000, session: id(), audience: id(), members: []store.Place{self}}

@@ -314,6 +314,13 @@ func TestLocalDiagnostics(t *testing.T) {
 	db, err := openLogDB(path, false)
 	check(t, err)
 	defer db.Close()
+	var protocol int
+	var profile string
+	check(t, db.QueryRow(`SELECT json_extract(details,'$.protocol'),json_extract(details,'$.profile')
+		FROM settings WHERE event='recordingEnabled'`).Scan(&protocol, &profile))
+	if protocol != 6 || profile != "chirp-room-security-v1" {
+		t.Fatal("wrong protocol diagnostics", protocol, profile)
+	}
 	var n int
 	check(t, db.QueryRow("SELECT count(*) FROM chat WHERE outcome='failed'").Scan(&n))
 	if n != 1 {

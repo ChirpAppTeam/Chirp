@@ -7,7 +7,9 @@
   </PropertyGroup>
   <Import Project="../BehaviorSources.props" />
   <ItemGroup>
+    <None Include="../../../../internal/testv6/testdata/room-security-v1/trust-store.json" Link="Fixtures/trust-store.json" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../BehaviorChecks.cs" Link="BehaviorChecks.cs" />
+    <PackageReference Include="NAudio.Wasapi" />
     <None Include="../Fixtures/pairing-animated.png" Link="Fixtures/pairing-animated.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

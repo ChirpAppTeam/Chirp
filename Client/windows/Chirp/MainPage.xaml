@@ -38,15 +38,14 @@
       <NavigationView.PaneFooter>
         <Grid x:Name="PaneCallHost">
           <Button x:Name="ReturnCall" AutomationProperties.AutomationId="ReturnCall" Style="{StaticResource AccentButtonStyle}" Visibility="Collapsed"
-                  HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" MinHeight="40" CornerRadius="6">
-            <Grid ColumnDefinitions="Auto,*,Auto">
+                  HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" MinHeight="40" CornerRadius="6">
+            <Button.Resources>
+              <ResourceDictionary Source="AttentionButton.xaml"/>
+            </Button.Resources>
+            <Grid ColumnDefinitions="Auto,*">
               <FontIcon Glyph="&#xE717;" FontSize="18" VerticalAlignment="Center" AutomationProperties.AccessibilityView="Raw"/>
-              <StackPanel x:Name="ReturnDetails" Grid.Column="1" Margin="10,0,0,0" Spacing="2">
-                <TextBlock x:Name="ReturnLabel" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                <TextBlock x:Name="ReturnRoom" FontSize="12" TextTrimming="CharacterEllipsis"/>
-              </StackPanel>
-              <InfoBadge x:Name="ReturnUnread" Grid.Column="2" Visibility="Collapsed" VerticalAlignment="Center"
-                         Background="{ThemeResource ChirpSurfaceBrush}" Foreground="{ThemeResource ChirpSeaBrush}"/>
+              <TextBlock x:Name="ReturnLabel" Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center"
+                         FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
             </Grid>
           </Button>
         </Grid>
@@ -116,13 +115,14 @@
           <Grid x:Name="InlineCallHost"/>
           <ScrollViewer x:Name="NoticeList" Grid.Row="1" MaxHeight="168" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
             <StackPanel>
+              <InfoBar x:Name="Invitation" AutomationProperties.AutomationId="Invitation" AutomationProperties.LiveSetting="Assertive"
+                       IsOpen="False" IsClosable="True"/>
               <InfoBar x:Name="Banner" AutomationProperties.AutomationId="Banner" IsOpen="False" IsClosable="True"/>
               <InfoBar x:Name="VerificationNotice" AutomationProperties.AutomationId="VerificationNotice" IsOpen="False" IsClosable="False"/>
               <InfoBar x:Name="LinkNotice" AutomationProperties.AutomationId="LinkNotice" IsOpen="False" IsClosable="True"/>
               <InfoBar x:Name="ClockNotice" AutomationProperties.AutomationId="ClockNotice" IsOpen="False" IsClosable="False"/>
               <InfoBar x:Name="ServiceNotice" AutomationProperties.AutomationId="ServiceNotice" IsOpen="False" IsClosable="False" Severity="Warning"/>
               <InfoBar x:Name="EntryNotice" AutomationProperties.AutomationId="EntryNotice" IsOpen="False" IsClosable="False"/>
-              <InfoBar x:Name="Invitation" AutomationProperties.AutomationId="Invitation" IsOpen="False" IsClosable="True"/>
             </StackPanel>
           </ScrollViewer>
           <ContentControl x:Name="Surface" Grid.Row="2" Visibility="Collapsed" IsTabStop="False" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>

@@ -232,17 +232,34 @@ impl Client {
                 Ok(vec![])
             }
             (64, [round, state]) => self.media()?.begin(fixed(round)?, fixed::<1>(state)?[0]),
-            (65, [round, ticket, ttl, refresh, boxes]) => {
+            (65, [round, ticket, rest @ ..]) => {
                 let media = self.media()?;
                 let token = fixed(ticket)?;
-                let result =
-                    (|| media.finish(fixed(round)?, token, u(ttl)?, u(refresh)?, &decode(boxes)?))(
-                    );
+                let result = (|| {
+                    let [ttl, refresh, boxes, trust] = rest else {
+                        return Err(INVALID);
+                    };
+                    media.finish_permit(
+                        fixed(round)?,
+                        token,
+                        u(ttl)?,
+                        u(refresh)?,
+                        &decode(boxes)?,
+                        &decode(trust)?,
+                    )
+                })();
                 if result.is_err() {
                     media.cancel_ticket(token)
                 }
                 result
             }
+            (70, [round, mask]) => self.media()?.reports(|ledger, now| {
+                let rev = ledger.set(fixed(round)?, u16::from_be_bytes(fixed(mask)?), now)?;
+                Ok(rev.to_be_bytes().to_vec())
+            }),
+            (73, [round]) => self
+                .media()?
+                .reports(|ledger, now| ledger.view(fixed(round)?, now)),
             (66, []) => {
                 self.media()?.auth_begin()?;
                 Ok(vec![])
@@ -308,32 +325,48 @@ impl Room {
             (50, [round, e]) => self.preparing(round, |r| r.prepare(fixed(e)?)),
             (51, [round, offers]) => self.preparing(round, |r| r.consent(offers)),
             (52, [round, tags, input]) => self.preparing(round, |r| r.build(tags, input)),
-            (60, [round, h, tags]) => {
-                self.preparing(round, |r| r.verify_ready(h, tags).map(|_| vec![]))
-            }
-            (53, [round, h, tags, grace]) => {
-                self.preparing(round, |r| r.activate(h, tags, u(grace)?).map(|_| vec![]))
-            }
+            (71, [round]) => self.preparing(round, Room::trust_ready),
+            (72, [round]) => self.preparing(round, |r| r.trust_check().map(|_| vec![])),
+            (60, [round, rest @ ..]) => self.preparing(round, |r| {
+                let [h, tags, boxes] = rest else {
+                    return Err(INVALID);
+                };
+                r.verify_ready(h, tags, boxes).map(|_| vec![])
+            }),
+            (53, [round, rest @ ..]) => self.preparing(round, |r| {
+                let switching = r.switching();
+                let result = (|| {
+                    let [h, tags, grace] = rest else {
+                        return Err(INVALID);
+                    };
+                    r.activate(h, tags, u(grace)?).map(|_| vec![])
+                })();
+                // Once SWITCH_BEGIN records a decision, failure cannot
+                // grant the host a fallback to an obsolete round.
+                if result.is_err() && switching {
+                    r.retire();
+                }
+                result
+            }),
             (54, [round]) => {
                 self.candidate(round)?.clear_candidate();
                 Ok(vec![])
             }
-            (63, [round, wire]) => {
-                let v = decode(wire)?;
-                let mut roster = voice::Roster::new();
-                for item in v.as_array().ok_or(INVALID)? {
-                    let [e, d, f] = fields(item)?;
-                    let entry = id(e)?;
-                    if roster
-                        .last_key_value()
-                        .is_some_and(|(last, _)| entry <= *last)
-                    {
-                        return Err(AUTH);
-                    }
-                    roster.insert(entry, (id(d)?, fixed(bytes(f)?)?));
+            (63, [round, rest @ ..]) => {
+                let id = fixed(round)?;
+                let result = (|| {
+                    let [wire, target] = rest else {
+                        return Err(INVALID);
+                    };
+                    let roster = reports::roster(&decode(wire)?)?;
+                    let target = reports::Target::parse(&decode(target)?)?;
+                    self.start(id, roster, target)?;
+                    Ok(vec![])
+                })();
+                if result.is_err() {
+                    self.reject_candidate(id);
                 }
-                self.start(fixed(round)?, roster)?;
-                Ok(vec![])
+                result
             }
             (68, [round]) => {
                 self.candidate(round)?.begin_switch()?;
@@ -347,7 +380,7 @@ pub struct ChirpMLSContext(Mutex<Client>);
 impl ChirpMLSContext {
     fn call(&self, op: u32, args: &[&[u8]]) -> Result<Vec<u8>> {
         let mut client = self.0.lock().map_err(|_| STATE)?;
-        if !matches!(op, 41..=44 | 46..=63 | 68) {
+        if !matches!(op, 41..=44 | 46..=63 | 68 | 71 | 72) {
             return client.call(op, args);
         }
         // Never hold the client lock while waiting for the room or doing
@@ -532,7 +565,22 @@ fn pair_calls_guard_the_round_and_reuse_only_live_links() {
             V::Array(certs.iter().map(b).collect()),
         ])
     };
-    let (a, z) = (bundle(&v[2..3]), bundle(&v[2..4]));
+    let a = bundle(&v[2..3]);
+    // Two different accounts are mandatory even when the certificates
+    // in the general identity corpus form one delegation chain.
+    let peer = crate::tests::device(22);
+    let parent = crypto::public(&[80; 32]).unwrap();
+    let cert = identity::issue(
+        &peer.site,
+        peer.account,
+        &parent,
+        &[],
+        &[80; 32],
+        peer.device,
+        [&peer.sig, &peer.login, &peer.peer],
+    )
+    .unwrap();
+    let z = array([b(peer.account), b(parent), V::Array(vec![b(cert)])]);
     let (i, r) = ([1; 32], [2; 32]);
     let host = |entry, bundle: &[u8]| {
         let mut client = Client {
@@ -542,7 +590,12 @@ fn pair_calls_guard_the_round_and_reuse_only_live_links() {
             room: None,
         };
         let own = client.device(bundle).unwrap();
-        let row = V::Array(vec![b(entry), b(own.device), b(own.fingerprint)]);
+        let row = V::Array(vec![
+            b(entry),
+            b(own.account),
+            b(own.device),
+            b(own.fingerprint),
+        ]);
         let room = Room::new("friends", [91; 32], entry, own).unwrap();
         client.room = Some(Hosted::new(room).unwrap());
         (ChirpMLSContext(Mutex::new(client)), row)
@@ -550,12 +603,19 @@ fn pair_calls_guard_the_round_and_reuse_only_live_links() {
     let (mut alice, first) = host(i, &a);
     let (mut bob, second) = host(r, &z);
     let roster = array([first, second]);
+    let target = encode(
+        &reports::Target {
+            kind: reports::Kind::Add,
+            revision: 3,
+        }
+        .value(),
+    );
     let (old, new) = ([7; 32], [8; 32]);
     for client in [&mut alice, &mut bob] {
-        assert!(client.call(63, &[&old, &roster]).is_err());
+        assert!(client.call(63, &[&old, &roster, &target]).is_err());
         client.call(66, &[]).unwrap();
         client.call(67, &[&600_000u64.to_be_bytes()]).unwrap();
-        client.call(63, &[&old, &roster]).unwrap();
+        client.call(63, &[&old, &roster, &target]).unwrap();
     }
     let one = alice.call(41, &[&old, &r, &z, &[12; 64]]).unwrap();
     let two = bob.call(42, &[&old, &i, &a, &[22; 64], &one]).unwrap();
@@ -563,7 +623,7 @@ fn pair_calls_guard_the_round_and_reuse_only_live_links() {
     assert!(bob.call(43, &[&old, &i, &three]).unwrap().is_empty());
     for client in [&mut alice, &mut bob] {
         client.call(54, &[&old]).unwrap();
-        client.call(63, &[&new, &roster]).unwrap();
+        client.call(63, &[&new, &roster, &target]).unwrap();
         assert!(client.call(54, &[&old]).is_err());
     }
     assert!(alice.call(43, &[&old, &r, &two]).is_err());
@@ -574,7 +634,7 @@ fn pair_calls_guard_the_round_and_reuse_only_live_links() {
 
     alice.call(44, &[&r]).unwrap();
     let retry = [9; 32];
-    alice.call(63, &[&retry, &roster]).unwrap();
+    alice.call(63, &[&retry, &roster, &target]).unwrap();
     assert!(alice.call(43, &[&retry, &r, &two]).is_err());
     assert_ne!(alice.call(41, &[&retry, &r, &z, &[12; 64]]).unwrap(), one);
 }
@@ -585,7 +645,19 @@ fn pending_room_work_does_not_serialize_permits_chat_or_frames() {
 
     let me = [1; 32];
     let own = crate::tests::device(1);
-    let roster = array([V::Array(vec![b(me), b(own.device), b(own.fingerprint)])]);
+    let roster = array([V::Array(vec![
+        b(me),
+        b(own.account),
+        b(own.device),
+        b(own.fingerprint),
+    ])]);
+    let target = encode(
+        &reports::Target {
+            kind: reports::Kind::First,
+            revision: 2,
+        }
+        .value(),
+    );
     let mut room = Room::new("friends", [2; 32], me, own).unwrap();
     room.media = voice::Session::new(me, || Ok(1));
     let media = room.media.clone();
@@ -603,7 +675,7 @@ fn pending_room_work_does_not_serialize_permits_chat_or_frames() {
     let (old, next) = ([3; 32], [4; 32]);
     ctx.call(66, &[]).unwrap();
     ctx.call(67, &[&60000u64.to_be_bytes()]).unwrap();
-    ctx.call(63, &[&old, &roster]).unwrap();
+    ctx.call(63, &[&old, &roster, &target]).unwrap();
     let build = |round: &Id, prepared: &[u8]| {
         let offer = fields::<2>(&decode(prepared).unwrap()).unwrap()[0].clone();
         let tags = ctx.call(51, &[round, &array([offer])]).unwrap();
@@ -613,10 +685,29 @@ fn pending_room_work_does_not_serialize_permits_chat_or_frames() {
             .to_vec()
     };
     let digest = build(&old, &ctx.call(50, &[&old, &me]).unwrap());
-    ctx.call(60, &[&old, &digest, &[]]).unwrap();
+    ctx.call(70, &[&old, &[0; 2]]).unwrap();
+    let empty = ctx.call(71, &[&old]).unwrap();
+    assert_eq!(empty, array([]));
+    ctx.call(60, &[&old, &digest, &[], &empty]).unwrap();
+    ctx.call(72, &[&old]).unwrap();
+    ctx.call(68, &[&old]).unwrap();
     ctx.call(53, &[&old, &digest, &[], &0u64.to_be_bytes()])
         .unwrap();
-    ctx.call(63, &[&next, &roster]).unwrap();
+    ctx.call(
+        63,
+        &[
+            &next,
+            &roster,
+            &encode(
+                &reports::Target {
+                    kind: reports::Kind::Rotate(old),
+                    revision: 2,
+                }
+                .value(),
+            ),
+        ],
+    )
+    .unwrap();
     let tx = media.bind(me, true).unwrap();
     media.intent(true, true).unwrap();
 
@@ -636,7 +727,7 @@ fn pending_room_work_does_not_serialize_permits_chat_or_frames() {
         scope.spawn(move || {
             ctx.call(57, &[b"while preparing"]).unwrap();
             let request = decode(&ctx.call(64, &[&old, &[0]]).unwrap()).unwrap();
-            let ticket = bytes(&fields::<2>(&request).unwrap()[0]).unwrap();
+            let ticket = bytes(&fields::<3>(&request).unwrap()[0]).unwrap();
             ctx.call(
                 65,
                 &[
@@ -645,9 +736,12 @@ fn pending_room_work_does_not_serialize_permits_chat_or_frames() {
                     &3000u64.to_be_bytes(),
                     &1000u64.to_be_bytes(),
                     &array([]),
+                    &array([]),
                 ],
             )
             .unwrap();
+            ctx.call(70, &[&old, &[0; 2]]).unwrap();
+            ctx.call(73, &[&old]).unwrap();
             done.send(()).unwrap();
         });
         wait.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -656,8 +750,10 @@ fn pending_room_work_does_not_serialize_permits_chat_or_frames() {
         prepare.join().unwrap()
     });
     let digest = build(&next, &prepared);
-    assert!(ctx.call(60, &[&next, &digest, &[0; 32]]).is_err());
-    assert!(ctx.call(60, &[&next, &digest, &[]]).is_err());
+    ctx.call(70, &[&next, &[0; 2]]).unwrap();
+    ctx.call(71, &[&next]).unwrap();
+    assert!(ctx.call(60, &[&next, &digest, &[0; 32], &empty]).is_err());
+    assert!(ctx.call(60, &[&next, &digest, &[], &empty]).is_err());
     assert!(ctx.call(57, &[b"still active"]).is_ok());
     assert!(tx.permitted());
     let (_, receipt) = tx.process(&[248, 1], &mut [0; 32]).unwrap();

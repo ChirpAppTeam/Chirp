@@ -36,7 +36,7 @@ public sealed partial class MainPage
         };
     }
 
-    private enum Gull { Search, Mail, Friends, Music }
+    private enum Gull { Search, Mail, Friends }
     private enum SettingsGull { Microphone, Key, Folder, Journal }
     private enum Coast { Beacon, Sail, Moon, Tide }
 

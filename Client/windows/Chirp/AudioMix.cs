@@ -6,15 +6,53 @@ namespace Chirp;
 // protocol process was suspended while there was queued audio.
 internal class AudioMix(Func<long> clock)
 {
-    private sealed record Block(short[] Samples, long Deadline) { public int Position; }
+    private sealed record Block(short[] Samples, long Until, long Revision = 0,
+        TaskCompletionSource<string>? Start = null, TaskCompletionSource? Finished = null)
+    {
+        public long Deadline = Until;
+        public int Position;
+        public void Discard(string reason)
+        {
+            if (Position == 0) Start?.TrySetResult(reason);
+            Finish();
+        }
+        public void Finish()
+        {
+            Array.Clear(Samples);
+            Finished?.TrySetResult();
+        }
+    }
     private readonly Dictionary<string, Queue<Block>> streams = new();
     private readonly Queue<Block> cues = new();
+    private readonly Queue<Block> alerts = new();
+    private TaskCompletionSource? alertsDone;
     private readonly Dictionary<string, int> volumes = new();
     private readonly object guard = new();
     private readonly Queue<short> reference = new(5760);
     private bool referenceEnabled;
     private long lease;
-    public volatile int Master = 100;
+    private volatile int master = 100;
+    private bool systemMuted;
+    public int Master
+    {
+        get => master;
+        set
+        {
+            lock (guard)
+            {
+                master = Math.Clamp(value, 0, 200);
+                if (master == 0) { Discard(cues); ClearAlerts("muted"); }
+            }
+        }
+    }
+    internal void SystemMuted(bool muted)
+    {
+        lock (guard)
+        {
+            systemMuted = muted;
+            if (muted) ClearAlerts("muted");
+        }
+    }
     private readonly Dictionary<string, int> beforeMute = new();
     private readonly Dictionary<string, long> activity = new();
     private volatile bool listening = true;
@@ -31,6 +69,7 @@ internal class AudioMix(Func<long> clock)
                     if (peer != "local-test") Discard(queue);
                 activity.Clear();
                 Discard(cues);
+                ClearAlerts("muted");
             }
         }
     }
@@ -46,9 +85,9 @@ internal class AudioMix(Func<long> clock)
     {
         lock (guard) return listening && activity.TryGetValue(peer, out var until) && clock() < Math.Min(until, lease);
     }
-    private static void Discard(Queue<Block> queue)
+    private static void Discard(Queue<Block> queue, string reason = "failed")
     {
-        while (queue.TryDequeue(out var block)) Array.Clear(block.Samples);
+        while (queue.TryDequeue(out var block)) block.Discard(reason);
     }
     internal void Volume(string peer, int volume)
     {
@@ -80,17 +119,80 @@ internal class AudioMix(Func<long> clock)
             }
         }
     }
-    internal void AddCue(short[] samples, long until) { lock (guard) cues.Enqueue(new Block(samples, until)); }
+    internal void AddCue(short[] samples, long until, TaskCompletionSource? finished = null)
+    {
+        lock (guard) cues.Enqueue(new Block(samples, until, Finished: finished));
+    }
     internal void ClearCues() { lock (guard) Discard(cues); }
-    internal void Clear()
+    internal Task AlertsDone { get { lock (guard) return alertsDone?.Task ?? Task.CompletedTask; } }
+    private void ClearAlerts(string reason)
+    {
+        Discard(alerts, reason);
+        alertsDone?.TrySetResult();
+        alertsDone = null;
+    }
+    // The 300 ms send barrier is independent of the local playback deadline.
+    // Queue genuine successive warnings in order, with no overlapping speech.
+    internal Task<string> AddAlert(short[] samples, long revision, bool warning)
+    {
+        lock (guard)
+        {
+            if (!listening || master == 0 || systemMuted || samples.Length == 0)
+            {
+                Array.Clear(samples);
+                return Task.FromResult(samples.Length == 0 ? "failed" : "muted");
+            }
+            var now = clock();
+            // A fresh warning supersedes a spoken recovery. Never mix the two voices.
+            if (warning && alerts.TryPeek(out var first) && first.Start == null)
+                alerts.Dequeue().Discard("unavailable");
+            // Pause a real invitation that was already handed to the mixer.
+            // Its UI owner still cancels it if the invitation disappears.
+            foreach (var cue in cues)
+                if (cue.Deadline > now) cue.Deadline += (samples.Length + 47) / 48;
+            long count = samples.Length;
+            foreach (var previous in alerts)
+                if (previous.Deadline > now) count += previous.Samples.Length - previous.Position;
+            var start = warning ? new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+            alertsDone ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+            alerts.Enqueue(new Block(samples, CueDeadline(now, count), revision, start));
+            return start?.Task ?? Task.FromResult("");
+        }
+    }
+    internal static long CueDeadline(long now, long samples) => now + (samples + 47) / 48 + 750;
+    internal void KeepAlerts(long revision)
+    {
+        lock (guard)
+        {
+            // Do not start stale work. A warning already in progress
+            // belongs to the call, even when another key or grant arrives.
+            for (int i = alerts.Count; i > 0; i--)
+            {
+                var block = alerts.Dequeue();
+                if (revision > 0 && (block.Revision == revision || block.Position > 0 && block.Start != null))
+                    alerts.Enqueue(block);
+                else block.Discard("unavailable");
+            }
+            if (alerts.Count == 0) ClearAlerts("unavailable");
+        }
+    }
+    internal void ClearRemote()
     {
         lock (guard)
         {
             foreach (var q in streams.Values) Discard(q);
             streams.Clear();
-            Discard(cues);
             activity.Clear();
             reference.Clear();
+        }
+    }
+    internal void Clear(string reason = "unavailable")
+    {
+        lock (guard)
+        {
+            ClearRemote();
+            Discard(cues);
+            ClearAlerts(reason);
         }
     }
     internal void SetDeadline(long until) { lock (guard) lease = until; }
@@ -124,13 +226,14 @@ internal class AudioMix(Func<long> clock)
         int offset = 0;
         while (offset < samples.Length && queue.TryPeek(out var block))
         {
-            if (!audible || now >= block.Deadline) { Array.Clear(block.Samples); queue.Dequeue(); continue; }
+            if (!audible || now >= block.Deadline) { block.Discard("failed"); queue.Dequeue(); continue; }
             int count = Math.Min(samples.Length - offset, block.Samples.Length - block.Position);
             for (int i = 0; i < count; i++)
                 samples[offset + i] = (short)Math.Clamp(samples[offset + i] + block.Samples[block.Position + i] * gain, short.MinValue, short.MaxValue);
+            if (block.Position == 0 && count > 0 && gain > 0) block.Start?.TrySetResult("started");
             offset += count;
             block.Position += count;
-            if (block.Position == block.Samples.Length) { Array.Clear(block.Samples); queue.Dequeue(); }
+            if (block.Position == block.Samples.Length) { block.Finish(); queue.Dequeue(); }
         }
     }
     public int Read(Span<byte> bytes)
@@ -144,7 +247,14 @@ internal class AudioMix(Func<long> clock)
                 var gain = Master * volumes.GetValueOrDefault(peer, 100) / 10000d;
                 Mix(q, samples, now, gain, peer == "local-test" || Listen && now < lease);
             }
-            Mix(cues, samples, now, Math.Min(Master, 100) / 100d, Listen);
+            var cueGain = Math.Min(Master, 100) / 100d;
+            if (alerts.Count > 0)
+            {
+                var enabled = listening && !systemMuted && cueGain > 0;
+                Mix(alerts, samples, now, cueGain, enabled);
+                if (alerts.Count == 0) ClearAlerts("failed");
+            }
+            else Mix(cues, samples, now, cueGain, Listen);
             if (referenceEnabled)
                 foreach (var sample in samples)
                 {

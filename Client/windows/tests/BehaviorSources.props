@@ -1,8 +1,13 @@
 <Project>
   <ItemGroup>
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/AudioMix.cs" Link="AudioMix.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/RoomSounds.cs" Link="RoomSounds.cs" />
+    <Content Include="$(MSBuildThisFileDirectory)../../VoiceFiles/**/*.mp3" Link="Assets/Sounds/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(MSBuildThisFileDirectory)../../apple/Shared/Resources/Sounds/VerificationNeeded.m4a" Link="Sounds/VerificationNeeded.m4a" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/CallReception.cs" Link="CallReception.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/CallMicrophone.cs" Link="CallMicrophone.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/DesktopState.cs" Link="DesktopState.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)../Chirp/RoomSecurity.cs" Link="RoomSecurity.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/IdentityDirectory.cs" Link="IdentityDirectory.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)IdentityDirectoryChecks.cs" Link="IdentityDirectoryChecks.cs" Condition="'$(MSBuildProjectName)' == 'CoreChecks'" />
     <Compile Include="$(MSBuildThisFileDirectory)../Chirp/ProfileDraft.cs" Link="ProfileDraft.cs" />

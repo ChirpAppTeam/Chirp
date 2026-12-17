@@ -169,7 +169,7 @@ func (l *login) commit(ctx context.Context, i *adminIntent) error {
 		}
 		l.refreshMu.Lock()
 		defer l.refreshMu.Unlock()
-		_, e := l.v.record(l.t, a["account"], a["device"], 0, i.path == "/admin/ban-account", i.path == "/admin/ban-device")
+		e := l.v.recordDenial(l.t, a["account"], a["device"], i.path == "/admin/ban-account", i.path == "/admin/ban-device")
 		if e != nil {
 			l.cancel(e)
 			return e

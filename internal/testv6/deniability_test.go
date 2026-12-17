@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -38,6 +39,12 @@ func TestRoomDeniabilitySimulation(t *testing.T) {
 		if name == "room.rs" {
 			code := fmt.Sprintf("include!(%q);\n#[path=%q] pub mod simulation;\n", origin, filepath.Join(root, "internal/testv6/deniability.rs"))
 			check(t, os.WriteFile(target, []byte(code), 0600))
+		} else if runtime.GOOS == "windows" {
+			if f.IsDir() {
+				check(t, os.CopyFS(target, os.DirFS(origin)))
+			} else {
+				check(t, os.WriteFile(target, must(os.ReadFile(origin)), 0600))
+			}
 		} else {
 			check(t, os.Symlink(origin, target))
 		}
@@ -48,7 +55,12 @@ func TestRoomDeniabilitySimulation(t *testing.T) {
 	check(t, os.WriteFile(filepath.Join(src, "main.rs"), code, 0600))
 	cmd := exec.CommandContext(t.Context(), "cargo", "run", "--quiet", "--locked", "--manifest-path", filepath.Join(dir, "Cargo.toml"))
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "CARGO_HOME="+filepath.Join(root, ".build/cargo-home"), "CARGO_TARGET_DIR="+filepath.Join(root, ".build/mls-native"))
+	if runtime.GOOS == "windows" {
+		cmd.Dir = filepath.Join(root, "Client/windows")
+		cmd.Args = append(cmd.Args, "--release", "--target", "x86_64-pc-windows-msvc", "--target-dir", filepath.Join(root, ".build/room-security-rust"))
+	} else {
+		cmd.Env = append(os.Environ(), "CARGO_HOME="+filepath.Join(root, ".build/cargo-home"), "CARGO_TARGET_DIR="+filepath.Join(root, ".build/mls-native"))
+	}
 	var log bytes.Buffer
 	cmd.Stderr = &log
 	out, err := cmd.Output()

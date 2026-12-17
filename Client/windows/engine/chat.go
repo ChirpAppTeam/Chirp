@@ -24,19 +24,15 @@ func (r *admission) messageView(a *activeRound, sender, text string) obj {
 	for _, m := range a.members {
 		profile := r.l.profile(m.Account)
 		p := a.peers[m.Entry]
-		label, fp := "", hx(p.Hash)
+		state, label, fp := "self", "", hx(p.Hash)
 		if m.Entry == r.entry {
 			fp = hx(r.l.own.fingerprint())
 		} else {
-			for _, f := range directory.friends {
-				if f.same(p.friend) {
-					label = f.Label
-					break
-				}
-			}
+			state, label = directory.deviceTrust(p)
 		}
 		member := obj{"entry": m.Entry, "account": m.Account, "name": profile.DisplayName, "label": label,
-			"avatar": profile.AvatarRevision, "device": hx(m.Device), "fingerprint": fp}
+			"platform": group.DevicePlatform(m.Platform),
+			"avatar":   profile.AvatarRevision, "device": hx(m.Device), "fingerprint": fp, "trust": state}
 		if m.Entry == sender {
 			author = profile.DisplayName
 			if label != "" {
@@ -61,13 +57,13 @@ func (r *admission) openMessage(e group.Event) error {
 	}
 	// Messages can follow the ordered switch before our first permit.
 	// Authenticate them against the installed roster independently of send.
-	if !r.trustedRound() || e.Round != a.name || r.grant > 0 && ticks() >= r.grant ||
+	if !r.authorizedRound() || e.Round != a.name || r.grant > 0 && ticks() >= r.grant ||
 		find(a.members, e.From) == nil || e.From == r.entry || len(e.Data) > 16<<10 {
 		r.gate.Unlock()
 		return changed
 	}
 	out, err := r.l.t.core.call(chatOpen, e.Data)
-	current := r.trustedRound() && (r.grant == 0 || ticks() < r.grant)
+	current := r.authorizedRound() && (r.grant == 0 || ticks() < r.grant)
 	r.gate.Unlock()
 	if err != nil {
 		return err
@@ -151,7 +147,21 @@ func (r *admission) sendMessage(ctx context.Context, round string, kind uint32, 
 		finish := r.l.t.log.measure(logOp{"chat", "sendAttachment"})
 		defer func() { finish(e) }()
 	}
-	if e = r.l.t.post(r.ctx, "/room/group/chat", q, nil); e != nil {
+	// Even a local post-seal refusal consumes a message key. Never
+	// retry a sealed descriptor under a different roster.
+	var echo obj
+	if kind == chatText {
+		echo = r.messageView(a, r.entry, string(data))
+	}
+	r.gate.Lock()
+	current := r.live == a && r.chatReady()
+	r.gate.Unlock()
+	if current {
+		e = r.l.t.post(r.ctx, "/room/group/chat", q, nil)
+	} else {
+		e = failure("CHAT_SEND_FAILED")
+	}
+	if e != nil {
 		r.gate.Lock()
 		if r.live == a && !r.suspended && r.ctx.Err() == nil {
 			if err := r.suspendSending(r.replacing != nil); err != nil {
@@ -167,7 +177,7 @@ func (r *admission) sendMessage(ctx context.Context, round string, kind uint32, 
 		return e
 	}
 	if kind == chatText && r.ctx.Err() == nil {
-		r.notify("chat", r.messageView(a, r.entry, string(data)))
+		r.notify("chat", echo)
 	}
 	return nil
 }

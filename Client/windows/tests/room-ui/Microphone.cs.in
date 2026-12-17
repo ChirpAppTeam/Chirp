@@ -1,0 +1,211 @@
+// Only compiled in prepare.py's disposable desktop. No device handles,
+// real preferences, network, account data or stored audio samples.
+using System.Diagnostics;
+using System.Text.Json.Nodes;
+
+namespace Chirp;
+
+internal sealed partial class AudioService
+{
+    internal bool Denied;
+    internal static bool FailStart;
+    internal static Action? DuringStart;
+    private sealed class FixtureRecorder : IDisposable
+    {
+        internal void StartRecording()
+        {
+            DuringStart?.Invoke();
+            if (FailStart) throw new IOException("AUDIO_INPUT_FAILED");
+        }
+        internal void StopRecording() { }
+        public void Dispose() { }
+    }
+    internal Action Pulse()
+    {
+        var source = input;
+        return () => { if (source != null) Capture(source, new byte[1920], 0, Stopwatch.GetElapsedTime(0).Ticks); };
+    }
+    internal Action Fail()
+    {
+        var source = input ?? throw new InvalidOperationException("No active input");
+        return () => InputFailed(source, "AUDIO_INPUT_FAILED");
+    }
+}
+
+public sealed partial class MainPage
+{
+    private bool testMicrophone, muted = true;
+    private int captureStarts, packets, openRequests, releases, cancelRequests, revision;
+    private string target = "", targetEntry = "", attemptId = "", group = "one", lastStop = "";
+    private TaskCompletionSource<JsonNode?>? pending;
+    private string held = "";
+    private Action? oldPulse, oldFailure;
+    private readonly Stopwatch elapsed = Stopwatch.StartNew();
+    private void TraceMic(string action)
+    {
+        if (!testMicrophone) return;
+        var path = Path.Combine(Environment.GetEnvironmentVariable("CHIRP_ROOM_TEST")!, "timing.txt");
+        File.AppendAllText(path, $"+{elapsed.Elapsed.TotalMilliseconds:F2} {action} {Entry} {Group} " +
+            $"intent={CanMute} input={audio.HasInput} permit={audio.Permitted(Entry,Group)} " +
+            $"live={MicLive} ui={micButton?.Caption.Text} starts={captureStarts} frames={packets}\n");
+    }
+    private void FixtureVoice(string id, byte[] opus)
+    {
+        if (id != Group || !audio.Permitted(Entry, id) || opus.Length == 0)
+            throw new InvalidOperationException("Uplink escaped current permit");
+        packets++;
+        if (receiver != null)
+            receivedPeak = Math.Max(receivedPeak, AudioService.DecodePacket(receiver, opus).Max(s => Math.Abs((int)s)));
+        TraceMic("opus");
+    }
+    private void FixtureStop(string entry)
+    {
+        lastStop = entry;
+        if (entry == Entry && call != null)
+        {
+            muted = true;
+            call["muted"] = true;
+        }
+        TraceMic("mute-" + entry);
+    }
+    private async Task<JsonNode?> MicRpc(string op, JsonNode args)
+    {
+        switch (op)
+        {
+            case "preflight":
+                if (args.Str("entry") != Entry || args.Str("attempt").Length != 32) throw new InvalidOperationException();
+                target = args.Str("room");
+                attemptId = args.Str("attempt");
+                targetEntry = "E" + ++fixtureOpens;
+                break;
+            case "enter":
+                if (args.Str("attempt") != attemptId || args.Str("id") != "plan") throw new InvalidOperationException();
+                muted = true;
+                group = "one";
+                break;
+            case "mute":
+                if (args.Str("entry") != Entry || args.Str("group") != Group || args.Bool("enabled") || !MediaOpen)
+                    throw new InvalidOperationException("Bad open command");
+                openRequests++;
+                TraceMic("unmute-command");
+                break;
+            case "cancelEnter":
+                if (args.Str("attempt") != attemptId) throw new InvalidOperationException();
+                cancelRequests++;
+                return null;
+            case "leave":
+                if (args.Str("entry") != targetEntry && args.Str("entry") != Entry)
+                    throw new InvalidOperationException("Wrong position released");
+                releases++;
+                if (Entry == args.Str("entry")) EndCall();
+                return null;
+            case "listening":
+                call!["listening"] = args.Bool("enabled");
+                return null;
+            case "interrupt": case "refresh": return null;
+            default: throw new InvalidOperationException(op);
+        }
+        if (pending != null) throw new InvalidOperationException("Overlapping commands");
+        held = op;
+        pending = new();
+        return await pending.Task;
+    }
+
+    private void Reply(string mode)
+    {
+        var rpc = pending ?? throw new InvalidOperationException("No command to answer");
+        var op = held;
+        held = "";
+        pending = null;
+        TraceMic(op + "-" + mode);
+        if (mode is "ROOM_RELEASE_UNCONFIRMED" or "DENIED" or "NO_PERMIT")
+            rpc.SetException(new IOException(mode));
+        else rpc.SetResult(op switch
+        {
+            "preflight" => FixtureRow(new { id="plan", room=target, entry=Entry, switching=Entry!="",
+                deadline=AudioService.Now+(mode=="expired" ? -1 : 60000) }),
+            "enter" => FixtureRow(new { entry=targetEntry, room=mode=="foreign" ? "elsewhere" : target }),
+            "mute" => null,
+            _ => throw new InvalidOperationException(op)
+        });
+    }
+
+    private void Snapshot(string mode)
+    {
+        var now = AudioService.Now;
+        if (mode == "open") muted = false;
+        if (mode is "forced" or "waiting") muted = true;
+        var entry = mode == "stale" ? "old" : targetEntry;
+        var previousGroup = group;
+        var formal = mode != "waiting";
+        if (mode is "rotate" or "add" or "rebuild") group = mode;
+        var ready = formal && mode is not ("retire" or "delay" or "rotate");
+        var media = ready && mode != "media";
+        var deadline = ready ? now + 60000 : 0;
+        var view = FixtureRow(new
+        {
+            entry, room=target, formal, group=!formal || mode=="retire" ? "" : group, previousGroup,
+            status=!formal ? "checking" : ready ? "active" : "waitingPermit",
+            ready, mediaReady=media, deadline, playbackDeadline=mode=="rotate" ? now+1000 : deadline,
+            sampledAt=now, muted, listening=true, canPrepareMic=mode!="forced", leaseRevision=++revision,
+            security=new {entry,session="test-session",level="solo",rosterRevision=1,pairs=new int[0],myPending=new int[0]},
+            peers=new[] {new {id=entry,self=true,confirmed=true,formal,name="Demo",mic=!muted}},
+            waiting=new int[0]
+        });
+        UpdateCall(view);
+    }
+
+    private async Task<string> MicScenario(string mode)
+    {
+        switch (mode)
+        {
+            case "init":
+                testMicrophone = true;
+                lobby!.List("rooms").Add(FixtureRow(new {room="other", name="Lake",capacity=10,members=new int[0]}));
+                RefreshLobby(true);
+                Owner.BringToFront();
+                break;
+            case "read": break;
+            case "reply": case "expired": case "foreign": case "ROOM_RELEASE_UNCONFIRMED": case "DENIED": case "NO_PERMIT":
+                Reply(mode); break;
+            case "left":
+                OnNotification("left", FixtureRow(new { entry=Entry }));
+                break;
+            case "pulse": audio.Pulse()(); break;
+            case "save": oldPulse=audio.Pulse(); oldFailure=audio.Fail(); break;
+            case "late": oldPulse!(); oldFailure!(); break;
+            case "failure": audio.Fail()(); audio.Pulse()(); break;
+            case "deny": audio.Denied = true; break;
+            case "missing": resolvedInput = ""; break;
+            case "broken":
+                AudioService.DuringStart = () => audio.Pulse()();
+                AudioService.FailStart = true;
+                break;
+            case "repair":
+                AudioService.DuringStart = null;
+                audio.Denied = AudioService.FailStart = false;
+                resolvedInput = AudioService.ActiveId(true, audio.InputId);
+                break;
+            case "device": ChangeRoute(new AudioRoute("usb", "", audio.Preset)); break;
+            case "sleep": await SuspendAudio(); break;
+            case "wake": await ResumeAudio(); break;
+            case "tray": HideToTray(); break;
+            case "protect": SessionLockChanged(true); break;
+            case "unlock": SessionLockChanged(false); break;
+            case "race": audio.Fail()(); Snapshot("retire"); break;
+            case "reconnect":
+                var identity = me!.DeepClone();
+                var rooms = lobby!.DeepClone();
+                ResetSession();
+                AcceptState(FixtureRow(new {sequence=++revision,me=identity,lobby=rooms}));
+                break;
+            default: Snapshot(mode); break;
+        }
+        await Task.Yield();
+        TraceMic(mode);
+        return $"held={held}- room={target}- entry={Entry}- target={targetEntry}- " +
+            $"choice={joining?.WantsMic} intent={CanMute} input={audio.HasInput} permit={audio.Permitted(Entry,Group)} " +
+            $"live={MicLive} starts={captureStarts} frames={packets} opens={openRequests} cancels={cancelRequests} " +
+            $"leaves={releases} stop={lastStop}- playback={audio.CanPlay(Entry, Group)} front={Owner.AtFront()} ui={micButton?.Caption.Text}";
+    }
+}

@@ -67,7 +67,7 @@ func TestScheduledRotation(t *testing.T) {
 		case <-time.After(50 * time.Millisecond):
 		}
 		view := y.viewData()
-		if view["candidate"] == "rotate" && view["group"] == original && view["ready"] == true {
+		if state := y.view.Load(); state != nil && state.CandidateKind == "rotate" && view["group"] == original && view["ready"] == true {
 			// Keep the last two packets in flight. Sending at the start of
 			// prebuild alone would produce a 12-second-old packet whose
 			// ratchet key has already expired long before the switch.

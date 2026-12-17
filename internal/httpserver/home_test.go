@@ -49,11 +49,15 @@ func TestServeHomeLanguage(t *testing.T) {
 				t.Errorf("Vary = %q, want Accept-Language", got)
 			}
 			body := w.Body.String()
+			if !strings.Contains(body, "Windows x64") || !strings.Contains(body, "Android") ||
+				strings.Contains(body, "静音加入") || strings.Contains(body, "Join muted") {
+				t.Error("missing platform limits or obsolete join instructions")
+			}
 			if !strings.Contains(body, `<html lang="`+tt.want+`">`) {
 				t.Errorf("missing HTML language %q", tt.want)
 			}
-			if strings.Contains(body, "输入连接码") != (tt.want == "zh-CN") ||
-				strings.Contains(body, "Enter Link") != (tt.want == "en") {
+			if strings.Contains(body, "查看安全状态") != (tt.want == "zh-CN") ||
+				strings.Contains(body, "View security status") != (tt.want == "en") {
 				t.Errorf("guide does not match the selected language %q", tt.want)
 			}
 		})

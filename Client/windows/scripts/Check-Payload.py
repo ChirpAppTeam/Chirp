@@ -1,10 +1,11 @@
 """Check native release inputs before invoking Inno Setup. No Windows SDK required."""
+import argparse
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
 import json
 import re
 import struct
-import sys
+import stat
 
 WINDOWS = Path(__file__).resolve().parents[1]
 NATIVE = (
@@ -109,6 +110,21 @@ def check_runtime(folder):
         raise ValueError("Chirp.deps.json is missing the win-x64 runtime target")
 
 
+def installer_dirs(folder):
+    # Only emit paths from the checked publish tree. Parents must be logged
+    # first so the uninstaller can remove empty children before their parents.
+    rows = ['Name: "{app}"; Flags: uninsalwaysuninstall']
+    for item in sorted(folder.rglob("*")):
+        if item.is_symlink() or getattr(item.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Linked release item: {item.name}")
+        if item.is_dir():
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", item.name):
+                raise ValueError(f"Invalid installer directory: {item.name}")
+            path = PureWindowsPath(item.relative_to(folder))
+            rows.append(f'Name: "{{app}}\\{path}"; Flags: uninsalwaysuninstall')
+    return "\n".join(rows) + "\n"
+
+
 def check(folder):
     check_resources(folder)
     check_runtime(folder)
@@ -127,4 +143,12 @@ def check(folder):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--dirs", type=Path, help="Write the Inno Setup [Dirs] include outside the payload")
+    args = parser.parse_args()
+    check(args.folder)
+    if args.dirs:
+        if args.dirs.resolve().is_relative_to(args.folder.resolve()):
+            parser.error("Keep the generated include outside the payload")
+        args.dirs.write_text(installer_dirs(args.folder), encoding="ascii")

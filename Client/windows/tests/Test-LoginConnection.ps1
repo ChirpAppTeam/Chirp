@@ -1,6 +1,6 @@
-# Use an unlocked V6 test profile with automatic sign-in off.
+# Use an unlocked RoomSecurityV1 test profile with automatic sign-in off.
 # Pass -SavedIdentity when the profile has a resumable last login.
-# Only -TestSiteCode authorizes a connection. Use a dedicated V6 test site and profile.
+# Only -TestSiteCode authorizes a connection. Use a dedicated test site and RoomSecurityV1 profile.
 param(
     [Parameter(Mandatory)][ValidateSet('sandbox', 'local')][string]$Target,
     [Parameter(Mandatory)][ValidateRange(1, 2147483647)][int]$AppPid,

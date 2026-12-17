@@ -53,9 +53,36 @@ fn host(me: Id) -> Arc<Session> {
     s.intent(true, true).unwrap();
     s
 }
+impl Session {
+    fn activate(&self, r: MediaRound, base: Option<Id>, until: u64) -> Result<()> {
+        let ready =
+            reports::Prepared::for_audio_test(self.me, r.rx.keys().copied().collect(), r.id);
+        self.edit(|b| {
+            b.trust.prepare(r.id, ready.scope_for_test(), r.hard);
+            b.trust.set(r.id, 0, 0)?;
+            Ok(())
+        })?;
+        self.activate_verified(r, base, until, ready)
+    }
+    pub(crate) fn finish(
+        &self,
+        id: Id,
+        token: Id,
+        ttl: u64,
+        refresh: u64,
+        values: &V,
+    ) -> Result<Vec<u8>> {
+        let missing = V::Array(vec![V::Null; values.as_array().map_or(0, Vec::len)]);
+        self.finish_permit(id, token, ttl, refresh, values, &missing)
+    }
+}
 fn begin(s: &Session, id_: Id) -> (Id, V) {
     let v = decode(&s.begin(id_, 0).unwrap()).unwrap();
-    let [token, boxes] = fields(&v).unwrap();
+    let [token, boxes, trust] = fields(&v).unwrap();
+    assert_eq!(
+        trust.as_array().unwrap().len(),
+        boxes.as_array().unwrap().len()
+    );
     (id(token).unwrap(), boxes.clone())
 }
 fn grant(s: &Session, id: Id) {

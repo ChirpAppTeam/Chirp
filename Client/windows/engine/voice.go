@@ -28,8 +28,8 @@ func (r *admission) sealVoice(group string, opus []byte, deliver func([]byte)) b
 		return false
 	}
 	r.gate.Lock()
-	defer r.gate.Unlock()
-	if !r.allowed() || !r.mic || r.interrupted || r.live.name != group || r.tx == nil || !abiPermitted(r.tx) {
+	if !r.voiceAllowed(group) || !abiPermitted(r.tx) {
+		r.gate.Unlock()
 		return false
 	}
 	out := make([]byte, len(opus)+30)
@@ -40,11 +40,19 @@ func (r *admission) sealVoice(group string, opus []byte, deliver func([]byte)) b
 	if rc == frameExhausted {
 		r.txExhausted = true
 	}
-	if rc != frameOK || n != len(out) || !r.allowed() || !abiValid(r.tx, token) {
+	valid := rc == frameOK && n == len(out) && r.voiceAllowed(group) && abiValid(r.tx, token)
+	r.gate.Unlock()
+	if !valid {
 		return false
 	}
 	deliver(out)
 	return true
+}
+
+func (r *admission) voiceAllowed(group string) bool {
+	return r.mic && !r.interrupted && !r.txExhausted && r.tx != nil &&
+		(r.security.warning == 0 || r.security.waitUntil > 0 && ticks() >= r.security.waitUntil) &&
+		r.allowed() && r.live.name == group && (r.media == nil || r.media.available())
 }
 
 func (r *admission) openVoice(peer, codec string, packet []byte, current func() bool, deliver func(string, []byte, int64)) bool {
@@ -52,14 +60,25 @@ func (r *admission) openVoice(peer, codec string, packet []byte, current func() 
 	if len(packet) < 31 || len(packet) > 4126 || !isRED && !strings.EqualFold(codec, webrtc.MimeTypeOpus) {
 		return false
 	}
+	// Hand off immediately after the final native receipt check. Neither
+	// the output pipe nor the transport may hold up revocation or switch.
+	buffer := make([]byte, len(packet)-30)
+	defer clear(buffer)
 	r.gate.Lock()
-	defer r.gate.Unlock()
-	b := r.rx[peer]
-	if r.playbackDeadline() <= ticks() || r.interrupted || !r.listen || b == nil || !current() || !abiPermitted(b) {
+	group, plain, until := r.decryptVoice(peer, packet, buffer, isRED, current)
+	r.gate.Unlock()
+	if plain == nil {
 		return false
 	}
-	plain := make([]byte, len(packet)-30)
-	defer clear(plain)
+	deliver(group, plain, until)
+	return true
+}
+
+func (r *admission) decryptVoice(peer string, packet, plain []byte, isRED bool, current func() bool) (string, []byte, int64) {
+	b := r.rx[peer]
+	if r.playbackDeadline() <= ticks() || r.interrupted || !r.listen || b == nil || !current() || !abiPermitted(b) {
+		return "", nil, 0
+	}
 	g := r.l.t.log.epoch()
 	var start time.Time
 	if g != 0 {
@@ -73,19 +92,18 @@ func (r *admission) openVoice(peer, codec string, packet []byte, current func() 
 		r.stop(nativeError)
 	}
 	if rc != frameOK || n != len(plain) {
-		return false
+		return "", nil, 0
 	}
 	if isRED {
 		var err error
 		plain, err = red.ExtractPrimaryEncoding(plain)
 		if err != nil {
-			return false
+			return "", nil, 0
 		}
 	}
 	until := r.playbackDeadline()
 	if len(plain) == 0 || len(plain) > 1275 || !current() || until <= ticks() || !abiValid(b, token) {
-		return false
+		return "", nil, 0
 	}
-	deliver(r.live.name, plain, min(until, ticks()+160))
-	return true
+	return r.live.name, plain, min(until, ticks()+160)
 }

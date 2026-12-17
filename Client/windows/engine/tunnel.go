@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"github.com/fxamacker/cbor/v2"
 	"github.com/gorilla/websocket"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/authorization"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpapi"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 	"golang.org/x/net/http2"
 )
 
@@ -141,12 +144,45 @@ func dial(ctx context.Context, s site, floor uint64, tr *http.Transport) (*tunne
 		return nil, err
 	}
 	t.h2, err = (&http2.Transport{DisableCompression: true, ReadIdleTimeout: 20 * time.Second, PingTimeout: 10 * time.Second, WriteByteTimeout: 15 * time.Second, MaxHeaderListSize: 32 << 10}).NewClientConn(r)
-	if err != nil || !abort() {
+	if err != nil {
+		return nil, offline
+	}
+	// No caller (including automatic login) can acquire the tunnel until
+	// its first HTTP/2 exchange has succeeded within the dial deadline.
+	if err = t.checkProfile(ctx); err != nil {
+		return nil, err
+	}
+	if !abort() {
 		return nil, offline
 	}
 	done = true
 	return t, nil
 }
+
+func (t *tunnel) checkProfile(ctx context.Context) error {
+	const mismatch = failure("PROFILE_MISMATCH")
+	want := pack(obj{"profile": httpapi.ApplicationProfile})
+	body, err := t.request(ctx, httpapi.ProfilePath, want, "", false)
+	if err != nil {
+		// Before login an old gateway can answer DENIED even for an
+		// unknown path. Only classify that as incompatibility here.
+		var response *serviceError
+		if err == invalid || errors.As(err, &response) && (response.status == 501 || response.status < 500 && !transient(err)) {
+			return mismatch
+		}
+		return err
+	}
+	defer body.Close()
+	got, err := limited(body, len(want))
+	if err != nil && err != invalid {
+		return err
+	}
+	if !bytes.Equal(got, want) {
+		return mismatch
+	}
+	return nil
+}
+
 func (t *tunnel) close() {
 	t.once.Do(func() {
 		if t.stream != nil {
@@ -247,7 +283,8 @@ func serviceFailure(status int, b []byte) error {
 	var v string
 	if unpack(b, &v) == nil {
 		switch v {
-		case "INVALID", "BUSY", "DENIED", "NOT_FOUND", "LOGIN_EXPIRED", "CONFLICT", "SAS_PEER_BUSY", "ROOM_FULL", "MAINTENANCE", "RESERVED_NICKNAME", "INTERNAL", "ATTACHMENT_QUOTA", "ATTACHMENT_EXPIRED", "ATTACHMENT_PENDING", "ATTACHMENT_CANCELLED", "ATTACHMENT_UNAVAILABLE", "ATTACHMENT_BUSY", "ATTACHMENT_INVALID", "ATTACHMENT_CONFLICT":
+		case "PROFILE_REQUIRED", "PROFILE_MISMATCH", "DIRECTORY_LIMIT",
+			"INVALID", "BUSY", "DENIED", "NOT_FOUND", "LOGIN_EXPIRED", "CONFLICT", "SAS_PEER_BUSY", "ROOM_FULL", "MAINTENANCE", "RESERVED_NICKNAME", "INTERNAL", "ATTACHMENT_QUOTA", "ATTACHMENT_EXPIRED", "ATTACHMENT_PENDING", "ATTACHMENT_CANCELLED", "ATTACHMENT_UNAVAILABLE", "ATTACHMENT_BUSY", "ATTACHMENT_INVALID", "ATTACHMENT_CONFLICT":
 			code = failure(v)
 		}
 	}
@@ -284,9 +321,13 @@ func (t *tunnel) request(ctx context.Context, path string, data []byte, intent s
 		}
 		return nil, serviceFailure(resp.StatusCode, b)
 	}
-	if resp.Header.Get("Content-Type") != expected {
+	if resp.Header.Get("Content-Type") != expected || len(resp.Header.Values("Content-Type")) != 1 {
 		resp.Body.Close()
 		return nil, invalid
+	}
+	if path == "/status/targets" && resp.ContentLength > httpapi.MaxDirectoryBytes {
+		resp.Body.Close()
+		return nil, directoryLimit
 	}
 	return resp.Body, nil
 }
@@ -329,6 +370,22 @@ func (t *tunnel) post(ctx context.Context, path string, args, dst any) error {
 	}
 	// HTTP/2 can finish a request body asynchronously after RoundTrip returns.
 	return t.postBytes(ctx, path, raw, "", dst)
+}
+
+// A finite response has a single deadline through the final transport EOF.
+// A subscription, by contrast, treats every EOF as a disconnection.
+func (t *tunnel) statusTargets(ctx context.Context, own *device) ([]store.StatusAccount, error) {
+	ctx, cancel := context.WithTimeout(ctx, httpapi.DirectoryTimeout)
+	defer cancel()
+	body, err := t.request(ctx, "/status/targets", pack(obj{}), "", true)
+	if err == invalid {
+		return nil, directoryInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	return readDirectory(ctx, body, own)
 }
 
 // Bound the unfinished tail as well as each decoded event. A CBOR header

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/authorization"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/privatefile"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
@@ -41,6 +43,17 @@ func command(t *testing.T, success bool, input string, args ...string) string {
 		t.Fatalf("%v success=%v, error=%v", args, success, err)
 	}
 	return out.String()
+}
+
+func TestVersionProfile(t *testing.T) {
+	var v struct {
+		Protocol int    `json:"protocol"`
+		Profile  string `json:"profile"`
+	}
+	ok(t, json.Unmarshal([]byte(command(t, true, "", "version")), &v))
+	if v.Protocol != 6 || v.Profile != "chirp-room-security-v1" {
+		t.Fatalf("unexpected protocol diagnostics: %+v", v)
+	}
 }
 
 func TestOfflineRootCLI(t *testing.T) {
@@ -87,7 +100,7 @@ func TestOfflineRootCLI(t *testing.T) {
 	for _, path := range []string{backup, "data/keys/livekit.keys", "data/keys/1/online.key"} {
 		info, err := os.Stat(path)
 		ok(t, err)
-		if info.Mode().Perm()&0077 != 0 {
+		if !privatefile.IsPrivate(path, info) {
 			t.Fatal("exposed secret file", path)
 		}
 	}

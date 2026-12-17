@@ -43,7 +43,7 @@ public sealed partial class MainPage
         roomUnread = 0;
         showingDetail = false;
         validDirectoryUntil = 0;
-        if (joining != null) joining.Cancelled = true;
+        if (joining != null) { joining.Cancelled = true; joining.Revoke(); }
         joining = null;
         EntryNotice.IsOpen = false;
         EntryNotice.ActionButton = null;
@@ -94,22 +94,24 @@ public sealed partial class MainPage
         return (language, theme, tray);
     }
 
-    private FrameworkElement AboutChirpSection(bool compact = false)
+    private FrameworkElement AboutChirpSection()
     {
-        var section = Stack(Identify(Heading(T("关于 Chirp", "About Chirp"), compact ? 15 : 17), "AboutTitle"));
+        var section = Stack(Identify(Heading(T("关于 Chirp", "About Chirp"), 15), "AboutTitle"));
+        section.Spacing = 3;
         if (typeof(App).Assembly.GetName().Version is { } version)
         {
             var value = $"{version.ToString(3)} ({version.Revision})";
             var caption = T("Chirp 版本", "Chirp version");
-            var label = Identify(compact ? Secondary(caption) : Text(caption), "VersionLabel");
+            var label = Identify(Secondary(caption), "VersionLabel");
             var number = Identify(Mono(value), "AppVersion");
             number.Style = Design("ChirpSecondary");
-            if (compact) number.FontFamily = label.FontFamily;
-            section.Children.Add(compact ? Row(label, number) : WithActions(label, number, 250));
+            number.FontFamily = label.FontFamily;
+            section.Children.Add(Row(label, number));
         }
 
         const string address = "https://github.com/YouZiFeiLe/Chirp";
-        var title = Identify(Text(T("项目地址", "Project link"), 14, compact ? "ChirpAccent" : "ChirpBody"), "ProjectLabel");
+        var title = Text(T("项目地址", "Project link"), 14, "ChirpAccent");
+        Identify(title, "ProjectLabel");
         var link = new HyperlinkButton
         {
             NavigateUri = new Uri(address), MinHeight = 44, Padding = new Thickness(0),
@@ -119,28 +121,16 @@ public sealed partial class MainPage
         Identify(link, "ProjectRepository");
         AutomationProperties.SetName(link, T("在 GitHub 上查看 Chirp", "View Chirp on GitHub"));
         ToolTipService.SetToolTip(link, address);
-        if (compact)
+        var icon = new Image
         {
-            var icon = new Image
-            {
-                Source = new BitmapImage(new Uri("ms-appx:///Assets/App.png")),
-                Width = 44, Height = 44
-            };
-            AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
-            section.Spacing = 3;
-            var projectLink = Line(title, GitHubMark(), Glyph("\uE8A7", 12));
-            projectLink.ColumnSpacing = 6;
-            link.Content = projectLink;
-            return Inset(WithActions(Line(section, icon), link, 360));
-        }
-        var project = Line(new TextBlock
-        {
-            Text = "Chirp", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center
-        }, GitHubMark());
-        project.ColumnSpacing = 6;
-        link.Content = WithActions(title, project, 190);
-        section.Children.Add(link);
-        return section;
+            Source = new BitmapImage(new Uri("ms-appx:///Assets/App.png")),
+            Width = 44, Height = 44
+        };
+        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
+        var projectLink = Line(title, GitHubMark(), Glyph("\uE8A7", 12));
+        projectLink.ColumnSpacing = 6;
+        link.Content = projectLink;
+        return Inset(WithActions(Line(section, icon), link, 360));
     }
 
     private static FontIcon WelcomeIcon(string glyph)
@@ -262,7 +252,7 @@ public sealed partial class MainPage
             }
             choices.Children.Add(Rule());
             choices.Children.Add(WelcomeTools(() => Pick(Diagnostics), () => Pick(Licenses)));
-            choices.Children.Add(AboutChirpSection(compact: true));
+            choices.Children.Add(AboutChirpSection());
         }
         Populate();
         await Dialogs.Show(box);
@@ -353,7 +343,7 @@ public sealed partial class MainPage
         var footer = WithActions(Secondary(SettingsSignOutHint), signOut, english ? 410 : 300);
         footer.Margin = new Thickness(12, 4, 12, 0);
         return Article(Heading(SystemSettingsTitle, 30),
-            Card(general, Rule(), signIn, Rule(), tools, AboutChirpSection(compact: true), footer));
+            Card(general, Rule(), signIn, Rule(), tools, AboutChirpSection(), footer));
     }
     private async Task Diagnostics()
     {

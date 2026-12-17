@@ -118,6 +118,7 @@ impl MediaRound {
 
 #[derive(Default)]
 struct Book {
+    trust: reports::Ledger,
     active: Option<MediaRound>,
     old: Option<MediaRound>,
     ticket: Option<(Id, u64)>,
@@ -137,6 +138,7 @@ impl Book {
         self.listen = false;
         self.ticket = None;
         self.active = None;
+        self.trust.retire();
         self.old = None;
     }
     fn expire(&mut self, now: u64) -> Result<u64> {
@@ -291,6 +293,7 @@ impl Session {
         self.closed.store(true, SeqCst);
         self.set_staged(false);
         book.clear();
+        book.trust = reports::Ledger::default();
         book.auth = 0;
         book.auth_start = None;
         self.notify();
@@ -350,6 +353,7 @@ impl Session {
             b.ticket = None;
             b.old = None;
             r.tx = None;
+            b.trust.cap(0);
             if !keep_receive {
                 r.hard = r.deadline();
                 r.grant = None;
@@ -431,6 +435,7 @@ impl Session {
                 return Err(STATE);
             }
             b.auth = end;
+            b.trust.cap(end);
             self.notify();
             for r in b.active.iter_mut().chain(&mut b.old) {
                 r.grant = r.grant.map(|d| d.min(end))
@@ -438,7 +443,41 @@ impl Session {
             Ok(())
         })
     }
-    pub(crate) fn activate(&self, r: MediaRound, base: Option<Id>, grace_until: u64) -> Result<()> {
+    pub(crate) fn reports<T>(
+        &self,
+        f: impl FnOnce(&mut reports::Ledger, u64) -> Result<T>,
+    ) -> Result<T> {
+        self.edit(|book| {
+            let now = self.sample()?;
+            book.expire(now)?;
+            if now >= book.auth {
+                if book.auth != 0 {
+                    self.closed.store(true, SeqCst);
+                }
+                return Err(AUTH);
+            }
+            f(&mut book.trust, now)
+        })
+    }
+    pub(crate) fn forget_membership(&self) {
+        let _ = self.edit(|book| {
+            book.trust.forget_membership();
+            Ok(())
+        });
+    }
+    pub(crate) fn discard_reports(&self) {
+        let _ = self.edit(|book| {
+            book.trust.discard();
+            Ok(())
+        });
+    }
+    pub(crate) fn activate_verified(
+        &self,
+        r: MediaRound,
+        base: Option<Id>,
+        grace_until: u64,
+        ready: reports::Prepared,
+    ) -> Result<()> {
         self.change(|b| {
             self.set_staged(false);
             let now = self.sample()?;
@@ -451,13 +490,19 @@ impl Session {
             {
                 return Err(STATE);
             }
+            if b.active.as_ref().is_some_and(|prev| !r.continues(prev)) {
+                b.clear();
+                return Err(STATE);
+            }
+            // Re-read every floor with renewals excluded. Failure after
+            // the ordered decision must not leave an old sender running.
+            if let Err(e) = b.trust.activate(r.id, ready, now, r.hard.min(b.auth)) {
+                b.clear();
+                return Err(e);
+            }
             b.ticket = None;
             b.old = None;
             if let Some(prev) = b.active.take() {
-                if !r.continues(&prev) {
-                    b.clear();
-                    return Err(STATE);
-                }
                 b.old = prev.receive_only(now, grace_until.min(b.auth))?;
             }
             b.active = Some(r);
@@ -502,6 +547,10 @@ impl Session {
                 return Err(INVALID);
             }
             let token = random_bytes::<32>()?;
+            if r.tx.is_none() {
+                return Err(STATE);
+            }
+            let trust = book.trust.send(id, now)?;
             let tx =
                 r.tx.as_mut()
                     .ok_or(STATE)?
@@ -522,7 +571,7 @@ impl Session {
                 );
             }
             book.ticket = Some((token, now));
-            Ok(array([b(token), V::Array(packets)]))
+            Ok(array([b(token), V::Array(packets), trust]))
         })
     }
     pub(crate) fn cancel_ticket(&self, token: Id) {
@@ -533,13 +582,14 @@ impl Session {
             Ok(())
         });
     }
-    pub(crate) fn finish(
+    pub(crate) fn finish_permit(
         &self,
         id: Id,
         token: Id,
         ttl: u64,
         refresh: u64,
         values: &V,
+        trust: &V,
     ) -> Result<Vec<u8>> {
         self.edit(|book| {
             let now = self.sample()?;
@@ -554,12 +604,14 @@ impl Session {
             }
             let r = book.active.as_mut().ok_or(STATE)?;
             let packets = boxes(values, r.rx.len(), false)?;
+            let trust = reports::packets(trust, r.rx.len())?;
             let end = (t + ttl * MS).min(book.auth).min(r.hard);
             if now >= end {
                 return Err(STATE);
             }
             // Authenticate before committing. A malformed row rejects the lease,
             // while a bad report affects only its own direction.
+            let verified = book.trust.authenticate(trust)?;
             let mut reports = Vec::with_capacity(packets.len());
             for ((peer, rx), packet) in r.rx.iter_mut().zip(packets) {
                 let rx = rx.get_mut().map_err(|_| VOICE_INTERNAL)?;
@@ -597,6 +649,7 @@ impl Session {
                 book.expire(done)?;
                 return Err(STATE);
             }
+            book.trust.receive(verified, now, end)?;
             r.grant = Some(end);
             self.notify();
             let states = visible

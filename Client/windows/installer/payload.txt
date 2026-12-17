@@ -13,6 +13,7 @@ NAudio.Wasapi.dll
 NAudio.Core.dll
 Concentus.dll
 QRCoder.dll
+System.Drawing.Common.dll
 zxing.dll
 System.Private.CoreLib.dll
 Chirp.Protocol.exe
@@ -32,6 +33,14 @@ Assets\Art\Coast.jpg
 Assets\Art\Gulls.png
 Assets\Art\SettingsGulls.png
 Assets\Art\Welcome.png
+Assets\Sounds\CN\JoinCN.mp3
+Assets\Sounds\CN\LeftCN.mp3
+Assets\Sounds\CN\SecurityRestoredCN.mp3
+Assets\Sounds\CN\WarningCN.mp3
+Assets\Sounds\EN\JoinEN.mp3
+Assets\Sounds\EN\LeftEN.mp3
+Assets\Sounds\EN\SecurityRestoredEN.mp3
+Assets\Sounds\EN\WarningEN.mp3
 Brand\ChirpTidePanorama.jpg
 Brand\ChirpTidePanorama-dark.jpg
 Licenses\Rust.txt
@@ -39,8 +48,6 @@ Licenses\Go.txt
 Licenses\DotNet.txt
 Licenses\RNNoise.txt
 Sounds\VerificationNeeded.m4a
-Sounds\JoinTheRoom.mp3
-Sounds\LeftTheRoom.mp3
 coreclr.dll
 hostpolicy.dll
 hostfxr.dll

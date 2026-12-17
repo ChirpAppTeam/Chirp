@@ -43,21 +43,9 @@ func orderedSnapshot(s *group.State, received int64, previous *snapshot, entry s
 }
 
 func newSnapshot(s *group.State, received int64, previous *snapshot) *snapshot {
-	v := &snapshot{State: s, received: received, reservations: []string{}}
-	if previous != nil {
-		// A pure rotation preserves the same requests and verification results.
-		if previous.Revision == s.Revision {
-			v.retrying = previous.retrying
-		}
-		for _, id := range previous.reservations {
-			if find(s.Members, id) == nil {
-				v.reservations = append(v.reservations, id)
-			}
-		}
-	} else {
-		for _, w := range s.Waiting {
-			v.reservations = append(v.reservations, w.Entry)
-		}
+	v := &snapshot{State: s, received: received}
+	if previous != nil && previous.Revision == s.Revision {
+		v.retrying = previous.retrying
 	}
 	return v
 }
@@ -65,16 +53,25 @@ func newSnapshot(s *group.State, received int64, previous *snapshot) *snapshot {
 func (r *admission) viewData() obj {
 	r.gate.Lock()
 	defer r.gate.Unlock()
+	return r.viewLocked()
+}
+
+func (r *admission) viewLocked() obj {
 	s := r.view.Load()
 	now := ticks()
-	out := obj{"sampledAt": now, "room": r.room, "entry": r.entry, "ready": false, "status": "reserving", "muted": !r.mic, "listening": r.listen, "interrupted": r.interrupted, "leaseRevision": r.revision, "deadline": r.grant}
+	out := obj{
+		"sampledAt": now, "room": r.room, "entry": r.entry, "ready": false, "status": "reserving",
+		"muted": !r.wantMic, "listening": r.listen, "interrupted": r.interrupted,
+		"leaseRevision": r.revision, "deadline": r.grant,
+	}
 	if s == nil {
 		return out
 	}
+	out["security"] = r.securityView(s, now)
 	ok := r.allowed() && r.live.name == s.Active
 	out["ready"] = ok
 	available := r.media != nil && r.media.available()
-	out["mediaReady"] = ok && available
+	out["mediaReady"] = ok && available && (!r.wantMic || r.mic)
 	if available && r.live != nil && r.live.name == s.Active {
 		out["playbackDeadline"] = r.playbackDeadline()
 		out["canPrepareMic"] = r.canPrepareMic()
@@ -84,9 +81,6 @@ func (r *admission) viewData() obj {
 	}
 	out["exhausted"] = r.txExhausted
 	out["formal"] = find(s.Members, r.entry) != nil
-	out["candidate"] = s.CandidateKind
-	out["revision"] = s.Revision
-	out["reservations"] = s.reservations
 	out["status"] = "preparing"
 	if r.live != nil && r.live.name == s.Active {
 		out["group"] = r.live.name
@@ -96,36 +90,41 @@ func (r *admission) viewData() obj {
 		if ok {
 			out["status"] = "active"
 		}
-		r.rotation.display(out, s, now, ok, available && !r.interrupted && r.trustedRound())
+		r.rotation.display(out, s, now, ok, available && !r.interrupted && r.authorizedRound())
 	}
 	d := r.l.auth.Load()
 	row := func(p store.Place) obj {
 		own := p.Entry == r.entry
 		profile := r.l.profile(p.Account)
-		u, state := d.lookup(p.Account, p.Device)
-		// A directory name, photo or previous label is not proof of this
-		// room identity. Only decorate members of a confirmed roster.
+		u, state := d.eligibility(p.Account, p.Device)
 		confirmed := own || p.Admitted && r.live != nil && r.live.name == s.Active && r.deniedAt == 0 &&
-			state == "trusted" && r.live.peers[p.Entry].same(u.friend)
+			r.live.peers[p.Entry].same(u.friend) && d.pinned(r.live.peers[p.Entry])
 		label := ""
 		if !confirmed {
 			profile = store.MemberProfile{}
-		} else if !own {
-			for _, f := range d.friends {
-				if f.same(u.friend) {
-					label = f.Label
-					break
-				}
-			}
+		} else if own {
+			state = "self"
+		} else {
+			state, label = d.deviceTrust(u)
 		}
 		v := obj{"id": p.Entry, "account": p.Account, "device": hx(p.Device), "self": own, "confirmed": confirmed, "name": profile.DisplayName, "avatar": profile.AvatarRevision, "label": label,
 			"fingerprint": hx(u.Hash), "trust": state, "formal": p.Admitted}
+		if confirmed {
+			v["platform"] = group.DevicePlatform(p.Platform)
+		}
 		if own {
 			v["mic"] = r.mic
 			v["listening"] = r.listen
-		} else if a := r.audio[p.Entry]; ok && a.until > ticks() && a.code > 0 {
-			v["mic"] = a.code%2 == 0
-			v["listening"] = a.code >= 3
+		} else {
+			if confirmed {
+				if target := r.sasTarget(s, p.Entry); target != nil {
+					v["verification"] = target.token
+				}
+			}
+			if a := r.audio[p.Entry]; ok && a.until > ticks() && a.code > 0 {
+				v["mic"] = a.code%2 == 0
+				v["listening"] = a.code >= 3
+			}
 		}
 		if !own && confirmed && ok && r.listen && !r.interrupted && r.media != nil {
 			v["diagnostic"] = r.media.diagnostic(p.Entry, r.live.name)
@@ -144,36 +143,11 @@ func (r *admission) viewData() obj {
 		if r.deniedAt != 0 || r.withdrawn(w.Entry) || w.ExpiresInMS <= now-s.received {
 			continue
 		}
-		v := row(w.Place)
-		v["status"] = w.Status
-		v["retrying"] = slices.Contains(s.retrying, w.Entry)
-		v["expiring"] = w.Expiring
-		v["remaining"] = max(0, w.ExpiresInMS-(now-s.received))
-		pairs := []obj{}
-		for _, p := range w.Pairs {
-			target := w.Place
-			if w.Entry == r.entry {
-				member := find(s.Members, p.Peer)
-				if member == nil {
-					continue
-				}
-				target = *member
-			}
-			item := row(target)
-			item["memberResult"] = p.MemberResult
-			item["waitingResult"] = p.WaitingResult
-			if peer, state := d.lookup(target.Account, target.Device); state != "unavailable" {
-				if vfy := r.verificationTarget(peer.friend); vfy != nil {
-					item["verify"] = true
-					item["verification"] = vfy.token()
-					if w.Entry != r.entry {
-						v["verification"] = item["verification"]
-					}
-				}
-			}
-			pairs = append(pairs, item)
-		}
-		v["pairs"] = pairs
+		// Technical progress only. A reservation is not a verified peer
+		// or a SAS invitation. Eligibility reports stay in the engine.
+		v := obj{"id": w.Entry, "self": w.Entry == r.entry, "status": w.Status,
+			"retrying": slices.Contains(s.retrying, w.Entry), "expiring": w.Expiring,
+			"remaining": w.ExpiresInMS - (now - s.received)}
 		waiting = append(waiting, v)
 		if w.Entry == r.entry {
 			out["status"] = w.Status
@@ -184,10 +158,50 @@ func (r *admission) viewData() obj {
 	out["waiting"] = waiting
 	return out
 }
+
+// A slow desktop pipe cannot delay expiry checks or permit renewal. Only
+// snapshot requests coalesce. Every grade decision remains in changes.
+func (r *admission) requestView() {
+	select {
+	case r.dirty <- struct{}{}:
+	default:
+	}
+}
+
+func (r *admission) publishUpdates() {
+	for {
+		select {
+		case <-r.ctx.Done():
+			return
+		case <-r.dirty:
+			r.publish()
+		}
+	}
+}
+
 func (r *admission) publish() {
 	r.render.Lock()
 	defer r.render.Unlock()
 	if r.ctx.Err() == nil {
-		r.notify("room", r.viewData())
+		r.gate.Lock()
+		view := r.viewLocked()
+		changes := r.security.changes
+		r.security.changes = nil
+		r.gate.Unlock()
+		r.notify("room", view)
+		for _, event := range changes {
+			// Block from activation, start the bounded playback wait at
+			// dispatch. Never hold the admission gate while writing IPC.
+			r.gate.Lock()
+			if r.ctx.Err() != nil {
+				r.gate.Unlock()
+				return
+			}
+			if event["eventId"] == r.security.warning {
+				r.security.waitUntil = ticks() + 300
+			}
+			r.gate.Unlock()
+			r.notify("securityChanged", event)
+		}
 	}
 }

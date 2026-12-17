@@ -38,8 +38,8 @@ func TestWaitingVoiceControl(t *testing.T) {
 				st := a.state()
 				var answers []group.ReportResult
 				for _, p := range abc {
-					p.post("/room/group/report", roomReport(st, p, d, trustResult(d, 1, "trusted")), 200)
-					answers = append(answers, trustResult(p, 1, "missing"))
+					p.post("/room/group/report", roomReport(st, p, d, eligibilityResult(d, 1, "eligible")), 200)
+					answers = append(answers, eligibilityResult(p, 1, "unavailable"))
 				}
 				d.post("/room/group/report", roomReport(st, d, d, answers...), 200)
 			}
@@ -59,8 +59,8 @@ func TestWaitingVoiceControl(t *testing.T) {
 				}
 				if name == "waiting" {
 					requireWaitingOnly(t, d, round, id)
-					if len(st.Waiting) != 1 || st.Waiting[0].Entry != d.entry || st.Waiting[0].Status != "verification" {
-						t.Fatal("lost the original unverified request")
+					if len(st.Waiting) != 1 || st.Waiting[0].Entry != d.entry || st.Waiting[0].Status != "checking" {
+						t.Fatal("lost the original request awaiting authorization")
 					}
 				} else if len(st.Waiting) != 0 {
 					t.Fatal("unexpected reservation in the control")

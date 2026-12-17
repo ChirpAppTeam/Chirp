@@ -100,7 +100,7 @@ internal static class DesktopText
         if (split <= 0 || split == link.Length - 1) return null;
         var address = link[..split];
         if (address.EndsWith('/')) address = address[..^1];
-        return address is "chirp://connect" or "chirp://pair" or "chirp://verify" ? address + link[split..] : null;
+        return address is "chirp://connect" or "chirp://pair" ? address + link[split..] : null;
     }
 
     internal static bool English(int choice, IEnumerable<string> preferred)
@@ -140,7 +140,7 @@ internal static class DesktopText
 
     internal static bool ValidLabel(string value)
     {
-        if (value.Length == 0 || value.Trim() != value || Encoding.UTF8.GetByteCount(value) > 64) return false;
+        if (value.Length == 0 || value.Trim() != value || value.EnumerateRunes().Count() > 80) return false;
         var visible = false;
         foreach (var rune in value.EnumerateRunes())
         {
@@ -158,25 +158,32 @@ internal static class DesktopText
         && text.EnumerateRunes().Count() <= 80 && !text.EnumerateRunes().Any(Rune.IsControl);
     internal static bool CertificateDue(bool admin, long expiry, long now) =>
         admin && expiry > now && expiry - now <= 30 * 86400;
-    internal static string LimitName(string text)
-    {
-        int length = 0, count = 0;
-        foreach (var rune in text.EnumerateRunes())
-        {
-            if (++count > 80) break;
-            length += rune.Utf16SequenceLength;
-        }
-        return length == text.Length ? text : text[..length];
-    }
 }
 
 internal sealed class RoomPresence
 {
     private HashSet<string>? peers;
     private bool rebaseline;
+    private long pendingRevision, joinDeadline;
 
-    internal void Resynchronize() => rebaseline = peers is not null;
-    internal void Reset() { peers = null; rebaseline = false; }
+    internal void CancelPending() => pendingRevision = 0;
+    internal void Resynchronize() { CancelPending(); rebaseline = peers is not null; }
+    internal void Reset() { CancelPending(); peers = null; rebaseline = false; }
+    internal IEnumerable<(bool Joined, long Deadline)> Confirm(JsonNode? call, RoomHistory history, long now)
+    {
+        var revision = call?["security"].Num("rosterRevision") ?? 0;
+        var sounds = Confirm(call.Rows("peers").Select(p => p.Str("id")), call.Str("entry"));
+        if (sounds.Contains(false)) yield return (false, now + 3000);
+        if (sounds.Contains(true))
+        {
+            pendingRevision = revision;
+            joinDeadline = now + 3000;
+        }
+        if (pendingRevision != revision || history.JoinReplaced || now >= joinDeadline) CancelPending();
+        if (pendingRevision == 0 || history.AwaitingGrade) yield break;
+        CancelPending();
+        yield return (true, joinDeadline);
+    }
     internal List<bool> Confirm(IEnumerable<string> identities, string self)
     {
         var next = identities.ToHashSet(StringComparer.Ordinal);

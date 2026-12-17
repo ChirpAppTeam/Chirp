@@ -41,6 +41,7 @@ type Place struct {
 	Entry            string `cbor:"entry_id"`
 	Account          string `cbor:"account"`
 	Device           []byte `cbor:"device"`
+	Platform         string `cbor:"platform,omitempty"` // Display hint from the room stream, outside the identity.
 	Admitted         bool   `cbor:"admitted"`
 	Login            string `cbor:"-"`
 	Fingerprint      []byte `cbor:"-"` // Full certificate digest, never a substitute for the client's own check.

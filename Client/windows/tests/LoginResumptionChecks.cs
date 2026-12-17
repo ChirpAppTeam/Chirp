@@ -9,12 +9,15 @@ internal static class LoginResumptionChecks
 
     public static void CheckKeyDeletion()
     {
-        var storage = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
-        var other = storage + "-other";
+        var sandbox = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "Windows");
+        var storage = Path.Combine(sandbox, "RoomSecurityV1");
+        var other = Path.Combine(sandbox, "V6");
         var provider = CngProvider.MicrosoftSoftwareKeyStorageProvider;
         var parameters = new CngKeyCreationParameters { Provider = provider };
         var name = WindowsHelloLoginKey.KeyName(storage);
         var otherName = WindowsHelloLoginKey.KeyName(other);
+        if (name == otherName || !name.Contains("//Login-RoomSecurityV1-"))
+            throw new Exception("Hello profile namespace drift");
         var target = new WindowsHelloLoginKey(storage);
         using (CngKey.Create(CngAlgorithm.Rsa, name, parameters)) { }
         try
