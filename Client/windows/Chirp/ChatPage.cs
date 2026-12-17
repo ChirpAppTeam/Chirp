@@ -278,7 +278,9 @@ public sealed partial class MainPage
                 CodeField(T("完整指纹", "Full fingerprint"), person.Str("fingerprint")));
             var name = MemberName(person);
             var fingerprint = Short(person.Str("fingerprint"));
-            var header = Line(Caption(name, fingerprint, 15), Portrait(person, 32));
+            if (person.Str("trust") is "seen" or "verified" or "newDevice")
+                fingerprint += " · " + DeviceDescription(person);
+            var header = Line(Caption(name, fingerprint, 15), Portrait(person, 32), PlatformBadge(person, compact: true));
             panel.Children.Add(Disclosure(header, info, name + " · " + fingerprint));
         }
         if (panel.Children.Count == 0) panel.Children.Add(Secondary(T("这条消息只有你能看到，后来加入的成员无法补读。", "Only you can see this message. People who join later won't receive it.")));
@@ -394,7 +396,6 @@ public sealed partial class MainPage
         var snapshot = row.Snapshot;
         var continuation = chat.IsContinuation(row);
         var who = row.Own ? T("我", "You") : snapshot["author"] is { } sender ? MemberName(sender) : snapshot.Str("name");
-        if (!row.Own && snapshot["author"].Str("fingerprint") is { Length: > 0 } fp) who += "  ·  " + Short(fp);
         var time = DateTimeOffset.FromUnixTimeMilliseconds(snapshot.Num("sentAt")).ToLocalTime().ToString("HH:mm", DisplayCulture);
         var when = row.Status switch
         {
@@ -402,16 +403,7 @@ public sealed partial class MainPage
             ChatTimeline.Delivery.Failed => T("未确认发送", "Unconfirmed"),
             _ => time
         };
-        var info = Tool("\uE946", T("发送时的设备", "Devices at send time"), () =>
-        {
-            var panel = RecipientPanel(snapshot.Rows("audience"));
-            panel.Children.Insert(0, Heading(T("接收范围", "Recipients"), 16));
-            if (snapshot["author"] is { } author) panel.Children.Insert(0, DeviceIdentity(author));
-            return ReadInCall(T("发送时的设备", "Devices at send time"), panel);
-        });
-        Identify(info, $"ChatDevices{row.Sequence}");
-        info.Width = info.MinHeight = info.Height = 28;
-        info.Content = Glyph("\uE946", 14);
+        var info = Identify(MemberInfoButton(snapshot.Str("sender"), who, snapshot), $"ChatDevices{row.Sequence}");
         var body = Stack();
         bool onColor = row.Own && row.File == null && row.Status != ChatTimeline.Delivery.Failed;
         if (row.File != null) body.Children.Add(FileCard(row));
@@ -475,10 +467,13 @@ public sealed partial class MainPage
         }
         else
         {
-            var byline = row.Status == ChatTimeline.Delivery.Failed
-                ? Text(who + "   ·   " + when, 13, "ChirpDanger")
-                : Secondary(who + "   ·   " + when);
-            var header = Line(byline, row.Own ? null : Portrait(snapshot["author"], 28), info);
+            var byline = Text(who);
+            byline.MaxLines = 1;
+            byline.TextTrimming = TextTrimming.CharacterEllipsis;
+            var stamp = row.Status == ChatTimeline.Delivery.Failed ? Text(when, 12, "ChirpDanger") : Secondary(when, 12);
+            var details = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Children = { info, stamp } };
+            if (!row.Own) details.Children.Insert(0, PlatformBadge(snapshot["author"], compact: true));
+            var header = Line(byline, row.Own ? null : Portrait(snapshot["author"], 28), details);
             header.ColumnSpacing = 8;
             header.HorizontalAlignment = row.Own ? HorizontalAlignment.Right : HorizontalAlignment.Left;
             message = Stack(header, bubble);

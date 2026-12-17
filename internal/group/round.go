@@ -12,6 +12,7 @@ import (
 
 type material struct {
 	offer                      [][]byte
+	trust                      [][]byte
 	pkg, consent, ready        []byte
 	consented, built, accepted bool
 }
@@ -119,16 +120,20 @@ func validChat(e string, a *active, wire []byte) bool {
 	return true
 }
 
-func (c *candidate) inbox(to string, ready bool) ([]byte, error) {
+func (c *candidate) inbox(to string, ready bool) (Readies, error) {
 	slot := slices.IndexFunc(c.members, func(p store.Place) bool { return p.Entry == to })
 	if slot < 0 {
-		return nil, store.ErrDenied
+		return Readies{}, store.ErrDenied
 	}
-	out := make([]byte, 0, 32*(len(c.members)-1))
+	count := len(c.members) - 1
+	out := Readies{Data: make([]byte, 0, 32*count)}
+	if ready {
+		out.TrustBoxes = make([][]byte, 0, count)
+	}
 	for i, p := range c.members {
 		m := c.rows[p.Entry]
 		if m == nil || (!ready && !m.consented) || (ready && !m.built) {
-			return nil, store.ErrConflict
+			return Readies{}, store.ErrConflict
 		}
 		if i == slot {
 			continue
@@ -140,12 +145,13 @@ func (c *candidate) inbox(to string, ready bool) ([]byte, error) {
 		row := m.consent
 		if ready {
 			row = m.ready
+			out.TrustBoxes = append(out.TrustBoxes, bytes.Clone(m.trust[j]))
 		}
-		out = append(out, row[32*j:32*j+32]...)
+		out.Data = append(out.Data, row[32*j:32*j+32]...)
 	}
 	return out, nil
 }
-func (c *candidate) handle(op string, q Request, r *room) (any, error) {
+func (c *candidate) handle(op string, q ReportRequest, r *room) (any, error) {
 	e := q.Entry
 	me := c.rows[e]
 	creator := e == c.members[0].Entry
@@ -206,7 +212,8 @@ func (c *candidate) handle(op string, q Request, r *room) (any, error) {
 		}
 		stage = consentedStage
 	case "consents":
-		return c.inbox(e, false)
+		inbox, err := c.inbox(e, false)
+		return inbox.Data, err
 	case "packages":
 		if !creator {
 			return nil, store.ErrDenied
@@ -244,18 +251,28 @@ func (c *candidate) handle(op string, q Request, r *room) (any, error) {
 		}
 		return c.welcome, nil
 	case "ready":
-		if !c.published || me.built {
+		if !c.published || me == nil {
 			return nil, store.ErrConflict
 		}
-		if len(q.Hash) != 48 || len(q.Data) != 32*(n-1) {
+		if len(q.Hash) != 48 || len(q.Data) != 32*(n-1) || !validTrustBoxes(q.TrustBoxes, n-1, candidateBoxSize) {
 			return nil, store.ErrInvalid
 		}
 		if c.hash == nil {
-			c.hash = q.Hash
+			c.hash = bytes.Clone(q.Hash)
 		} else if !bytes.Equal(c.hash, q.Hash) {
 			return nil, store.ErrConflict
 		}
-		me.ready = q.Data
+		if me.built {
+			if !bytes.Equal(me.ready, q.Data) || !slices.EqualFunc(me.trust, q.TrustBoxes, bytes.Equal) {
+				return nil, store.ErrConflict
+			}
+			return nil, nil // Lost reply. Do not advance readiness or renew the build.
+		}
+		me.ready = bytes.Clone(q.Data)
+		me.trust = make([][]byte, len(q.TrustBoxes))
+		for i, box := range q.TrustBoxes {
+			me.trust[i] = bytes.Clone(box)
+		}
 		me.built = true
 		c.readyCount++
 		c.progress = time.Now()

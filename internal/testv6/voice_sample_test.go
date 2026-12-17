@@ -17,7 +17,7 @@ import (
 // transcript. Rust reconstructs the pair from the flights and joins the
 // Welcome as a recipient. Never print or persist the pipe contents.
 func verifyVoiceSample(t *testing.T, raw []byte) {
-	var v [10][]byte
+	var v [11][]byte
 	unpackInto(t, raw, &v)
 	defer func() {
 		for _, b := range v {
@@ -35,7 +35,17 @@ func verifyVoiceSample(t *testing.T, raw []byte) {
 	}
 	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
 	hash := func(parts ...[]byte) []byte { h := sha512.Sum384(join(parts...)); return h[:] }
-	intent := hash([]byte("chirp-v6-intent-voice-tree-v1"), hash(v[0]), s, must(enc.Marshal(fingerprints)), v[1])
+	var members [10][4][]byte
+	unpackInto(t, v[10], &members)
+	for i, row := range members {
+		equal(t, row[0], roster[i][0])
+		equal(t, row[2], roster[i][1])
+		equal(t, row[3], roster[i][2])
+	}
+	site := []any{"chirp-room-security-v1", ctx[1], ctx[2], ctx[3], ctx[4]}
+	target := []any{"add", nil, 11}
+	binding := hash(pack("round", site, ctx[5], target, members, hash(v[0])))
+	intent := hash([]byte("chirp-room-security-v1/intent"), binding, s, must(enc.Marshal(fingerprints)), v[1])
 	c := hash([]byte("chirp-v6-confirmation"), intent, v[2])
 	tag := func(domain string, digest, want []byte) {
 		h := hmac.New(sha512.New384, v[3])

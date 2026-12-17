@@ -18,10 +18,11 @@ public sealed partial class MainPage : Page
     private string LocalTime(long seconds) => seconds is > 0 and <= 253402300799 ?
         DateTimeOffset.FromUnixTimeSeconds(seconds).ToLocalTime().ToString("g", DisplayCulture) : "—";
     private string T(string zh, string en) => english ? en : zh;
-    internal string TrayExitLabel => T("退出 Chirp", "Exit Chirp");
     internal string TrayOpenLabel => T("打开 Chirp", "Open Chirp");
-    internal string TrayMuteLabel => T("麦克风静音", "Mute microphone");
-    internal bool CanMute => call is not null && !call.Bool("muted");
+    internal string TrayExitLabel => T("退出 Chirp", "Exit Chirp");
+    internal string TrayStatus => "Chirp" + (!Online || call == null ? "" :
+        MicLive && !audio.Listen ? T(" · 麦克风已开，未收听", " · Mic on, not listening") :
+        CanMute && !MicLive ? MicPendingText : "");
     private readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     private JsonNode? state, me, lobby, directory, call;
     private string section = "", pendingCallback = "";
@@ -65,13 +66,13 @@ public sealed partial class MainPage : Page
         ScanSite.Click += async (_, _) => await ImportSiteQr(CameraCode);
         OpenSiteImage.Click += async (_, _) => await ImportSiteQr(ImageCode);
         WorkspaceIdentity.Click += (_, _) => Navigate("profile");
+        Invitation.CloseButtonClick += (_, _) => DispatcherQueue.TryEnqueue(() => UpdateInvitations());
         ReturnCall.Click += (_, _) => Navigate("stage");
         clock.Tick += (_, _) => Tick();
         activityClock.Tick += (_, _) =>
         {
             if (roomDialog == null) RefreshRotation(AudioService.Now);
-            foreach (var seat in seats.Values)
-                if (seat.Member) ShowActivity(seat, false);
+            foreach (var seat in seats.Values) ShowActivity(seat, false);
         };
     }
 
@@ -99,11 +100,10 @@ public sealed partial class MainPage : Page
             host.Children.Add(ReturnCall);
         }
         var compact = !Nav.IsPaneOpen && !inline;
-        ReturnCall.Margin = inline ? new Thickness(12, 4, 12, 8) : new Thickness(8, 0, 8, 6);
+        // Clear the navigation toggle and its focus ring when the pane is hidden.
+        ReturnCall.Margin = inline ? new Thickness(12, 48 - Owner.CaptionHeight, 12, 8) : new Thickness(8, 0, 8, 6);
         ReturnCall.Padding = compact ? new Thickness(10, 0, 10, 0) : new Thickness(12, 8, 12, 8);
-        ReturnDetails.Visibility = Visible(!compact);
-        ReturnRoom.Visibility = Visible(!inline);
-        UpdateReturnCall();
+        ReturnLabel.Visibility = Visible(!compact);
     }
 
     private void FitWelcome()
@@ -158,6 +158,7 @@ public sealed partial class MainPage : Page
     {
         english = DesktopText.English(DesktopStorage.GetInt("language", 0), Windows.System.UserProfile.GlobalizationPreferences.Languages);
         Language = english ? "en-US" : "zh-Hans";
+        Owner.SetPreviewCaption(T("已隐藏窗口内容", "Preview hidden"));
         if (XamlRoot?.Content is FrameworkElement root) root.Language = Language;
         ApplyTheme();
         BrandLine.Text = T("为你的声音加一把锁。", "A lock for your voice.");
@@ -170,6 +171,8 @@ public sealed partial class MainPage : Page
         WelcomeSettings.Content = Line(new TextBlock { Text = settings, VerticalAlignment = VerticalAlignment.Center }, Glyph("\uE713", 15));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(WelcomeSettings, settings);
         RoomsItem.Content = T("房间", "Rooms");
+        ReturnLabel.Text = T("返回房间", "Return to room");
+        Label(ReturnCall, ReturnLabel.Text);
         FriendsItem.Content = T("好友", "Friends");
         AdminItem.Content = T("空间管理", "Administration");
         ProfileItem.Content = T("我的账号", "My account");
@@ -265,12 +268,19 @@ public sealed partial class MainPage : Page
                     directory = SessionOrder.Latest(directory, value); FriendsUpdated(); break;
                 case "verification": VerificationEvent(value); break;
                 case "room" when Online: UpdateCall(value); break;
+                case "securityChanged" when Online && Entry != "" && value.Str("entry") == Entry:
+                    if (roomHistory.TakeChange(call, value) is { } change) SecurityChanged(change);
+                    break;
                 case "chat" when Online && Entry != "" && value.Str("entry") == Entry: AppendMessage(value!); break;
                 case "cacheCleared" when Online && Entry != "" && value.Str("entry") == Entry: CacheCleared(); break;
                 case "file" when Online && Entry != "" && value.Str("entry") == Entry: TransferUpdated(value!); break;
-                case "left" when call != null && value.Str("entry") == Entry:
-                    EndCall();
-                    if (value.Str("reason").Length > 0) Notice(Error(value.Str("reason")), InfoBarSeverity.Warning);
+                case "left" when value.Str("entry") != "" &&
+                    (value.Str("entry") == Entry || value.Str("entry") == joining?.Entry):
+                    if (value.Str("entry") == Entry) EndCall();
+                    else if (joining is { } ended) ClearAttempt(ended);
+                    if (value.Str("reason") is { Length: > 0 } reason)
+                        Notice(Error(reason), reason is "TRUST_REPORT_INVALID" or
+                            "IDENTITY_CHANGED" or "IDENTITY_BLACKLISTED" or "AUTHORIZATION_STALE" ? InfoBarSeverity.Error : InfoBarSeverity.Warning);
                     break;
                 case "warning": Notice(Error(value.Str("error")), InfoBarSeverity.Warning); break;
             }
@@ -342,7 +352,7 @@ public sealed partial class MainPage : Page
         AdminItem.Visibility = Visible(Online && me.Bool("admin"));
         UpdateAccountBadges();
         FitNavigation();
-        if (!Online) { ServiceNotice.IsOpen = Invitation.IsOpen = false; FriendsItem.InfoBadge = null; return; }
+        if (!Online) { ServiceNotice.IsOpen = Invitation.IsOpen = false; return; }
         if (call != null) UpdateDock();
         UpdateNotices();
     }
@@ -425,6 +435,7 @@ public sealed partial class MainPage : Page
             };
         }
         finally { changingPage = false; }
+        if (call != null) UpdateInvitations();
         FitNavigation();
         if (changed) Reveal(Surface);
         UpdateActivityTimer();
@@ -438,7 +449,6 @@ public sealed partial class MainPage : Page
         if (!Online) return;
         UpdateAccountBadges();
         if (call != null) TickCall();
-        if (section == "friends") RefreshRoomVerifications();
         if (validDirectoryUntil > 0 && AudioService.Now >= validDirectoryUntil) { validDirectoryUntil = 0; RefreshContacts(true); }
         if (AudioService.Now >= nextRefresh && !statusBusy)
         {
@@ -476,6 +486,7 @@ public sealed partial class MainPage : Page
         EntryNotice.ActionButton = null;
         InterruptUnlock();
         CancelVerificationUI();
+        invitationAlerts.Reset();
         Dialogs.Dismiss(XamlRoot);
         Banner.IsOpen = Invitation.IsOpen = ServiceNotice.IsOpen = LinkNotice.IsOpen = false;
         LinkNotice.ActionButton = null;

@@ -68,13 +68,12 @@ public sealed partial class MainPage
             Show(T("声音已暂停", "Audio paused"),
                 T("恢复后麦克风会保持静音。", "Your microphone will stay muted when audio resumes."),
                 "resume", T("恢复声音", "Resume audio"), ResumeAudio);
-        else if (mayCapture && !call.Bool("muted") && !audio.Listen)
+        else if (MicLive && !audio.Listen)
             Show(T("麦克风仍然开启", "Your microphone is still on"),
-                T("你已停止收听，其他成员仍可能听到你的声音。", "You stopped listening. Others may still hear you."),
-                "mute", T("静音", "Mute"), () => { MuteLocally(); UpdateDock(); return Task.CompletedTask; });
+                T("你已停止收听，其他成员仍可能听到你的声音。", "You stopped listening. Others may still hear you."));
         else if (readiness.Recovering)
-            Show(T("正在恢复语音", "Restoring audio"), mayCapture ?
-                T("麦克风已开。许可恢复后将继续发送。", "Your microphone is on. Sending will resume when permitted.") :
+            Show(T("正在恢复语音", "Restoring audio"), CanMute ?
+                T("当前未发送。语音就绪后将恢复开麦，可随时取消。", "Sending paused. Your mic will resume when ready. You can cancel now.") :
                 T("正在等待新的通话许可。", "Waiting for a fresh call permit."));
         else if (HasPermit && audio.Listen && !audio.Playing && (readiness.Started || readiness.Delayed))
             Show(T("扬声器尚未就绪", "Speakers unavailable"),

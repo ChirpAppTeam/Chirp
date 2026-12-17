@@ -10,12 +10,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpapi"
 )
 
 var systemVersion string // Numeric Windows release only, initialized before logging starts.
 
 func logEnvironment() obj {
-	info := obj{"platform": runtime.GOOS, "app_version": "2026.12.16", "app_build": 8, "protocol": 6}
+	info := obj{"platform": runtime.GOOS, "app_version": "2026.12.17", "app_build": 6, "protocol": 6, "profile": httpapi.ApplicationProfile}
 	if systemVersion != "" {
 		info["os_version"] = systemVersion
 	}
@@ -39,8 +41,10 @@ var logActions = map[string]logOp{
 	"retryAudio": {"call", "retryAudio"}, "setHello": {"settings", "loginProtection"},
 	"cancelIdentity": {"identity", "cancelSetup"}, "requestAgain": {"identity", "reapply"},
 	"discardPending": {"identity", "discardPending"}, "review": {"identity", "reviewDevice"},
+	"trustUsage": {"identity", "trustUsage"}, "previewForget": {"identity", "previewForget"}, "forgetSeen": {"identity", "forgetSeen"},
 	"cancelSAS": {"identity", "cancelVerification"}, "devices": {"account", "devices"},
-	"challenge": {"account", "reviewAdministration"}, "cancelChallenge": {"account", "cancelAdministration"},
+	"mismatchSAS": {"identity", "rejectVerification"},
+	"challenge":   {"account", "reviewAdministration"}, "cancelChallenge": {"account", "cancelAdministration"},
 	"admin": {"account", "administrationList"}, "lock": {"account", "lock"},
 	"retryClock": {"network", "retryClock"}, "cancelPlan": {"room", "cancelEntry"},
 }

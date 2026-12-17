@@ -51,12 +51,23 @@ func (r *admission) watchExpiry() {
 		}
 		r.gate.Lock()
 		left, err := r.timeLeft()
+		now := ticks()
+		refresh := r.security.expires > 0 && r.security.expires <= now
+		if refresh {
+			r.security.setExpiry(now)
+		}
+		if r.security.expires > now {
+			left = min(left, r.security.expires-now)
+		}
 		if err != nil {
 			r.stop(err)
 		}
 		r.gate.Unlock()
 		if err != nil {
 			return
+		}
+		if refresh {
+			r.requestView()
 		}
 		// Also notice changes to the signed authorization's wall-clock
 		// bound, including after returning from system sleep.
@@ -80,5 +91,8 @@ func (r *admission) suspendSending(keep bool) error {
 	}
 	r.revision++
 	r.rearmExpiry()
+	if err := r.applyIntent(); err != nil {
+		return err
+	}
 	return r.l.t.core.run(suspend, key(r.live.name), []byte{flag(keep)})
 }

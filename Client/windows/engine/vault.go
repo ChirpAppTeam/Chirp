@@ -43,7 +43,10 @@ func (d *device) wipe() {
 	}
 }
 
+const vaultName = "identities.room-security-v1"
+
 type account struct {
+	LocalUnverified map[string]string // Active device only. Peer device ID to certificate fingerprint.
 	Active, Pending *device
 	Version         int64
 	SyncDigest      []byte
@@ -148,11 +151,16 @@ func readDB(b []byte) (*database, error) {
 		}
 	}
 	for slot, a := range d.Accounts {
-		scope, _, ok := strings.Cut(slot, "/")
+		scope, owner, ok := strings.Cut(slot, "/")
 		s, known := d.Sites[scope]
-		if !ok || !known || s.scope() != scope || a == nil || a.Version < 0 || a.Version > 0 && len(a.SyncDigest) != 48 ||
+		if !ok || !known || key(owner) == nil || s.scope() != scope || a == nil || a.Version < 0 || a.Version == 0 && a.SyncDigest != nil || a.Version > 0 && len(a.SyncDigest) != 48 ||
 			a.Active != nil && a.Pending != nil && bytes.Equal(a.Active.ID, a.Pending.ID) {
 			return nil, storeError
+		}
+		for id, fingerprint := range a.LocalUnverified {
+			if a.Active == nil || key(id) == nil || unhex(fingerprint, 48) == nil {
+				return nil, storeError
+			}
 		}
 		for _, dev := range []*device{a.Active, a.Pending} {
 			if dev != nil && dev.Correctable && (dev != a.Pending || dev.Kind != "register" || !dev.Confirmed || key(dev.Request) == nil) {
@@ -172,7 +180,7 @@ func loadVault(dir string, protect protection) (*vault, error) {
 	if os.MkdirAll(dir, 0700) != nil {
 		return nil, storeError
 	}
-	v := &vault{path: filepath.Join(dir, "identities.v6"), protect: protect}
+	v := &vault{path: filepath.Join(dir, vaultName), protect: protect}
 	f, e := os.Open(v.path)
 	if os.IsNotExist(e) {
 		v.db = emptyDB()

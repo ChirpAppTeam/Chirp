@@ -175,8 +175,20 @@ impl Members {
         self.entries
             .iter()
             .copied()
-            .zip(self.devices.iter().map(|d| (d.device, d.fingerprint)))
+            .zip(self.devices.iter().map(Identity::from))
             .collect()
+    }
+    fn target(&self) -> Result<Target> {
+        reports::Target::parse(&decode(&array(["add".into(), V::Null, 11.into()]))?)
+    }
+    fn members(&self) -> V {
+        V::Array(
+            self.entries
+                .iter()
+                .zip(&self.devices)
+                .map(|(e, d)| V::Array(vec![b(e), b(d.account), b(d.device), b(d.fingerprint)]))
+                .collect(),
+        )
     }
     fn join_input(&self) -> Vec<u8> {
         let rows = self
@@ -214,7 +226,8 @@ impl Members {
                 let mut r = Room::new(ROOM_ID, self.session, self.entries[i], d.clone()).unwrap();
                 r.media.auth_begin().unwrap();
                 r.media.auth_finish(600000).unwrap();
-                r.start(self.round, self.roster()).unwrap();
+                r.start(self.round, self.roster(), self.target().unwrap())
+                    .unwrap();
                 r
             })
             .collect()
@@ -268,8 +281,7 @@ fn install(r: &mut Room, peer: &Device, entry: Id, send: Key, recv: Key, f: &Fli
             .insert(
                 entry,
                 Link {
-                    device: peer.device,
-                    fingerprint: peer.fingerprint,
+                    identity: Identity::from(peer),
                     pair: Box::new(Pair { send, recv }),
                     connect,
                     finish,
@@ -374,6 +386,8 @@ struct Transcript {
     file_ciphertext: Vec<u8>,
     voice: Vec<u8>,
     progress: Vec<u8>,
+    candidate_box: Vec<u8>,
+    active_box: Vec<u8>,
     // A cooperating joiner retains its own one-use MLS decryption state.
     join_state: HashMap<Vec<u8>, Vec<u8>>,
 }
@@ -609,7 +623,7 @@ fn record(
     // to this session, while consent and confirmation bind the new round.
     m.round = random()?;
     for r in &mut rooms {
-        r.start(m.round, m.roster())?;
+        r.start(m.round, m.roster(), m.target()?)?;
     }
     let mut offers = vec![];
     let mut packages = vec![];
@@ -664,6 +678,22 @@ fn record(
         check(bytes(h)?, &confirmation)?;
         ready.push(bytes(t)?.to_vec())
     }
+    let mut matrix = vec![];
+    for r in &mut rooms {
+        r.media.reports(|ledger, now| ledger.set(m.round, 0, now))?;
+        matrix.push(decode(&r.trust_ready()?)?);
+    }
+    let candidate_box = bytes(&matrix[0].as_array().ok_or(INVALID)?[0])?.to_vec();
+    let boxes = |to: usize| {
+        array(
+            matrix
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != to)
+                .map(|(from, row)| row.as_array().unwrap()[to - usize::from(from < to)].clone())
+                .collect::<Vec<_>>(),
+        )
+    };
     if live.is_some() {
         let original = inbox(&ready, VERIFIER);
         // Substitute each genuine tag for another recipient into the
@@ -673,21 +703,27 @@ fn record(
             let src = 32 * (i - usize::from(i > VICTIM));
             let dst = 32 * (VICTIM - usize::from(VERIFIER < VICTIM));
             wrong[dst..dst + 32].copy_from_slice(&ready[VICTIM][src..src + 32]);
-            if rooms[VERIFIER].verify_ready(&confirmation, &wrong).is_ok() {
+            if rooms[VERIFIER]
+                .verify_ready(&confirmation, &wrong, &boxes(VERIFIER))
+                .is_ok()
+            {
                 return Err(AUTH);
             }
         }
     }
     for (i, r) in rooms.iter_mut().enumerate() {
-        r.verify_ready(&confirmation, &inbox(&ready, i))?;
+        r.verify_ready(&confirmation, &inbox(&ready, i), &boxes(i))?;
+        r.trust_check()?;
+        r.begin_switch()?;
         r.activate(&confirmation, &inbox(&ready, i), 0)?
     }
     // The same production state machine generates a frame and a progress
     // report for the independent Go calculation. All identities are synthetic.
     let media = &rooms[0].media;
     let first = decode(&media.begin(m.round, 0)?)?;
-    let [ticket, empty] = fields(&first)?;
-    media.finish(m.round, id(ticket)?, 3000, 1000, empty)?;
+    let [ticket, empty, first_trust] = fields(&first)?;
+    let active_box = bytes(&first_trust.as_array().ok_or(INVALID)?[0])?.to_vec();
+    media.finish_permit(m.round, id(ticket)?, 3000, 1000, empty, empty)?;
     media.intent(true, false)?;
     let tx = media.bind(m.entries[0], true)?;
     let mut voice = vec![0; 33];
@@ -698,7 +734,7 @@ fn record(
         return Err(AUTH);
     }
     let next = decode(&media.begin(m.round, 2)?)?;
-    let [_, boxes] = fields(&next)?;
+    let [_, boxes, _] = fields(&next)?;
     let progress = bytes(&boxes.as_array().ok_or(INVALID)?[0])?.to_vec();
     let (descriptor, file_ciphertext) = sample_file(
         &m.file_context(site, VICTIM),
@@ -742,6 +778,8 @@ fn record(
         file_ciphertext,
         voice,
         progress,
+        candidate_box,
+        active_box,
         join_state,
     })
 }
@@ -937,9 +975,24 @@ fn review(
             .map(|d| b(d.fingerprint))
             .collect::<Vec<_>>(),
     );
+    let s = V::Array(vec![
+        "chirp-room-security-v1".into(),
+        b(site.sid),
+        site.origin.as_str().into(),
+        ROOM_ID.into(),
+        b(m.session),
+    ]);
+    let binding = hash(&[&array([
+        "round".into(),
+        s.clone(),
+        b(m.round),
+        m.target()?.value(),
+        m.members(),
+        b(m.join()),
+    ])]);
     let intent = hash(&[
-        b"chirp-v6-intent-voice-tree-v1",
-        &m.join(),
+        b"chirp-room-security-v1/intent",
+        &binding,
         &m.entries[0],
         &roster,
         &t.offers,
@@ -1022,6 +1075,42 @@ fn review(
             .map_err(|_| AUTH)?;
         Ok(Zeroizing::new(fixed(key.as_ref())?))
     };
+    // The independent recipient reconstructed the directional secret from
+    // the three flights and joined the Welcome from its saved state. Check
+    // both reports without calling the production report codec or exporting
+    // any verification key from the standalone reviewer.
+    let salt = export("chirp-room-security-v1/trust", &confirmation)?;
+    for (phase, seq, wire) in [
+        ("candidate", 0u64, &t.candidate_box),
+        ("active", 1, &t.active_box),
+    ] {
+        let x = V::Array(vec![
+            s.clone(),
+            b(binding),
+            b(confirmation),
+            b(m.round),
+            phase.into(),
+            b(m.entries[0]),
+            b(m.entries[1]),
+        ]);
+        let key = derive::<32>(
+            salt.as_slice(),
+            pairs[&(0, 1)].as_slice(),
+            &array(["trust-key".into(), x.clone()]),
+        );
+        let aad = array(["trust-aad".into(), x, seq.into()]);
+        let mut iv = [0; 12];
+        iv[11] = seq as u8;
+        let ct = if seq == 0 {
+            wire.as_slice()
+        } else {
+            check(wire.get(..8).ok_or(INVALID)?, &seq.to_be_bytes())?;
+            &wire[8..]
+        };
+        let mut expected = vec![0; if seq == 0 { 10 } else { 18 }];
+        expected[7] = 1;
+        check(&open(key.as_slice(), iv, &aad, ct)?, &expected)?;
+    }
     if cross_check {
         // Only this standalone, synthetic, offline experiment has a reviewer
         // with retained join state. Pipe one fresh vector to Go in memory.
@@ -1042,6 +1131,7 @@ fn review(
             b(salt.as_ref()),
             b(t.voice.as_slice()),
             b(t.progress.as_slice()),
+            b(encode(&m.members())),
         ]));
         std::io::stdout().write_all(&sample).map_err(|_| STATE)?;
     }
@@ -1245,7 +1335,7 @@ fn experiment_inner() -> Result<()> {
         return Err(AUTH);
     }
     for record in [&real, &simulated] {
-        for i in 0..10 {
+        for i in 0..12 {
             let mut invalid = record.clone();
             let target = match i {
                 0 => &mut invalid.flights[0].m1,
@@ -1257,6 +1347,8 @@ fn experiment_inner() -> Result<()> {
                 6 => &mut invalid.ready[4],
                 7 => &mut invalid.chat[2],
                 8 => &mut invalid.offers,
+                9 => &mut invalid.candidate_box,
+                10 => &mut invalid.active_box,
                 _ => &mut invalid.file_ciphertext,
             };
             let last = target.last_mut().ok_or(INVALID)?;
@@ -1268,8 +1360,8 @@ fn experiment_inner() -> Result<()> {
     }
     eprintln!(
         "Both samples passed the same checks on 10 pinned bundles, 45 pqKK exchanges, 9 KeyPackages, \
-         90 consent MACs, 10 Welcome leaves, 90 ready MACs, 3 texts and 1 attachment. \
-         Simulation used public bundles only. Rejected 20/20 transcript mutations. \
+         90 consent MACs, 10 Welcome leaves, 90 ready MACs, both report phases, 3 texts and 1 attachment. \
+         Simulation used public bundles only. Rejected 24/24 transcript mutations. \
          Both Apple descriptors passed, including thumbnail and multi-record authentication. \
          These checks do not prove indistinguishability."
     );

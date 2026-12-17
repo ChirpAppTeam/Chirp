@@ -43,16 +43,14 @@ func exchange(t *testing.T, x, y *verification) {
 func verifyFriends(t *testing.T, a, b *login) {
 	t.Helper()
 	ctx := t.Context()
-	x, e := a.startFriend(ctx, friend{Account: b.own.Account, ID: b.own.ID, Hash: b.own.fingerprint()}, nil)
-	check(t, e)
-	inv, e := b.invitation(ctx, hx(x.id), friend{})
-	check(t, e)
-	y, e := b.startFriend(ctx, friend{Account: inv.Account, ID: inv.Device, Hash: inv.Fingerprint}, inv.ID)
-	check(t, e)
-	exchange(t, x, y)
+	x, y := sasPair(t, a, b)
+	left, right := beginRoomSAS(t, x, y)
+	finishRoomSAS(t, x, y, left, right)
+	check(t, y.leave(ctx))
+	check(t, x.leave(ctx))
 	check(t, a.refresh(ctx))
 	check(t, b.refresh(ctx))
-	if _, s := a.auth.Load().lookup(hx(b.user.Account), b.user.Device); s != "trusted" {
+	if p, s := a.auth.Load().eligibility(hx(b.user.Account), b.user.Device); s != "eligible" || !a.auth.Load().verified(p) {
 		t.Fatal("missing trust")
 	}
 }
@@ -70,9 +68,6 @@ func TestFriendAndPairing(t *testing.T) {
 	c, v := f.connect(t)
 	x, e := c.startDevice(ctx, v)
 	check(t, e)
-	if _, e = c.site.verifyLink(x.qr); e == nil {
-		t.Fatal("wrong QR purpose")
-	}
 	y, e := b.joinDevice(ctx, x.qr)
 	check(t, e)
 	exchange(t, x, y)
@@ -87,10 +82,10 @@ func TestFriendAndPairing(t *testing.T) {
 	}
 	check(t, l.revoke(ctx, hx(b.own.ID), hx(b.own.fingerprint())))
 	check(t, a.refresh(ctx))
-	if _, s := a.auth.Load().lookup(hx(b.own.Account), b.own.ID); s != "unavailable" {
+	if _, s := a.auth.Load().eligibility(hx(b.own.Account), b.own.ID); s != "blocked" {
 		t.Fatal("revoked peer still allowed")
 	}
-	if _, s := a.auth.Load().lookup(hx(b.own.Account), paired.ID); s != "missing" {
+	if p, s := a.auth.Load().eligibility(hx(b.own.Account), paired.ID); s != "eligible" || a.auth.Load().verified(p) {
 		t.Fatal("trust followed account")
 	}
 	check(t, l.editFriend(ctx, "remove", original, ""))
@@ -141,15 +136,16 @@ func TestRevokeNewlyPairedDeviceBeforeDirectoryRefresh(t *testing.T) {
 
 func TestDeclinedInvitationEndsVerification(t *testing.T) {
 	f := gateway(t)
-	ctx := t.Context()
 	a, _ := f.register(t, "Cove", nil)
 	b, _ := f.register(t, "Lake", a)
-	x, err := a.startFriend(ctx, friend{Account: b.own.Account}, nil)
-	check(t, err)
-	defer x.end(false)
-	check(t, b.t.post(ctx, "/sas/decline", obj{"id": x.id}, nil))
-	if _, err = x.next(ctx, "peer"); !errors.Is(err, failure("VERIFICATION_ENDED")) {
-		t.Fatal("declined invitation should end verification", err)
+	x, y := sasPair(t, a, b)
+	start := invoke(t, x.app, "startSAS", x.target(t, y))
+	decline := y.target(t, x)
+	decline.ID, decline.Action = start["id"].(string), "decline"
+	invoke(t, y.app, "startSAS", decline)
+	advanceSAS(t, x.app, "exchanging", false)
+	if x.event["error"] != string(verificationEnded) || x.app.sas != nil {
+		t.Fatal("declined invitation should end verification", x.event["error"])
 	}
 }
 

@@ -26,7 +26,7 @@ public partial class App : Application
         var activation = instance.GetActivatedEventArgs();
         // Subscribe before publishing the key so a second launch during startup is delivered.
         instance.Activated += (_, next) => dispatcher.TryEnqueue(() => Activate(next));
-        var target = AppInstance.FindOrRegisterForKey("Chirp");
+        var target = AppInstance.FindOrRegisterForKey("Chirp.RoomSecurityV1");
         if (!target.IsCurrent)
         {
             AllowSetForegroundWindow(target.ProcessId);

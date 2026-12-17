@@ -23,6 +23,69 @@ func cutoverWire(t *testing.T, value any) []byte {
 	return wire
 }
 
+func TestSoloReportArraysRequired(t *testing.T) {
+	a, _ := waitingClients(t, time.Minute, time.Minute)
+	a.reserve(true)
+	st := a.state()
+	round := st.Candidate
+	a.offer(round)
+	q := group.Request{Room: "friends", Entry: a.entry, Round: round}
+	a.op("consent", q, 200)
+	a.op("publish", q, 200)
+	q.Hash = make([]byte, 48)
+	a.op("ready", q, 400)
+	a.withBoxes("ready", q, nil, 400)
+	a.withBoxes("ready", q, [][]byte{make([]byte, 26)}, 400)
+	a.withBoxes("ready", q, [][]byte{}, 200)
+	a.withBoxes("ready", q, [][]byte{}, 200)
+	a.withBoxes("readies", group.Request{Round: round}, [][]byte{}, 400)
+	wire := a.op("readies", group.Request{Round: round}, 200)
+	if !bytes.Equal(wire, cutoverWire(t, map[string]any{"data": []byte{}, "trust_boxes": [][]byte{}})) {
+		t.Fatal("noncanonical solo inbox")
+	}
+	a.withBoxes("accept", q, [][]byte{}, 400)
+	a.op("accept", q, 200)
+	q.Hash, q.Session, q.AudioBoxes = nil, st.Session, &[][]byte{}
+	a.post("/room/group/permit", q, 400)
+	a.withBoxes("permit", q, nil, 400)
+	a.withBoxes("permit", q, permitBoxes(1, 1), 400)
+	var lease map[string]any
+	waitOK(t, httprequest.Decode(a.withBoxes("permit", q, [][]byte{}, 200), &lease))
+	for _, key := range []string{"audio_boxes", "trust_boxes"} {
+		if !bytes.Equal(cutoverWire(t, lease[key]), []byte{0x80}) {
+			t.Fatal("missing empty array", key)
+		}
+	}
+}
+
+func TestReportHTTPEnvelopeValidation(t *testing.T) {
+	a, d := waitingClients(t, time.Minute, time.Minute)
+	a.admit()
+	st, final := stageAddition(t, a, d)
+	q := final
+	q.Data = make([]byte, 32)
+	a.op("ready", q, 400)
+	for _, boxes := range [][][]byte{nil, {}, {nil}, {make([]byte, 25)}, {make([]byte, 27)}, permitBoxes(1, 1)} {
+		a.withBoxes("ready", q, boxes, 400)
+	}
+	a.withBoxes("ready", q, [][]byte{make([]byte, 26)}, 409)
+	d.op("accept", final, 200)
+	renew := group.Request{Room: "friends", Entry: a.entry, Session: st.Session, Round: q.Round, AudioBoxes: &[][]byte{nil}}
+	a.post("/room/group/permit", renew, 400)
+	for _, boxes := range [][][]byte{
+		nil, {}, {nil}, {make([]byte, 26)}, {make([]byte, 37)}, {make([]byte, 42)}, permitBoxes(1, 2),
+		{bytes.Repeat([]byte{1}, 41)}, {bytes.Repeat([]byte{1}, 43)},
+	} {
+		a.withBoxes("permit", renew, boxes, 400)
+	}
+	wrongPeer := renew
+	wrongPeer.Peer = d.entry
+	a.withBoxes("permit", wrongPeer, permitBoxes(1, 1), 400)
+	a.withBoxes("permit", renew, permitBoxes(1, 1), 200)
+	a.withBoxes("permit", renew, permitBoxes(1, 1), 200)
+	a.withBoxes("permit", renew, permitBoxes(2, 1), 409)
+}
+
 // Use distinct opaque rows to check routing through the HTTP handlers. Real
 // endpoint tag verification lives in testv6. Leave just the applicant's
 // final confirmation outstanding, even when that applicant is the creator.
@@ -31,11 +94,11 @@ func stageAddition(t *testing.T, people ...*waitingClient) (group.State, group.R
 	d := people[len(people)-1]
 	d.reserve(true)
 	st := d.state()
-	report := d.report(st, people[0], "trusted", 1)
+	report := d.report(st, people[0], "eligible", 1)
 	report.Results = nil
 	for _, p := range people[:len(people)-1] {
-		p.post("/room/group/report", p.report(st, d, "trusted", 1), 200)
-		report.Results = append(report.Results, d.report(st, p, "trusted", 1).Results...)
+		p.post("/room/group/report", p.report(st, d, "eligible", 1), 200)
+		report.Results = append(report.Results, d.report(st, p, "eligible", 1).Results...)
 	}
 	d.post("/room/group/report", report, 200)
 	st = people[0].state()
@@ -93,11 +156,30 @@ func stageAddition(t *testing.T, people ...*waitingClient) (group.State, group.R
 		}
 		return tags
 	}
+	boxes := func(tags []byte) [][]byte {
+		out := make([][]byte, 0, len(tags)/32)
+		for len(tags) > 0 {
+			out = append(out, bytes.Repeat([]byte{tags[0] ^ 0xff}, 26))
+			tags = tags[32:]
+		}
+		return out
+	}
 	read := func(op string, ready bool) {
 		for i, p := range target {
 			var got []byte
-			waitOK(t, httprequest.Decode(p.op(op, group.Request{Round: round}, 200), &got))
-			if !bytes.Equal(got, row(i, ready, true)) {
+			want := row(i, ready, true)
+			wire := p.op(op, group.Request{Round: round}, 200)
+			if ready {
+				var inbox group.Readies
+				waitOK(t, httprequest.Decode(wire, &inbox))
+				if !slices.EqualFunc(inbox.TrustBoxes, boxes(want), bytes.Equal) {
+					t.Fatal("wrong directed trust report")
+				}
+				got = inbox.Data
+			} else {
+				waitOK(t, httprequest.Decode(wire, &got))
+			}
+			if !bytes.Equal(got, want) {
 				t.Fatal("wrong directed tags", op)
 			}
 		}
@@ -114,13 +196,20 @@ func stageAddition(t *testing.T, people ...*waitingClient) (group.State, group.R
 	for i, p := range target {
 		q := final
 		q.Data = row(i, true, false)
+		trust := boxes(q.Data)
 		if i == len(target)-1 {
 			p.op("accept", final, 409)
 			p.op("readies", group.Request{Round: round}, 409)
-			p.op("ready", group.Request{Round: round, Hash: final.Hash, Data: q.Data[:len(q.Data)-32]}, 400)
-			p.op("ready", group.Request{Round: round, Hash: make([]byte, 48), Data: q.Data}, 409)
+			short := q
+			short.Data = q.Data[:len(q.Data)-32]
+			p.withBoxes("ready", short, trust, 400)
+			wrong := q
+			wrong.Hash = make([]byte, 48)
+			p.withBoxes("ready", wrong, trust, 409)
+			p.withBoxes("ready", q, trust[:len(trust)-1], 400)
 		}
-		p.op("ready", q, 200)
+		p.withBoxes("ready", q, trust, 200)
+		p.withBoxes("ready", q, trust, 200)
 	}
 	if !d.state().VerifyReady {
 		t.Fatal("unanimous ready did not open confirmation")
@@ -198,10 +287,45 @@ func TestAdditionOrderedCommit(t *testing.T) {
 			t.Fatal("session conflict claimed a replacement")
 		}
 		a.op("permit", group.Request{Round: st.Active, Session: st.Session, AudioBoxes: &three}, 400)
+		a.withBoxes("permit", old, permitBoxes(1, 3), 400)
+		a.withBoxes("permit", old, permitBoxes(1, 1), 400)
+		published := map[string]bool{}
 		readPermit := func(p *waitingClient, q group.Request, n int) {
 			var reply map[string]any
 			waitOK(t, httprequest.Decode(p.op("permit", q, 200), &reply))
 			boxes := reply["audio_boxes"].([]any)
+			trust := reply["trust_boxes"].([]any)
+			if len(trust) != n-1 {
+				t.Fatal("wrong permit trust audience")
+			}
+			// Distinct from the all-null audio bootstrap. In the new round,
+			// nothing from the old roster may be delivered, even for survivors.
+			target := st.Target
+			if n == 3 {
+				target = make([]string, len(st.Members))
+				for i, m := range st.Members {
+					target[i] = m.Entry
+				}
+			}
+			for _, from := range ps[:n] {
+				if p == from {
+					continue
+				}
+				peers := slices.DeleteFunc(slices.Clone(target), func(id string) bool { return id == p.entry })
+				in := trust[slices.Index(peers, from.entry)]
+				if !published[from.entry] {
+					if in != nil {
+						t.Fatal("stale report on a fresh round")
+					}
+					continue
+				}
+				others := slices.DeleteFunc(slices.Clone(target), func(id string) bool { return id == from.entry })
+				want := permitBoxes(from.m.Device[0], n-1)[slices.Index(others, p.entry)]
+				if !bytes.Equal(in.([]byte), want) {
+					t.Fatal("wrong directed activity report")
+				}
+			}
+			published[p.entry] = true
 			if reply["entry_id"] != p.entry || !bytes.Equal(reply["session"].([]byte), st.Session) || reply["round"] != q.Round || len(boxes) != n-1 {
 				t.Fatal("wrong permit scope")
 			}
@@ -246,6 +370,10 @@ func TestAdditionOrderedCommit(t *testing.T) {
 		empty := [][]byte{}
 		a.op("permit", group.Request{Round: solo, Session: st.Session, AudioBoxes: &empty}, 403)
 		a.op("permit", group.Request{Round: st.Active, Session: st.Session, AudioBoxes: &three}, 400)
+		a.withBoxes("permit", old, permitBoxes(1, 3), 400)
+		a.withBoxes("permit", old, permitBoxes(1, 1), 400)
+		a.withBoxes("permit", old, [][]byte{make([]byte, 42), make([]byte, 42)}, 400)
+		a.withBoxes("permit", group.Request{Round: st.Active, Session: st.Session, AudioBoxes: &three}, permitBoxes(1, 2), 400)
 		a.op("permit", wrongSession, 409)
 		e.op("permit", fresh, 403)
 		current := a.state()
@@ -253,6 +381,7 @@ func TestAdditionOrderedCommit(t *testing.T) {
 			current.Active != final.Round || current.Candidate != "" {
 			t.Fatal("did not admit exactly D")
 		}
+		clear(published)
 		for _, p := range ps[:4] {
 			readPermit(p, fresh, 4)
 		}
@@ -345,7 +474,7 @@ func TestAdditionFullStreamBeforeCommit(t *testing.T) {
 }
 
 func TestAdditionFinalConfirmation(t *testing.T) {
-	for _, mode := range []string{"withdraw first", "withdraw after", "disconnect after", "lost trust", "revoke after", "rollback", "write crosses budget"} {
+	for _, mode := range []string{"withdraw first", "withdraw after", "disconnect after", "unavailable", "revoke after", "rollback", "write crosses budget"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				a, d := waitingClients(t, 5*time.Minute, 3*time.Minute)
@@ -377,8 +506,8 @@ func TestAdditionFinalConfirmation(t *testing.T) {
 					leave("reservation")
 					a.op("accept", q, 409)
 					d.op("accept", q, 403)
-				case "lost trust":
-					a.post("/room/group/report", a.report(st, d, "missing", 2), 200)
+				case "unavailable":
+					a.post("/room/group/report", a.report(st, d, "unavailable", 2), 200)
 					d.op("accept", q, 403)
 				case "rollback":
 					exec("CREATE TRIGGER reject_join AFTER INSERT ON room_admissions BEGIN SELECT RAISE(ABORT,'fixture'); END")
@@ -449,7 +578,7 @@ func TestAdditionRacesWithdrawal(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		<-start
-		_, err := server.groups.Handle(t.Context(), d.m, "accept", q)
+		_, err := server.groups.Handle(t.Context(), d.m, "accept", group.ReportRequest{Request: q})
 		done <- err
 	}()
 	close(start)

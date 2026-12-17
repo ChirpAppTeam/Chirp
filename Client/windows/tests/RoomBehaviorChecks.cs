@@ -59,47 +59,207 @@ internal static class RoomBehaviorChecks
         Check(!CanOpen(9200), "the engine denied unmute but playback grace overrode it");
         Console.WriteLine("PASS first audio readiness, microphone intent, interruptions and key switch expiry");
 
-        static JsonObject Request(string id, bool local, long remaining = 30000) => new()
+        var room = JsonNode.Parse("""
+            {"room":"lobby","entry":"b","formal":true,"group":"first","ready":true,"deadline":1000,
+             "peers":[{"id":"a","formal":true,"confirmed":true},{"id":"b","formal":true,"confirmed":true,"self":true},
+                      {"id":"c","formal":true,"confirmed":true}],
+             "security":{"entry":"b","session":"s","rosterRevision":3,"level":"limited","total":3,"done":1,
+             "myPending":["c"],"pairs":[{"a":"a","b":"b","state":"complete"},{"a":"a","b":"c","state":"incomplete"},
+                 {"a":"b","b":"c","state":"incomplete"}]}}
+            """)!;
+        var security = room["security"]!;
+        foreach (bool replyFirst in new[] { true, false })
         {
-            ["id"] = id, ["status"] = "verification", ["remaining"] = remaining,
-            ["pairs"] = new JsonArray(new JsonObject
+            var mic = new CallMicrophone(1, "lobby", "b", true);
+            var view = room.DeepClone();
+            view["muted"] = true;
+            Check(mic.Observe(1, view) && mic.Waiting && !mic.On && !mic.Matches(2, view),
+                "the join choice must not count as capture or survive another login");
+            mic.Request("first");
+            view["muted"] = false;
+            if (replyFirst) mic.Acknowledge();
+            else Check(mic.Observe(1, view), "rejected the current snapshot");
+            Check(!mic.On && mic.Opening, "opened before both acknowledgement and matching unmute");
+            if (replyFirst) Check(mic.Observe(1, view), "rejected the acknowledged group");
+            else mic.Acknowledge();
+            Check(mic.On && !mic.Waiting, "lost explicit microphone choice");
+            view["group"] = "";
+            Check(mic.Observe(1, view) && mic.On, "forgot the choice when retiring bindings");
+            view["group"] = "new";
+            Check(mic.Observe(1, view) && mic.On, "required a second join on rebuild");
+            view["muted"] = true;
+            Check(!mic.Observe(1, view), "ignored forced mute during restoration");
+            mic.Mute();
+            mic.Request("new");
+            mic.Mute();
+            mic.Acknowledge();
+            view["muted"] = false;
+            Check(mic.Observe(1, view) && !mic.Wanted, "late success reopened a cancelled mic");
+            mic.Request("new");
+            view["group"] = "later";
+            Check(!mic.Observe(1, view), "unmute request crossed a switch");
+            mic.Mute();
+            foreach (var key in new[] { "entry", "room", "session" })
             {
-                ["memberResult"] = local ? "missing" : "trusted", ["waitingResult"] = "trusted"
-            })
-        };
+                var foreign = view.DeepClone();
+                (key == "session" ? foreign["security"]! : foreign)[key] = "foreign";
+                Check(!mic.Observe(1, foreign), $"mic crossed {key}");
+            }
+        }
+        Console.WriteLine("PASS microphone RPC ordering, revocation, scope and rebuild intent");
+        var pairs = security.List("pairs");
+        RoomSecurity View() => RoomSecurity.Read(room, 200);
+        var start = View();
+        Check(start is { Done: 1, Total: 3, AllMine: false } && start.With("c")?.Status == PairStatus.CheckDevice &&
+            start.With("a")?.Status == PairStatus.Complete, "0/1 or local entry on second side");
+        security["myPending"] = new JsonArray();
+        Check(View().With("c")?.Status == PairStatus.WaitingForPeer && !View().AllMine, "1/0 counted as complete");
+        pairs[2]!["state"] = "pending";
+        Check(View().With("c")?.Status == PairStatus.Pending && !View().AllMine, "1/unknown inferred rejection");
+        pairs[2]!["state"] = "complete";
+        security["done"] = 2L;
+        Check(View() is { Level: "limited", Done: 2, AllMine: true, Others: [{ Status: PairStatus.Incomplete }] },
+            "two-way local completion implied full verification");
+        pairs[1]!["state"] = "pending";
+        security["level"] = "pending";
+        Check(View() is { AllMine: true, Others: [{ Status: PairStatus.Pending }] }, "other pending counted as incomplete");
+        pairs[1]!["state"] = "complete";
+        security["done"] = 3L;
+        security["level"] = "verified";
+        Check(View() is { Level: "verified", AllMine: true, Done: 3, Total: 3 }, "1/1 missing");
+        Check(RoomSecurity.Read(room, 1000) is { Level: "pending", AllMine: false }, "expired permit retained green");
+        foreach (var defect in new[] { "missing", "duplicate", "outsider", "wrongEntry", "self", "waiting", "falseGreen", "noPending", "wrongPending", "wrongCount", "noGroup", "unsafe" })
+        {
+            var test = room.DeepClone();
+            var s = test["security"]!;
+            var rows = s.List("pairs");
+            switch (defect)
+            {
+                case "missing": rows.RemoveAt(2); break;
+                case "duplicate": rows[2] = rows[0]!.DeepClone(); break;
+                case "outsider": rows[1]!["a"] = "outside"; break;
+                case "wrongEntry": s["entry"] = "old"; break;
+                case "self": test["peers"]![1]!["self"] = false; break;
+                case "waiting": test["peers"]![2]!["formal"] = false; break;
+                case "falseGreen": rows[0]!["state"] = "incomplete"; break;
+                case "noPending": s.AsObject().Remove("myPending"); break;
+                case "wrongPending": s["myPending"] = new JsonArray("a"); break;
+                case "wrongCount": s["done"] = 1L; break;
+                case "noGroup": test["group"] = ""; break;
+                case "unsafe": s["level"] = "unsafe"; break;
+            }
+            Check(RoomSecurity.Read(test, 200) is { AllMine: false, Level: not "verified" }, defect);
+        }
 
-        var cues = new VerificationSounds();
-        var a = Request("a", true);
-        var b = Request("b", false);
-        cues.Observe([a, b], 100, 100, true);
-        Check(cues.Due(100), "new verification did not start");
-        cues.Finished(950);
-        Check(!cues.Due(5949) && cues.Due(5950), "repeat must wait five seconds after completion");
-        cues.Silence("a", true);
-        cues.Observe([a, b], 100, 5960, true);
-        Check(!cues.Due(5960), "non-local work repeated");
-        var c = Request("c", true);
-        cues.Observe([a, b, c], 100, 5970, true);
-        Check(cues.Due(5970), "another request was silenced");
-        cues.Silence("a", false);
-        cues.Observe([a, b, c], 100, 5980, true);
-        cues.Silence("c", true);
-        cues.Observe([a, b, c], 100, 5990, true);
-        Check(cues.Due(5990), "one muted request stopped overlapping reminders");
-        cues.Observe([Request("a", false), b, c], 100, 6000, true);
-        Check(!cues.Due(6000), "reminder persisted after local pair completion");
+        var history = new RoomHistory();
+        bool Changed(int login = 1)
+        {
+            history.Observe(login, room, View());
+            return history.Changed;
+        }
+        Check(!Changed(), "change on first admission");
+        room["group"] = "rotation";
+        security["level"] = "pending";
+        pairs[2]!["state"] = "pending";
+        security["done"] = 2L;
+        Check(!Changed() && !Changed() && View().Level == "pending", "same roster rotation");
+        security["rosterRevision"] = 4L;
+        Check(Changed() && Changed() && history.AwaitingGrade, "changed roster lost during pending snapshots");
+        room["group"] = "";
+        Check(!Changed() && !View().AllMine, "missing round used as evidence");
+        room["group"] = "new";
+        Check(Changed(), "rebuild erased confirmed revision");
+        security["level"] = "limited";
+        pairs[2]!["state"] = "incomplete";
+        Check(!Changed() && history.JoinReplaced && !history.AwaitingGrade, "join played before the grade event");
+        var change = JsonNode.Parse("""
+            {"from":"verified","to":"limited","eventId":1,"room":"lobby","entry":"b","session":"s","rosterRevision":4}
+            """)!;
+        Check(history.TakeChange(room, change) is { Warning: true } && history.TakeChange(room, change) == null, "repeated downgrade");
+        change["eventId"] = 2L;
+        change["rosterRevision"] = 3L;
+        Check(history.TakeChange(room, change) == null, "stale grade");
+        change["rosterRevision"] = 4L;
+        Check(history.TakeChange(room, change) is { Warning: true }, "new transition suppressed");
+        change["from"] = "limited";
+        change["to"] = "verified";
+        change["eventId"] = 3L;
+        foreach (var key in new[] { "entry", "room", "session" })
+        {
+            var foreign = change.DeepClone();
+            foreign[key] = "foreign";
+            Check(history.TakeChange(room, foreign) == null, $"wrong {key} consumed event");
+        }
+        Check(history.TakeChange(room, change) is { Warning: false } && history.TakeChange(room, change) == null,
+            "missing or repeated security recovery");
+        security["level"] = "pending";
+        pairs[2]!["state"] = "pending";
+        Check(!Changed(), "stable revision not advanced");
+        security["rosterRevision"] = 5L;
+        Check(!Changed(2), "new login");
+        security["session"] = "different";
+        security["rosterRevision"] = 6L;
+        Check(!Changed(2), "new session");
+        history.Observe(2, null, RoomSecurity.Pending);
+        Check(!Changed(2), "leave retained roster");
+        security["entry"] = "again";
+        room["entry"] = "again";
+        room["peers"]![1]!["id"] = "again";
+        security["rosterRevision"] = 7L;
+        Check(!Changed(2) && !View().AllMine, "new entry retained progress");
+        room["peers"] = JsonNode.Parse("""[{"id":"again","formal":true,"confirmed":true,"self":true}]""");
+        security["level"] = "solo";
+        security["pairs"] = new JsonArray();
+        security["done"] = 0L;
+        security["total"] = 0L;
+        Check(View() is { Level: "solo", Total: 0, AllMine: false }, "empty list counted as mutual");
+        Console.WriteLine("PASS C01-C08 pair projection, missing evidence, one-sided saves, rotations, admission scope and alerts");
+        PresenceSounds();
+    }
 
-        cues.Pause();
-        cues.Observe([a, Request("d", false)], 100, 7000, false);
-        cues.Observe([Request("d", false)], 100, 7100, true);
-        Check(!cues.Due(7100), "replayed a past non-local announcement after resuming");
-        cues.Observe([a], 100, 7300, true);
-        Check(cues.Due(7300) && !cues.Due(30100), "past-deadline reminder reached playback");
-        cues.Update([]);
-        cues.Observe([Request("c", false)], 31000, 31000, true);
-        Check(cues.Due(31000), "retained silencing after the reservation ended");
-        cues.Finished(32000);
-        Check(!cues.Due(38000), "unrelated member repeated a single notice");
-        Console.WriteLine("PASS room reminder ownership, overlapping cues, expiry and listening recovery");
+    private static void PresenceSounds()
+    {
+        var room = JsonNode.Parse("""
+            {"room":"room","entry":"me","formal":true,"group":"first",
+             "security":{"entry":"me","session":"session","rosterRevision":1,"level":"verified"},
+             "peers":[{"id":"me","formal":true,"confirmed":true,"self":true},
+                      {"id":"other","formal":true,"confirmed":true}]}
+            """)!;
+        var history = new RoomHistory();
+        var presence = new RoomPresence();
+        var security = room["security"]!;
+        void Observe(string level, long revision, long at, params bool[] expected)
+        {
+            security["level"] = level;
+            security["rosterRevision"] = revision;
+            history.Observe(1, room, new RoomSecurity(level, [], []));
+            var cues = presence.Confirm(room, history, at).ToArray();
+            if (!cues.Select(c => c.Joined).SequenceEqual(expected) || cues.Any(c => c.Deadline <= at))
+                throw new InvalidOperationException($"Wrong presence cue at {at} ms");
+        }
+        void Add(string id) => room.List("peers").Add(new JsonObject { ["id"] = id, ["formal"] = true, ["confirmed"] = true });
+        Observe("verified", 1, 0, true);
+        Add("c");
+        Observe("pending", 2, 100);
+        Observe("pending", 2, 300);
+        Observe("verified", 2, 350, true);
+        Observe("verified", 2, 351);
+        Add("d");
+        Observe("pending", 3, 400);
+        Observe("limited", 3, 900);
+        Observe("limited", 3, 910);
+        Add("e");
+        Observe("limited", 4, 950, true);
+        Observe("verified", 4, 1000);
+        Add("f");
+        Observe("pending", 5, 1100);
+        Observe("verified", 5, 4200);
+        room.List("peers").RemoveAt(5);
+        Observe("verified", 6, 4300, false);
+        history.Observe(1, null, RoomSecurity.Pending);
+        presence.Reset();
+        Observe("limited", 7, 4500, true);
+        Observe("limited", 7, 4501);
+        Console.WriteLine("PASS verified, limited and newcomer joins, pending downgrade, 3-second expiry and exit");
     }
 }

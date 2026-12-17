@@ -15,6 +15,11 @@ type command struct {
 	Args arguments
 }
 type arguments struct {
+	Session, Result                                                                                      string
+	RosterRevision, EventID                                                                              uint64
+	Devices                                                                                              []forgetDevice
+	Token                                                                                                string
+	Confirmed                                                                                            bool
 	Attempt, Track                                                                                       string
 	Verification                                                                                         string
 	ID, Action, Name, Scope, Link, Code, Account, Device, Fingerprint, Request, Replace, Label, Previous string
@@ -133,7 +138,7 @@ func (e *application) command(ctx context.Context, c command) (value any, err er
 		}
 		return e.state(), nil
 	case "cancelSAS":
-		if e.sas == nil || hx(e.sas.x.id) != a.ID {
+		if e.sas == nil || hx(e.sas.x.id) != a.ID || a.Verification != "" && (e.sas.x.room == nil || a.Verification != e.sas.x.room.token) {
 			return nil, failure("VERIFICATION_ENDED")
 		}
 		e.cancelSAS()
@@ -161,14 +166,12 @@ func (e *application) command(ctx context.Context, c command) (value any, err er
 		if err != nil {
 			return nil, err
 		}
-		floor, err := db.floor(s)
-		if err != nil {
+		if _, err := db.floor(s); err != nil {
 			return nil, err
 		}
 		e.proposal = &s
 		v := s.view()
 		v["scope"] = s.scope()
-		v["known"] = floor != 0
 		return v, nil
 	case "connect":
 		e.attemptedLaunch = true
@@ -331,6 +334,13 @@ func (e *application) online(ctx context.Context, op string, a arguments) (any, 
 			return nil, err
 		}
 		return l.identityView(), nil
+	case "trustUsage", "previewForget", "forgetSeen":
+		out, err := e.trustCommand(ctx, op, a)
+		if l.ctx.Err() == nil {
+			e.notify("friends", l.friendsView())
+			e.notify("identity", l.identityView())
+		}
+		return out, err
 	case "friend":
 		if err := l.changeFriend(ctx, a); err != nil {
 			if l.ctx.Err() == nil {
@@ -341,18 +351,11 @@ func (e *application) online(ctx context.Context, op string, a arguments) (any, 
 		return l.friendsView(), nil
 	case "inspectPeer":
 		raw := strings.TrimSpace(a.Link)
-		if strings.HasPrefix(raw, "chirp://pair?") {
-			q, err := parseCode(raw, "pair", "sid", "origin", "session", "hash")
-			if err != nil || !e.site.check(q) || un64(q.Get("session"), 32) == nil || un64(q.Get("hash"), 48) == nil {
-				return nil, changed
-			}
-			return obj{"purpose": "issuer", "fingerprint": hx(un64(q.Get("hash"), 48))}, nil
+		q, err := parseCode(raw, "pair", "sid", "origin", "session", "hash")
+		if err != nil || !e.site.check(q) || un64(q.Get("session"), 32) == nil || un64(q.Get("hash"), 48) == nil {
+			return nil, changed
 		}
-		p, err := e.site.verifyLink(raw)
-		if err != nil {
-			return nil, err
-		}
-		return obj{"purpose": "friend", "account": hx(p.Account), "device": hx(p.ID), "name": l.profile(hx(p.Account)).DisplayName, "fingerprint": hx(p.Hash)}, nil
+		return obj{"purpose": "issuer", "fingerprint": hx(un64(q.Get("hash"), 48))}, nil
 	case "admin":
 		return l.admin(ctx)
 	case "challenge":
@@ -398,6 +401,16 @@ func (e *application) immediate(c command) (bool, error) {
 	a := c.Args
 	r := e.room.Load()
 	switch c.Op {
+	case "mismatchSAS":
+		finish := e.log.measure(logActions[c.Op])
+		err := r.reportMismatch(a)
+		finish(err)
+		return true, err
+	case "securityAudioAck":
+		if r == nil {
+			return true, noRoom
+		}
+		return true, r.securityAck(a)
 	case "leave":
 		if r != nil && r.entry == a.Entry {
 			_ = r.intent("", "interrupt", true)
@@ -431,11 +444,6 @@ func (e *application) immediate(c command) (bool, error) {
 	return false, nil
 }
 func (e *application) tick(ctx context.Context) {
-	if c := e.sas; c != nil && c.stage != "confirming" && c.x.room.check() != nil {
-		c.cancel()
-		<-c.done
-		e.nextSAS(outcome{err: failure("VERIFICATION_ENDED")})
-	}
 	if e.admin != nil && ticks() >= e.admin.until {
 		e.admin.cancel()
 		e.admin = nil

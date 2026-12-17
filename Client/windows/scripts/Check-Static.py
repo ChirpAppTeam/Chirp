@@ -50,9 +50,31 @@ def check_build():
             "OutputBaseFilename=Chirp-Windows-{#AppVersion}-x64-Setup" in installer, "Wrong EXE installer version source")
     require(all('"identity.lock"' in read(file) for file in [ENGINE / "main_windows.go", APP / "Program.cs"]),
             "The uninstaller and protocol must lock the same local identity store")
+    storage = read(APP / "DesktopStorage.cs")
+    vault = read(ENGINE / "vault.go")
+    startup = read(APP / "MainPage.xaml.cs")
+    cleanup = read(APP / "Program.cs")
+    profile = r"Windows\RoomSecurityV1"
+    require(profile in storage and '"Windows", "RoomSecurityV1"' in storage and
+            installer.count(profile) == 2 and "UninstallLogMode=overwrite" in installer and
+            read(WINDOWS / "tests/Test-Installation.ps1").count(profile) == 2 and
+            "identities.room-security-v1" in storage and 'vaultName = "identities.room-security-v1"' in vault and
+            "filepath.Join(dir, vaultName)" in vault and "filepath.Join(e.dir, vaultName)" in read(ENGINE / "app.go"),
+            "Trust data and preferences must use the isolated profile")
+    require("DesktopStorage.Root" in startup and "ProtocolClient(Storage, Storage," in startup and
+            'filepath.Base(dir) == "RoomSecurityV1"' in read(ENGINE / "main_windows.go") and
+            'FindOrRegisterForKey("Chirp.RoomSecurityV1")' in read(APP / "App.xaml.cs") and
+            "Login-RoomSecurityV1-" in read(APP / "WindowsHelloLoginKey.cs") and
+            "new WindowsHelloLoginKey(Storage)" in read(APP / "LocalProtection.cs") and
+            "DesktopStorage.Root" in cleanup and "new WindowsHelloLoginKey(root)" in cleanup and
+            "UninstallData.RemoveContents(root, lockPath)" in cleanup,
+            "Startup, Hello and uninstall profile drift")
+    for source in (storage, startup, vault, cleanup, installer, read(ENGINE / "app.go")):
+        require(r"Windows\V6" not in source and "identities.v6" not in source, "Legacy data access")
     major, minor, build, rev = version.split(".")
     log = read(ENGINE / "log_actions.go")
-    require(f'"app_version": "{major}.{minor}.{build}", "app_build": {rev}, "protocol": 6' in log,
+    require(f'"app_version": "{major}.{minor}.{build}", "app_build": {rev}, "protocol": 6' in log
+            and '"profile": httpapi.ApplicationProfile' in log,
             "Diagnostics version drift")
     require(project.findtext(".//RuntimeIdentifier") == "win-x64" and
             project.findtext(".//PlatformTarget") == "x64", "Native ABI requires x64")
@@ -96,6 +118,9 @@ def check_build():
             "Missing app-local release runtimes")
     require(publish.index("Stage-Runtime.ps1") < publish.index("Check-Payload.py") < publish.index("& $compiler"),
             "Verify the complete x64 payload before building Setup")
+    require("--dirs $directories" in publish and "/DChirpDirectories=$directories" in publish
+            and "[Dirs]\n#include ChirpDirectories" in installer and "uninsalwaysuninstall" in native,
+            "Record the shipped directories even when replacing an older uninstall log")
     verify = read(WINDOWS / "tests/Test-Installation.ps1")
     require(all("installer/payload.txt" in script for script in (native, verify)) and
             "----ms-protocol:%1" in verify and "Chirp.Protocol.exe" in payload, "Installer validation drift")
@@ -104,24 +129,47 @@ def check_build():
             "----ms-protocol:" in activation and "Chirp.pri" in payload, "Startup checks or WinUI resources missing")
     require(all(name in payload for name in re.findall(r'"([^"]+\.(?:dll|exe))"', native.split("CRT =")[0])),
             "Missing native entry in the release manifest")
-    for sound in re.findall(r'"([\w-]+\.(?:mp3|m4a))"', read(APP / "AudioService.cs")):
-        require((APPLE / "Shared/Resources/Sounds" / sound).is_file() and f"Sounds\\{sound}" in payload,
-                f"Missing notification sound {sound}")
+    invitation = "VerificationNeeded.m4a"
+    require((APPLE / "Shared/Resources/Sounds" / invitation).is_file()
+            and {name for name in payload if name.startswith("Sounds\\")} == {f"Sounds\\{invitation}"},
+            "Only the verification invitation uses the shared Apple sound")
     for name in ["chirp_mls_native.dll", "Chirp.Protocol.exe", "chirp_windows_audio.dll", "Chirp.RNNoise.dll",
                  "Licenses\\Rust.txt", "Licenses\\Go.txt", "Licenses\\DotNet.txt", "Licenses\\RNNoise.txt"]:
         require(name in payload and name in read(APP / "Chirp.csproj"), f"Missing published dependency {name}")
     print(f"PASS standalone EXE, installer, resources, version {version}, Windows {MIN} x64")
 
 
+def room_sounds():
+    expected = {f"Sounds/{lang}/{cue}{lang}.mp3" for lang in ("CN", "EN")
+                for cue in ("Join", "Left", "Warning", "SecurityRestored")}
+    root = WINDOWS.parent / "VoiceFiles"
+    files = {"Sounds/" + p.relative_to(root).as_posix(): p for p in root.rglob("*.mp3")}
+    require(files.keys() == expected, f"Unexpected or missing room recordings: {files.keys() ^ expected}")
+    for project in [APP / "Chirp.csproj", WINDOWS / "tests/BehaviorSources.props"]:
+        content = {item.get("Include").replace("\\", "/").removeprefix("$(MSBuildThisFileDirectory)"):
+                   item.get("Link", "").replace("\\", "/") for item in XML.parse(project).iter("Content")
+                   if item.get("CopyToOutputDirectory") == "PreserveNewest"}
+        require(content.get("../../VoiceFiles/**/*.mp3") == "Assets/Sounds/%(RecursiveDir)%(Filename)%(Extension)"
+                and content.get("../../apple/Shared/Resources/Sounds/VerificationNeeded.m4a") == "Sounds/VerificationNeeded.m4a",
+                f"Wrong room sound paths in {project.name}")
+    return files
+
+
 def check_assets():
     locked = [row.split("  ") for row in read(WINDOWS / "tests/assets.sha256").splitlines()]
     unique((item[1] for item in locked), "asset names")
-    paths = {p.relative_to(ASSETS).as_posix() for p in ASSETS.rglob("*") if p.is_file() and not p.name.startswith(".")}
+    files = {p.relative_to(ASSETS).as_posix(): p for p in ASSETS.rglob("*")
+             if p.is_file() and not p.name.startswith(".")}
+    files.update(room_sounds())
+    paths = files.keys()
     required = {item[1] for item in locked}
     require(paths == required, f"Unverified or missing assets: {paths ^ required}")
     for digest, name in locked:
-        data = (ASSETS / name).read_bytes()
+        data = files[name].read_bytes()
         require(sha256(data).hexdigest() == digest, f"Asset hash changed: {name}")
+        if name.startswith("Sounds/"):
+            require(data.startswith(b"ID3") or data[:1] == b"\xff", f"Invalid MP3: {name}")
+            continue
         if name == "Art/Coast.jpg":
             require(data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"), f"Invalid JPEG: {name}")
             continue
@@ -160,7 +208,7 @@ def check_assets():
         for name in re.findall(r'Assets[\\/]([\w\\/]+\.(?:ico|png|jpg))', read(file)):
             require(name.replace("\\", "/") in paths,
                     f"{file.name}: missing logical asset {name}")
-    print(f"PASS {len(locked)} icon and illustration hashes, formats and release paths")
+    print(f"PASS {len(locked)} icon, illustration and sound hashes, formats and release paths")
 
 
 def check_xaml(source):
@@ -231,7 +279,8 @@ def check_palette():
             require(not themes["HighContrast"], f"{filename}: retain native high contrast colors")
         return themes
 
-    app, controls, danger = (palettes(file) for file in ("App.xaml", "Fluent.xaml", "Danger.xaml"))
+    app, controls, danger, attention = (
+        palettes(file) for file in ("App.xaml", "Fluent.xaml", "Danger.xaml", "AttentionButton.xaml"))
     ratios = []
     for mode in ("Light", "Dark"):
         def compare(palette, fg, bg):
@@ -249,8 +298,10 @@ def check_palette():
         compare(app, "ChirpInkBrush", "ChirpTintBrush")
         compare(app, "ChirpSurfaceBrush", "ChirpSeaBrush")
         compare(app, "ChirpDangerBrush", "ChirpCautionBrush")
+        compare(app, "ChirpQuietBrush", "ChirpRecheckBrush")
         compare(app, "ChirpBrandInkBrush", "ChirpOwnChatBrush")
         for state in ("", "PointerOver", "Pressed"):
+            compare(attention, "ButtonForeground" + state, "ButtonBackground" + state)
             for control in ("Button", "AccentButton", "NavigationViewItem"):
                 suffix = "Selected" + state if control == "NavigationViewItem" else state
                 compare(controls, control + "Foreground" + suffix, control + "Background" + suffix)
@@ -276,6 +327,56 @@ def check_protocol(source):
     incoming = read(APP / "MainPage.xaml.cs").split("void OnNotification(")[1].split("\n    }")[0]
     received = set(re.findall(r'(?:case |kind == )"(\w+)"', incoming))
     require(sent | {"stopped"} == received, f"IPC event drift: {(sent | {'stopped'}) ^ received}")
+    require("securityChanged" in sent and "securityAudioAck" in handled and
+            'out["security"]' in read(ENGINE / "room_view.go"), "Missing room security IPC")
+    require("mismatchSAS" in direct and "mismatchSAS" in handled and
+            'v["verification"]' in read(ENGINE / "room_view.go") and
+            all(f'"{field}"' in engine for field in ("peerEntry", "sas-room", "room_context", "saved")),
+            "Missing formal room verification IPC")
+    view = read(ENGINE / "room_view.go")
+    desktop = "\n".join(read(p) for p in APP.glob("*.cs"))
+    legacy = ("VerificationSounds", "ToggleReminder_", '"reminders"', "ChirpJoinRequest", "ChirpRequestBrush",
+              "ChirpRequestStrokeBrush", "ApplicantNeedsCheck", "JoinChecks", "VerificationTimeLeft", "RoomExpiry",
+              "memberResult", "waitingResult", "reservations []string", '["reservations"]')
+    combined = desktop + read(APP / "App.xaml") + view + read(ENGINE / "room.go")
+    for marker in legacy:
+        require(marker not in combined, f"Retired waiting-room presentation: {marker}")
+    directory = read(APP / "IdentityDirectory.cs")
+    require('"waiting"' not in directory and 'Rows("peers")' in directory and
+            all(f'"{key}"' in directory for key in ("source", "room", "session", "entry", "peerEntry",
+                                                       "verification", "fingerprint", "account", "device")),
+            "Invitation source and active positions must come from the protocol process")
+    require('row.Str("source") == "room"' in directory and
+            not any(marker in desktop for marker in ("chirp://verify", "VerifyPerson(", '"VerifyFriend"',
+                                                      '"ShowMyCode"', '"AccountVerificationCode"')),
+            "Friend verification requires a room binding")
+    contacts = read(APP / "FriendsPage.cs")
+    require('"blacklist"' in contacts and '"blacklist"' in read(ENGINE / "authority.go") and
+            not any(action in contacts for action in ("CheckMember(", "ReviewInvitation(", "ViewVerifications", "RoomTargets(")),
+            "Friends should show the server blacklist without room verification actions")
+    require('v["pairs"]' not in view and 'out["candidate"]' not in view and 'out["revision"]' not in view and
+            all(f'"{key}"' in read(APP / "RoomSecurity.cs") for key in
+                ("pairs", "myPending", "rosterRevision", "complete", "incomplete", "pending", "limited", "verified", "unsafe", "solo")),
+            "Check room progress and the reduced waiting view")
+    for name in ("RoomSecurity", "VerificationProgress", "OtherPairs", "MyVerification", "RoomVerification",
+                 "VerificationSecurity", "VerificationStep", "OtherPairsSummary", "PairState_", "VerificationAdvice",
+                 "VerificationCount", "VerifiedMembers",
+                 "CheckDevice_", "ProgressCheck_", "ResumeVerification", "JoinInstruction",
+                 "JoinRoom", "EnterRoom_", "CancelEntry", "MicButton", "ListenButton", "TrayOpen", "TrayExit",
+                 "ReviewInvitation", "PrivateLabel", "MismatchVerification", "MessageDevices", "AttachmentRecipients"):
+        require(f'"{name}"' in desktop, f"Missing room automation ID {name}")
+    require("miconjoin" not in (desktop + engine).lower() and '"JoinMic"' not in desktop and '"ConfirmJoinMic"' not in desktop,
+            "Joining with the mic on is the default, without a persistent preference or checkboxes")
+    for name in ("MuteEntry", "MuteWaiting", "DialogMute", "VerificationMic", "TrayMute"):
+        require(f'"{name}"' not in desktop, f"Only the room call bar should control the microphone: {name}")
+    require('Rpc("mute", new { entry, group, enabled = false })' in desktop and
+            'Notify("mute", new { entry, enabled = true })' in desktop and "audio.CanTransmit(group)" in desktop,
+            "Bind unmute to a group, immediate mute to the entry and uplink to a live input")
+    for file in ("waiting", "roster", "round", "room", "room_removal", "permit", "trust_identity",
+                 "room_verification", "ceremony", "verification", "friends"):
+        admission = read(ENGINE / f"{file}.go")
+        require('"trusted"' not in admission and '"missing"' not in admission,
+                f"Retired room qualification in {file}.go")
     admin = read(ENGINE / "administration.go").split("switch action {")[1].split("default:")[0]
     for action in re.findall(r'"([\w/-]+)"', admin):
         require(f'"{action}"' in read(APP / "AdministrationPage.cs"), f"Missing admin action {action}")
@@ -298,6 +399,11 @@ def check_native():
     for op, code in operations:
         name = aliases.get(op, re.sub(r"([A-Z])", r"_\1", op).upper())
         require(codes.get(int(code)) == name, f"Operation {op}={code} disagrees with the ABI")
+    for code, name in enumerate(("trustSet", "trustReady", "trustCheck", "trustView"), 70):
+        require((name, str(code)) in operations, f"Missing report operation {name}={code}")
+    require(("roundStart", "63") in operations and "T = [kind, base, roster_revision]" in header and
+            "core.run(roundStart, c.round, pack(roster), array(c.kind, base, revision))" in read(ENGINE / "round.go"),
+            "ROUND_START requires round, encoded roster and a three-item target")
     print(f"PASS {len(expected)} Rust exports and {len(operations)} V6 operation codes")
 
 

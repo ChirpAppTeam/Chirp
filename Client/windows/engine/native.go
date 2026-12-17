@@ -58,6 +58,10 @@ const (
 	authFinish     = 67
 	switchBegin    = 68
 	suspend        = 69
+	trustSet       = 70
+	trustReady     = 71
+	trustCheck     = 72
+	trustView      = 73
 )
 const (
 	frameOK        = 0

@@ -152,6 +152,8 @@ func TestSiteAndWire(t *testing.T) {
 func TestGatewayRegistration(t *testing.T) {
 	f := gateway(t)
 	a, _ := f.register(t, "Robin", nil)
+	check(t, a.t.checkProfile(t.Context()))
+	check(t, a.t.post(t.Context(), "/me", nil, &me{}))
 	if _, e := dial(t.Context(), f.s, 2, f.transport()); e == nil {
 		t.Fatal("generation downgrade")
 	}

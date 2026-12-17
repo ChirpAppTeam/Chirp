@@ -1,4 +1,4 @@
-# Run locally with an empty, signed-out test profile. A successful build alone does not exercise
+# Run locally with an dedicated, empty, signed-out RoomSecurityV1 test profile. A successful build alone does not exercise
 # the WinUI constructors or prove that a usable window appeared.
 param([Parameter(Mandatory)][string]$Executable, [switch]$ExitFromTray)
 
@@ -125,6 +125,16 @@ try {
     if ($app.HasExited -or !$app.Responding) { throw 'The login window stopped responding.' }
     $child = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id) AND Name = 'Chirp.Protocol.exe'"
     if (!$child) { throw 'The protocol process did not start.' }
+    $isolated = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'cn.youzifeile.Chirp\Windows\RoomSecurityV1'
+    $quoted = [regex]::Escape($isolated)
+    foreach ($argument in '-data', '-log-cache') {
+        if ($child.CommandLine -notmatch "(?:^|\s)$argument\s+(?:\x22$quoted\x22|$quoted)(?:\s|$)") {
+            throw "The protocol did not start with the isolated $argument path."
+        }
+    }
+    if (!(Test-Path -LiteralPath (Join-Path $isolated 'identity.lock') -PathType Leaf)) {
+        throw 'The isolated profile has no writer lock.'
+    }
     $protocol = Get-Process -Id $child.ProcessId
     if ($ExitFromTray) { Test-TrayActivation $window $app }
     Exit-ChirpFromTray $window $app

@@ -216,7 +216,12 @@ func (m *rtc) send(r *admission, group string, packet []byte, level uint8) {
 	}
 	r.sealVoice(group, packet, func(out []byte) {
 		if m.mic.Load() == mic && !m.muted.Load() && !mic.pub.IsMuted() && m.available() {
-			_ = mic.track.WriteSample(media.Sample{Data: out, Duration: 20 * time.Millisecond}, &lk.SampleWriteOptions{AudioLevel: &level})
+			r.gate.Lock()
+			send := r.voiceAllowed(group) && abiPermitted(r.tx)
+			r.gate.Unlock()
+			if send {
+				_ = mic.track.WriteSample(media.Sample{Data: out, Duration: 20 * time.Millisecond}, &lk.SampleWriteOptions{AudioLevel: &level})
+			}
 		}
 	})
 }

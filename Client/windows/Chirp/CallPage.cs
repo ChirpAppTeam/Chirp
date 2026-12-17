@@ -12,11 +12,9 @@ public sealed partial class MainPage
     private Grid? stagePage;
     private Columns? stageColumns;
     private Grid? seatList;
-    private StackPanel? waitingList;
-    private TextBlock? stageName, stageStatus, compactRoom, seatsHeading, waitingSummary;
+    private TextBlock? stageName, stageStatus, compactRoom, seatsHeading;
     private CallAction? micButton, listenButton, chatButton, leaveButton;
-    private Expander? waitingRequests;
-    private ProgressBar? waitingProgress;
+    private JoiningPanel? joiningPanel;
     private ProgressRing? stageCountdown;
     private ToggleButton? seatsTab, chatTab;
     private ContentDialog? roomDialog;
@@ -33,8 +31,7 @@ public sealed partial class MainPage
     {
         "queued" when value.Bool("retrying") => T("等待重试", "Awaiting retry"),
         "queued" => T("排队进入", "Queued"),
-        "verification" => T("需要核验", "Verification needed"),
-        "checking" => T("正在核对成员", "Checking members"),
+        "checking" => T("正在检查通信资格", "Checking access"),
         "preparing" => T("正在建立群组密钥", "Establishing group keys"),
         "waitingPermit" when routeSuspended || call.Bool("interrupted") => T("声音已暂停", "Audio interrupted"),
         "waitingPermit" when readiness.Recovering => T("正在恢复语音", "Restoring audio"),
@@ -45,7 +42,7 @@ public sealed partial class MainPage
         "active" when routeSuspended || call.Bool("interrupted") => T("声音已暂停", "Audio interrupted"),
         "active" when readiness.Delayed => T("语音连接较慢", "Audio delayed"),
         "active" when !MediaOpen || !readiness.Started => T("连接语音中", "Connecting audio"),
-        "active" when mayCapture && !audio.Listen => T("麦克风已开，未收听", "Mic on, not listening"),
+        "active" when MicLive && !audio.Listen => T("麦克风已开，未收听", "Mic on, not listening"),
         "active" when call.Bool("exhausted") => T("等待换钥后发言", "Waiting for new voice keys"),
         "active" => T("通话中", "In call"),
         _ => T("正在申请位置", "Requesting a place")
@@ -53,53 +50,65 @@ public sealed partial class MainPage
     private string CallStatus()
     {
         if (call == null) return "";
-        var status = Phase(call);
+        if (!call.Bool("formal")) return T("正在候场", "Waiting to join");
+        var status = !readiness.Started && !routeSuspended && !call.Bool("interrupted") &&
+            call.Str("status") is "preparing" or "waitingPermit" ? T("正在连接语音…", "Connecting audio…") : Phase(call);
+        if (CanMute && !MicLive) status += MicPendingText;
         var count = call.List("peers").Count;
-        if (call.Bool("formal")) status += T($" · {count} 人", $" · {count} in room");
-        var requests = call.Rows("waiting").Count(w => w.Num("remaining") > AudioService.Now - roomSnapshotAt &&
-            w.Rows("pairs").Any(p => p.Bool("verify")));
-        if (requests > 0 && call.Bool("formal")) status += T($" · {requests} 待核验", $" · {requests} to verify");
+        status += T($" · {count} 人", $" · {count} in room");
+        var elapsed = AudioService.Now - roomSnapshotAt;
+        var preparing = call.Rows("waiting").Where(w => !w.Bool("self") && w.Num("remaining") > elapsed).ToArray();
+        if (preparing.Length > 0)
+        {
+            status += T($" · {preparing.Length} 人正在加入", $" · {preparing.Length} joining");
+            if (preparing.Any(w => w.Bool("retrying"))) status += T("（重试中）", " (retrying)");
+        }
         return status;
-    }
-    private void UpdateReturnCall()
-    {
-        if (!Online || call == null || section == "stage") return;
-        var name = RoomName(call.Str("room"));
-        var label = T("返回房间", "Return to room");
-        ReturnLabel.Text = InlineCallHost.Children.Count != 0 ? $"{label}  ·  {name}" : label;
-        ReturnRoom.Text = name;
-        var count = UnreadCount;
-        ReturnUnread.Visibility = Visible(count > 0 && ReturnDetails.Visibility == Visibility.Visible);
-        ReturnUnread.Value = count;
-        var unread = count == 0 ? "" : T($" · {count} 条未读", $" · {count} unread");
-        Label(ReturnCall, $"{label} · {name}\n{CallStatus()}{unread}");
     }
 
     private void UpdateDock()
     {
-        microphoneChanged?.Invoke();
+        RefreshVerificationControls();
+        Owner.UpdateTrayStatus();
         if (call == null || !Online) return;
         var count = UnreadCount;
         if (roomUnread != count) RefreshLobby();
-        UpdateReturnCall();
         if (micButton == null || listenButton == null || chatButton == null || leaveButton == null) return;
-        var muted = call.Bool("muted") || !mayCapture;
         var listen = call.Bool("listening");
-        micButton.Update(muted ? T("开麦", "Unmute") : T("静音", "Mute"),
-            !changingMicrophone && (!muted || CanPrepareMic), muted ? "\uEC54" : "\uE720");
+        micButton.Update(MicAction, CanMute || CanOpenMic, MicLive ? "\uE720" : "\uEC54");
         listenButton.Update(listen ? T("停止收听", "Deafen") : T("收听", "Listen"),
             !changingListening && !routeSuspended && !call.Bool("interrupted") && call.Bool("formal"), listen ? "\uE767" : "\uE74F");
         bool chatOn = section == "stage" && stageColumns?.RightVisible == true;
         var chatLabel = chatOn ? T("收起聊天", "Hide chat") : T("聊天", "Chat");
         chatButton.Update(count == 0 ? chatLabel : $"{chatLabel} ({count})", call.Bool("formal"));
-        leaveButton.Update(call.Bool("formal") ? T("离开", "Leave") : T("取消申请", "Cancel"), true);
+        leaveButton.Update(T("离开", "Leave"), true);
     }
     private void UpdateCall(JsonNode? value)
     {
         if (value == null || value.Str("entry") == "" || !Online) return;
+        if (joining is { Reserving: true, Cancelled: false } attempt && attempt.Login == sessionNumber &&
+            value.Str("room") == attempt.Target && value.Str("entry") != attempt.Previous)
+        {
+            if (attempt.Receipt is { } receipt && !receipt.Matches(sessionNumber, value)) return;
+            if (value.Str("entry") == attempt.Snapshot.Str("entry") &&
+                value.Num("leaseRevision") < attempt.Snapshot.Num("leaseRevision")) return;
+            attempt.Snapshot = value;
+            if (value.Bool("interrupted")) RevokeEntryMic();
+            FinishEntry(attempt);
+            return;
+        }
+        if (callMic == null || !callMic.Matches(sessionNumber, value)) return;
         var first = call == null;
-        if (!first && (value.Str("entry") != Entry || value.Num("leaseRevision") < call.Num("leaseRevision"))) return;
+        if (!first && value.Num("leaseRevision") < call.Num("leaseRevision")) return;
+        if (!first && call?["security"].Str("session") != value["security"].Str("session"))
+        {
+            StopCues();
+            presence.Reset();
+            audio.KeepAlerts(0);
+        }
         call = value;
+        RefreshSecurity();
+        audio.KeepAlerts(securityView.Level is "solo" or "unsafe" ? 0 : value["security"].Num("rosterRevision"));
         roomSnapshotAt = Math.Min(value.Num("sampledAt"), AudioService.Now);
         if (first)
         {
@@ -108,31 +117,39 @@ public sealed partial class MainPage
             audio.BeginEntry(Entry);
             UpdateShell();
             if (routeSuspended) protocol?.Notify("interrupt", new { entry = Entry, enabled = true });
-            if (joining?.Cancelled != true) Navigate("stage");
+            Navigate("stage");
         }
         audio.RetainPeers(value.Rows("peers").Select(row => row.Str("id")));
         ApplyAudio();
         ObserveAudio();
+        TryJoinMic();
         UpdateDock();
         NotifyPresence();
+        UpdateInvitations();
         RefreshLobby();
         RefreshStage();
     }
     private void EndCall()
     {
+        callMic = null;
+        ClearAudio();
         bool wasOnStage = section == "stage";
         if (roomDialog?.IsLoaded == true) roomDialog.Hide();
         roomDialog = null;
         call = null;
-        microphoneChanged?.Invoke();
+        RefreshContacts();
+        RefreshSecurity();
+        RefreshVerificationControls();
+        Owner.UpdateTrayStatus();
+        UpdateInvitations();
         readiness = new();
-        ClearAudio();
         ClearTranscript();
         DropStage();
         preferChat = hideWideChat = false;
         if (Online && wasOnStage) Navigate("rooms");
         if (loaded && !closed) UpdateShell();
         RefreshLobby();
+        if (Online && joining != null) FinishEntry(joining);
     }
     private void DropStage()
     {
@@ -145,18 +162,18 @@ public sealed partial class MainPage
         audioNotice = null;
         audioAction = "";
         seatList = null;
-        waitingList = null;
-        waitingSummary = null;
-        waitingRequests = null;
-        waitingProgress = null;
+        announcement = null;
+        joiningPanel = null;
         stageCountdown = null;
         seatsTab = chatTab = null;
     }
     private void TickCall()
     {
-        if (!MediaOpen && audio.HasInput && !audio.TestBusy) ApplyAudio();
+        RefreshSecurity();
+        if (CanMute || audio.HasInput && !audio.TestBusy) ApplyAudio();
         KeepRoomOutput();
         ObserveAudio();
+        TryJoinMic();
         NotifyPresence();
         RefreshStage();
         if (UnreadCount > 0 && ChatVisible) CheckRead();
@@ -245,7 +262,8 @@ public sealed partial class MainPage
         }
         Grid.SetColumn(leaveButton.Control, 1);
         bar.Children.Add(leaveButton.Control);
-        micButton.Control.Click += async (_, _) => await Run(ToggleMic);
+        var boundMic = callMic;
+        micButton.Control.Click += async (_, _) => { if (boundMic == callMic) await Run(ToggleMic); };
         listenButton.Control.Click += async (_, _) => await Run(ToggleListening);
         chatButton.Control.Click += (_, _) => ToggleChat();
         leaveButton.Control.Click += async (_, _) => await Run(Leave);
@@ -269,7 +287,7 @@ public sealed partial class MainPage
         stageName.TextTrimming = TextTrimming.CharacterEllipsis;
         stageName.Style = Design("ChirpOnCover");
         stageName.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
-        stageStatus = Text(CallStatus(), 14, "ChirpOnCover");
+        stageStatus = Identify(Text(CallStatus(), 14, "ChirpOnCover"), "CallStatus");
         var heading = Stack(stageName, stageStatus);
         heading.Spacing = 6;
         heading.VerticalAlignment = VerticalAlignment.Center;
@@ -300,29 +318,13 @@ public sealed partial class MainPage
         }
         seatsHeading = Heading(T("成员", "People"), 18);
         seatList = new Grid();
-        waitingList = Stack();
-        waitingList.Spacing = 0;
-        waitingSummary = Text("", 14, "ChirpAccent");
-        AutomationProperties.SetLiveSetting(waitingSummary, AutomationLiveSetting.Polite);
-        waitingRequests = Identify(new Expander
-        {
-            Header = waitingSummary,
-            Content = waitingList,
-            CornerRadius = new CornerRadius(0),
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch
-        }, "WaitingRequests");
-        waitingProgress = Identify(new ProgressBar { Minimum = 0, Maximum = 1 }, "WaitingProgress");
-        AutomationProperties.SetName(waitingProgress, T("入房核验进度", "Verification progress"));
         seatList.Loaded += (_, _) => UpdateActivityTimer();
         seatList.Unloaded += (_, _) => UpdateActivityTimer();
         audioNotice = Identify(new InfoBar { IsClosable = false, Severity = InfoBarSeverity.Warning }, "AudioNotice");
-        var notices = Stack(audioNotice, waitingRequests, waitingProgress);
-        notices.Spacing = 0;
-        var rows = Split(notices, seatList);
+        var rows = Split(audioNotice, seatList);
         rows.RowSpacing = 0;
-        var roster = Scroll(rows);
-        roster.SizeChanged += (_, args) =>
+        var people = Scroll(rows);
+        people.SizeChanged += (_, args) =>
         {
             rows.MinHeight = args.NewSize.Height;
             ArrangeSeats();
@@ -335,8 +337,9 @@ public sealed partial class MainPage
         compactRoom = Heading("", 16);
         compactRoom.MaxLines = 1;
         compactRoom.TextTrimming = TextTrimming.CharacterEllipsis;
-        compactRoom.Margin = new Thickness(16, 6, 16, 0);
-        var header = Stack(cover, compactRoom);
+        compactRoom.Margin = new Thickness(16, 6, 16, 6);
+        announcement = BuildSecurityStrip();
+        var header = Stack(cover, compactRoom, announcement.Bar);
         header.Spacing = 0;
         var controls = CallControls();
         var chatView = ChatView();
@@ -346,7 +349,7 @@ public sealed partial class MainPage
             var previousChatWidth = width - Math.Min(width * .42, 450);
             return width - previousChatWidth * .75;
         }
-        var layout = stageColumns = new Columns(toolbar, roster, chatView.Page, 760, MemberWidth, (controls, chatView.Editor));
+        var layout = stageColumns = new Columns(toolbar, people, chatView.Page, 760, MemberWidth, (controls, chatView.Editor));
         layout.Host.Style = Design("ChirpRoomPane");
         stagePage = Split(header, layout.Host);
         stagePage.Style = Design("ChirpRoomWorkspace");
@@ -355,6 +358,7 @@ public sealed partial class MainPage
         {
             if (layout != stageColumns) return;
             var height = args.NewSize.Height;
+            RenderSecurity();
             cover.Visibility = Visible(height >= 494);
             cover.MinHeight = Math.Clamp(height * .17, 100, 148);
             compactRoom.Visibility = Visible(height < 494);
@@ -391,20 +395,19 @@ public sealed partial class MainPage
         if (seatList is not { Parent: Grid host } grid) return;
         int count = grid.Children.Count;
         if (count == 0 || host.ActualWidth <= 0) return;
-        var tiles = call.Bool("formal");
         const double gap = 12;
         var inset = host.ActualWidth < 420 ? 12 : 20;
-        int capacity = tiles ? Math.Max(1, (int)((host.ActualWidth - 2 * inset + gap) / (148 * systemUI.TextScaleFactor + gap))) : 1;
+        int capacity = Math.Max(1, (int)((host.ActualWidth - 2 * inset + gap) / (148 * systemUI.TextScaleFactor + gap)));
         int rows = (count + capacity - 1) / capacity;
         // Balance the rows (four people at a three-column width form a 2×2 grid).
         int columns = (count + rows - 1) / rows;
-        grid.MaxWidth = tiles ? columns * 244 + (columns - 1) * gap : double.PositiveInfinity;
-        grid.Margin = tiles ? new Thickness(inset, 4, inset, 16) : new Thickness(0);
-        grid.VerticalAlignment = tiles && rows == 1 ? VerticalAlignment.Center : VerticalAlignment.Top;
-        grid.RowSpacing = grid.ColumnSpacing = tiles ? gap : 0;
+        grid.MaxWidth = columns * 244 + (columns - 1) * gap;
+        grid.Margin = new Thickness(inset, 4, inset, 16);
+        grid.VerticalAlignment = rows == 1 ? VerticalAlignment.Center : VerticalAlignment.Top;
+        grid.RowSpacing = grid.ColumnSpacing = gap;
         while (grid.RowDefinitions.Count > rows) grid.RowDefinitions.RemoveAt(grid.RowDefinitions.Count - 1);
         while (grid.RowDefinitions.Count < rows) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        double minHeight = tiles ? Math.Clamp(Math.Floor((host.MinHeight - 20 + gap) / rows) - gap, 0, 182) : 0;
+        double minHeight = Math.Clamp(Math.Floor((host.MinHeight - 20 + gap) / rows) - gap, 0, 182);
         foreach (var row in grid.RowDefinitions) row.MinHeight = minHeight;
         // Two tracks per seat allow a short last row to be centered by half a seat.
         while (grid.ColumnDefinitions.Count > 2 * columns) grid.ColumnDefinitions.RemoveAt(grid.ColumnDefinitions.Count - 1);
@@ -420,7 +423,7 @@ public sealed partial class MainPage
         }
     }
 
-    private Grid SeatPortrait(JsonNode row, Border ring, double size = 46)
+    private Grid SeatPortrait(JsonNode row, Border ring, double size)
     {
         if (row.Bool("formal") && systemUI.AnimationsEnabled)
             ring.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(120) };
@@ -428,267 +431,162 @@ public sealed partial class MainPage
         return new Grid { Width = size + 10, Height = size + 10, VerticalAlignment = VerticalAlignment.Center, Children = { face, ring } };
     }
 
+    private sealed record Seat(Border Card, TextBlock Title, Button Info, Border Ring, FontIcon Microphone, FontIcon Speaker)
+    {
+        internal bool Speaking;
+        internal JsonNode? Peer;
+    }
+
+    private Seat BuildSeat(JsonNode row)
+    {
+        var id = row.Str("id");
+        var ring = new Border { Style = Design("ChirpVoiceRing"), Opacity = 0, IsHitTestVisible = false };
+        var title = Heading("", 16);
+        title.MaxLines = 1;
+        title.TextTrimming = TextTrimming.CharacterEllipsis;
+        title.TextAlignment = TextAlignment.Center;
+        var mic = Identify(Glyph("", 16), "PeerMic_" + id);
+        var speaker = Identify(Glyph("", 16), "PeerListening_" + id);
+        var status = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center,
+            Spacing = 14, Children = { mic, speaker }
+        };
+        var body = Stack(SeatPortrait(row, ring, 58), title, status);
+        body.Spacing = 7;
+        body.Margin = new Thickness(10, 12, 10, 16);
+        body.VerticalAlignment = VerticalAlignment.Center;
+        var info = Identify(MemberInfoButton(id, MemberName(row)), "PeerDevice_" + id);
+        info.HorizontalAlignment = HorizontalAlignment.Right;
+        info.VerticalAlignment = VerticalAlignment.Top;
+        info.Margin = new Thickness(4);
+        var platform = Identify(PlatformBadge(row, compact: true), "PeerPlatform_" + id);
+        platform.Visibility = Visible(row.Bool("confirmed"));
+        platform.VerticalAlignment = VerticalAlignment.Top;
+        platform.Margin = new Thickness(7);
+        var card = Identify(new Border
+        {
+            Style = Design("ChirpVoiceSeat"), ContextFlyout = info.ContextFlyout,
+            Child = new Grid { Children = { body, platform, info } }
+        }, "PeerSeat_" + id);
+        // Resolve theme changes before animating the next speaking transition.
+        card.Loaded += (_, _) =>
+        {
+            if (systemUI.AnimationsEnabled)
+                card.BackgroundTransition = new BrushTransition { Duration = TimeSpan.FromMilliseconds(135) };
+        };
+        card.Unloaded += (_, _) => card.BackgroundTransition = null;
+        return new Seat(card, title, info, ring, mic, speaker);
+    }
+
     private void ShowActivity(Seat seat, bool refresh)
     {
         if (seat.Peer is not { } row) return;
-        var speaking = MediaOpen && (row.Bool("self")
-            ? mayCapture && !call.Bool("muted") && audio.Capturing(Group) && audio.Speaking
-            : audio.PeerSpeaking(row.Str("id")));
+        var self = row.Bool("self");
+        var speaking = MediaOpen && (self ? MicLive && audio.Speaking : audio.PeerSpeaking(row.Str("id")));
         if (!refresh && seat.Speaking == speaking) return;
         seat.Speaking = speaking;
         seat.Ring.Opacity = speaking ? 1 : 0;
         var active = Design(speaking ? "ChirpVoiceActive" : "ChirpVoiceSeat");
         if (seat.Card.Style != active) seat.Card.Style = active;
-        seat.Activity.Style = Design(speaking ? "ChirpMintText" : "ChirpSecondary");
-        seat.Microphone.Glyph = speaking ? "\uE9D9" : !HasPermit || row["mic"] == null ? "\uE9CE" :
-            row.Bool("mic") ? "\uE720" : "\uEC54";
-        seat.Microphone.Style = Design(speaking ? "ChirpMintIcon" : "ChirpQuietIcon");
-        var status = speaking ? T("正在说话", "Speaking") : !HasPermit || row["mic"] == null ?
-            T("麦克风状态未知", "Mic unknown") : row.Bool("mic") ? T("麦克风已开", "Mic on") : T("已静音", "Muted");
-        if (HasPermit && row["listening"] != null && !row.Bool("listening"))
-            status += T(" · 未收听", " · Not listening");
-        if (Delayed(row)) status += T(" · 接收延迟", " · Audio delayed");
-        else if (!row.Bool("self") && audio.PeerVolume(row.Str("id")) == 0)
-            status += T(" · 已在本机静音", " · Muted on this PC");
-        if (seat.Activity.Text != status) seat.Activity.Text = status;
+
+        // Listening is the member's own switch, independent of how loudly we play them here.
+        var reported = HasPermit && row.Bool("confirmed");
+        bool? mic = self ? MicLive : reported && row["mic"] != null ? row.Bool("mic") : null;
+        bool? listening = self ? audio.Listen && call.Bool("listening") :
+            reported && row["listening"] != null ? row.Bool("listening") : null;
+        var micText = self && !MicLive && CanMute
+            ? callMic?.On == true ? T("发送暂停", "Sending paused") : T("等待开麦", "Waiting to unmute")
+            : mic switch
+            {
+                true => T("麦克风已开", "Mic on"), false => T("麦克风已关", "Mic off"),
+                null => T("麦克风状态未知", "Mic status unknown")
+            };
+        var listenText = listening switch
+        {
+            true => T("收听中", "Listening"), false => T("未收听", "Not listening"),
+            null => T("收听状态未知", "Listening status unknown")
+        };
+        UpdateStatusIcon(seat.Microphone, mic, "\uE720", "\uEC54", micText, speaking);
+        UpdateStatusIcon(seat.Speaker, listening, "\uE767", "\uE74F", listenText);
+        var status = micText + " · " + listenText;
+        if (speaking) status += T(" · 正在说话", " · Speaking");
+        if (!self && audio.PeerVolume(row.Str("id")) == 0) status += T(" · 已在本机静音", " · Muted on this PC");
+        AutomationProperties.SetHelpText(seat.Info, status);
     }
 
-    private static bool PairComplete(JsonNode row) => row.Str("memberResult") == "trusted" && row.Str("waitingResult") == "trusted";
-    private string WaitingProgress(JsonNode request)
+    private static void UpdateStatusIcon(FontIcon icon, bool? on, string enabled, string disabled, string label, bool speaking = false)
     {
-        var rows = request.Rows("pairs").ToArray();
-        var done = rows.Count(PairComplete);
-        // Only the applicant sees every pair. Members see just their own result.
-        var progress = !request.Bool("self") || rows.Length == 0 ? "" : T($"已完成 {done}/{rows.Length}  ·  ", $"{done}/{rows.Length} verified  ·  ");
-        var reason = request.Str("status") switch
-        {
-            "queued" when request.Bool("retrying") =>
-                T("上次密钥协商未完成，房间会自动重试。", "The last key exchange didn't finish. The room will retry automatically."),
-            "preparing" when request.Bool("retrying") => T("正在重新协商本次通话的密钥。", "Retrying the key exchange for this call."),
-            "queued" => T("核验完成，等待房间开始协商。", "Verified. Waiting for the room to start negotiation."),
-            "preparing" => T("正在建立本次通话的密钥。", "Establishing keys for this call."),
-            "checking" when rows.Length == 0 => T("等待首位成员加入。", "Waiting for the first member."),
-            "checking" when rows.Any(p => p.Str("memberResult") == "unavailable" || p.Str("waitingResult") == "unavailable") =>
-                T("设备授权暂不可用，正在等待更新。", "Device authorization is unavailable. Waiting for an update."),
-            "checking" => T("等待成员回应。", "Waiting for members to respond."),
-            _ => T("核验后会继续这次申请。", "This request continues after verification.")
-        };
-        return progress + reason;
-    }
-    private string PairProgress(JsonNode? pair, bool applicant)
-    {
-        if (pair == null) return T("正在确认设备状态", "Checking device status");
-        if (PairComplete(pair)) return applicant ? T("双方已完成核验", "Both devices verified") :
-            T("你已完成，等待其他成员", "You're done. Waiting for other members.");
-        string mine = Trust(pair.Str(applicant ? "waitingResult" : "memberResult"));
-        string other = Trust(pair.Str(applicant ? "memberResult" : "waitingResult"));
-        return T($"本机 {mine}  ·  对方 {other}", $"This PC {mine}  ·  Other device {other}");
-    }
-    private sealed record Seat(Border Card, TextBlock Title, TextBlock Activity, TextBlock Detail, Button Device,
-        StackPanel Actions, Border Ring, FontIcon Microphone, bool Member)
-    {
-        internal bool Speaking;
-        internal string ActionsKey = "";
-        internal JsonNode? Peer;
+        icon.Glyph = on switch { true => enabled, false => disabled, null => "\uE9CE" };
+        icon.Style = Design(speaking ? "ChirpMintIcon" : on == true ? "ChirpToolIcon" : "ChirpQuietIcon");
+        if (AutomationProperties.GetName(icon) != label) Label(icon, label);
     }
     private void RefreshStage()
     {
-        if (stagePage == null || seatList == null || seatsHeading == null || call == null || !Online ||
-            waitingList == null || waitingRequests == null || waitingSummary == null || waitingProgress == null) return;
+        if (stagePage == null || stageColumns == null || seatList == null || seatsHeading == null || call == null || !Online) return;
+        RenderSecurity();
         var name = RoomName(call.Str("room"));
         if (stageName!.Text != name || ToolTipService.GetToolTip(stageName) == null)
         {
             stageName.Text = name;
             ToolTipService.SetToolTip(stageName, name);
         }
-        stageStatus!.Text = CallStatus();
-        RefreshRotation(AudioService.Now);
-        compactRoom!.Text = $"{name}  ·  {stageStatus.Text}";
+        bool formal = call.Bool("formal");
+        stageStatus!.Visibility = Visible(formal);
+        stageStatus.Text = formal ? CallStatus() : "";
+        compactRoom!.Text = formal ? $"{name}  ·  {stageStatus.Text}" : name;
         ToolTipService.SetToolTip(compactRoom, compactRoom.Text);
+        if (!formal)
+        {
+            if (joiningPanel == null)
+            {
+                joiningPanel = BuildJoiningPanel();
+                Grid.SetRow(joiningPanel.View, 1);
+                stagePage.Children.Remove(stageColumns.Host);
+                stagePage.Children.Add(joiningPanel.View);
+            }
+            RefreshJoiningPanel(joiningPanel);
+            return;
+        }
+        if (joiningPanel != null)
+        {
+            stagePage.Children.Remove(joiningPanel.View);
+            joiningPanel = null;
+            stagePage.Children.Add(stageColumns.Host);
+            UpdateInvitations();
+        }
+        RefreshRotation(AudioService.Now);
         RefreshAudioNotice();
         if (audioNotice != null) audioNotice.Visibility = Visible(audioNotice.IsOpen);
-        var waiting = call.Rows("waiting").Where(w => w.Num("remaining") > AudioService.Now - roomSnapshotAt).ToArray();
         int count = call.List("peers").Count;
-        bool formal = call.Bool("formal");
-        var own = waiting.FirstOrDefault(w => w.Bool("self"));
-        var needsCheck = waiting.Count(w => w.Str("verification") != "");
-        var incoming = waiting.Any(w => w.Str("verification") != "" &&
-            lobby.Rows("invitations").Any(invite => IdentityDirectory.SameDevice(w, invite)));
-        var summary = T($"候场 · {waiting.Length} 人", $"Waiting · {waiting.Length}");
-        if (incoming) summary += T(" · 收到核验邀请", " · Invitation received");
-        else if (needsCheck > 0) summary += T($" · {needsCheck} 台设备待核验", $" · {needsCheck} to verify");
-        else if (waiting.Any(w => w.Str("status") == "verification"))
-            summary += T(" · 等待其他成员核验", " · Waiting for other members");
-        if (waitingSummary.Text != summary)
-        {
-            waitingSummary.Text = summary;
-            AutomationProperties.SetName(waitingRequests, summary);
-        }
-        waitingRequests.Visibility = Visible(formal && waiting.Length != 0);
-        if (!formal || waiting.Length == 0) waitingRequests.IsExpanded = false;
-        var pairs = own.Rows("pairs").OrderByDescending(p => p.Bool("verify")).ToArray();
-        waitingProgress.Visibility = Visible(own != null && pairs.Length != 0);
-        waitingProgress.Maximum = Math.Max(1, pairs.Length);
-        waitingProgress.Value = pairs.Count(PairComplete);
-        seatsHeading.Text = formal ? T($"成员 · {count}", $"People · {count}") : T("入房进度", "Joining the room");
+        seatsHeading.Text = T($"成员 · {count}", $"People · {count}");
         var present = new HashSet<string>();
-        int position = 0, waitingPosition = 0;
+        int position = 0;
         bool seatsChanged = false;
-        void Place(JsonNode row, string type, JsonNode? request = null)
+        foreach (var row in call.Rows("peers"))
         {
-            var key = type + row.Str("id") + row.Str("avatar") + row.Str("name") + "|" + row.Str("label");
-            var grouped = type == "waiting" && formal;
-            Panel host = grouped ? waitingList : seatList;
-            int index = grouped ? waitingPosition++ : position++;
+            var id = row.Str("id");
+            var self = row.Bool("self");
+            var key = $"{id}|{row.Bool("confirmed")}|{row.Str("platform")}|{row.Str("avatar")}|{row.Str("name")}|{IdentityDirectory.PrivateLabel(row)}";
+            int index = position++;
             present.Add(key);
-            if (!seats.TryGetValue(key, out var seat))
+            if (!seats.TryGetValue(key, out var seat)) seat = seats[key] = BuildSeat(row);
+            if (index >= seatList.Children.Count || seatList.Children[index] != seat.Card)
             {
-                var title = Heading(MemberName(row), 16);
-                var activity = Text("", 13, "ChirpAccent");
-                var detail = Secondary("", request == null ? 12 : 13);
-                var buttons = Stack();
-                var ring = new Border { Style = Design("ChirpVoiceRing"), Opacity = 0, IsHitTestVisible = false };
-                var mic = Glyph("\uEC54", 13);
-                var device = Identify(Tool("\uE946", T("设备信息", "Device details"),
-                    () => ReadInCall(T("设备信息", "Device details"), DeviceIdentity(seat!.Peer!))), "PeerDevice_" + row.Str("id"));
-                var card = new Border { Style = Design(request == null ? "ChirpVoiceSeat" : "ChirpWaitingRow") };
-                if (request == null)
-                {
-                    // The portrait opens identity details. Keep the per-person volume
-                    // action independent of the name, which may be long or duplicated.
-                    device.Style = Design("ChirpQuietButton");
-                    device.HorizontalAlignment = HorizontalAlignment.Center;
-                    device.Padding = new Thickness(0);
-                    device.CornerRadius = new CornerRadius(36);
-                    device.Content = SeatPortrait(row, ring, 58);
-                    title.MaxLines = 1;
-                    title.TextTrimming = TextTrimming.CharacterEllipsis;
-                    title.TextAlignment = activity.TextAlignment = detail.TextAlignment = TextAlignment.Center;
-                    var signal = Line(activity, mic);
-                    signal.ColumnSpacing = 5;
-                    signal.HorizontalAlignment = HorizontalAlignment.Center;
-                    var body = Stack(device, title, signal, detail);
-                    body.Spacing = 4;
-                    body.Margin = new Thickness(10, 12, 10, 13);
-                    body.VerticalAlignment = VerticalAlignment.Center;
-                    buttons.HorizontalAlignment = HorizontalAlignment.Right;
-                    buttons.VerticalAlignment = VerticalAlignment.Top;
-                    buttons.Margin = new Thickness(4);
-                    card.Child = new Grid { Children = { body, buttons } };
-                }
-                else
-                {
-                    var identity = Stack(title, activity);
-                    identity.Spacing = 3;
-                    var top = Line(identity, SeatPortrait(row, ring), device);
-                    top.ColumnSpacing = 8;
-                    var body = Stack(top, detail, buttons);
-                    if (row.Bool("self"))
-                    {
-                        detail.Style = Design("ChirpAccent");
-                        AutomationProperties.SetLiveSetting(detail, AutomationLiveSetting.Polite);
-                        body.Children.Add(Secondary(T(
-                            "候场时听不到房内声音。请通过可信渠道逐组核对安全码，完成后会自动静音加入。",
-                            "Room audio is off while you wait. Compare the digits over a trusted channel. You will join muted after verification.")));
-                    }
-                    card.Child = body;
-                }
-                // An off-screen card may return in a different theme. Resolve
-                // that background immediately, then animate voice changes.
-                if (type == "member")
-                {
-                    card.Loaded += (sender, _) =>
-                    {
-                        if (systemUI.AnimationsEnabled)
-                            ((Border)sender).BackgroundTransition = new BrushTransition { Duration = TimeSpan.FromMilliseconds(135) };
-                    };
-                    card.Unloaded += (sender, _) => ((Border)sender).BackgroundTransition = null;
-                }
-                seat = seats[key] = new Seat(card, title, activity, detail, device, buttons, ring, mic, type == "member");
-            }
-            if (index >= host.Children.Count || host.Children[index] != seat.Card)
-            {
-                if (seat.Card.Parent is Panel parent) parent.Children.Remove(seat.Card);
-                host.Children.Insert(index, seat.Card);
+                // The grid keeps its children while the Friends page is open,
+                // even when a card has no visual parent.
+                seatList.Children.Remove(seat.Card);
+                seatList.Children.Insert(index, seat.Card);
                 seatsChanged = true;
             }
             seat.Peer = row;
-            bool self = row.Bool("self");
-            bool negotiating = type == "waiting" && request.Str("status") is ("queued" or "preparing");
             seat.Title.Text = row.Bool("confirmed") ? MemberName(row) + (self ? T(" · 我", " · You") : "") :
-                (negotiating ? T("候场设备", "Waiting device") :
-                    row.Str("verification") != "" ? T("待核验设备", "Device to verify") : T("正在确认身份", "Confirming identity")) +
-                "  ·  " + Short(row.Str("account"));
-            bool waitingSelf = self && request != null;
-            bool waitingPeer = request != null && !self;
-            var pair = type == "check" ? row : request.Rows("pairs").FirstOrDefault();
-            if (waitingSelf || waitingPeer)
-            {
-                var remaining = request.Num("remaining") - (AudioService.Now - roomSnapshotAt);
-                var time = request.Bool("expiring") && type != "check"
-                    ? T($"  ·  {PanelTime(remaining)} 后到期", $"  ·  Expires in {PanelTime(remaining)}") : "";
-                bool complete = type == "check" && PairComplete(row);
-                var state = complete ? T("已核验", "Verified") : Phase(request);
-                seat.Card.Style = Design(complete || type == "check" ? "ChirpMemberRow" : "ChirpWaitingRow");
-                seat.Activity.Style = Design(complete ? "ChirpMintText" : "ChirpAmberText");
-                seat.Activity.Text = (type == "check" ? T("正式成员", "Member") : T("候场", "Waiting")) + "  ·  " + state + time;
-                var detail = waitingSelf || negotiating ? WaitingProgress(request!) : PairProgress(pair, type == "check");
-                if (waitingSelf && request.Bool("expiring")) detail += T(" 到期后可重新申请。", " You can reapply after expiry.");
-                if (seat.Detail.Text != detail) seat.Detail.Text = detail;
-            }
-            else
-            {
-                ShowActivity(seat, true);
-                var trusted = self || row.Str("trust") == "trusted";
-                seat.Detail.Visibility = Visible(!trusted);
-                var trust = self ? T("本机", "This PC") : Trust(row.Str("trust"));
-                seat.Detail.Text = trust;
-                var fp = row.Str("fingerprint");
-                var listening = HasPermit && row.Bool("listening") ? T(" · 收听中", " · Listening") : "";
-                var description = $"{seat.Title.Text} · {trust}{listening}" + (fp.Length > 0 ? $"\n{Short(fp)}" : "");
-                var tooltip = T("设备信息", "Device details") + " · " + description;
-                if (AutomationProperties.GetName(seat.Device) != tooltip)
-                {
-                    Label(seat.Device, tooltip);
-                    ToolTipService.SetToolTip(seat.Title, description);
-                }
-            }
-            var verify = waitingPeer && pair.Bool("verify") && row.Str("verification") != "" && exchange == null;
-            var silence = waitingPeer && type != "check" && request.Str("status") == "verification";
-            var quiet = reminders.Silenced(row.Str("id"));
-            var actionsKey = $"{self}:{verify}:{silence}:{quiet}:{row.Str("fingerprint")}";
-            if (seat.ActionsKey == actionsKey) return;
-            seat.ActionsKey = actionsKey;
-            seat.Actions.Children.Clear();
-            var actions = Row();
-            var id = row.Str("id");
-            if (verify) actions.Children.Add(Identify(ActionButton(T("核验设备", "Verify device"), () => VerifyPerson(seat.Peer!), true), "CheckDevice_" + id));
-            if (silence) actions.Children.Add(Identify(ActionButton(quiet ? T("恢复提醒", "Resume reminders") : T("关闭此提醒", "Silence request"), () =>
-            {
-                reminders.Silence(id, !quiet);
-                NotifyPresence();
-                RefreshStage();
-                return Task.CompletedTask;
-            }), "ToggleReminder_" + id));
-            if (!self && request == null)
-                actions.Children.Add(Identify(Tool("\uE767", T($"{MemberName(row)}的音量与接收", $"Volume and reception for {MemberName(row)}"),
-                    () => PeerAudio(id)), "PeerAudio_" + id));
-            if (request == null) seat.Device.IsEnabled = row.Str("fingerprint") != "";
-            else seat.Device.Visibility = Visible(row.Str("fingerprint") != "");
-            seat.Actions.Children.Add(actions);
-            seat.Actions.Visibility = Visible(actions.Children.Count > 0);
+                T("正在确认身份", "Confirming identity");
+            ShowActivity(seat, true);
         }
-        foreach (var wait in waiting.OrderByDescending(w => w.Str("verification") != ""))
-        {
-            Place(wait, "waiting", wait);
-            if (wait.Bool("self"))
-                foreach (var p in pairs) Place(p, "check", wait);
-        }
-        if (formal)
-            foreach (var p in call.Rows("peers")) Place(p, "member");
         foreach (var key in seats.Keys.Where(k => !present.Contains(k)).ToArray())
         {
-            if (seats[key].Card.Parent is Panel parent) parent.Children.Remove(seats[key].Card);
+            seatList.Children.Remove(seats[key].Card);
             seats.Remove(key);
             seatsChanged = true;
         }
@@ -700,7 +598,9 @@ public sealed partial class MainPage
     }
     private string Trust(string result) => result switch
     {
-        "trusted" => T("已核验", "Verified"), "missing" => T("待核验", "Needs verification"),
+        "verified" => T("本机已核验", "Verified here"), "seen" => T("未核验", "Unverified"),
+        "newDevice" => T("新设备 · 未核验", "New device · Unverified"),
+        "blocked" => T("身份已阻止", "Identity blocked"),
         "unavailable" => T("授权不可用", "Unavailable"), _ => T("等待回报", "Pending")
     };
     private Task ReadInCall(string title, FrameworkElement content, Action? update = null) =>

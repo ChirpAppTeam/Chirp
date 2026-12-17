@@ -51,12 +51,8 @@ type pairResults struct {
 	completed       bool // Flipping a result back and forth is not new progress.
 }
 
-func (p pairResults) missing() bool {
-	return p.member.value == "missing" || p.waiting.value == "missing"
-}
-
-func (p pairResults) trusted() bool {
-	return p.member.value == "trusted" && p.waiting.value == "trusted"
+func (p pairResults) eligible() bool {
+	return p.member.value == "eligible" && p.waiting.value == "eligible"
 }
 
 // The room owns these records only for the current session and roster
@@ -64,7 +60,7 @@ func (p pairResults) trusted() bool {
 type waitingRequest struct {
 	pairs      map[string]pairResults
 	progress   time.Time
-	verifying  *verification
+	blocked    bool // Terminal even if releasing the SQL reservation needs a retry.
 	queuedOnce bool
 	stage      buildStage
 	warned     bool
@@ -73,7 +69,6 @@ type waitingRequest struct {
 func (r *room) resetReports() {
 	for _, w := range r.requests {
 		clear(w.pairs)
-		w.verifying = nil
 		w.queuedOnce = false
 		w.stage = 0
 	}
@@ -88,24 +83,24 @@ func (r *room) waitingStatus(entry string) string {
 	if r.next.includes(entry) {
 		return "preparing"
 	}
-	return r.reportStatus(entry)
-}
-
-// Recheck both directions even while the public status says "preparing".
-func (r *room) reportStatus(entry string) string {
-	w := r.requests[entry]
-	ready := len(r.members) > 0
-	for _, m := range r.members {
-		p := w.pairs[m.Entry]
-		if p.missing() {
-			return "verification"
-		}
-		ready = ready && p.trusted()
-	}
-	if ready {
+	if r.eligible(entry) {
 		return "queued"
 	}
 	return "checking"
+}
+
+// Recheck both directions even while the public status says "preparing".
+func (r *room) eligible(entry string) bool {
+	w := r.requests[entry]
+	if w == nil || w.blocked || len(r.members) == 0 {
+		return false
+	}
+	for _, m := range r.members {
+		if !w.pairs[m.Entry].eligible() {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *room) deadline(entry string) time.Time {
@@ -122,9 +117,6 @@ func (r *room) deadline(entry string) time.Time {
 	case "queued":
 		return w.progress.Add(r.timeouts.Build)
 	default:
-		if v := w.verifying; v != nil {
-			return v.until
-		}
 		return w.progress.Add(r.timeouts.Idle)
 	}
 }
@@ -196,31 +188,14 @@ func (r *room) expired(places []store.Place, now time.Time) *store.Place {
 		if current == nil || !current.SameIdentity(p) {
 			continue
 		}
-		w := r.requests[p.Entry]
-		if v := w.verifying; v != nil {
-			select {
-			case finished := <-v.ended:
-				if !finished.At.Before(v.until) {
-					return current
-				}
-				// A finished exchange needs time to save and report on both
-				// devices. Cancellation gives no extra time beyond its start.
-				if finished.Delivered {
-					w.progress = finished.At
-				}
-				w.verifying = nil
-				r.signalRequest(p.Entry)
-			default:
-			}
-		}
-		if !now.Before(r.deadline(p.Entry)) {
+		if r.requests[p.Entry].blocked || !now.Before(r.deadline(p.Entry)) {
 			return current
 		}
 	}
 	return nil
 }
 
-// Rebinding to a new roster can shorten a previously queued or verifying
+// Rebinding to a new roster can shorten a previously queued
 // request's deadline. Never publish that request for one more operation.
 func (r *room) warnWaiting(now time.Time) *store.Place {
 	for i := range r.waiting {
@@ -276,7 +251,15 @@ func (h *Hub) Report(ctx context.Context, m store.Member, q Report) error {
 	if r.streams[q.Entry] == nil {
 		return store.ErrDenied
 	}
-	return r.report(q, time.Now())
+	if err := r.report(q, time.Now()); err != nil {
+		return err
+	}
+	if r.requests[q.RequestID].blocked {
+		// Use the same exact-entry release barrier as timeout. A failed
+		// write is retried before any later grant, even across a roster change.
+		_, err = h.refresh(ctx, q.Room)
+	}
+	return err
 }
 
 func (r *room) report(q Report, now time.Time) error {
@@ -285,7 +268,7 @@ func (r *room) report(q Report, now time.Time) error {
 	}
 	w := r.requests[q.RequestID]
 	fromWaiting := q.Entry == q.RequestID
-	if w == nil || (!fromWaiting && find(r.members, q.Entry) == nil) {
+	if w == nil || w.blocked || (!fromWaiting && find(r.members, q.Entry) == nil) {
 		return store.ErrDenied
 	}
 	if !now.Before(r.deadline(q.RequestID)) {
@@ -294,12 +277,13 @@ func (r *room) report(q Report, now time.Time) error {
 
 	// Validate the entire batch before making even one direction visible.
 	updates := make(map[string]pairResults, len(q.Results))
+	blocked := false
 	for _, item := range q.Results {
 		if !store.ValidEntryID(item.Peer) || len(item.Device) != 32 || item.Seq == 0 {
 			return store.ErrInvalid
 		}
 		switch item.Result {
-		case "trusted", "missing", "unavailable":
+		case "eligible", "unavailable", "blocked":
 		default:
 			return store.ErrInvalid
 		}
@@ -325,19 +309,24 @@ func (r *room) report(q Report, now time.Time) error {
 		}
 		if item.Seq > side.seq {
 			*side = answer{seq: item.Seq, value: item.Result}
+			blocked = blocked || item.Result == "blocked"
 		}
 		updates[member] = p
 	}
 
+	if blocked {
+		w.blocked = true
+		if r.next.includes(q.RequestID) {
+			r.dropCandidate()
+		}
+		return nil
+	}
 	status, end := r.waitingStatus(q.RequestID), r.deadline(q.RequestID)
 	for member, p := range updates {
 		old := w.pairs[member]
-		if p.trusted() && !p.completed {
+		if p.eligible() && !p.completed {
 			p.completed = true
 			w.progress = now
-		}
-		if v := w.verifying; v != nil && v.peer == member && p.trusted() {
-			w.verifying = nil
 		}
 		w.pairs[member] = p
 		if old.member.value != p.member.value || old.waiting.value != p.waiting.value {
@@ -345,7 +334,7 @@ func (r *room) report(q Report, now time.Time) error {
 			r.streams[q.RequestID].markChanged()
 		}
 	}
-	if r.reportStatus(q.RequestID) == "queued" && !w.queuedOnce {
+	if r.eligible(q.RequestID) && !w.queuedOnce {
 		// Different pairs can first complete at different, non-overlapping times.
 		w.queuedOnce = true
 		w.progress = now

@@ -122,8 +122,6 @@ public sealed partial class MainPage
                 subtitle.Text = T("加密与换钥", "Encryption and keys");
                 (title.Text, stateHint.Text) = status switch
                 {
-                    "verification" => (T("等待核验", "Waiting for verification"),
-                        T("设备核验完成并建立安全连接后，将显示换钥明细。", "Details appear after verification and a secure connection.")),
                     "reserving" or "queued" or "preparing" or "checking" => (T("正在建立连接", "Connecting"),
                         T("正在为当前成员建立安全连接，新密钥尚未启用。", "Preparing the secure connection for current members. The new keys are not active yet.")),
                     _ => (T("暂未同步", "Awaiting an update"), T("等待下一份有效的换钥信息。", "Waiting for the next valid rotation update."))

@@ -1,7 +1,7 @@
-using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 
 namespace Chirp;
@@ -14,81 +14,168 @@ public sealed partial class MainPage
         internal string Id = "";
         internal long Until;
         internal JsonNode? Early, Final;
-        internal ContentDialog? Dialog;
+        internal ActionDialog? Dialog;
         internal StackPanel? Body;
         internal TaskCompletionSource<bool>? Resume;
-        internal bool Comparing, Confirming;
+        internal bool Comparing, Confirming, Received;
+        internal TextBlock? RoomStep;
+        internal string RoomToken = "";
+        internal JsonNode? Binding;
+        internal TextBlock? Security;
+        internal bool Invalid;
     }
     private Exchange? exchange;
     private string shownInvitation = "";
 
+    private readonly InvitationAlerts invitationAlerts = new();
+    private Action? refreshReview;
+
     private void UpdateInvitations()
     {
-        var list = lobby.Rows("invitations").ToArray();
-        if (!Online || list.Length == 0) FriendsItem.InfoBadge = null;
-        else if (FriendsItem.InfoBadge is { } badge) badge.Value = list.Length;
-        else FriendsItem.InfoBadge = new InfoBadge { Value = list.Length };
-        var row = list.FirstOrDefault();
-        if (!Online || row == null || exchange != null)
+        var inRoom = Online && section == "stage";
+        var list = inRoom ? IdentityDirectory.Invitations(call, lobby) : [];
+        if (playingCues && playingInvitation != "" && !list.Any(i => i.Str("id") == playingInvitation))
         {
-            shownInvitation = "";
-            Invitation.IsOpen = false;
-            Invitation.ActionButton = null;
+            StopCurrentCue();
+            if (cues.Count != 0) _ = PlayCues(cueGeneration);
+        }
+        VerificationNotice.IsOpen = inRoom && exchange?.Resume != null;
+        refreshReview?.Invoke();
+        verificationProgressChanged?.Invoke();
+        if (exchange == null && Invitation.IsOpen && list.Any(i => i.Str("id") == shownInvitation)) return;
+        shownInvitation = "";
+        Invitation.IsOpen = false;
+        Invitation.ActionButton = null;
+        if (exchange != null || list.FirstOrDefault(invitationAlerts.First) is not { } row) return;
+        shownInvitation = row.Str("id");
+        var name = MemberName(row);
+        Invitation.Message = T($"{name} 邀请你核验", $"{name} invited you to verify");
+        Invitation.ActionButton = Identify(InvitationButton(T("查看邀请", "Review invite"), () => ReviewInvitation(row)), "ReviewInvitation");
+        Invitation.IsOpen = true;
+        NoticeList.ChangeView(null, 0, null, true);
+        InvitationSound(row);
+    }
+
+    private string VerificationStamp(JsonNode[] incoming) =>
+        $"{Entry}|{RoomSecurity.Active(call)}|{securityView.Level}|{securityView.Total}|{exchange != null}|{exchange?.Resume != null}|" +
+        string.Join('|', incoming.Select(i => i.Str("id"))) + "|" +
+        string.Join('|', call.Rows("peers").Select(p => $"{p.Str("id")}:{p.Str("verification")}:{p.Str("trust")}:{p.Str("name")}:{IdentityDirectory.PrivateLabel(p)}")) +
+        "|" + call?["security"]?.ToJsonString();
+
+    private bool Resumable(JsonNode peer) => exchange is { Resume: not null, Binding: { } row } flow &&
+        !flow.Invalid && flow.Until > AudioService.Now && row.Str("peerEntry") == peer.Str("id") &&
+        row.Str("verification") == peer.Str("verification") && IdentityDirectory.SameDevice(row, peer);
+    private bool CanCheck(JsonNode peer) => (exchange == null || Resumable(peer)) && IdentityDirectory.Target(call, peer) != null;
+
+    private enum CheckAction { Accept, Resume, Start, Repeat }
+
+    private CheckAction CheckActionFor(JsonNode peer, JsonNode? invite)
+    {
+        if (Resumable(peer)) return CheckAction.Resume;
+        if (invite != null) return CheckAction.Accept;
+        return securityView.With(peer.Str("id"))?.Status switch
+        {
+            PairStatus.CheckDevice => CheckAction.Start,
+            PairStatus.WaitingForPeer or PairStatus.Complete or PairStatus.Pending => CheckAction.Repeat,
+            _ => peer.Str("trust") == "verified" ? CheckAction.Repeat : CheckAction.Start
+        };
+    }
+
+    private Button InvitationButton(string caption, Func<Task> action)
+    {
+        var button = ActionButton(caption, action);
+        button.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("ms-appx:///AttentionButton.xaml") });
+        button.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        return button;
+    }
+
+    private Button CheckButton(JsonNode peer, CheckAction kind, Func<Task> action)
+    {
+        var caption = kind switch
+        {
+            CheckAction.Accept => T("接受邀请", "Accept invite"),
+            CheckAction.Resume => T("继续核验", "Resume"),
+            CheckAction.Repeat => T("重新发起核验", "Verify again"),
+            _ => T("发起核验", "Verify")
+        };
+        var button = kind == CheckAction.Accept ? InvitationButton(caption, action) :
+            ActionButton(caption, action, kind != CheckAction.Repeat);
+        if (kind == CheckAction.Repeat) button.Style = Design("ChirpRecheckButton");
+        AutomationProperties.SetName(button, $"{MemberName(peer)} · {caption}");
+        return button;
+    }
+
+    private async Task CheckMember(JsonNode peer, JsonNode? invitation)
+    {
+        if (section != "stage" || !CanCheck(peer)) throw new IOException("VERIFICATION_ENDED");
+        if (Resumable(peer)) { exchange!.Resume!.TrySetResult(true); return; }
+        if (invitation != null)
+        {
+            await ReviewInvitation(invitation);
             return;
         }
-        if (shownInvitation == row.Str("id")) return;
-        shownInvitation = row.Str("id");
-        Invitation.Message = T($"{MemberName(row)} 邀请你核验设备", $"{MemberName(row)} invited you to verify a device");
-        Invitation.ActionButton = Identify(ActionButton(T("查看", "Review"), () => ReviewInvitation(row)), "ReviewInvitation");
-        Invitation.IsOpen = true;
+        var token = peer.Str("verification");
+        if (IdentityDirectory.Invitations(call, lobby).Any(i => i.Str("verification") == token))
+            throw new IOException("BUSY");
+        await StartVerification(new { action = "friend", account = peer.Str("account"), device = peer.Str("device"),
+            fingerprint = peer.Str("fingerprint"), verification = token }, peer);
     }
+
     private static object InviteAction(JsonNode row, string action) => new
     {
         action, id = row.Str("id"), account = row.Str("account"), device = row.Str("device"), fingerprint = row.Str("fingerprint"),
         verification = row.Str("verification")
     };
-    private async Task ReviewInvitation(JsonNode row)
+    private async Task ReviewInvitation(JsonNode row, bool crossed = false)
     {
         if (exchange != null) throw new IOException("BUSY");
-        // Bind an invitation opened from the global notice to the same
-        // room request as one opened from the Friends list.
-        if (row.Str("verification") == "" &&
-            RoomVerificationTargets().FirstOrDefault(p => IdentityDirectory.SameDevice(p, row)) is { } match)
-        {
-            row = row.DeepClone();
-            row["verification"] = match.Str("verification");
-        }
-        var panel = DeviceIdentity(row);
-        panel.Children.Add(CodeField(T("邀请编号", "Invitation ID"), row.Str("id")));
-        if (row.Str("verification") != "") panel.Children.Insert(0, Pill(T("当前房间待核验", "Room verification")));
-        panel.Children.Insert(0, Text(T("只接受来自熟人的邀请，双方还要核对三组数字。", "Only accept invitations from people you know. Both of you will compare three groups of digits.")));
-        var box = Dialogs.Box(XamlRoot, T("好友核验邀请", "Verification invitation"), panel, T("稍后", "Later"), T("开始核验", "Verify"), false);
+        bool Current() => section == "stage" && IdentityDirectory.ValidInvitation(call, row) &&
+            (crossed || IdentityDirectory.Invitations(call, lobby).Any(i => IdentityDirectory.SameBinding(i, row)));
+        if (!Current()) throw new IOException("VERIFICATION_ENDED");
+        invitationAlerts.First(row);
+        var details = DeviceFields(row);
+        details.Children.Add(CodeField(T("邀请编号", "Invitation ID"), row.Str("id")));
+        var panel = Stack(MemberHeading(row, Secondary(T("邀请你核对设备", "Wants to verify a device")), PlatformBadge(row)),
+            Text(T("只接受你认识的人的邀请。接受后，请和对方核对三组数字。",
+                "Only accept if you know this person. You’ll compare three groups of numbers together.")),
+            VerificationDetails(details));
+        var box = Dialogs.Box(XamlRoot, T("接受核验邀请？", "Accept invitation?"),
+            panel, T("稍后", "Later"), T("接受邀请", "Accept"), false);
         box.SecondaryButtonText = T("拒绝", "Decline");
-        switch (await Dialogs.Show(box))
+        Identify(box, "InvitationReview");
+        void Recheck()
+        {
+            if (box.IsLoaded && !Current()) box.Hide();
+        }
+        box.Opened += (_, _) => Recheck();
+        ContentDialogResult choice;
+        refreshReview = Recheck;
+        try { choice = await Dialogs.Show(box); }
+        finally { refreshReview = null; }
+        if (choice != ContentDialogResult.None && !Current()) throw new IOException("VERIFICATION_ENDED");
+        switch (choice)
         {
             case ContentDialogResult.Primary:
-                await StartVerification(InviteAction(row, "accept"));
+                await StartVerification(InviteAction(row, "accept"), row);
                 break;
             case ContentDialogResult.Secondary:
                 await Rpc("startSAS", InviteAction(row, "decline"));
                 break;
         }
     }
-    private async Task ReceiveCode(bool pairing)
+    private async Task ReceivePairingCode()
     {
         var input = new TextBox
         {
             Header = T("粘贴链接", "Paste a link"), MaxLength = 4096, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false,
-            PlaceholderText = pairing ? "chirp://pair?…" : "chirp://verify?…"
+            PlaceholderText = "chirp://pair?…"
         };
-        Identify(input, pairing ? "PairCode" : "VerificationCode");
+        Identify(input, "PairCode");
         var scan = false;
         var import = false;
-        var panel = Stack(Line(Text(pairing ?
-            T("只读取你本人新设备上的配对码。批准后，新设备能登录你的账号。", "Use a code from your own new device only. Approval lets it sign in to your account.") :
-            T("请使用朋友在「我的核验码」中提供的二维码。", "Use the QR code from your friend's My verification code screen.")),
-            Tile(pairing ? "\uE8EA" : "\uE716", pairing ? Tone.Iris : Tone.Mint)), input);
-        var box = Dialogs.Box(XamlRoot, pairing ? T("授权新设备", "Authorize new device") : T("核验好友设备", "Verify a friend's device"),
+        var panel = Stack(Line(Text(T("只读取你本人新设备上的配对码。批准后，新设备能登录你的账号。",
+            "Use a code from your own new device only. Approval lets it sign in to your account.")), Tile("\uE8EA", Tone.Iris)), input);
+        var box = Dialogs.Box(XamlRoot, T("授权新设备", "Authorize new device"),
             panel, T("取消", "Cancel"), T("查看", "Review"));
         input.TextChanged += (_, _) => box.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(input.Text);
         box.IsPrimaryButtonEnabled = false;
@@ -109,56 +196,90 @@ public sealed partial class MainPage
         var choice = await Dialogs.Show(box);
         var value = scan ? await CameraCode() : import ? await ImageCode() :
             choice == ContentDialogResult.Primary ? input.Text.Trim() : null;
-        if (value == null) return;
-        if (!value.StartsWith(pairing ? "chirp://pair?" : "chirp://verify?", StringComparison.Ordinal))
-            throw new IOException("WRONG_CODE_KIND");
-        await InspectPeer(value);
+        if (value != null) await InspectPairingCode(value);
     }
-    private async Task InspectPeer(string link)
+    private async Task InspectPairingCode(string link)
     {
+        if (!link.StartsWith("chirp://pair?", StringComparison.Ordinal)) throw new IOException("WRONG_CODE_KIND");
         var peer = await Rpc("inspectPeer", new { link }) ?? throw new IOException("WRONG_CODE_KIND");
-        var pairing = peer.Str("purpose") == "issuer";
-        var panel = pairing ? Stack(Heading(MemberName(me), 18), CodeField(T("本人的账号", "Your account"), CurrentUser),
+        if (peer.Str("purpose") != "issuer") throw new IOException("WRONG_CODE_KIND");
+        var panel = Stack(Heading(MemberName(me), 18), CodeField(T("本人的账号", "Your account"), CurrentUser),
             CodeField(T("新设备候选摘要", "New device candidate digest"), peer.Str("fingerprint")),
-            Text(T("请确认设备由你本人控制。接下来需要在两台设备上核对数字。", "Make sure this is your device. Both devices will ask you to compare digits."))) : DeviceIdentity(peer);
-        if (await Ask(pairing ? T("核对新设备", "Check new device") : T("核对好友", "Check friend"), panel, T("开始核验", "Verify"), true))
-            await StartVerification(new { action = peer.Str("purpose"), link });
+            Text(T("请确认设备由你本人控制。接下来需要在两台设备上核对数字。", "Make sure this is your device. Both devices will ask you to compare digits.")));
+        if (await Ask(T("核对新设备", "Check new device"), panel, T("开始核验", "Verify"), true))
+            await StartVerification(new { action = "issuer", link });
     }
-    private async Task VerifyPerson(JsonNode person, bool byAccount = false)
-    {
-        var account = person.Str("account");
-        var device = byAccount ? "" : person.Str("device").Length > 0 ? person.Str("device") : person.Str("id");
-        var fingerprint = byAccount ? "" : person.Str("fingerprint");
-        var verification = person.Str("verification");
-        if (verification.Length > 0)
-        {
-            var matching = lobby.Rows("invitations").Where(row => IdentityDirectory.SameDevice(person, row)).ToArray();
-            if (matching.Length == 1)
-            {
-                var incoming = matching[0].DeepClone();
-                incoming["verification"] = verification;
-                await ReviewInvitation(incoming);
-                return;
-            }
-        }
-        var panel = byAccount ? Stack(Line(Caption(MemberName(person), T("邀请对方当前登录的设备", "Invite the currently signed-in device")), Portrait(person)),
-            CodeField(T("账号编号", "Account ID"), account)) : DeviceIdentity(person);
-        if (await Ask(T("发起好友核验", "Verify a friend"), panel, T("发送邀请", "Invite"), true))
-            await StartVerification(new { action = "friend", account, device, fingerprint, verification });
-    }
-    private async Task SaveCode(string code, bool pairing, Exchange? source = null)
+    private async Task SavePairingCode(string code, Exchange source)
     {
         var owner = sessionNumber;
-        var path = await Dialogs.Save(Owner, pairing ? "Chirp-pair.png" : "Chirp-verify.png", ".png");
+        var path = await Dialogs.Save(Owner, "Chirp-pair.png", ".png");
         RequireSession(owner);
-        if (source != null && (source != exchange || source.Comparing || source.Final != null || source.Until <= AudioService.Now)) return;
+        if (source != exchange || source.Comparing || source.Final != null || source.Until <= AudioService.Now) return;
         if (path == null) return;
         if (!Path.GetExtension(path).Equals(".png", StringComparison.OrdinalIgnoreCase)) throw new IOException("FILE_WRITE_FAILED");
         await SaveNew(path, Dialogs.QrBytes(code));
         Notice(T("二维码已保存", "QR code saved"), InfoBarSeverity.Success);
     }
 
-    private async Task StartVerification(object args)
+    private Expander VerificationDetails(FrameworkElement details) =>
+        DetailSection(T("设备信息与指纹", "Device and fingerprint"), "\uE946", details, "VerificationDetails");
+    private string VerificationStep(Exchange flow) => flow.Confirming ? T("等待对方确认", "Waiting for confirmation") :
+        flow.Comparing ? T("请核对三组数字", "Compare all three groups") :
+        flow.Received ? T("正在准备数字…", "Getting numbers ready…") : T("等待对方接受邀请", "Waiting for them to accept");
+
+    private void UpdateRoomStep(Exchange flow)
+    {
+        if (flow.RoomStep == null || flow.Dialog == null) return;
+        Announce(flow.RoomStep, VerificationStep(flow));
+        AutomationProperties.SetName(flow.Dialog, flow.RoomStep.Text);
+    }
+
+    private void RoomVerificationHeader(Exchange flow, TextBlock time, Action<bool> dismiss)
+    {
+        var dialog = flow.Dialog!;
+        var heading = flow.RoomStep = Identify(Heading(VerificationStep(flow), 20), "VerificationStep");
+        var security = flow.Security = Identify(Secondary(""), "VerificationSecurity");
+        AutomationProperties.SetLiveSetting(heading, AutomationLiveSetting.Polite);
+        AutomationProperties.SetLiveSetting(security, AutomationLiveSetting.Polite);
+        var minimize = Identify(QuietButton(T("收起", "Hide"), () =>
+        {
+            dismiss(true);
+            return Task.CompletedTask;
+        }, "\uE921"), "MinimizeVerification");
+        Label(minimize, T("收起核验，稍后继续", "Hide and resume later"));
+        var cancel = Identify(Tool("\uE711", T("取消核验", "Cancel verification"), () =>
+        {
+            dismiss(false);
+            return Task.CompletedTask;
+        }), "CancelVerification");
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Children = { minimize, cancel } };
+        var person = MemberHeading(flow.Binding!, security, actions);
+        var clock = Line(time, Glyph("\uE823", 14));
+        clock.ColumnSpacing = 6;
+        clock.VerticalAlignment = VerticalAlignment.Center;
+        var step = WithActions(heading, clock, english ? 320 : 256);
+        var header = Stack(person, Rule(), step);
+        header.Margin = new Thickness(3, 0, 5, 0);
+        header.SizeChanged += (_, args) =>
+        {
+            var compact = args.NewSize.Width < 370 * systemUI.TextScaleFactor;
+            heading.FontSize = compact ? 17 : 20;
+            header.Spacing = compact ? 6 : 12;
+        };
+        dialog.Title = header;
+        AutomationProperties.SetName(dialog, heading.Text);
+        RefreshVerificationControls();
+    }
+
+    private Button ResumeButton(Exchange flow) =>
+        Identify(ActionButton(T("继续核验", "Resume verification"), () =>
+        {
+            if (flow == exchange && !flow.Invalid && flow.Until > AudioService.Now && flow.Final == null && CanShowDialog && Dialogs.NoticeFor(XamlRoot) == null)
+                flow.Resume?.TrySetResult(true);
+            return Task.CompletedTask;
+        }), "ResumeVerification");
+
+    private async Task StartVerification(object args, JsonNode? roomTarget = null)
     {
         if (exchange != null) throw new IOException("BUSY");
         var flow = exchange = new Exchange(sessionNumber);
@@ -169,33 +290,47 @@ public sealed partial class MainPage
         try
         {
             var started = await Rpc("startSAS", args) ?? throw new IOException("VERIFICATION_ENDED");
-            while (started["conflict"] != null)
+            while (started.Bool("busy"))
             {
-                var reason = started.Num("conflict") == 0
-                    ? T("对方正在核验其他设备。可以稍后重新发送邀请。", "The other person is busy verifying a device. You can try again later.")
-                    : T("有多份匹配的邀请。请回到核验请求核对邀请编号，或稍后重试。", "Several invitations match. Check the invitation ID in Requests or try again later.");
-                if (!await Ask(T("核验邀请", "Verification invitation"), Text(reason), T("重新邀请", "Invite again"), true)) return;
+                if (!await Ask(T("核验邀请", "Verification invitation"), Text(T("对方正忙，请稍后再邀请。", "They’re busy. Try again later.")),
+                    T("重新邀请", "Invite again"), true)) return;
                 RequireSession(flow.Owner);
                 if (flow != exchange) return;
+                if (roomTarget != null && IdentityDirectory.Target(call, roomTarget) == null)
+                    throw new IOException("VERIFICATION_ENDED");
                 started = await Rpc("startSAS", args) ?? throw new IOException("VERIFICATION_ENDED");
             }
             if (started["incoming"] is { } invitation)
             {
+                if (roomTarget == null || invitation.Str("source") != "room" ||
+                    invitation.Str("verification") != roomTarget.Str("verification") || !IdentityDirectory.SameDevice(roomTarget, invitation))
+                    throw new IOException("VERIFICATION_ENDED");
                 exchange = null;
-                UpdateInvitations();
                 RefreshLobby(true);
-                await ReviewInvitation(invitation);
+                RefreshStage();
+                try { await ReviewInvitation(invitation, crossed: true); }
+                finally { UpdateInvitations(); }
                 return;
             }
             flow.Id = started.Str("id");
             flow.Until = started.Num("deadline");
             var purpose = started.Str("purpose");
-            var title = purpose switch
+            flow.RoomToken = started.Str("verification");
+            if (roomTarget != null)
             {
-                "candidate" => T("配对这台电脑", "Pair this PC"),
-                "issuer" => T("授权新设备", "Authorize new device"),
-                _ => T("核验好友设备", "Verify a friend's device")
-            };
+                if (purpose != "friend" || started.Str("source") != "room" || started.Str("verification") != roomTarget.Str("verification") ||
+                    !IdentityDirectory.SameDevice(roomTarget, started) || !IdentityDirectory.ValidInvitation(call, started) ||
+                    roomTarget.Str("source") == "room" && !IdentityDirectory.SameBinding(roomTarget, started))
+                    throw new IOException("VERIFICATION_ENDED");
+                flow.Binding = started;
+            }
+            else if (purpose is not ("candidate" or "issuer") || started.Str("source") != purpose ||
+                started.Str("entry") != "" || started.Str("verification") != "")
+                throw new IOException("VERIFICATION_ENDED");
+            var boundEntry = started.Str("entry");
+            flow.Received = started.Bool("accepted");
+            var title = boundEntry != "" ? VerificationStep(flow) : purpose == "candidate" ?
+                T("配对这台电脑", "Pair this PC") : T("授权新设备", "Authorize new device");
             var ttl = Secondary("");
             var body = flow.Body = Stack();
             var pairingThisPC = purpose == "candidate";
@@ -208,34 +343,41 @@ public sealed partial class MainPage
                 var instructions = Secondary(T("打开本人已登录设备上的「授权新设备」扫描。", "Scan with Authorize new device on your signed-in device."));
                 instructions.TextAlignment = TextAlignment.Center;
                 body.Children.Add(QrSurface(image, instructions));
-                var saveButton = ActionButton(T("保存配对码为 PNG", "Save code as PNG"), () => SaveCode(code, true, flow), glyph: "\uE74E");
+                var saveButton = ActionButton(T("保存配对码为 PNG", "Save code as PNG"), () => SavePairingCode(code, flow), glyph: "\uE74E");
                 saveButton.HorizontalAlignment = HorizontalAlignment.Center;
                 body.Children.Add(saveButton);
                 body.Children.Add(CodeField(T("本机候选摘要", "This device's candidate digest"), started.Str("fingerprint"), centerContent: true));
             }
+            else if (boundEntry != "")
+            {
+                var details = DeviceFields(started);
+                details.Children.Add(CodeField(T("邀请编号", "Invitation ID"), flow.Id));
+                body.Children.Add(WithActions(Secondary(T("双方准备好后，就可以核对数字。",
+                    "You’ll see the numbers when you’re both ready.")), PlatformBadge(started), 260));
+                body.Children.Add(VerificationDetails(details));
+            }
             else
             {
-                var received = started.Bool("accepted");
-                body.Children.Add(Caption(received ? T("已接受邀请，正在核验", "Invitation accepted") : T("等待对方加入", "Waiting for the other device"),
+                body.Children.Add(Caption(T("等待对方加入", "Waiting for the other device"),
                     T("请保持双方在线，直到完成核验。", "Keep both devices online until verification finishes.")));
-                if (purpose == "friend")
-                {
-                    var account = Short(started.Str("account"));
-                    var invitationId = Short(flow.Id);
-                    body.Children.Add(Card(Caption(T($"对方账号 {account}", $"Account {account}"),
-                        T($"邀请编号 {invitationId}", $"Invitation ID {invitationId}"))));
-                    if (!received)
-                        body.Children.Add(Secondary(T("等待回应期间无法核验其他设备，取消即可撤回邀请。", "You can verify one device at a time. Cancel to withdraw this invitation.")));
-                }
             }
             body.Children.Add(new ProgressBar { IsIndeterminate = true });
             // Leave room for two rows of six digest groups even with short scan instructions.
-            var dialog = flow.Dialog = Dialogs.Box(XamlRoot, title, body, T("取消核验", "Cancel verification"),
-                minWidth: pairingThisPC ? 424 : Dialogs.DefaultMinWidth);
-            TimedTitle(dialog, title, ttl);
-            var boundEntry = started.Str("entry");
-            var boundToken = started.Str("verification");
-            if (boundEntry != "") dialog.SecondaryButtonText = T("收起核验", "Keep in background");
+            var minimizeRequested = false;
+            var dialog = flow.Dialog = Dialogs.Box(XamlRoot, title, body, boundEntry == "" ? T("取消核验", "Cancel verification") : "",
+                minWidth: pairingThisPC ? 424 : Dialogs.DefaultMinWidth, compactPadding: boundEntry != "");
+            if (boundEntry != "")
+            {
+                Identify(dialog, "RoomVerification");
+                dialog.StretchTitle = true;
+                RoomVerificationHeader(flow, ttl, minimize =>
+                {
+                    if (exchange != flow || !dialog.IsLoaded || flow.Invalid || flow.Final != null) return;
+                    minimizeRequested = minimize;
+                    dialog.Hide();
+                });
+            }
+            else TimedTitle(dialog, title, ttl);
             dialog.Opened += (_, _) =>
             {
                 if (exchange != flow || flow.Final != null || AudioService.Now >= flow.Until) dialog.Hide();
@@ -246,16 +388,13 @@ public sealed partial class MainPage
                 var left = Math.Max(0, flow.Until - now);
                 var clock = PanelTime(left);
                 ttl.Style = Design(left <= 30000 ? "ChirpDanger" : "ChirpSecondary");
-                ttl.Text = T($"核验剩余 {clock}", $"Verification · {clock} left");
-                if (boundToken != "" && boundEntry == Entry && IdentityDirectory.RoomExpiry(call, now - roomSnapshotAt, boundToken) is long remaining)
-                    ttl.Text += T($"  ·  入房申请剩余 {PanelTime(remaining)}", $"  ·  Join request expires in {PanelTime(remaining)}");
+                ttl.Text = boundEntry != "" ? T($"剩余 {clock}", $"{clock} left") :
+                    T($"核验剩余 {clock}", $"Verification · {clock} left");
                 if (flow.Resume != null)
                 {
-                    var phase = flow.Confirming ? T("等待对方确认", "Waiting for confirmation") :
-                        flow.Comparing ? T("请核对三组数字", "Ready to compare digits") : T("等待对方加入", "Waiting for the other device");
-                    VerificationNotice.Message = $"{phase}  ·  {ttl.Text}";
+                    VerificationNotice.Message = $"{VerificationStep(flow)}  ·  {ttl.Text}";
                 }
-                if (left == 0 || boundEntry != "" && boundEntry != Entry)
+                if (left == 0 || !flow.Confirming && (flow.Invalid || boundEntry != "" && boundEntry != Entry))
                 {
                     flow.Resume?.TrySetResult(false);
                     if (dialog.IsLoaded) dialog.Hide();
@@ -264,35 +403,39 @@ public sealed partial class MainPage
             timer.Tick += (_, _) => Countdown();
             timer.Start();
             if (flow.Early != null) VerificationEvent(flow.Early);
-            while (flow.Final == null && flow == exchange && AudioService.Now < flow.Until)
+            while (flow.Final == null && flow == exchange && !flow.Invalid && AudioService.Now < flow.Until)
             {
                 if (boundEntry != "") RequireEntry(boundEntry, flow.Owner);
                 Countdown();
-                var choice = await Dialogs.Show(dialog, reusable: boundEntry != "");
-                if (flow.Final != null || choice != ContentDialogResult.Secondary || boundEntry == "") break;
+                minimizeRequested = false;
+                await Dialogs.Show(dialog, reusable: boundEntry != "");
+                if (flow.Final != null || !minimizeRequested || boundEntry == "") break;
                 RequireEntry(boundEntry, flow.Owner);
                 var resume = flow.Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 UpdateProgress();
-                VerificationNotice.ActionButton = Identify(ActionButton(T("继续核验", "Resume verification"), () =>
-                {
-                    if (flow == exchange && flow.Final == null && CanShowDialog && Dialogs.NoticeFor(XamlRoot) == null)
-                        resume.TrySetResult(true);
-                    return Task.CompletedTask;
-                }), "ResumeVerification");
-                VerificationNotice.IsOpen = true;
+                VerificationNotice.ActionButton = ResumeButton(flow);
                 Countdown();
+                UpdateInvitations();
+                RefreshStage();
                 NoticeList.ChangeView(null, 0, null, true);
                 var reopen = await resume.Task;
                 if (exchange != flow) return;
                 ClearVerificationNotice();
                 flow.Resume = null;
+                RefreshStage();
                 UpdateProgress();
                 if (!reopen) break;
             }
             timer.Stop();
             RequireSession(flow.Owner);
             var last = flow.Final;
-            if (last == null && AudioService.Now >= flow.Until) throw new IOException("VERIFICATION_ENDED");
+            if (last == null && AudioService.Now >= flow.Until) throw new IOException("VERIFICATION_EXPIRED");
+            if (last == null && flow.Invalid) throw new IOException("VERIFICATION_ENDED");
+            if (last?.Bool("saved") == true && last.Str("stage") != "complete")
+            {
+                Notice(T("本机已保存核验结果。", "Verification saved on this PC.") + " " + Error(last.Str("error")), InfoBarSeverity.Warning);
+                return;
+            }
             if (last is null) return;
             if (last.Str("stage") == "failed") throw new IOException(last.Str("error"));
             if (last.Str("stage") != "complete") return;
@@ -300,8 +443,10 @@ public sealed partial class MainPage
                 await Read(T("已签发设备证书", "Device certificate issued"), Stack(Text(T("请确认新机已保存，并在个人设备里核对以下指纹。", "Check that the new device saved its certificate. Review its fingerprint in My devices.")),
                     CodeField(T("新设备编号", "New device ID"), (last["result"]).Str("id")),
                     CodeField(T("设备指纹", "Device fingerprint"), (last["result"]).Str("fingerprint"))));
-            else Notice(purpose == "friend" ? T("已核验并保存此设备", "Verified and saved this device") :
-                T("配对完成，请在本机登录。", "Paired. Sign in on this PC."), InfoBarSeverity.Success);
+            else if (boundEntry != "" && last.Bool("saved"))
+                Notice(T("本机已保存核验结果。双方的结果都送达后，房间进度会更新。", "Saved on this PC. Room progress updates when both results arrive."), InfoBarSeverity.Informational);
+            else if (boundEntry == "")
+                Notice(T("配对完成，请在本机登录。", "Paired. Sign in on this PC."), InfoBarSeverity.Success);
         }
         finally
         {
@@ -316,7 +461,7 @@ public sealed partial class MainPage
                 UpdateProgress();
                 if (flow.Id != "" && flow.Final is null && flow.Owner == sessionNumber)
                 {
-                    try { await Rpc("cancelSAS", new { id = flow.Id }); }
+                    try { await Rpc("cancelSAS", new { id = flow.Id, verification = flow.RoomToken }); }
                     catch (ProtocolException e) when (e.Message == "VERIFICATION_ENDED") { }
                     // Confirmation might already have released the issuer to sign.
                     if (!Online) await ReloadAccess();
@@ -327,6 +472,40 @@ public sealed partial class MainPage
             }
         }
     }
+    private void RefreshVerificationControls()
+    {
+        if (exchange is not { Binding: { } row, Security: { } text } flow) return;
+        var valid = IdentityDirectory.ValidInvitation(call, row);
+        // A rebuild can briefly have no active group. The engine will
+        // recheck both positions before confirming or saving.
+        var ended = Entry != row.Str("entry") || call.Str("room") != row.Str("room") ||
+            (call?["security"]).Str("session") != row.Str("session") || !valid && RoomSecurity.Active(call);
+        if (ended && !flow.Confirming)
+        {
+            flow.Invalid = true;
+            flow.Resume?.TrySetResult(false);
+            if (flow.Dialog?.IsLoaded == true) flow.Dialog.Hide();
+            return;
+        }
+        if (ended)
+        {
+            // Hide the digits while waiting for the submitted save's final result.
+            flow.Invalid = true;
+            flow.Body?.Children.Clear();
+            Announce(text, T("核验对象已离开，正在确认本机结果。", "The original check ended. Checking the local result."));
+            return;
+        }
+        var warning = MicLive && !audio.Listen ? T(" · 开麦未收听", " · Mic on, not listening") :
+            CanMute && !MicLive ? MicPendingText : "";
+        text.Style = Design(securityView.Level switch
+        {
+            "unsafe" => "ChirpDanger", "limited" => "ChirpAmberText", "verified" => "ChirpMintText",
+            "pending" when roomHistory.Changed => "ChirpAmberText", _ => "ChirpSecondary"
+        });
+        var roomStatus = securityView.Level == "limited" ? T("房间尚未全员核验", "Room not fully verified") : SecurityTitle;
+        Announce(text, roomStatus + warning);
+    }
+
     private void ClearVerificationNotice()
     {
         VerificationNotice.IsOpen = false;
@@ -342,6 +521,8 @@ public sealed partial class MainPage
         ClearVerificationNotice();
         shownInvitation = "";
     }
+    private bool CompactVerification => XamlRoot.Size.Height < 525 * systemUI.TextScaleFactor;
+
     private FrameworkElement VerificationDigits(string code)
     {
         var groups = code.Split('-');
@@ -351,7 +532,7 @@ public sealed partial class MainPage
         {
             panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             panel.ColumnDefinitions.Add(new ColumnDefinition());
-            var text = Mono(groups[i]);
+            var text = Identify(Mono(groups[i]), $"VerificationGroup_{i + 1}");
             text.FontSize = 28;
             text.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
             text.CharacterSpacing = 65;
@@ -364,18 +545,25 @@ public sealed partial class MainPage
             Grid.SetColumn(tile, i);
             panel.Children.Add(tile);
         }
-        panel.SizeChanged += (_, args) =>
+        void FitDigits()
         {
-            var narrow = args.NewSize.Width < 300 * systemUI.TextScaleFactor;
+            // At the minimum window size the three groups still fit on one
+            // line with smaller gutters. Stack whole groups for larger text.
+            var compact = panel.ActualWidth < 300 * systemUI.TextScaleFactor || CompactVerification;
+            var narrow = panel.ActualWidth < 265 * systemUI.TextScaleFactor;
+            panel.ColumnSpacing = compact ? 6 : 10;
             panel.RowSpacing = narrow ? 8 : 0;
             for (int i = 0; i < groups.Length; i++)
             {
                 var tile = (Border)panel.Children[i];
+                tile.Padding = compact ? new Thickness(4) : new Thickness(8, 12, 8, 12);
                 Grid.SetColumn(tile, narrow ? 0 : i);
                 Grid.SetColumnSpan(tile, narrow ? 3 : 1);
                 Grid.SetRow(tile, narrow ? i : 0);
             }
-        };
+        }
+        panel.SizeChanged += (_, _) => FitDigits();
+        FitToViewport(panel, _ => FitDigits());
         return panel;
     }
 
@@ -384,6 +572,8 @@ public sealed partial class MainPage
         if (update is null || exchange is not { } flow || flow.Owner != sessionNumber) return;
         if (flow.Id != "" && update.Str("id") != flow.Id) return;
         if (flow.Dialog == null || flow.Body == null) { flow.Early = update; return; }
+        if (flow.Binding != null && !IdentityDirectory.SameBinding(flow.Binding, update)) return;
+        if (flow.Binding == null && update.Str("source") is not ("candidate" or "issuer")) return;
         if (update.Str("stage") != "compare")
         {
             flow.Final = update;
@@ -391,35 +581,64 @@ public sealed partial class MainPage
             if (flow.Dialog.IsLoaded) flow.Dialog.Hide();
             return;
         }
-        if (flow.Comparing) return;
+        if (flow.Comparing || flow.Invalid || AudioService.Now >= flow.Until) return;
         flow.Comparing = true;
         var id = flow.Id;
         var code = update.Str("code");
         var replace = update.Str("replace");
         var replacePending = update.Str("replacePending");
-        var friend = update.Str("purpose") == "friend";
         var issuing = update.Str("purpose") == "issuer";
+        var inRoom = flow.Binding != null;
         var body = flow.Body;
-        body.Spacing = 9;
+        body.Spacing = inRoom ? 12 : 9;
         body.Children.Clear();
-        body.Children.Add(Heading(T("请逐组核对数字", "Compare all three groups"), 18));
-        body.Children.Add(Secondary(T("包括开头的零。数字不同或无法当面或通过可信渠道比对，请取消。", "Include leading zeros. Cancel if the numbers differ or you can't compare in person or over a trusted channel.")));
-        body.Children.Add(VerificationDigits(code));
-        var details = issuing ? Stack(CodeField(T("将授权的账号", "Account to authorize"), CurrentUser),
+        if (inRoom)
+        {
+            UpdateRoomStep(flow);
+            var guide = Text("");
+            var privacy = Secondary(T("房内其他人也能听到，建议当面或通过其他可信渠道核对。",
+                "Others in the room can hear you. Compare in person or over a separate trusted channel if possible."));
+            body.Children.Add(guide);
+            body.Children.Add(VerificationDigits(code));
+            body.Children.Add(privacy);
+            FitToViewport(guide, _ =>
+            {
+                var compact = CompactVerification;
+                body.Spacing = compact ? 5 : 12;
+                privacy.Visibility = Visible(!compact);
+                guide.Text = compact
+                    ? T("房内其他人也能听到。核对时别漏读开头的 0。",
+                        "Others can hear you. Read leading zeros too.")
+                    : T("一人读，另一人逐组核对。开头的 0 也要读。",
+                        "One person reads, the other checks each group. Read any leading zeros.");
+            });
+        }
+        else
+        {
+            body.Children.Add(Heading(T("请逐组核对数字", "Compare all three groups"), 18));
+            body.Children.Add(Secondary(T("包括开头的零。数字不同或无法当面或通过可信渠道比对，请取消。", "Include leading zeros. Cancel if the numbers differ or you can't compare in person or over a trusted channel.")));
+            body.Children.Add(VerificationDigits(code));
+        }
+        var details = inRoom ? DeviceFields(update) : issuing ? Stack(CodeField(T("将授权的账号", "Account to authorize"), CurrentUser),
             CodeField(T("新设备候选摘要", "New device candidate digest"), update.Str("fingerprint"))) : DeviceIdentity(update);
-        body.Children.Add(new Expander
+        if (inRoom)
+        {
+            details.Children.Insert(0, Text(T("数字不同就选「数字不一致」，通话会继续。暂时无法核对时可以先收起。",
+                "If any digit differs, choose “Numbers differ”. The call continues. You can hide this check and come back later.")));
+        }
+        else body.Children.Add(new Expander
         {
             Header = issuing ? T("授权本人新设备", "Authorize my new device") : MemberName(update),
             Content = details, HorizontalAlignment = HorizontalAlignment.Stretch
         });
         if (replace != "") body.Children.Add(Field(T("配对后成功登录将替换此本机身份", "A successful sign-in will replace this identity"), replace));
         if (replacePending != "") body.Children.Add(PendingWarning(replacePending));
-        var label = new TextBox { Header = T("私人备注", "Private label"), MaxLength = 64 };
-        if (friend)
+        var label = new TextBox { Header = T("好友备注（仅自己可见）", "Private friend label"), MaxLength = 160,
+            CornerRadius = new CornerRadius(9), MinHeight = 40 };
+        if (inRoom)
         {
-            label.Text = directory.Rows("friends").FirstOrDefault(f => f.Str("fingerprint") == update.Str("fingerprint")).Str("label");
-            body.Children.Add(label);
-            body.Children.Add(LabelGuide(label, update.Str("name")));
+            label.Text = IdentityDirectory.VerificationLabel(directory, update);
+            body.Children.Add(LabelGuide(label, update, inRoom: true));
         }
         Identify(label, "PrivateLabel");
         var confirm = ActionButton(replacePending == "" ? T("三组数字一致，确认", "All three groups match") :
@@ -427,34 +646,56 @@ public sealed partial class MainPage
         {
             if (flow != exchange || flow.Final != null || flow.Confirming || AudioService.Now >= flow.Until) return;
             string note = label.Text.Trim();
-            if (friend && !DesktopText.ValidLabel(note)) throw new IOException("INVALID_LABEL");
+            if (inRoom && !DesktopText.ValidLabel(note)) throw new IOException("INVALID_LABEL");
             label.IsEnabled = false;
             try
             {
                 await LocalPresence();
-                if (exchange != flow || flow.Resume != null || flow.Final != null || AudioService.Now >= flow.Until || !flow.Dialog.IsLoaded) return;
+                if (exchange != flow || flow.Resume != null || flow.Final != null || flow.Invalid || AudioService.Now >= flow.Until || !flow.Dialog.IsLoaded) return;
+                if (inRoom && !IdentityDirectory.ValidInvitation(call, update)) throw new IOException("VERIFICATION_ENDED");
                 flow.Confirming = true;
-                try { await Rpc("confirmSAS", new { id, code, label = note, replace, replacePending }); }
+                try { await Rpc("confirmSAS", new { id, verification = flow.RoomToken, code, label = note, replace, replacePending }); }
                 catch { flow.Confirming = false; throw; }
             }
             finally { if (!flow.Confirming) label.IsEnabled = true; }
-            if (flow != exchange || flow.Final != null) return;
+            if (flow != exchange || flow.Final != null || flow.Invalid) return;
             // Keep the digits visible for the other party until both tags arrive.
             body.Children.Clear();
+            if (inRoom) body.Children.Add(WithActions(Secondary(T("你已确认，请等对方核对完毕。",
+                "You confirmed. Give them time to finish checking.")), PlatformBadge(update), 250));
             body.Children.Add(VerificationDigits(code));
-            body.Children.Add(Text(T("已确认，等待另一台设备完成核验。", "Confirmed. Waiting for the other device.")));
+            if (inRoom) UpdateRoomStep(flow);
+            else body.Children.Add(Text(T("已确认，等待另一台设备完成核验。", "Confirmed. Waiting for the other device.")));
             body.Children.Add(new ProgressBar { IsIndeterminate = true });
-        }, true);
-        if (friend)
+        }, true, inRoom ? "\uE73E" : null);
+        if (inRoom)
         {
             void ValidateLabel() => confirm.IsEnabled = label.IsEnabled && DesktopText.ValidLabel(label.Text.Trim());
             label.TextChanged += (_, _) => ValidateLabel();
             label.IsEnabledChanged += (_, _) => ValidateLabel();
             ValidateLabel();
+            var mismatch = Identify(DestructiveButton(T("数字不一致", "Numbers differ"), async () =>
+            {
+                if (exchange != flow || flow.Final != null || flow.Confirming || flow.Invalid || AudioService.Now >= flow.Until || !flow.Dialog.IsLoaded) return;
+                flow.Confirming = true;
+                try { await Rpc("mismatchSAS", new { id, verification = flow.RoomToken }); }
+                catch { flow.Confirming = false; throw; }
+            }, "\uE711"), "MismatchVerification");
+            var actions = AccessPair(mismatch, Identify(confirm, "ConfirmVerification"));
+            actions.ColumnDefinitions[1].Width = new GridLength(1.45, GridUnitType.Star);
+            FitToViewport(actions, _ =>
+            {
+                mismatch.MinHeight = confirm.MinHeight = CompactVerification ? 38 : 46;
+                mismatch.Padding = confirm.Padding = CompactVerification ? new Thickness(6, 5, 6, 5) : new Thickness(8, 9, 8, 9);
+            });
+            body.Children.Add(actions);
+            body.Children.Add(VerificationDetails(details));
         }
-        else body.Children.Add(PairingClock());
-        WideAccessButton(confirm);
-        body.Children.Add(Identify(friend ? confirm : NeedsTime(confirm), "ConfirmVerification"));
+        else
+        {
+            body.Children.Add(PairingClock());
+            body.Children.Add(Identify(NeedsTime(WideAccessButton(confirm)), "ConfirmVerification"));
+        }
         if (body.IsLoaded) Reveal(body, 6, 180);
     }
 }

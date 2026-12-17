@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
@@ -100,36 +101,74 @@ type StatusAccount struct {
 	Devices [][]byte `cbor:"devices"`
 }
 
+const (
+	MaxDirectoryAccounts = 2048
+	MaxDirectoryDevices  = 8192
+)
+
+var ErrDirectoryLimit = errors.New("authorization directory limit exceeded")
+
 // StatusTargets is the same for every authenticated member. Keep banned
 // accounts and devices in scope so clients can verify their signed denials.
+// Finish the entire read here, before the HTTP layer can block on a peer.
 func (s *Store) StatusTargets(ctx context.Context, login string) ([]StatusAccount, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err := current(ctx, tx, login); err != nil {
+	m, err := current(ctx, tx, login)
+	if err != nil {
 		return nil, err
 	}
+	// An active account with no device must fail the snapshot, not disappear.
 	rows, err := tx.QueryContext(ctx, `SELECT unhex(m.id),m.root,d.id FROM members m
- JOIN devices d ON d.member_id=m.id WHERE m.active ORDER BY m.id,d.id`)
+ LEFT JOIN devices d ON d.member_id=m.id WHERE m.active ORDER BY m.id,d.id LIMIT ?`, MaxDirectoryDevices+1)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []StatusAccount{}
+	var out []StatusAccount
+	var last *StatusAccount
+	foundSelf := false
+	devices := 0
 	for rows.Next() {
+		if devices == MaxDirectoryDevices {
+			return nil, ErrDirectoryLimit
+		}
 		var account, root, device []byte
 		if err := rows.Scan(&account, &root, &device); err != nil {
 			return nil, err
 		}
-		if len(out) == 0 || !bytes.Equal(out[len(out)-1].Account, account) {
-			out = append(out, StatusAccount{Account: account, Root: root})
+		if len(account) != 32 || len(root) != 2592 || len(device) != 32 {
+			return nil, ErrInvalid
 		}
-		last := &out[len(out)-1]
+		if last == nil || !bytes.Equal(last.Account, account) {
+			if len(out) == MaxDirectoryAccounts {
+				return nil, ErrDirectoryLimit
+			}
+			if last != nil && bytes.Compare(last.Account, account) >= 0 {
+				return nil, ErrInvalid
+			}
+			out = append(out, StatusAccount{Account: account, Root: root})
+			last = &out[len(out)-1]
+		} else if !bytes.Equal(last.Root, root) || bytes.Compare(last.Devices[len(last.Devices)-1], device) >= 0 {
+			return nil, ErrInvalid
+		}
+		// devices.id is globally UNIQUE, including across accounts.
+		if bytes.Equal(device, m.Device) && hex.EncodeToString(account) == m.ID {
+			foundSelf = true
+		}
 		last.Devices = append(last.Devices, device)
+		devices++
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if !foundSelf {
+		return nil, ErrDenied
+	}
+	return out, nil
 }
 
 const PairingLifetime = 5 * time.Minute
@@ -369,7 +408,7 @@ func (s *Store) Sync(ctx context.Context, login string, update *Sync) (Sync, err
 	if update == nil {
 		return v, nil
 	}
-	if len(update.Sealed) < 28 || len(update.Sealed) > 256<<10 || update.Version < 0 {
+	if len(update.Sealed) < 28 || len(update.Sealed) > 256<<10 || update.Version < 0 || update.Version == math.MaxInt64 {
 		return Sync{}, ErrInvalid
 	}
 	if v.Version != update.Version {

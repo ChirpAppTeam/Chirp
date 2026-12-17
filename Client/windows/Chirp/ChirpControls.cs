@@ -310,9 +310,8 @@ public sealed partial class MainPage
         return block;
     }
     private static Border Field(string label, string value) => Card(Secondary(label), Mono(value));
-    private static Border Blank(string glyph, string title, string detail) => Card(Line(Caption(title, detail), Tile(glyph)));
     private static string Short(string value, int length = 12) => value.Length <= length ? value : value[..length] + "…";
-    private static string MemberName(JsonNode? person) => person.Str("label") is { Length: > 0 } label ? label :
+    private static string MemberName(JsonNode? person) => IdentityDirectory.PrivateLabel(person) is { Length: > 0 } label ? label :
         person.Str("name") is { Length: > 0 } n ? n : Short(person.Str("account"));
     private static string Bytes(long n) => n >= 1 << 20 ? $"{n / 1048576d:0.##} MiB" : n >= 1024 ? $"{n / 1024d:0.##} KiB" : $"{n} B";
     private static ScrollViewer? FindScroll(DependencyObject root)
@@ -463,14 +462,16 @@ public sealed partial class MainPage
     }
     // The deadline stays in view while the user scrolls through identities
     // or fingerprints. Its changes shouldn't replace the accessible title.
-    private static void TimedTitle(ContentDialog dialog, string title, TextBlock time)
+    private static TextBlock TimedTitle(ContentDialog dialog, string title, TextBlock time)
     {
         var timer = Line(time, Glyph("\uE823", 14));
         timer.ColumnSpacing = 7;
-        var caption = Stack(Heading(title, 20), timer);
+        var heading = Heading(title, 20);
+        var caption = Stack(heading, timer);
         caption.Spacing = 4;
         dialog.Title = caption;
         AutomationProperties.SetName(dialog, title);
+        return heading;
     }
     private async Task<bool> Ask(string title, FrameworkElement panel, string action, bool preferCancel = false, bool danger = false)
     {
@@ -482,15 +483,7 @@ public sealed partial class MainPage
         var box = Dialogs.Box(XamlRoot, title, panel, T("关闭", "Close"));
         await Dialogs.Show(box);
     }
-    private async Task<string?> Prompt(string title, string label, string value, int limit, string? detail = null)
-    {
-        var input = new TextBox { Header = label, Text = value, MaxLength = limit, TextWrapping = TextWrapping.Wrap };
-        var panel = Stack(input);
-        if (detail != null) panel.Children.Add(Secondary(detail));
-        return await Ask(title, panel, T("保存", "Save")) ? input.Text.Trim() : null;
-    }
-    // A QR image must fit in one view, even with a dialog footer and a live
-    // call. The nearest scrolling viewport is smaller than the window.
+    // Fit the pairing code within the dialog’s scrolling viewport.
     private static void FitToViewport(FrameworkElement target, Action<double> apply)
     {
         ScrollViewer? view = null;
@@ -512,7 +505,7 @@ public sealed partial class MainPage
             view = null;
         };
     }
-    private static FrameworkElement QrSurface(Image image, TextBlock? instruction = null)
+    private static FrameworkElement QrSurface(Image image, TextBlock instruction)
     {
         var frame = new Border
         {
@@ -526,18 +519,14 @@ public sealed partial class MainPage
         panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Grid.SetColumnSpan(frame, 2);
-        if (instruction != null)
-        {
-            instruction.VerticalAlignment = VerticalAlignment.Center;
-            Grid.SetColumnSpan(instruction, 2);
-            Grid.SetRow(frame, 1);
-            panel.Children.Add(instruction);
-        }
+        instruction.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumnSpan(instruction, 2);
+        Grid.SetRow(frame, 1);
+        panel.Children.Add(instruction);
         FitToViewport(panel, height =>
         {
-            var beside = instruction != null && height < 340;
+            var beside = height < 340;
             image.Width = image.Height = Math.Clamp(Math.Floor(height - 20), 96, beside ? 150 : 236);
-            if (instruction == null) return;
             // Long instructions can grow taller than the scroller. Anchor
             // the whole code at the top of its row so it is scannable at once.
             frame.VerticalAlignment = beside ? VerticalAlignment.Top : VerticalAlignment.Center;

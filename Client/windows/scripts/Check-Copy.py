@@ -68,6 +68,7 @@ def main():
     engine.update(re.findall(r'"error":\s*' + CODE, go))
     api = production_go(ROOT / "internal" / "httpapi")
     server = set(re.findall(r'\bout\s*=\s*' + CODE, api))
+    server.update(re.findall(r'profileError\(\s*\w+,\s*' + CODE, api))
     server.update(re.findall(r'httpresponse\.Error\(\s*\w+,\s*[\w.]+,\s*' + CODE, api))
     tunnel = (WINDOWS / "engine" / "tunnel.go").read_text(encoding="utf-8")
     accepted = set(re.findall(CODE, tunnel.split("func serviceFailure(")[1].split("func (t *tunnel) request(")[0]))

@@ -16,7 +16,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     clock::continuous_ns,
-    voice::{MediaRound, Roster, Session},
+    reports::{self, Identity, Roster, Target},
+    voice::{MediaRound, Session},
 };
 #[cfg(test)]
 use std::cell::Cell;
@@ -46,15 +47,14 @@ impl Flight {
     }
 }
 struct Link {
-    fingerprint: Hash,
-    device: Id,
+    identity: Identity,
     pair: Box<Pair>,
     connect: Flight,
     finish: Flight,
 }
 impl Link {
-    fn matches(&self, identity: &(Id, Hash)) -> bool {
-        (self.device, self.fingerprint) == *identity
+    fn matches(&self, identity: &Identity) -> bool {
+        self.identity == *identity
     }
 }
 pub struct Room {
@@ -65,6 +65,8 @@ pub struct Room {
     links: BTreeMap<Id, Link>,
     pub media: Arc<Session>,
     candidate: Option<Candidate>,
+    history: Option<(u64, Roster)>,
+    withdrawn: BTreeSet<Id>,
     seen: BTreeSet<Id>,
     confirmations: BTreeSet<Hash>,
     pending: Option<Pending>,
@@ -74,7 +76,8 @@ pub struct Room {
 struct Candidate {
     id: Id,
     roster: Roster,
-    join: Hash,
+    target: Target,
+    context: reports::Context,
     hard: u64,
     // Cancellation drops all unfinished KEM state. Only completed pairs
     // and their replay records move into Room::links.
@@ -83,7 +86,8 @@ struct Candidate {
 struct Staged {
     round: Round,
     media: MediaRound,
-    verified: bool,
+    trust: reports::Prepared,
+    checked: bool,
     switch_start: Option<u64>,
 }
 impl Drop for Room {
@@ -110,6 +114,8 @@ impl Room {
             links: BTreeMap::new(),
             media: Session::new(entry, continuous_ns),
             candidate: None,
+            history: None,
+            withdrawn: BTreeSet::new(),
             seen: BTreeSet::new(),
             confirmations: BTreeSet::new(),
             pending: None,
@@ -124,6 +130,7 @@ impl Room {
         self.media.close();
         // Dropping each box wipes its Zeroizing keys in place.
         self.links.clear();
+        self.history = None;
         self.clear_candidate();
         self.chat.clear();
     }
@@ -189,13 +196,13 @@ impl Room {
                 conflict = true;
             }
         }
-        if conflict || roster.get(&self.entry) != Some(&(self.own.device, self.own.fingerprint)) {
+        if conflict || roster.get(&self.entry) != Some(&Identity::from(&self.own)) {
             self.clear_candidate();
             return Err(AUTH);
         }
         Ok(())
     }
-    pub fn start(&mut self, id: Id, roster: Roster) -> Result<()> {
+    pub fn start(&mut self, id: Id, roster: Roster, target: Target) -> Result<()> {
         self.sweep()?;
         // A delayed call for a discarded round says nothing about current trust.
         let current = self.candidate.as_ref().is_some_and(|c| c.id == id);
@@ -204,7 +211,11 @@ impl Room {
         }
         self.reconcile_roster(&roster)?;
         if current {
-            if self.candidate.as_ref().is_some_and(|c| c.roster == roster) {
+            if self
+                .candidate
+                .as_ref()
+                .is_some_and(|c| c.roster == roster && c.target == target)
+            {
                 return Ok(());
             }
             self.clear_candidate();
@@ -213,35 +224,33 @@ impl Room {
         if roster.len() > MAX_ROOM_MEMBERS {
             return Err("ROOM_FULL");
         }
-        if self
-            .chat
-            .lock()?
-            .as_ref()
-            .is_some_and(|r| roster.len() > r.roster.len() + 1)
-            || roster
-                .values()
-                .map(|(d, _)| d)
-                .collect::<BTreeSet<_>>()
-                .len()
-                != roster.len()
-        {
+        if roster.keys().any(|entry| self.withdrawn.contains(entry)) {
             return Err(AUTH);
         }
-        let now = self.media.authorized_time()?;
-        self.seen.insert(id);
-        self.clear_candidate();
-        let hard = now + 120_000_000_000;
-        let join = hash(&[&voice::join_bytes(
+        let active = self.chat.lock()?.as_ref().map(|r| r.id);
+        target.validate(&roster, self.history.as_ref(), active)?;
+        let context = reports::Context::new(
             &self.own.site,
             &self.room_id,
             self.session,
             id,
             &roster,
-        )]);
+            target,
+            self.entry,
+        )?;
+        let now = self.media.authorized_time()?;
+        self.seen.insert(id);
+        self.clear_candidate();
+        let hard = now + 120_000_000_000;
+        self.media.reports(|ledger, _| {
+            ledger.prepare(id, context.scope, hard);
+            Ok(())
+        })?;
         self.candidate = Some(Candidate {
             id,
             roster,
-            join,
+            target,
+            context,
             hard,
             handshakes: BTreeMap::new(),
         });
@@ -263,7 +272,7 @@ impl Room {
         first: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
         self.sweep()?;
-        let identity = (peer.device, peer.fingerprint);
+        let identity = Identity::from(peer);
         if entry == self.entry {
             return Err(AUTH);
         }
@@ -311,10 +320,10 @@ impl Room {
     pub fn complete(&mut self, entry: Id, wire: &[u8]) -> Result<Vec<u8>> {
         self.sweep()?;
         let c = self.candidate.as_mut().ok_or(STATE)?;
-        let &(device, fingerprint) = c.roster.get(&entry).ok_or(AUTH)?;
+        let &identity = c.roster.get(&entry).ok_or(AUTH)?;
         let input = hash(&[wire]);
         if let Some(link) = self.links.get(&entry) {
-            if !link.matches(&(device, fingerprint)) {
+            if !link.matches(&identity) {
                 return Err(AUTH);
             }
             return link.finish.replay(&input);
@@ -326,8 +335,7 @@ impl Room {
             Handshake::Responding(r) => (r.finish(wire)?, vec![]),
         };
         let link = Link {
-            device,
-            fingerprint,
+            identity,
             pair: Box::new(pair),
             connect,
             finish: Flight {
@@ -345,6 +353,13 @@ impl Room {
             return Ok(());
         }
         self.links.remove(&entry);
+        let formal = self
+            .history
+            .as_ref()
+            .is_some_and(|(_, roster)| roster.contains_key(&entry));
+        if formal {
+            self.withdrawn.insert(entry);
+        }
         if self
             .candidate
             .as_ref()
@@ -359,6 +374,9 @@ impl Room {
             .is_some_and(|round| round.roster.contains_key(&entry))
         {
             self.retire();
+        }
+        if formal {
+            self.media.forget_membership();
         }
         Ok(())
     }
@@ -385,17 +403,22 @@ impl Room {
             self.close();
         }
     }
+    pub fn reject_candidate(&mut self, id: Id) {
+        if self.candidate.as_ref().is_some_and(|c| c.id == id) {
+            self.clear_candidate();
+        }
+    }
     pub fn clear_candidate(&mut self) {
         self.media.set_staged(false);
+        self.media.discard_reports();
         self.candidate = None;
         self.pending = None;
         self.staged = None
     }
     pub fn retire(&mut self) {
         self.media.retire();
-        if self.chat.clear() {
-            self.clear_candidate();
-        }
+        self.chat.clear();
+        self.clear_candidate();
     }
     pub fn prepare(&mut self, creator: Id) -> Result<Vec<u8>> {
         self.sweep()?;
@@ -431,6 +454,7 @@ impl Room {
             signer,
             creator,
             lifetime,
+            challenge: 0,
             offer: V::Null,
             intent: None,
         };
@@ -460,6 +484,7 @@ impl Room {
         } else {
             package_reference(provider, &package)?
         };
+        pending.challenge = self.time()?;
         let offer = V::Array(vec![b(self.entry), b(random::<32>()?), b(pk), b(reference)]);
         let result = array([offer.clone(), b(package)]);
         pending.offer = offer;
@@ -483,7 +508,7 @@ impl Room {
         let mut members = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut roster = Vec::with_capacity(list.len());
-        for (offer, (entry, (_, fingerprint))) in list.iter().zip(&candidate.roster) {
+        for (offer, (entry, identity)) in list.iter().zip(&candidate.roster) {
             let [e, challenge, pk, reference] = fields(offer)?;
             let (e, pk, reference) = (id(e)?, bytes(pk)?, bytes(reference)?);
             verifying(pk)?;
@@ -495,7 +520,7 @@ impl Room {
             {
                 return Err(AUTH);
             }
-            roster.push(b(fingerprint));
+            roster.push(b(identity.fingerprint));
             members.insert(
                 e,
                 Member {
@@ -512,8 +537,13 @@ impl Room {
     }
     fn intent_hash(&self, creator: &Id, roster: &[u8], offers: &[u8]) -> Hash {
         hash(&[
-            b"chirp-v6-intent-voice-tree-v1",
-            &self.candidate.as_ref().expect("frozen roster").join,
+            b"chirp-room-security-v1/intent",
+            &self
+                .candidate
+                .as_ref()
+                .expect("frozen roster")
+                .context
+                .binding,
             creator,
             roster,
             offers,
@@ -610,12 +640,22 @@ impl Room {
         let mut media = MediaRound::new(candidate.id, confirmation, hard);
         let auth = export("chirp-v6-chat-auth", &confirmation)?;
         let audio = export("chirp-v6-audio-status-v2", &confirmation)?;
+        let salt = export(reports::EXPORT, &confirmation)?;
+        let mut trust = reports::Prepared::new(candidate.context.scope, p.challenge);
         let mut senders = BTreeMap::new();
         for e in candidate.roster.keys() {
             let (keys, status) = if *e == self.entry {
                 (None, None)
             } else {
                 let pair = self.pair(e)?;
+                trust.add(
+                    &candidate.context,
+                    &confirmation,
+                    &salt,
+                    pair,
+                    &self.entry,
+                    e,
+                );
                 let directions = |salt: &Key, label: &[u8]| {
                     let key = |k: &Key, a: &Id, z: &Id| {
                         derive(
@@ -665,6 +705,7 @@ impl Room {
                 }),
             );
         }
+        drop(salt);
         drop(audio);
         drop(auth);
         let ready = self.tags(b"round_ready", &confirmation)?;
@@ -686,20 +727,47 @@ impl Room {
         self.staged = Some(Staged {
             round,
             media,
-            verified: false,
+            trust,
+            checked: false,
             switch_start: None,
         });
         self.media.set_staged(true);
         self.media.notify();
         Ok(result)
     }
-    pub fn verify_ready(&mut self, confirmation: &[u8], tags: &[u8]) -> Result<()> {
+    pub fn trust_ready(&mut self) -> Result<Vec<u8>> {
         self.sweep()?;
+        let staged = self.staged.as_mut().ok_or(STATE)?;
+        let row = self
+            .media
+            .reports(|ledger, now| ledger.local(staged.round.id, now))?;
+        staged.trust.ready(row)
+    }
+    fn ready_tags(&self, confirmation: &[u8], tags: &[u8]) -> Result<()> {
         let digest = &self.staged.as_ref().ok_or(STATE)?.round.confirmation;
         check(digest, confirmation)?;
-        self.verify_tags(b"round_ready", digest, tags)?;
-        self.staged.as_mut().ok_or(STATE)?.verified = true;
+        self.verify_tags(b"round_ready", digest, tags)
+    }
+    pub fn verify_ready(&mut self, confirmation: &[u8], tags: &[u8], packets: &[u8]) -> Result<()> {
+        self.sweep()?;
+        self.ready_tags(confirmation, tags)?;
+        let staged = self.staged.as_mut().ok_or(STATE)?;
+        staged.trust.verify(packets)?;
+        self.media
+            .reports(|ledger, now| ledger.check(staged.round.id, &staged.trust, now))
+    }
+    pub fn trust_check(&mut self) -> Result<()> {
+        self.sweep()?;
+        let staged = self.staged.as_mut().ok_or(STATE)?;
+        self.media
+            .reports(|ledger, now| ledger.check(staged.round.id, &staged.trust, now))?;
+        staged.checked = true;
         Ok(())
+    }
+    pub fn switching(&self) -> bool {
+        self.staged
+            .as_ref()
+            .is_some_and(|s| s.switch_start.is_some())
     }
     // Anchor before the host measures remaining receive grace. Queueing for
     // another control call cannot move this deadline into the future.
@@ -708,6 +776,7 @@ impl Room {
         let t = self.time()?;
         self.staged
             .as_mut()
+            .filter(|s| s.checked)
             .ok_or(STATE)?
             .switch_start
             .get_or_insert(t);
@@ -715,26 +784,25 @@ impl Room {
     }
     pub fn activate(&mut self, confirmation: &[u8], tags: &[u8], grace_ms: u64) -> Result<()> {
         self.sweep()?;
-        if !self.staged.as_ref().is_some_and(|s| s.verified) {
-            return Err(STATE);
-        }
-        self.verify_ready(confirmation, tags)?;
+        let start = self
+            .staged
+            .as_ref()
+            .and_then(|s| s.switch_start)
+            .ok_or(STATE)?;
+        self.ready_tags(confirmation, tags)?;
+        let revision = self.candidate.as_ref().ok_or(STATE)?.target.revision;
         let mut active = self.chat.lock()?;
         let base = active.as_ref().map(|r| r.id);
         let until = match (base, grace_ms) {
-            (_, 0) | (None, 1..=1000) => 0,
-            (Some(_), 1..=1000) => {
-                self.staged
-                    .as_ref()
-                    .and_then(|s| s.switch_start)
-                    .ok_or(STATE)?
-                    + grace_ms * 1_000_000
-            }
+            (_, 0) => 0,
+            (Some(_), 1..=1000) => start + grace_ms * 1_000_000,
             _ => return Err(INVALID),
         };
         let staged = self.staged.take().ok_or(STATE)?;
         self.candidate = None;
-        self.media.activate(staged.media, base, until)?;
+        self.media
+            .activate_verified(staged.media, base, until, staged.trust)?;
+        self.history = Some((revision, staged.round.roster.clone()));
         *active = Some(staged.round);
         Ok(())
     }
@@ -836,6 +904,7 @@ struct Pending {
     signer: LeafSigner,
     creator: Id,
     lifetime: Lifetime,
+    challenge: u64,
     offer: V,
     intent: Option<Intent>,
 }
@@ -1110,6 +1179,7 @@ impl Round {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod report_rounds;
     impl Room {
         fn active(&self) -> MutexGuard<'_, Option<Round>> {
             self.chat.lock().unwrap()
@@ -1124,7 +1194,41 @@ mod tests {
         }
     }
 
-    use crate::tests::device;
+    use crate::{reports::Kind, tests::device};
+
+    impl Room {
+        fn start_fixture(&mut self, id: Id, roster: Roster) -> Result<()> {
+            let target = fixture_target(std::slice::from_ref(self), &roster);
+            self.start(id, roster, target)
+        }
+    }
+    fn fixture_target(rooms: &[Room], roster: &Roster) -> Target {
+        let n = roster.len();
+        let Some(room) = rooms.iter().find(|r| r.history.is_some()) else {
+            return Target {
+                kind: if n == 1 { Kind::First } else { Kind::Add },
+                revision: n as u64 + 1,
+            };
+        };
+        let (r, old) = room.history.as_ref().unwrap();
+        if n > old.len() {
+            Target {
+                kind: Kind::Add,
+                revision: r + 1,
+            }
+        } else if roster != old {
+            Target {
+                kind: Kind::Rebuild,
+                revision: r + 1,
+            }
+        } else {
+            let base = room.active().as_ref().map(|r| r.id);
+            Target {
+                kind: base.map_or(Kind::Rebuild, Kind::Rotate),
+                revision: *r,
+            }
+        }
+    }
     fn entry(i: usize) -> Id {
         [i as u8; 32]
     }
@@ -1150,11 +1254,8 @@ mod tests {
             let mut r = Room::new(id, entry(1), creator, own.clone()).unwrap();
             r.media.auth_begin().unwrap();
             r.media.auth_finish(600000).unwrap();
-            r.start(
-                candidate,
-                Roster::from([(creator, (own.device, own.fingerprint))]),
-            )
-            .unwrap();
+            r.start_fixture(candidate, Roster::from([(creator, Identity::from(&own))]))
+                .unwrap();
             r.intent_hash(&creator, &roster, &offers)
         };
         let a = intent("room_A-1", entry(7));
@@ -1184,13 +1285,14 @@ mod tests {
     fn start_all(rooms: &mut [Room]) {
         let roster: Roster = rooms
             .iter()
-            .map(|r| (r.entry, (r.own.device, r.own.fingerprint)))
+            .map(|r| (r.entry, Identity::from(&r.own)))
             .collect();
         let id = random().unwrap();
+        let target = fixture_target(rooms, &roster);
         for r in rooms.iter_mut() {
             r.media.auth_begin().unwrap();
             r.media.auth_finish(600000).unwrap();
-            r.start(id, roster.clone()).unwrap()
+            r.start(id, roster.clone(), target).unwrap()
         }
     }
     fn pair_missing(rooms: &mut [Room]) -> usize {
@@ -1230,7 +1332,8 @@ mod tests {
         let active = room.active();
         let r = active.as_ref().unwrap();
         let v = decode(&room.media.begin(r.id, 0).unwrap()).unwrap();
-        let [ticket, boxes] = fields(&v).unwrap();
+        let [ticket, boxes, trust] = fields(&v).unwrap();
+        assert_eq!(trust.as_array().unwrap().len(), r.roster.len() - 1);
         assert_eq!(boxes.as_array().unwrap().len(), r.roster.len() - 1);
         room.media
             .finish(
@@ -1271,7 +1374,11 @@ mod tests {
         }
         (array(offers), array(packages))
     }
-    fn stage(rooms: &mut [Room], creator: usize) -> (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    type Stage = (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>);
+    fn stage(rooms: &mut [Room], creator: usize) -> Stage {
+        stage_rows(rooms, creator, &vec![0; rooms.len()])
+    }
+    fn stage_rows(rooms: &mut [Room], creator: usize, masks: &[u16]) -> Stage {
         let (offers, packages) = offers(rooms, creator);
         let consent: Vec<_> = rooms
             .iter_mut()
@@ -1307,20 +1414,54 @@ mod tests {
             assert!(r.staged.is_some());
             assert!(r.media.begin(r.candidate.as_ref().unwrap().id, 0).is_err());
         }
-        (digest, ready, consent)
+        let reports: Vec<_> = rooms
+            .iter_mut()
+            .zip(masks)
+            .map(|(r, &mask)| {
+                let id = r.candidate.as_ref().unwrap().id;
+                r.media
+                    .reports(|ledger, t| ledger.set(id, mask, t))
+                    .unwrap();
+                let wire = r.trust_ready().unwrap();
+                assert_eq!(wire, r.trust_ready().unwrap());
+                decode(&wire).unwrap()
+            })
+            .collect();
+        let inboxes = transpose(&reports);
+        (digest, ready, consent, inboxes)
+    }
+    fn transpose(rows: &[V]) -> Vec<Vec<u8>> {
+        (0..rows.len())
+            .map(|to| {
+                array(
+                    rows.iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != to)
+                        .map(|(from, row)| {
+                            row.as_array().unwrap()[to - usize::from(from < to)].clone()
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect()
     }
     fn establish(rooms: &mut [Room], creator: usize) {
-        let (digest, ready, consent) = stage(rooms, creator);
+        let (digest, ready, consent, boxes) = stage(rooms, creator);
         for (i, room) in rooms.iter_mut().enumerate() {
             let mut row = incoming(&ready, i);
             if !row.is_empty() {
-                assert!(room.verify_ready(&digest, &incoming(&consent, i)).is_err());
+                assert!(
+                    room.verify_ready(&digest, &incoming(&consent, i), &boxes[i])
+                        .is_err()
+                );
                 row[0] ^= 1;
-                assert!(room.verify_ready(&digest, &row).is_err());
+                assert!(room.verify_ready(&digest, &row, &boxes[i]).is_err());
                 row[0] ^= 1;
             }
             assert!(room.activate(&digest, &row, 0).is_err());
-            room.verify_ready(&digest, &row).unwrap();
+            room.verify_ready(&digest, &row, &boxes[i]).unwrap();
+            room.trust_check().unwrap();
+            room.begin_switch().unwrap();
             room.activate(&digest, &row, 0).unwrap();
         }
     }
@@ -1356,7 +1497,7 @@ mod tests {
         z.complete(a.entry, &three).unwrap();
         let old = a.candidate.as_ref().unwrap().id;
         establish(&mut r, 0);
-        let (digest, ready, _) = stage(&mut r, 0);
+        let (digest, ready, _, boxes) = stage(&mut r, 0);
         let [a, z] = &mut r;
         assert!(a.require(old).is_err());
         assert!(
@@ -1374,7 +1515,9 @@ mod tests {
         assert!(z.complete(a.entry, &three).unwrap().is_empty());
         for (i, room) in r.iter_mut().enumerate() {
             let tags = incoming(&ready, i);
-            room.verify_ready(&digest, &tags).unwrap();
+            room.verify_ready(&digest, &tags, &boxes[i]).unwrap();
+            room.trust_check().unwrap();
+            room.begin_switch().unwrap();
             room.activate(&digest, &tags, 0).unwrap();
         }
         establish(&mut r, 0);
@@ -1418,12 +1561,13 @@ mod tests {
         establish(&mut r, 0);
         let mut roster = r[0].active().as_ref().unwrap().roster.clone();
         roster.remove(&entry(2));
-        r[0].start(random().unwrap(), roster.clone()).unwrap();
+        r[0].start_fixture(random().unwrap(), roster.clone())
+            .unwrap();
         assert!(r[0].active().is_none());
         assert!(!r[0].links.contains_key(&entry(2)));
         assert!(r[0].pair(&entry(1)).is_ok());
-        roster.get_mut(&entry(1)).unwrap().1[0] ^= 1;
-        assert_eq!(r[0].start(random().unwrap(), roster), Err(AUTH));
+        roster.get_mut(&entry(1)).unwrap().fingerprint[0] ^= 1;
+        assert_eq!(r[0].start_fixture(random().unwrap(), roster), Err(AUTH));
         assert!(r[0].candidate.is_none() && r[0].links.is_empty());
     }
     #[test]
@@ -1453,18 +1597,25 @@ mod tests {
         for room in &mut r {
             room.media = Session::new(room.entry, || Ok(TIME.get()));
         }
+        // Both survivors need a committed roster for the recovery below,
+        // including the one whose second activation misses the deadline.
+        start_all(&mut r);
+        assert_eq!(pair_missing(&mut r), 1);
+        establish(&mut r, 0);
         start_all(&mut r);
         let c = r[0].candidate.as_ref().unwrap();
         let (id, roster) = (c.id, c.roster.clone());
         let hard = TIME.get() + 120 * SECOND;
-        assert_eq!(pair_missing(&mut r), 1);
+        assert_eq!(pair_missing(&mut r), 0);
         TIME.set(11 * SECOND);
-        let (digest, ready, _) = stage(&mut r, 0);
+        let (digest, ready, _, boxes) = stage(&mut r, 0);
         TIME.set(hard - 1);
         for (i, room) in r.iter_mut().enumerate() {
-            room.start(id, roster.clone()).unwrap();
+            room.start_fixture(id, roster.clone()).unwrap();
             assert_eq!(room.sweep().unwrap(), hard);
-            room.verify_ready(&digest, &incoming(&ready, i)).unwrap();
+            room.verify_ready(&digest, &incoming(&ready, i), &boxes[i])
+                .unwrap();
+            room.trust_check().unwrap();
             room.begin_switch().unwrap();
         }
         r[0].activate(&digest, &incoming(&ready, 0), 0).unwrap();
@@ -1474,7 +1625,7 @@ mod tests {
         assert!(r[1].activate(&digest, &incoming(&ready, 1), 0).is_err());
         for room in &mut r {
             assert!(room.active().is_none() && room.staged.is_none() && room.candidate.is_none());
-            assert!(room.start(id, roster.clone()).is_err());
+            assert!(room.start_fixture(id, roster.clone()).is_err());
         }
         start_all(&mut r);
         assert_eq!(pair_missing(&mut r), 0);
@@ -1483,7 +1634,7 @@ mod tests {
     #[test]
     fn three_members_share_content_but_require_separate_activation_and_chat_tags() {
         let mut r = rooms(3);
-        let (digest, ready, _) = stage(&mut r, 0);
+        let (digest, ready, _, boxes) = stage(&mut r, 0);
         for peer in &r[1..] {
             r[0].staged
                 .as_ref()
@@ -1494,7 +1645,9 @@ mod tests {
         }
         for (i, peer) in r.iter_mut().enumerate() {
             let tags = incoming(&ready, i);
-            peer.verify_ready(&digest, &tags).unwrap();
+            peer.verify_ready(&digest, &tags, &boxes[i]).unwrap();
+            peer.trust_check().unwrap();
+            peer.begin_switch().unwrap();
             peer.activate(&digest, &tags, 0).unwrap();
             grant(peer);
         }
@@ -1528,7 +1681,7 @@ mod tests {
                     .media
                     .finish(
                         round,
-                        id(&fields::<2>(v).unwrap()[0]).unwrap(),
+                        id(&fields::<3>(v).unwrap()[0]).unwrap(),
                         3000,
                         1000,
                         &V::Array(boxes),
@@ -1537,7 +1690,7 @@ mod tests {
             )
             .unwrap()
         };
-        let packet = |v: &V| fields::<2>(v).unwrap()[1].as_array().unwrap()[0].clone();
+        let packet = |v: &V| fields::<3>(v).unwrap()[1].as_array().unwrap()[0].clone();
         let mut a = send(0, 0);
         let mut b = send(1, 0);
         let old = packet(&a);
@@ -1572,7 +1725,7 @@ mod tests {
                 .media
                 .finish(
                     new,
-                    id(&fields::<2>(&ticket).unwrap()[0]).unwrap(),
+                    id(&fields::<3>(&ticket).unwrap()[0]).unwrap(),
                     3000,
                     1000,
                     &V::Array(vec![old, V::Null]),
@@ -1626,15 +1779,16 @@ mod tests {
         // Entry zero is the applicant and therefore creates this fresh group.
         start_all(&mut r);
         assert_eq!(pair_missing(&mut r), 3);
-        let (digest, ready, _) = stage(&mut r, 0);
+        let (digest, ready, _, boxes) = stage(&mut r, 0);
         for (i, room) in r.iter_mut().enumerate() {
             let tags = incoming(&ready, i);
-            assert!(room.verify_ready(&digest, &tags[..64]).is_err());
+            assert!(room.verify_ready(&digest, &tags[..64], &boxes[i]).is_err());
             let mut reordered = tags.clone();
             reordered.rotate_left(32);
-            assert!(room.verify_ready(&digest, &reordered).is_err());
+            assert!(room.verify_ready(&digest, &reordered, &boxes[i]).is_err());
             assert!(room.activate(&digest, &tags, 0).is_err());
-            room.verify_ready(&digest, &tags).unwrap();
+            room.verify_ready(&digest, &tags, &boxes[i]).unwrap();
+            room.trust_check().unwrap();
         }
         let (d, abc) = r.split_first_mut().unwrap();
         assert!(d.active().is_none());
@@ -1699,18 +1853,20 @@ mod tests {
         // Add D without another authorization refresh or change of intent.
         let roster: Roster = rooms
             .iter()
-            .map(|r| (r.entry, (r.own.device, r.own.fingerprint)))
+            .map(|r| (r.entry, Identity::from(&r.own)))
             .collect();
         let next = random().unwrap();
         rooms[3].media.auth_begin().unwrap();
         rooms[3].media.auth_finish(60000).unwrap();
         for r in &mut rooms {
-            r.start(next, roster.clone()).unwrap();
+            r.start_fixture(next, roster.clone()).unwrap();
         }
         assert_eq!(pair_missing(&mut rooms), 3);
-        let (digest, ready, _) = stage(&mut rooms, 0);
+        let (digest, ready, _, boxes) = stage(&mut rooms, 0);
         for (i, r) in rooms.iter_mut().enumerate() {
-            r.verify_ready(&digest, &incoming(&ready, i)).unwrap();
+            r.verify_ready(&digest, &incoming(&ready, i), &boxes[i])
+                .unwrap();
+            r.trust_check().unwrap();
         }
         let [a, b, c, d] = &mut rooms;
         assert!(tx.valid(sent) && rx.valid(heard));
@@ -1732,6 +1888,7 @@ mod tests {
         NOW.set(300_000_001);
         b.begin_switch().unwrap();
         b.activate(&digest, &incoming(&ready, 1), 750).unwrap();
+        d.begin_switch().unwrap();
         d.activate(&digest, &incoming(&ready, 3), 0).unwrap();
         assert!(!rx.valid(heard) && rx.permitted());
         assert!(rx.process(&fresh, &mut plain).is_err());
@@ -1782,9 +1939,10 @@ mod tests {
         start_all(&mut r);
         assert_eq!(pair_missing(&mut r), 3);
         let cancelled = r[0].candidate.as_ref().unwrap().id;
-        let (old, tags, _) = stage(&mut r, 0);
+        let (old, tags, _, boxes) = stage(&mut r, 0);
         for (i, room) in r.iter_mut().enumerate() {
-            room.verify_ready(&old, &incoming(&tags, i)).unwrap();
+            room.verify_ready(&old, &incoming(&tags, i), &boxes[i])
+                .unwrap();
             room.discard();
             assert!(room.activate(&old, &incoming(&tags, i), 0).is_err());
         }
@@ -1793,17 +1951,22 @@ mod tests {
         for room in abc.iter_mut() {
             assert!(room.links.contains_key(&entry(3)));
             assert!(room.pair(&entry(3)).is_err());
-            assert!(room.start(cancelled, Roster::new()).is_err());
+            assert!(room.start_fixture(cancelled, Roster::new()).is_err());
             assert!(room.active().is_some());
         }
         // Even with as many cached pairs as required, a missing or changed
         // target link cannot be substituted by the extra peer.
         let mut link = abc[0].links.remove(&entry(2)).unwrap();
         assert!(abc[0].prepare(entry(0)).is_err());
-        link.fingerprint[47] ^= 1;
+        link.identity.fingerprint[47] ^= 1;
         abc[0].links.insert(entry(2), link);
         assert!(abc[0].prepare(entry(0)).is_err());
-        abc[0].links.get_mut(&entry(2)).unwrap().fingerprint[47] ^= 1;
+        abc[0]
+            .links
+            .get_mut(&entry(2))
+            .unwrap()
+            .identity
+            .fingerprint[47] ^= 1;
         let (offers, packages) = offers(abc, 0);
         let mut wrong = decode(&offers).unwrap();
         let list = wrong.as_array_mut().unwrap();
@@ -1831,12 +1994,21 @@ mod tests {
         establish(abc, 0);
         start_all(&mut r);
         assert_eq!(pair_missing(&mut r), 0);
-        let (fresh, ready, _) = stage(&mut r, 0);
+        let (fresh, ready, _, boxes) = stage(&mut r, 0);
         assert_ne!(fresh, old);
         for (i, room) in r.iter_mut().enumerate() {
-            assert!(room.verify_ready(&old, &incoming(&tags, i)).is_err());
-            assert!(room.verify_ready(&fresh, &incoming(&tags, i)).is_err());
-            room.verify_ready(&fresh, &incoming(&ready, i)).unwrap();
+            assert!(
+                room.verify_ready(&old, &incoming(&tags, i), &boxes[i])
+                    .is_err()
+            );
+            assert!(
+                room.verify_ready(&fresh, &incoming(&tags, i), &boxes[i])
+                    .is_err()
+            );
+            room.verify_ready(&fresh, &incoming(&ready, i), &boxes[i])
+                .unwrap();
+            room.trust_check().unwrap();
+            room.begin_switch().unwrap();
             room.activate(&fresh, &incoming(&ready, i), 0).unwrap();
         }
     }
@@ -1872,7 +2044,7 @@ mod tests {
             assert!(member.pending.is_none() && member.staged.is_none());
             assert_eq!(member.links.len(), 1);
             assert!(!member.links.contains_key(&entry(2)));
-            assert!(member.start(id, roster).is_err());
+            assert!(member.start_fixture(id, roster).is_err());
             assert!(member.seal(0, b"still active").is_ok());
         }
         establish(&mut r[..2], 0);
@@ -1901,10 +2073,12 @@ mod tests {
             let binding = r[0].media.bind(entry(0), true).unwrap();
             start_all(&mut r);
             assert_eq!(pair_missing(&mut r), 2);
-            let (digest, ready, _) = stage(&mut r, 0);
+            let (digest, ready, _, boxes) = stage(&mut r, 0);
             let a = &mut r[0];
             let tags = incoming(&ready, 0);
-            a.verify_ready(&digest, &tags).unwrap();
+            a.verify_ready(&digest, &tags, &boxes[0]).unwrap();
+            a.trust_check().unwrap();
+            a.begin_switch().unwrap();
             assert!(binding.permitted());
             let mut roster = a.candidate.as_ref().unwrap().roster.clone();
             match change {
@@ -1913,21 +2087,21 @@ mod tests {
                 "entry" => {
                     let identity = roster.remove(&entry(1)).unwrap();
                     roster.insert(entry(3), identity);
-                    a.start(random().unwrap(), roster).unwrap();
+                    assert_eq!(a.start_fixture(random().unwrap(), roster), Err(AUTH));
                     assert!(!a.links.contains_key(&entry(1)));
                     assert!(a.prepare(entry(0)).is_err());
                 }
                 _ => {
                     match change {
-                        "own" => roster.get_mut(&entry(0)).unwrap().1[47] ^= 1,
-                        "device" => roster.get_mut(&entry(1)).unwrap().0[31] ^= 1,
-                        "fingerprint" => roster.get_mut(&entry(1)).unwrap().1[47] ^= 1,
+                        "own" => roster.get_mut(&entry(0)).unwrap().fingerprint[47] ^= 1,
+                        "device" => roster.get_mut(&entry(1)).unwrap().device[31] ^= 1,
+                        "fingerprint" => roster.get_mut(&entry(1)).unwrap().fingerprint[47] ^= 1,
                         "missing link" => {
                             a.links.remove(&entry(1));
                         }
                         _ => unreachable!(),
                     }
-                    assert_eq!(a.start(random().unwrap(), roster), Err(AUTH));
+                    assert_eq!(a.start_fixture(random().unwrap(), roster), Err(AUTH));
                 }
             }
             assert!(a.active().is_none() && a.staged.is_none(), "{change}");
@@ -1976,10 +2150,12 @@ mod tests {
             TIME.set(1_000_000_000);
             start_all(&mut r);
             assert_eq!(pair_missing(&mut r), 1);
-            let (digest, ready, _) = stage(&mut r, 0);
+            let (digest, ready, _, boxes) = stage(&mut r, 0);
             let a = &mut r[0];
             let tags = incoming(&ready, 0);
-            a.verify_ready(&digest, &tags).unwrap();
+            a.verify_ready(&digest, &tags, &boxes[0]).unwrap();
+            a.trust_check().unwrap();
+            a.begin_switch().unwrap();
             if auth_expiry {
                 a.media.auth_begin().unwrap();
                 a.media.auth_finish(500).unwrap();
@@ -2023,8 +2199,18 @@ mod tests {
     fn mls_0022_ten_members_wipe_all_leaf_seeds_and_agree_on_voice() {
         let mut r = rooms(10);
         let mut too_many = r[0].candidate.as_ref().unwrap().roster.clone();
-        too_many.insert(entry(10), (entry(11), [11; 48]));
-        assert_eq!(r[0].start(random().unwrap(), too_many), Err("ROOM_FULL"));
+        too_many.insert(
+            entry(10),
+            Identity {
+                device: entry(11),
+                account: entry(12),
+                fingerprint: [11; 48],
+            },
+        );
+        assert_eq!(
+            r[0].start_fixture(random().unwrap(), too_many),
+            Err("ROOM_FULL")
+        );
         establish(&mut r, 0);
         for room in &r {
             grant(room)

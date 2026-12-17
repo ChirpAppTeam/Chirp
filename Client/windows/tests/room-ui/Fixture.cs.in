@@ -1,0 +1,363 @@
+// Compiled exclusively in the temporary copy made by prepare.py.
+// No protocol executable, persisted identities, network or audio devices.
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.Graphics;
+
+namespace Chirp;
+
+public sealed partial class MainWindow
+{
+    private bool Shell_NotifyIcon(uint action, ref NotifyIconData icon)
+    {
+        if ((icon.Flags & 0x10) == 0) return RealNotifyIcon(action, ref icon);
+        Page.FixtureWarnings++;
+        return true;
+    }
+
+    internal void FixtureTrayMenu() => ShowTrayMenu();
+}
+
+public sealed partial class MainPage
+{
+    private int fixtureCues, fixtureOpens, fixtureAccepts, fixtureMutes, fixtureEventId;
+    internal int FixtureWarnings;
+    private string fixtureResponse = "";
+    private readonly DispatcherTimer fixtureClock = new() { Interval = TimeSpan.FromMilliseconds(75) };
+    private static JsonNode FixtureRow(object value) => JsonNode.Parse(JsonSerializer.Serialize(value))!;
+    private static JsonNode FixtureInvite() => JsonNode.Parse("""
+        {"source":"room","id":"invite","room":"test","session":"session","entry":"A","peerEntry":"C",
+         "verification":"ac","account":"demo-c","device":"device-c","fingerprint":"C-DEMO","name":"Robin","platform":"android"}
+        """)!;
+    private void CheckButtonColor(string id, string expected)
+    {
+        static Button? Find(DependencyObject root, string id)
+        {
+            if (root is Button button && AutomationProperties.GetAutomationId(button) == id) return button;
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+                if (Find(VisualTreeHelper.GetChild(root, i), id) is { } found) return found;
+            return null;
+        }
+        var button = Find(roomDialog ?? (DependencyObject)this, id) ?? throw new Exception($"Missing {id}");
+        var fill = ((SolidColorBrush)button.Background).Color;
+        bool matches = expected switch
+        {
+            "Yellow" => fill is { R: > 220, G: > 160, B: < 150 },
+            "Blue" => fill.B - fill.R > 50,
+            "Gray" => Math.Abs(fill.B - fill.R) < 15,
+            _ => false
+        };
+        if (!matches || !button.IsEnabled) throw new Exception($"Expected enabled {expected} {id}, got {fill}");
+    }
+    private void FixtureStart()
+    {
+        var work = Environment.GetEnvironmentVariable("CHIRP_ROOM_TEST")!;
+        void Answer(string text) => File.WriteAllText(Path.Combine(work, "answer"), text);
+        DesktopStorage.Set("language", 1);
+        DesktopStorage.Set("theme", 1);
+        ApplyAppearance();
+        state = new JsonObject();
+        me = JsonNode.Parse("""{"name":"Demo","account":"demo-a","id":"device-a"}""");
+        lobby = JsonNode.Parse("""
+            {"rooms":[{"room":"test","name":"Twilight","capacity":10,"members":[{"name":"Finch"},{"name":"Robin"}]}],
+             "invitations":[]}
+            """);
+        directory = JsonNode.Parse("""{"friends":[],"members":[{"account":"demo-c","name":"Robin"}]}""");
+        resolvedInput = "mic";
+        audio.Encoded += Transmit;
+        audio.Failed += AudioFailed;
+        audio.CaptureInitialized += _ => { captureStarts++; TraceMic("capture"); };
+        UpdateShell();
+        Navigate("rooms");
+        void Resize(int w, int h)
+        {
+            var scale = XamlRoot.RasterizationScale;
+            Owner.AppWindow.Resize(new SizeInt32((int)Math.Round(w*scale), (int)Math.Round(h*scale)));
+        }
+        fixtureClock.Tick += async (_, _) =>
+        {
+            var file = Path.Combine(work, "command");
+            if (!File.Exists(file)) return;
+            var cmd = File.ReadAllText(file);
+            File.Delete(file);
+            try
+            {
+                if (cmd.StartsWith("mic-"))
+                {
+                    Answer(await MicScenario(cmd[4..]));
+                    return;
+                }
+                if (cmd.StartsWith("sounds-"))
+                {
+                    Answer(await SoundScenario(cmd[7..]));
+                    return;
+                }
+                if (cmd.StartsWith("color-"))
+                {
+                    var parts = cmd.Split('-');
+                    CheckButtonColor(parts[1], parts[2]);
+                    Answer("ok");
+                    return;
+                }
+                switch (cmd)
+                {
+                    case "stop": Environment.Exit(0); break;
+                    case "wide": Resize(1184, 780); break;
+                    case "compact": Resize(840, 680); break;
+                    case "small": Resize(420, 420); break;
+                    case "dark": case "light":
+                        DesktopStorage.Set("language", cmd == "dark" ? 2 : 1);
+                        DesktopStorage.Set("theme", cmd == "dark" ? 2 : 1);
+                        ApplyAppearance(); break;
+                    case "full": case "maintenance": case "password": case "available":
+                        lobby!["rooms"]![0]!["waiting"] = cmd=="full" ? 8L : 0L;
+                        lobby["rooms"]![0]!["password"] = cmd=="password";
+                        lobby["maintenance"] = FixtureRow(new {active=cmd=="maintenance"});
+                        LobbyUpdated(); break;
+                    case "lobby": Navigate("rooms"); break;
+                    case "trayMenu": Owner.FixtureTrayMenu(); break;
+                    case "returnYellow": case "returnBlue":
+                        var caption = T("返回房间", "Return to room");
+                        if (ReturnLabel.Text != caption || !Equals(ToolTipService.GetToolTip(ReturnCall), caption))
+                            throw new Exception("Unexpected return button text or tooltip");
+                        CheckButtonColor("ReturnCall", cmd[6..]);
+                        break;
+                    case "verifiedFriend":
+                        directory!["friends"] = new JsonArray(FixtureRow(new {account="demo-b", id="device-b",
+                            fingerprint="B-DEMO", name="Finch", label="Blue", platform="macos", authorized=true}));
+                        directory["deadline"] = AudioService.Now + 60000;
+                        Navigate("friends");
+                        contactCategory!.SelectedIndex = 0;
+                        FriendsUpdated();
+                        contacts!.Items.OfType<Expander>().Single().IsExpanded = true;
+                        break;
+                    case "multipleDevices":
+                        directory!["friends"] = JsonNode.Parse("""
+                            [{"account":"demo-c","id":"phone-1","fingerprint":"14fc627a4029","name":"Robin","label":"小林","platform":"android","authorized":true},
+                             {"account":"demo-c","id":"phone-2","fingerprint":"d2af4f489190","name":"Robin","label":"小林","platform":"android","authorized":true},
+                             {"account":"demo-c","id":"phone-3","fingerprint":"9709b3ef572a","name":"Robin","label":"小林","platform":"ios","authorized":true}]
+                            """);
+                        directory["deadline"] = AudioService.Now + 60000;
+                        Navigate("friends");
+                        contactCategory!.SelectedIndex = 0;
+                        FriendsUpdated();
+                        if (contacts!.Items.OfType<Expander>().Single().IsExpanded)
+                            throw new InvalidDataException("New friend group should be collapsed");
+                        break;
+                    case "checkSecurityStrip":
+                        if (announcement?.Bar is not { ActualWidth: > 0 } bar || stageColumns == null ||
+                            Math.Abs(bar.ActualWidth - stageColumns.Host.ActualWidth) > 1 ||
+                            bar.Margin.Top != 0 || !bar.CornerRadius.Equals(new CornerRadius(0)))
+                            throw new Exception("The security strip should meet the header and span both panes with square corners");
+                        break;
+                    case "checkSeats":
+                        if (seatList == null || call == null || seatList.Children.Count != call.List("peers").Count)
+                            throw new Exception("Stale member cards after returning to the room");
+                        break;
+                    case "checkStatusIcons":
+                        var own = seats.Values.Single(s => s.Peer.Bool("self"));
+                        var blue = seats.Values.Single(s => s.Peer.Str("id") == "B");
+                        var robin = seats.Values.Single(s => s.Peer.Str("id") == "C");
+                        if (own.Microphone.Glyph != (MicLive ? "\uE720" : "\uEC54") ||
+                            own.Speaker.Glyph != (audio.Listen ? "\uE767" : "\uE74F") ||
+                            blue.Microphone.Glyph != "\uE720" || blue.Speaker.Glyph != "\uE74F" ||
+                            robin.Microphone.Glyph != "\uEC54" || robin.Speaker.Glyph != "\uE767")
+                            throw new Exception("Unexpected microphone or listening icons");
+                        break;
+                    case "reception":
+                        var at = AudioService.Now;
+                        call!.Rows("peers").Single(p => p.Str("id") == "C")["diagnostic"] =
+                            FixtureRow(new {group=Group,sampledAt=at,measuredAt=at,verifiedAt=at,quality="GOOD",
+                                rtt=28.5,jitter=3.2,lost=1,packets=1240,rejected=0,published=true,subscribed=true});
+                        break;
+                    case "checkMicWarning":
+                        if (!MicLive || audio.Listen || audioNotice is not { IsOpen: true, ActionButton: null })
+                            throw new Exception("Stopping playback should leave a warning without a second mic button");
+                        break;
+                    case "contacts": Navigate("friends"); contactCategory!.SelectedIndex = 0; break;
+                    case "members": Navigate("friends"); contactCategory!.SelectedIndex = 1; break;
+                    case "blacklist": Navigate("friends"); contactCategory!.SelectedIndex = 2; break;
+                    case "blockedDevices":
+                        directory!["blacklist"] = new JsonArray(
+                            FixtureRow(new {account="demo-d", id="device-d", fingerprint="D-DEMO", name="Sparrow", banned=false, revoked=true}),
+                            FixtureRow(new {account="demo-e", id="device-e", fingerprint="E-DEMO", name="", banned=true, revoked=false}));
+                        FriendsUpdated();
+                        contacts!.Items.OfType<Expander>().First().IsExpanded = true;
+                        break;
+                    case "stage": Navigate("stage"); break;
+                    case "invite": case "both":
+                        var incoming = new JsonArray(FixtureInvite());
+                        if (cmd == "both")
+                        {
+                            var other = FixtureInvite();
+                            foreach (var field in new[] { "verification", "room", "session", "entry", "peerEntry" })
+                                other.AsObject().Remove(field);
+                            other["source"] = "friend";
+                            other["id"] = "friend";
+                            incoming.Add(other);
+                        }
+                        lobby!["invitations"] = incoming;
+                        LobbyUpdated(); break;
+                    case "dismiss":
+                        lobby!["invitations"] = new JsonArray();
+                        LobbyUpdated(); Banner.IsOpen = false; break;
+                    case "message":
+                        AppendMessage(FixtureRow(new { entry="A", sender="C", text="Hello!", sentAt=UnixNow*1000,
+                            author=ChatTimeline.SnapshotIdentity(call!.Rows("peers").Last()), audience=call.Rows("peers").Take(2).ToArray() })); break;
+                    case "file":
+                        AppendMessage(FixtureRow(new { entry="A", sender="C", sentAt=UnixNow*1000,
+                            file=new {id="file-demo",name="Notes.txt",size=512,phase="waiting"},
+                            author=ChatTimeline.SnapshotIdentity(call!.Rows("peers").Last()), audience=call.Rows("peers").Take(2).ToArray() })); break;
+                    case "crossed": case "busy": fixtureResponse=cmd; break;
+                    case "saved": case "failed": case "invalidTag":
+                        var final = exchange!.Binding!.DeepClone();
+                        final["stage"] = cmd=="saved" ? "complete" : "failed";
+                        final["saved"] = cmd=="saved";
+                        final["error"] = cmd=="invalidTag" ? "SAS_TAG_INVALID" : "TRUST_CHANGED";
+                        VerificationEvent(final); break;
+                    case "compare":
+                        var compare = exchange!.Binding!.DeepClone();
+                        compare["stage"] = "compare";
+                        compare["code"] = string.Join("-", Enumerable.Repeat(new string('0',4),3));
+                        VerificationEvent(compare);
+                        break;
+                    case "mask":
+                        // Replace test glyphs before capture, including spoken labels.
+                        var digits = exchange!.Body!.Children.OfType<Grid>().Single(g =>
+                            Microsoft.UI.Xaml.Automation.AutomationProperties.GetAutomationId(g) == "VerificationDigits");
+                        var groups = digits.Children.OfType<Border>().Select(b => (TextBlock)((StackPanel)b.Child).Children[0]).ToArray();
+                        if (groups.Length != 3 || groups.Any(t => t.Text.Length != 4 || t.Text[0] != '0'))
+                            throw new InvalidDataException();
+                        foreach (var label in groups)
+                        {
+                            label.Text = "••••";
+                            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(label, "Redacted");
+                        }
+                        break;
+                    case "expired":
+                        exchange!.Until = AudioService.Now - 1; break;
+                    case "minimize": ((OverlappedPresenter)Owner.AppWindow.Presenter).Minimize(); break;
+                    case "restore": Owner.BringToFront(); break;
+                    case "drop":
+                        FixtureRoom("limited");
+                        var eventId = ++fixtureEventId;
+                        for (var i=0; i<2; i++)
+                            OnNotification("securityChanged", FixtureRow(new { room="test", session="session", entry="A",
+                                rosterRevision=2, eventId, from="verified", to="limited" }));
+                        break;
+                    case "read": break;
+                    default: FixtureRoom(cmd); break;
+                }
+                Answer($"{fixtureOpens}/{fixtureAccepts}/{fixtureCues}/{fixtureMutes}/{FixtureWarnings} | {TrayStatus}");
+            }
+            catch (Exception ex) { Answer("ERROR " + ex.GetType().Name + " " + ex.Message + " " + ex.StackTrace); }
+        };
+        fixtureClock.Start();
+        Answer("ready");
+    }
+
+    private void FixtureRoom(string mode, int? soundRevision = null)
+    {
+        var formal = mode is not ("checking" or "queued" or "preparing" or "retrying" or "elapsed");
+        var level = mode switch { "otherPending" or "changed" or "rotate" or "awaitReports" => "pending", "solo" or "unsafe" or "verified" or "pending" => mode, _ => "limited" };
+        var single = level == "solo";
+        var two = mode is "pair" or "pairDone";
+        if (mode == "pairDone") level = "verified";
+        var count = single ? 1 : two ? 2 : 3;
+        var local = mode is "limited" or "reentered" or "pair" or "adding" or "allNew";
+        var complete = mode is "verified" or "others" or "pairDone" or "otherPending";
+        var peer = mode == "reentered" ? "D" : "C";
+        var now = AudioService.Now;
+        var people = JsonNode.Parse("""
+            [{"id":"A","self":true,"confirmed":true,"formal":true,"name":"Demo","trust":"self","mic":false,"listening":true,
+              "account":"demo-a","device":"device-a","fingerprint":"A-DEMO","platform":"windows"},
+             {"id":"B","confirmed":true,"formal":true,"name":"Finch","trust":"verified","label":"Blue","mic":true,"listening":false,
+              "account":"demo-b","device":"device-b","fingerprint":"B-DEMO","verification":"ab","platform":"macos"},
+             {"id":"C","confirmed":true,"formal":true,"name":"Robin","trust":"newDevice","mic":false,"listening":true,
+              "account":"demo-c","device":"device-c","fingerprint":"C-DEMO","verification":"ac","platform":"android"}]
+            """)!.AsArray();
+        people[2]!["id"] = peer;
+        if (peer != "C") people[2]!["verification"] = "ad";
+        if (!local) people[2]!["trust"] = "verified";
+        if (mode is "pair" or "allNew") { people[1]!["trust"] = "seen"; people[1]!["label"] = ""; }
+        while (people.Count > count) people.RemoveAt(people.Count - 1);
+        var pairs = new JsonArray();
+        if (!single) pairs.Add(FixtureRow(new {a="A",b="B",state=mode is "pair" or "allNew" ? "incomplete" : "complete"}));
+        if (count == 3)
+        {
+            pairs.Add(FixtureRow(new {a="A",b=peer,state=complete?"complete":level=="pending"?"pending":"incomplete"}));
+            pairs.Add(FixtureRow(new {a="B",b=peer,state=mode=="otherPending"?"pending":level is "verified" or "pending"?"complete":"incomplete"}));
+        }
+        if (mode == "awaitReports") pairs.Clear();
+        var waiting = new JsonArray();
+        if (!formal || mode == "adding") waiting.Add(FixtureRow(new {id=formal?"X":"A", self=!formal,
+            status=mode=="retrying"?"queued":mode, retrying=mode=="retrying", remaining=mode=="elapsed"?0:30000, expiring=true}));
+        var room = FixtureRow(new {room="test",entry="A",formal,group=formal ? soundRevision != null ? $"g{soundRevision}" : mode=="rotate"?"next":"g":"",
+            status=formal?"active":mode,ready=formal,mediaReady=formal,canPrepareMic=true,leaseRevision=1,
+            previousGroup=soundRevision != null ? Group : "",
+            deadline=now+600000, playbackDeadline=now+600000, sampledAt=now, muted=call==null || call.Bool("muted"),listening=true,peers=people,waiting,audience="sample",
+            security=new {entry="A",session="session",rosterRevision=soundRevision ?? (mode=="changed"?3:2),level,
+                total=pairs.Count, done=pairs.Count(p=>p.Str("state")=="complete"),pairs,
+                myPending=mode=="allNew"?new[]{"B","C"}:local?new[]{two?"B":peer}:Array.Empty<string>()}});
+        if (joining == null && callMic == null) callMic = new(sessionNumber, "test", "A", false);
+        UpdateCall(room);
+    }
+
+    private async Task<JsonNode?> FixtureRpc(string op, object? args)
+    {
+        await Task.Yield();
+        if (testMicrophone) return await MicRpc(op, FixtureRow(args ?? new { }));
+        switch (op)
+        {
+            case "refresh": return null;
+            case "preflight": return FixtureRow(new {id="test-plan", room="test", entry="", switching=false, deadline=AudioService.Now+60000});
+            case "enter": fixtureOpens++; FixtureRoom("checking"); return FixtureRow(new {room="test",entry="A"});
+            case "leave": EndCall(); return null;
+            case "mute": fixtureMutes++; call!["muted"]=false; return null;
+            case "listening": call!["listening"]=!call.Bool("listening"); return null;
+            case "friend":
+                var edit = FixtureRow(args!);
+                if (edit.Str("action")!="remove" || edit.Str("account")!="demo-b" || edit.Str("device")!="device-b" ||
+                    edit.Str("fingerprint")!="B-DEMO" || edit.Str("previous")!="Blue") throw new IOException("INVALID");
+                FixtureRoom("pair");
+                var updated = directory!.DeepClone();
+                updated["friends"] = new JsonArray();
+                return updated;
+            case "cancelSAS": return null;
+            case "confirmSAS":
+                var confirmation = FixtureRow(args!);
+                if (confirmation.Str("id")!="invite" || confirmation.Str("verification")!="ac" ||
+                    confirmation.Str("code")!=string.Join("-", Enumerable.Repeat(new string('0',4),3)) ||
+                    confirmation.Str("label")!="Robin") throw new IOException("INVALID");
+                return null;
+            case "mismatchSAS":
+                var mismatch = FixtureRow(args!);
+                if (mismatch.Str("verification")!="ac" || mismatch.Str("id")!="invite") throw new IOException("INVALID");
+                var warning = exchange!.Binding!.DeepClone();
+                warning["stage"]="failed";
+                warning["error"]="SAS_MISMATCH";
+                VerificationEvent(warning);
+                return null;
+            case "startSAS":
+                var request = FixtureRow(args!);
+                if (request.Str("verification") != "ac") throw new IOException("VERIFICATION_ENDED");
+                var response = fixtureResponse;
+                fixtureResponse = "";
+                if (response == "crossed") return FixtureRow(new {incoming=FixtureInvite()});
+                if (response == "busy") return FixtureRow(new {busy=true});
+                var started = FixtureInvite();
+                started["accepted"] = request.Str("action") == "accept";
+                if (started.Bool("accepted")) fixtureAccepts++;
+                started["purpose"] = "friend";
+                started["stage"] = "exchanging";
+                started["deadline"] = AudioService.Now + 600000;
+                return started;
+            default: throw new IOException("INVALID");
+        }
+    }
+}

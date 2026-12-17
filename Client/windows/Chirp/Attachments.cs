@@ -110,6 +110,8 @@ public sealed partial class MainPage
                 var imageSource = photos || MimeType(path).StartsWith("image/", StringComparison.Ordinal);
                 if (imageSource && data == null) details.Children.Add(Secondary(T("无法生成预览，将按普通文件发送原件。", "No preview is available. The original will be sent as a file.")));
                 if (imageSource) details.Children.Add(Secondary(T("原件可能包含位置、作者和拍摄时间等信息。", "The original may contain location, author or time metadata.")));
+                details.Children.Add(Disclosure(Text(T("查看接收设备", "Review recipient devices")),
+                    RecipientPanel(ChatAccess.Recipients(call)), T("查看接收设备", "Review recipient devices")));
                 var note = Secondary("");
                 details.Children.Add(note);
                 if (!await InCallDialog(T("确认发送附件", "Send attachment"), details, T("发送", "Send"), () =>
@@ -363,6 +365,8 @@ public sealed partial class MainPage
         var progress = new ProgressBar { Maximum = 1 };
         Label(progress, T("接收端已报告的比例", "Share of recipients reporting receipt"));
         await ReadInCall(T("投递回执", "Delivery receipts"), Stack(Heading(result.Str("name"), 17), progress, summary,
+            Heading(T("发送时的接收设备", "Recipients at send time"), 16),
+            Identify(RecipientPanel(row.Snapshot.Rows("audience")), "AttachmentRecipients"),
             Secondary(T("回执由接收端自报，无法证明文件已被打开。", "Recipients report delivery themselves. A receipt does not show whether anyone opened the file."))), () =>
         {
             var counts = row.File?["delivery"];

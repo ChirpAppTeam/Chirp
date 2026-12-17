@@ -1,0 +1,191 @@
+// Only the temporary test project has a synthetic render endpoint or can
+// substitute the receiver. Keep the real capture path, Opus and alert mixer.
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using Concentus;
+
+namespace Chirp;
+
+internal sealed partial class AudioService
+{
+    internal bool FailOutput;
+    internal void EndpointMute(bool muted) => mixer.SystemMuted(muted);
+    internal short[] Pull(int samples)
+    {
+        var pcm = new short[samples];
+        mixer.Read(MemoryMarshal.AsBytes(pcm.AsSpan()));
+        return pcm;
+    }
+    internal void QueueRemote(string current)
+    {
+        Play("A", current, "B", [0xf8, 0xff, 0xfe], Now + 100);
+        mixer.Add("B", [12345], Now + 100);
+        if (decoders.Count != 1) throw new InvalidOperationException("Expected one remote decoder");
+    }
+    internal bool Retired => decoders.Count == 0 && Pull(1)[0] == 0;
+}
+
+public sealed partial class MainPage
+{
+    private static readonly ConcurrentQueue<(long Id, string Result, long At)> soundReceipts = new();
+    private readonly RoomSounds expectedSounds = new();
+    private int soundRoster = 1;
+    private int presencePlays = 0, invitePlays = 0, receivedPeak;
+    private long emitted, mixed;
+    private IOpusDecoder? receiver;
+    private static void RequireSound(bool condition, string context)
+    {
+        if (!condition) throw new InvalidOperationException(context);
+    }
+    private async Task<string> SoundScenario(string mode)
+    {
+        async Task Change(int id, bool warning)
+        {
+            var change = new { room = "test", entry = "A", session = "session",
+                rosterRevision = call!["security"].Num("rosterRevision"), eventId = id,
+                from = warning ? "verified" : "limited", to = warning ? "limited" : "verified" };
+            emitted = AudioService.Now;
+            mixed = 0;
+            for (int i = 0; i < 2; i++) OnNotification("securityChanged", FixtureRow(change));
+            await Task.Delay(70);
+            if (warning) RequireSound(announcement?.Title.Text == T("安全等级受限", "Limited security"), "Missing limited status");
+        }
+        async Task Receipt(int id, string reason)
+        {
+            for (int i = 0; soundReceipts.IsEmpty && i < 20; i++) await Task.Delay(10);
+            RequireSound(soundReceipts.TryDequeue(out var item) && item.Id == id && item.Result == reason && soundReceipts.IsEmpty,
+                $"Expected only {id}/{reason}, got {item}");
+            var path = Path.Combine(Environment.GetEnvironmentVariable("CHIRP_ROOM_TEST")!, "sounds.txt");
+            var first = mixed == 0 ? "none" : $"+{mixed - emitted}";
+            File.AppendAllText(path, $"event={id} mix={first} result={reason} ack=+{item.At - emitted} ms\n");
+        }
+        async Task Presence(bool joined, bool englishUI)
+        {
+            var expected = expectedSounds.CopyCue(joined, englishUI);
+            // Repeat the same snapshot twice, but give each new membership its own revision.
+            soundRoster++;
+            for (int i = 0; i < 2; i++) FixtureRoom(joined ? "verified" : "pairDone", soundRoster);
+            RequireSound(expected.Length > 0 && audio.Pull(expected.Length).SequenceEqual(expected),
+                $"Wrong presence sound joined={joined}, English={englishUI}");
+            for (int i = 0; playingCues && i < 20; i++) await Task.Delay(10);
+            RequireSound(!playingCues && presencePlays == 1 && audio.Pull(960).All(s => s == 0), "Repeated presence sound");
+            presencePlays = 0;
+        }
+        async Task Render(int id, bool englishUI, bool live)
+        {
+            var expected = expectedSounds.CopySecurity(true, englishUI);
+            RequireSound(expected.Length > 0 && soundReceipts.IsEmpty, "Missing warning or premature receipt");
+            var before = packets;
+            for (int at = 0; at < expected.Length; at += 960)
+            {
+                int n = Math.Min(expected.Length - at, 960);
+                if (at == 0) mixed = AudioService.Now;
+                var block = audio.Pull(n);
+                RequireSound(expected.AsSpan(at, n).SequenceEqual(block), $"Warning mismatch at {at}");
+                if (live) audio.Pulse()();
+                if (at == 0)
+                {
+                    await Receipt(id, "started");
+                    SetPresenceSounds(false);
+                    FixtureRoom("limited", soundRoster);
+                }
+            }
+            if (live) RequireSound(packets - before == (expected.Length + 959) / 960, "Interrupted uplink");
+            RequireSound(audio.AlertsDone.IsCompleted && soundReceipts.IsEmpty, "Repeated or unfinished warning");
+        }
+        async Task Restore(int id)
+        {
+            FixtureRoom("verified", soundRoster);
+            await Change(id, false);
+            var expected = expectedSounds.CopySecurity(false, english);
+            RequireSound(expected.Length > 0 && audio.Pull(expected.Length).SequenceEqual(expected) && audio.AlertsDone.IsCompleted &&
+                soundReceipts.IsEmpty, "Missing, repeated or acknowledged upgrade");
+        }
+        switch (mode)
+        {
+            case "setup":
+                audio.OutputId = "virtual";
+                SetPresenceSounds(false);
+                FixtureRoom("pairDone", soundRoster);
+                SetPresenceSounds(true);
+                await Presence(true, false);
+                await Presence(false, false);
+                break;
+            case "live":
+                RequireSound(MicLive, "Expected open microphone");
+                audio.Activation = true;
+                audio.QueueRemote(Group);
+                var pendingAt = AudioService.Now;
+                FixtureRoom("pending", ++soundRoster);
+                RequireSound(audio.Retired, "Retained old audio or decoder");
+                RequireSound(MicLive && captureStarts == 1, $"Continuity lost: live={MicLive} starts={captureStarts}");
+                await Task.Delay(480);
+                audio.Pulse()();
+                RequireSound(packets == 1 && presencePlays == 0 && soundReceipts.IsEmpty && audio.AlertsDone.IsCompleted,
+                    "A pending report stopped speech or caused an alert");
+                receiver = OpusCodecFactory.CreateDecoder(48000, 1);
+                FixtureRoom("limited", soundRoster);
+                var confirmedAt = AudioService.Now;
+                await Task.Delay(100);
+                RequireSound(presencePlays == 0 && audio.Pull(960).All(s => s == 0), "Join before downgrade");
+                await Change(1, true);
+                lobby!["invitations"] = new JsonArray(FixtureInvite());
+                UpdateInvitations();
+                UpdateInvitations();
+                await Task.Delay(330);
+                RequireSound(invitePlays == 0 && fixtureCues == 1, "Invitation preempted the warning");
+                await Render(1, false, true);
+                receiver.Dispose(); receiver = null;
+                RequireSound(MicLive && audio.Activation && !audio.GateOpen && receivedPeak < 16,
+                    $"Alert reached gate or encoder: {packets} packets, peak {receivedPeak}");
+                var onset = mixed - confirmedAt;
+                for (int i = 0; invitePlays == 0 && i < 20; i++) await Task.Delay(30);
+                RequireSound(invitePlays == 1 && audio.Pull(48000).Any(s => s != 0), "Missing invitation");
+                lobby["invitations"] = new JsonArray();
+                UpdateInvitations();
+                await Restore(2);
+                return $"PASS pending for {confirmedAt-pendingAt} ms, one live packet, first mix +{onset} ms after limited snapshot, " +
+                    $"Chinese join, leave, warning and recovery once each, one SAS invitation, VAD closed, {packets - 1} Opus packets, decoded peak {receivedPeak}";
+            case "minimized":
+                RequireSound(!MicLive && english && DesktopStorage.GetInt("sounds", 1) == 0, "Expected muted English UI");
+                SetPresenceSounds(true);
+                await Presence(false, true);
+                await Presence(true, true);
+                SetPresenceSounds(false);
+                FixtureRoom("limited", soundRoster);
+                await Change(3, true);
+                await Render(3, true, false);
+                RequireSound(!MicLive && !audio.HasInput && FixtureWarnings == 0 && presencePlays == 0, "Tray or mic");
+                return "PASS minimized English leave, join and warning once each, no tray notification, microphone muted";
+            case "faults":
+                RequireSound(!Banner.IsOpen && announcement?.Title.Text == "Limited security", "Expected only the security strip on restore");
+                foreach (var (id, reason) in new[] { (5,"muted"), (7,"muted"), (9,"muted"), (11,"unavailable"), (13,"failed"), (15,"unavailable") })
+                {
+                    await Restore(id - 1);
+                    FixtureRoom("limited", soundRoster);
+                    if (id == 5) await ToggleListening();
+                    if (id == 7) audio.Master = 0;
+                    if (id == 9) audio.EndpointMute(true);
+                    if (id == 11) audio.OutputId = "";
+                    if (id == 13) audio.FailOutput = true;
+                    await Change(id, true);
+                    if (id == 15) EndCall();
+                    await Receipt(id, reason);
+                    RequireSound(!MicLive && !audio.HasInput && (id != 5 || !audio.Listen) &&
+                        (id != 7 || audio.Master == 0), "Alert changed a switch");
+                    if (id == 5) await ToggleListening();
+                    audio.FailOutput = false;
+                    audio.OutputId = "virtual";
+                    audio.Master = 100;
+                    audio.EndpointMute(false);
+                    RequireSound(audio.Pull(960).All(s => s == 0) && audio.AlertsDone.IsCompleted, "Stale replay");
+                }
+                FixtureRoom("pairDone", 1);
+                RequireSound(audio.Pull(960).All(s => s == 0), "Replayed in another call");
+                return "PASS text fallback, deafen, zero volume, system mute, no output, render failure, leave before first pull";
+            default: throw new InvalidOperationException(mode);
+        }
+        return "ready";
+    }
+}

@@ -12,7 +12,7 @@ internal static class QrChecks
     {
         await Check("single pairing QR", BitmapEncoder.PngEncoderId, true, true, [Value]);
         await Check("connection QR", BitmapEncoder.PngEncoderId, true, true, ["chirp://connect?site=abc"]);
-        await Check("verification QR", BitmapEncoder.PngEncoderId, true, true, ["chirp://verify?site=abc"]);
+        await Check("reject out-of-room verification QR", BitmapEncoder.PngEncoderId, true, false, ["chirp://verify?site=abc"]);
         await Check("wrong purpose", BitmapEncoder.PngEncoderId, true, false, ["chirp://transfer?site=abc"]);
         await Check("two different pairing QRs", BitmapEncoder.PngEncoderId, true, false, [Value, "chirp://pair?site=abc&device=1234567890abcdef"]);
         await Check("two identical QRs", BitmapEncoder.PngEncoderId, true, false, [Value, Value]);

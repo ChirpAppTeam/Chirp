@@ -23,7 +23,7 @@ internal sealed class WindowsHelloLoginKey(string storage)
     {
         using var user = WindowsIdentity.GetCurrent();
         var installation = SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(storage).ToUpperInvariant()));
-        return $"{user.User!.Value}//cn.youzifeile.Chirp//Login-v1-{Convert.ToHexString(installation)}";
+        return $"{user.User!.Value}//cn.youzifeile.Chirp//Login-RoomSecurityV1-{Convert.ToHexString(installation)}";
     }
 
     [DllImport("ncrypt.dll")]

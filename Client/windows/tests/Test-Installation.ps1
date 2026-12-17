@@ -30,9 +30,9 @@ foreach ($doc in 'ChirpKey', 'ChirpLog') {
 }
 
 if ($Removed) {
-    $profileDir = Join-Path $localRoot 'cn.youzifeile.Chirp\Windows\V6'
+    $profileDir = Join-Path $localRoot 'cn.youzifeile.Chirp\Windows\RoomSecurityV1'
     foreach ($path in $expected + @($desktopIcon, $menuIcon, (Split-Path $menuIcon), $homeDir,
-            $registration, $classes, $profileDir, 'HKCU:\Software\cn.youzifeile.Chirp\Windows\V6')) {
+            $registration, $classes, $profileDir, 'HKCU:\Software\cn.youzifeile.Chirp\Windows\RoomSecurityV1')) {
         if (Test-Path -LiteralPath $path) { throw "Chirp uninstall left an entry at $path" }
     }
     foreach ($path in @((Split-Path $profileDir), (Join-Path $localRoot 'cn.youzifeile.Chirp'),

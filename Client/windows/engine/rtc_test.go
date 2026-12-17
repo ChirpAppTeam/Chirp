@@ -291,7 +291,7 @@ func beginWebRTC(t *testing.T, stall string) (*admission, *rtcPeer, *roomTest, s
 	g := gateway(t)
 	a, _ := g.register(t, "Dawn", nil)
 	b, _ := g.register(t, "Dusk", a)
-	verifyFriends(t, a, b)
+	check(t, a.refresh(t.Context()))
 	other := enterTest(t, b)
 	other.liveRound(t, 1)
 	ctx := t.Context()
@@ -389,7 +389,7 @@ func TestAdmittedWebRTC(t *testing.T) {
 		t.Fatal("subscription before own alias")
 	case <-time.After(100 * time.Millisecond):
 	}
-	if m.available() {
+	if m.available() || r.intent(group, "mute", false) == nil {
 		t.Fatal("audio enabled before own alias")
 	}
 	m.revealLocal()

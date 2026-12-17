@@ -53,7 +53,7 @@ internal static class BehaviorChecks
         Console.WriteLine("PASS room search, occupancy, held places, filters and selection fallback");
 
         const string query = "?v=6&origin=https%3A%2F%2Fchirp.invalid&v=6";
-        foreach (var purpose in new[] { "connect", "pair", "verify" })
+        foreach (var purpose in new[] { "connect", "pair" })
         {
             var url = "chirp://" + purpose;
             Check(DesktopText.ActivationLink(url + query) == url + query &&
@@ -61,7 +61,8 @@ internal static class BehaviorChecks
         }
         foreach (var invalid in new[] { "", "https://connect?v=6", "chirp://pair", "chirp://pair?",
             "chirp://connect/x?v=6", "chirp://connect//?v=6", "chirp://connect?x=#fragment",
-            "chirp://pair@verify?v=6", "chirp://verify?\nx", "chirp://unknown?v=6", "chirp://pair?" + new string('x', 4096) })
+            "chirp://pair@verify?v=6", "chirp://verify" + query, "chirp://verify/" + query,
+            "chirp://pair?\nx", "chirp://unknown?v=6", "chirp://pair?" + new string('x', 4096) })
             Check(DesktopText.ActivationLink(invalid) == null, "accepted unexpected activation");
         Console.WriteLine("PASS external URI purposes, raw queries and invalid paths");
 
@@ -100,7 +101,7 @@ internal static class BehaviorChecks
 
         var audioCall = JsonNode.Parse("""{"ready":true,"group":"A","deadline":7000,"listening":true}""")!;
         var listener = JsonNode.Parse("""
-            {"formal":true,"confirmed":true,"diagnostic":{"group":"A","track":"microphone","published":true,"sampledAt":200,"delayed":true}}
+            {"formal":true,"confirmed":true,"trust":"seen","diagnostic":{"group":"A","track":"microphone","published":true,"sampledAt":200,"delayed":true}}
             """)!;
         var diagnostic = CallReception.Current(audioCall, listener, 3199, true);
         Check(CallReception.Delayed(diagnostic, 100) && !CallReception.Delayed(diagnostic, 0) &&
@@ -111,7 +112,7 @@ internal static class BehaviorChecks
         Check(CallReception.Current(audioCall, listener, 300, true) == null, "stale diagnostic survived switch");
         audioCall["group"] = "A";
         listener["confirmed"] = false;
-        Check(CallReception.Current(audioCall, listener, 300, true) == null, "unverified member diagnostic");
+        Check(CallReception.Current(audioCall, listener, 300, true) == null, "unconfirmed room identity exposed a diagnostic");
         var readiness = new AudioReadiness();
         readiness.Observe(100, true, false, false);
         readiness.Observe(8099, true, false, false);
@@ -125,14 +126,7 @@ internal static class BehaviorChecks
         Check(readiness.Recovering, "lost permit not announced");
         readiness.Observe(9400, false, false, true);
         Check(!readiness.Recovering, "interruption obscured by recovery");
-        var alerts = new VerificationSounds();
-        Check(alerts.First("a") && !alerts.First("a"), "announcement repeated");
-        alerts.Silence("a", true);
-        alerts.Update(["a", "b"]);
-        Check(alerts.Silenced("a") && !alerts.First("a") && alerts.First("b"), "reservation mute lost after switch");
-        alerts.Update(["b"]);
-        Check(!alerts.Silenced("a") && alerts.First("a"), "ended reservation retained settings");
-        Console.WriteLine("PASS sample expiry, delayed audio, interruptions, permit gaps and reservation reminders");
+        Console.WriteLine("PASS sample expiry, delayed audio, interruptions and permit gaps");
 
         var rotationState = JsonNode.Parse("""
             {"ready":true,"deadline":3100,"sampledAt":100,"rotationUntil":3100,"rotationTarget":1601,
@@ -197,7 +191,10 @@ internal static class BehaviorChecks
         Check(DesktopText.ValidName(nickname) && !DesktopText.ValidName(nickname + "A") && !DesktopText.ValidName("name\t"), "nickname scalar limit");
         Check(DesktopText.ValidRoomName(nickname) && !DesktopText.ValidRoomName(nickname + "A") &&
             !DesktopText.ValidRoomName("  ") && !DesktopText.ValidRoomName("two\nlines"), "room name scalar limit");
-        Check(DesktopText.LimitName(nickname + "A") == nickname && DesktopText.LimitName("昵称") == "昵称", "profile edit limit preserves complete Unicode scalars");
+        var profile = new ProfileDraft("昵称") { Name = nickname };
+        Check(profile.Valid, "profile accepts 80 Unicode scalars");
+        profile.Name += "A";
+        Check(!profile.Valid && profile.Name == nickname + "A", "profile rejects long names without truncating them");
 
         var draft = new ProfileDraft("水") { Name = "  云  " };
         draft.Stage([9, 7]);
@@ -277,7 +274,8 @@ internal static class BehaviorChecks
               !DesktopText.ValidLabel("\U000e0100") && DesktopText.ValidLabel("朋友\ufe0f"), "invisible labels");
         Check(DesktopText.ValidLabel("名字 😊") && !DesktopText.ValidLabel("秘密\u202E") &&
               !DesktopText.ValidLabel("\u200D") && !DesktopText.ValidLabel(" white ") &&
-              DesktopText.ValidLabel(new string('x', 64)) && !DesktopText.ValidLabel(new string('中', 22)), "local device label safety");
+              DesktopText.ValidLabel(new string('中', 80)) && DesktopText.ValidLabel(string.Concat(Enumerable.Repeat("😊", 80))) &&
+              !DesktopText.ValidLabel(new string('中', 81)), "private label accepts a full server nickname");
         var animated = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Fixtures", "pairing-animated.png"));
         Check(!PngFrames.Single(animated) && !PngFrames.Single(animated.AsSpan(0, 23)), "animated or truncated PNG accepted");
         foreach (var english in new[] { false, true })
@@ -433,6 +431,19 @@ internal static class BehaviorChecks
         mix.ResetVolumes();
         Check(mix.GetVolume("member") == 100 && mix.RestoreVolume("member") == 100, "new room retained peer setting");
         Console.WriteLine("PASS sample-based activity, member mute and restore, deafen and lease expiry");
+
+        mix.SetDeadline(now + 1000);
+        mix.Master = 150;
+        mix.Add("member", [400], now + 500);
+        mix.AddCue([200], now + 500);
+        Check(Read() == 800, "boost speech without boosting room alerts above 100%");
+        mix.Add("local-test", [400, 400, 400], now + 500);
+        Check(Read() == 600, "microphone preview should follow playback boost");
+        mix.Master = 0;
+        Check(Read() == 0, "zero playback volume must silence the preview");
+        mix.Master = 100;
+        Check(Read() == 400, "reset playback volume must restore the unscaled preview");
+        Console.WriteLine("PASS playback volume, microphone preview and room alert limit");
     }
 
     private static void Timeline()
@@ -458,12 +469,35 @@ internal static class BehaviorChecks
         var joining = room.List("waiting")[0]!;
         room.List("waiting").Clear();
         joining["formal"] = true;
+        joining["trust"] = "seen";
+        joining["confirmed"] = true;
+        joining["account"] = "alice";
+        joining["device"] = "pc";
+        joining["fingerprint"] = "abc";
+        var unverified = ChatTimeline.SnapshotIdentity(joining);
+        joining["trust"] = "verified";
+        joining["label"] = "Later label";
+        Check(unverified.Str("trust") == "seen" && unverified.Str("label") == "", "first contact inherited a later label");
         room.List("peers").Add(joining);
+        var message = new JsonObject { ["entry"] = "here", ["sender"] = "joining", ["author"] = unverified };
+        Check(ChatAccess.CurrentAuthor(room, message) == joining, "message controls should follow the same active device");
+        foreach (var key in new[] { "id", "account", "device", "fingerprint" })
+        {
+            var saved = joining.Str(key);
+            joining[key] = "changed";
+            Check(ChatAccess.CurrentAuthor(room, message) == null, $"message controls followed a replacement {key}");
+            joining[key] = saved;
+        }
+        joining["confirmed"] = false;
+        Check(ChatAccess.CurrentAuthor(room, message) == null, "unconfirmed device got live controls");
+        joining["confirmed"] = true;
         Check(ChatAccess.Read(room, 3000, false).HasRecipients && ChatAccess.Recipients(room).Single() == joining,
             "newly admitted member missing from attachment and message recipients");
         room.List("peers").RemoveAt(1);
+        Check(ChatAccess.CurrentAuthor(room, message) == null && unverified.Str("fingerprint") == "abc",
+            "sender departure must remove live controls but keep the original fingerprint");
         Check(!ChatAccess.Read(room, 3000, false).HasRecipients, "last peer left the attachment picker available");
-        var member = JsonNode.Parse("""{"id":"peer","label":"Alice","fingerprint":"abc","diagnostic":{"packets":9}}""")!;
+        var member = JsonNode.Parse("""{"id":"peer","trust":"verified","label":"Alice","fingerprint":"abc","diagnostic":{"packets":9}}""")!;
         var identity = ChatTimeline.SnapshotIdentity(member);
         member["label"] = "Alicia";
         Check(identity.Str("label") == "Alice" && identity.Str("entry") == "peer" && identity["diagnostic"] == null,

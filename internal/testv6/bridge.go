@@ -27,20 +27,40 @@ func BuildBridge(t *testing.T) string {
 	requireNative(t)
 	root := must(filepath.Abs("../.."))
 	native := filepath.Join(root, "Client/apple/MLS/native")
-	target := filepath.Join(root, ".build/mls-native")
 	// The tunnel and room tests use real deadlines. Run the same optimized
 	// crypto as the apps, including during the two Argon2id backup operations.
-	cmd := exec.Command("cargo", "build", "--release", "--locked", "--manifest-path", filepath.Join(native, "Cargo.toml"))
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "CARGO_HOME="+filepath.Join(root, ".build/cargo-home"), "CARGO_TARGET_DIR="+target)
+	var cmd *exec.Cmd
+	var lib string
+	if runtime.GOOS == "windows" {
+		// Use the Windows toolchain and the same Rust DLL as Build-Native.ps1.
+		const triple = "x86_64-pc-windows-msvc"
+		target := filepath.Join(root, ".build/winui-native")
+		cmd = exec.Command("cargo", "rustc", "--locked", "--target", triple, "--release", "--lib",
+			"--manifest-path", filepath.Join(native, "Cargo.toml"), "--target-dir", target, "--crate-type", "cdylib")
+		cmd.Dir = filepath.Join(root, "Client/windows")
+		lib = filepath.Join(target, triple, "release/chirp_mls_native.dll.lib")
+	} else {
+		target := filepath.Join(root, ".build/mls-native")
+		cmd = exec.Command("cargo", "build", "--release", "--locked", "--manifest-path", filepath.Join(native, "Cargo.toml"))
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "CARGO_HOME="+filepath.Join(root, ".build/cargo-home"), "CARGO_TARGET_DIR="+target)
+		lib = filepath.Join(target, "release/libchirp_mls_native.a")
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("building Rust core: %v\n%s", err, out)
 	}
 	exe := filepath.Join(t.TempDir(), "bridge")
-	args := []string{"-std=c11", "-Wall", "-Werror", "-I" + filepath.Join(native, "include"), filepath.Join(root, "internal/testv6/testdata/bridge.c"), filepath.Join(target, "release/libchirp_mls_native.a"), "-o", exe}
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+		// Keep each test's DLL next to its executable, even on a different volume.
+		const dll = "chirp_mls_native.dll"
+		data := must(os.ReadFile(filepath.Join(filepath.Dir(lib), dll)))
+		check(t, os.WriteFile(filepath.Join(filepath.Dir(exe), dll), data, 0600))
+	}
+	args := []string{"-std=c11", "-Wall", "-Werror", "-I" + filepath.Join(native, "include"), filepath.Join(root, "internal/testv6/testdata/bridge.c"), lib, "-o", exe}
 	if runtime.GOOS == "darwin" {
 		args = append(args, "-framework", "Security", "-framework", "CoreFoundation", "-framework", "AudioToolbox")
-	} else {
+	} else if runtime.GOOS != "windows" {
 		args = append(args, "-ldl", "-lpthread", "-lm")
 	}
 	if out, err := exec.Command("cc", args...).CombinedOutput(); err != nil {

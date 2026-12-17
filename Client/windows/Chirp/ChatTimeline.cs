@@ -13,6 +13,16 @@ internal readonly record struct ChatAccess(string Entry, string Audience, string
     internal static IEnumerable<JsonNode> Recipients(JsonNode? call) =>
         call.Rows("peers").Where(p => p.Bool("formal") && !p.Bool("self"));
 
+    // Only offer live controls for the original sender's exact admission and device.
+    internal static JsonNode? CurrentAuthor(JsonNode? call, JsonNode message)
+    {
+        if (!call.Bool("formal") || message.Str("entry") != call.Str("entry") ||
+            message["author"] is not { } author || message.Str("sender") is not { Length: > 0 } sender ||
+            author.Str("entry") != sender) return null;
+        return call.Rows("peers").FirstOrDefault(p => p.Str("id") == sender && p.Bool("formal") &&
+            p.Bool("confirmed") && IdentityDirectory.SameDevice(author, p));
+    }
+
     internal static ChatAccess Read(JsonNode? call, long now, bool recovering)
     {
         var entry = call.Str("entry");
@@ -74,8 +84,8 @@ internal sealed class ChatTimeline
     internal static JsonObject SnapshotIdentity(JsonNode person) => new()
     {
         ["account"] = person.Str("account"), ["entry"] = person.Str("id"), ["device"] = person.Str("device"),
-        ["name"] = person.Str("name"), ["label"] = person.Str("label"), ["avatar"] = person.Str("avatar"),
-        ["fingerprint"] = person.Str("fingerprint")
+        ["name"] = person.Str("name"), ["label"] = IdentityDirectory.PrivateLabel(person), ["avatar"] = person.Str("avatar"),
+        ["fingerprint"] = person.Str("fingerprint"), ["trust"] = person.Str("trust"), ["platform"] = person.Str("platform")
     };
 
     internal bool Edit(string value, string audience)

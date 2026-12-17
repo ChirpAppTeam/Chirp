@@ -45,7 +45,9 @@ class ReleaseFiles(unittest.TestCase):
             path = self.folder.joinpath(*PureWindowsPath(row).parts)
             path.parent.mkdir(exist_ok=True, parents=True)
             relative = path.relative_to(self.folder)
-            if relative.parts[0] == "Assets":
+            if relative.parts[:2] == ("Assets", "Sounds"):
+                path.write_bytes((WINDOWS.parent / "VoiceFiles" / relative.relative_to("Assets/Sounds")).read_bytes())
+            elif relative.parts[0] == "Assets":
                 path.write_bytes((WINDOWS / "Chirp" / relative).read_bytes())
             else:
                 path.write_bytes(image(exports=self.exports.get(path.name.lower())))
@@ -59,6 +61,25 @@ class ReleaseFiles(unittest.TestCase):
         self.deps.write_text(json.dumps({
             "runtimeTarget": {"name": target}, "targets": {target: {"Chirp/1.0.0": {}}},
         }), encoding="utf-8")
+
+    def test_upgrade_directories(self):
+        # An upgrade can reuse every directory and replace the uninstall log.
+        (self.folder / "zh-CN").mkdir(exist_ok=True)
+        rows = payload["installer_dirs"](self.folder).splitlines()
+        dirs = [p.relative_to(self.folder) for p in self.folder.rglob("*") if p.is_dir()]
+        self.assertEqual(len(rows), len(dirs) + 1)
+        self.assertEqual(rows[0], 'Name: "{app}"; Flags: uninsalwaysuninstall')
+        for path in dirs:
+            row = f'Name: "{{app}}\\{PureWindowsPath(path)}"; Flags: uninsalwaysuninstall'
+            self.assertIn(row, rows)
+            if len(path.parts) > 1:
+                parent = f'Name: "{{app}}\\{PureWindowsPath(path.parent)}"; Flags: uninsalwaysuninstall'
+                self.assertLess(rows.index(parent), rows.index(row))
+
+    def test_no_setup_constants_in_directory_names(self):
+        (self.folder / "{userdocs}").mkdir()
+        with self.assertRaisesRegex(ValueError, "directory"):
+            payload["installer_dirs"](self.folder)
 
     def test_framework_dependent_publish(self):
         for name in ("framework", "frameworks"):
@@ -109,6 +130,11 @@ class ReleaseFiles(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Chirp.pri"):
             payload["check"](self.folder)
 
+    def test_missing_invitation_sound(self):
+        (self.folder / "Sounds/VerificationNeeded.m4a").unlink()
+        with self.assertRaisesRegex(ValueError, "VerificationNeeded.m4a"):
+            payload["check"](self.folder)
+
     def test_wrong_icon(self):
         (self.folder / "Assets/Tray.ico").write_bytes(b"other")
         with self.assertRaisesRegex(ValueError, "Tray.ico"):
@@ -118,6 +144,22 @@ class ReleaseFiles(unittest.TestCase):
         (self.folder / "Assets/Art/Gulls.png").write_bytes(b"wrong image")
         with self.assertRaisesRegex(ValueError, "Gulls.png"):
             payload["check"](self.folder)
+
+    def test_room_sounds(self):
+        for lang in ("CN", "EN"):
+            for cue in ("Join", "Left", "Warning", "SecurityRestored"):
+                name = f"{cue}{lang}.mp3"
+                path = self.folder / "Assets/Sounds" / lang / name
+                original = path.read_bytes()
+                with self.subTest(name=name, fault="missing"):
+                    path.unlink()
+                    with self.assertRaisesRegex(ValueError, rf"Missing release file: Assets\\Sounds\\{lang}\\{name}"):
+                        payload["check"](self.folder)
+                with self.subTest(name=name, fault="one changed byte"):
+                    path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                    with self.assertRaisesRegex(ValueError, f"Published asset changed: Sounds/{lang}/{name}"):
+                        payload["check"](self.folder)
+                path.write_bytes(original)
 
 
 if __name__ == "__main__":

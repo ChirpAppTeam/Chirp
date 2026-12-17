@@ -111,7 +111,6 @@ func (e *application) state() obj {
 	if v := e.resume; v != nil {
 		out["reconnecting"] = !v.expired
 		out["expired"] = v.expired
-		out["attempts"] = v.attempts
 	}
 	return out
 }
@@ -204,7 +203,7 @@ func (e *application) erase(ctx context.Context) error {
 		e.v.wipe()
 	}
 	e.v = nil
-	file := filepath.Join(e.dir, "identities.v6")
+	file := filepath.Join(e.dir, vaultName)
 	if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
 		return storeError
 	}

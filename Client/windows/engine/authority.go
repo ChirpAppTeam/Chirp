@@ -22,10 +22,19 @@ type peer struct {
 	friend
 	bundle []byte
 }
+type blockedDevice struct {
+	account, fingerprint string
+	banned, revoked      bool
+}
+
 type directory struct {
-	peers       map[string]peer
-	friends     []friend
-	until, wall int64
+	peers           map[string]peer
+	friends         []friend // verified projection for the desktop
+	book            trustBook
+	localUnverified map[string]string
+	blocked         map[string]blockedDevice // Only server-confirmed bans and revocations.
+	conflicts       map[string]bool
+	until, wall     int64
 }
 
 func (d *directory) remaining() int64 {
@@ -33,27 +42,6 @@ func (d *directory) remaining() int64 {
 		return 0
 	}
 	return max(0, min(d.until-ticks(), d.wall-nowMS()))
-}
-func (d *directory) trusted(p peer) bool {
-	for _, f := range d.friends {
-		if p.same(f) {
-			return true
-		}
-	}
-	return false
-}
-func (d *directory) lookup(a string, device []byte) (peer, string) {
-	if d.remaining() <= 0 {
-		return peer{}, "unavailable"
-	}
-	p, ok := d.peers[hx(device)]
-	if !ok || hx(p.Account) != a {
-		return peer{}, "unavailable"
-	}
-	if !d.trusted(p) {
-		return p, "missing"
-	}
-	return p, "trusted"
 }
 
 type lobbySnapshot struct {
@@ -72,6 +60,7 @@ type login struct {
 	cancel       context.CancelCauseFunc
 	wg           sync.WaitGroup
 	refreshMu    sync.Mutex
+	preview      *forgetPreview
 	profileMu    sync.Mutex
 	viewSequence atomic.Int64
 	auth         atomic.Pointer[directory]
@@ -137,52 +126,56 @@ func (l *login) requireCurrent() error {
 }
 
 func (l *login) install(d *directory) {
+	// Linearize directory replacement with activation and final content
+	// checks. All network, signature and disk work precedes this point.
+	r := l.active.Load()
+	if r != nil {
+		r.gate.Lock()
+	}
 	l.auth.Store(d)
+	if r != nil {
+		r.recheckVerification()
+		r.gate.Unlock()
+	}
 	select {
 	case l.trustChanged <- struct{}{}:
 	default:
 	}
 }
 
-// A denial stays effective even if a response raced a newer revision. Enforce
-// both generation and account floors again when committing the observation.
-func (v *vault) record(t *tunnel, account, device []byte, revision uint64, banned, removed bool) (bool, error) {
-	k := t.site.slot(account)
-	name := hx(device)
-	deniedNow, late := false, false
-	e := v.update(func(d *database) error {
-		floor, e := d.floor(t.site)
-		if e != nil || floor != t.gen {
+// A confirmed denial survives a later sync failure. Revision floors
+// are committed separately after the second identity comparison.
+func (v *vault) recordDenial(t *tunnel, account, device []byte, banned, removed bool) error {
+	k, name := t.site.slot(account), hx(device)
+	return v.update(func(d *database) error {
+		if floor, e := d.floor(t.site); e != nil || floor != t.gen {
 			return stale
 		}
 		h := d.History[k]
-		late = revision > 0 && revision < h.Revision
-		previous := h.Banned || h.Revoked[name]
-		deniedNow = previous || banned || removed
-		if revision <= h.Revision && (!banned || h.Banned) && (!removed || h.Revoked[name]) {
+		if (!banned || h.Banned) && (!removed || h.Revoked[name]) {
 			return unchanged
 		}
-		if h.Revoked == nil {
-			h.Revoked = map[string]bool{}
-		}
 		if removed {
+			if h.Revoked == nil {
+				h.Revoked = make(map[string]bool)
+			}
 			h.Revoked[name] = true
 		}
 		h.Banned = h.Banned || banned
-		h.Revision = max(h.Revision, revision)
 		d.History[k] = h
 		return nil
 	})
-	if e == nil && late {
-		e = stale
-	}
-	return deniedNow, e
 }
 func (l *login) enforceHistory(d *directory) {
 	db := l.v.snapshot()
+	d.blocked = maps.Clone(d.blocked)
+	if d.blocked == nil {
+		d.blocked = make(map[string]blockedDevice)
+	}
 	for id, p := range d.peers {
 		h := db.History[l.t.site.slot(p.Account)]
 		if h.Banned || h.Revoked[id] {
+			d.blocked[id] = blockedDevice{hx(p.Account), hx(p.Hash), h.Banned, h.Revoked[id]}
 			delete(d.peers, id)
 		}
 	}
@@ -207,57 +200,6 @@ func (l *login) prune() {
 		l.cancel(revoked)
 	}
 }
-func (l *login) status(ctx context.Context, account, device, root []byte) (peer, int64, error) {
-	if len(account) != 32 || len(device) != 32 || len(root) != 2592 {
-		return peer{}, 0, invalid
-	}
-	nonce := id()
-	h := l.v.snapshot().History[l.t.site.slot(account)]
-	var signed []byte
-	if e := l.t.post(ctx, "/status", obj{"account": account, "device": device, "nonce": nonce}, &signed); e != nil {
-		return peer{}, 0, e
-	}
-	raw, e := l.t.core.call(verifyStatus, signed, account, device, root, nonce, scalar(h.Revision))
-	if e != nil {
-		return peer{}, 0, e
-	}
-	var gen, rev, start, refresh, end uint64
-	var banned, removed bool
-	var bundle cbor.RawMessage
-	var issuer []byte
-	if fields(raw, &gen, &rev, &start, &refresh, &end, &banned, &removed, &bundle, &issuer) != nil || l.t.gen != gen || rev == 0 || end > l.t.expiry || end <= start || end-start > 60 {
-		return peer{}, 0, invalid
-	}
-	blocked, e := l.v.record(l.t, account, device, rev, banned, removed)
-	if blocked {
-		l.prune()
-	}
-	if e != nil {
-		if errors.Is(e, storeError) {
-			l.cancel(e)
-		}
-		return peer{}, 0, e
-	}
-	if blocked {
-		return peer{}, int64(end) * 1000, revoked
-	}
-	a, e := l.t.core.verify(bundle)
-	if e != nil || !bytes.Equal(a.ID, device) || !bytes.Equal(a.Account, account) {
-		return peer{}, 0, changed
-	}
-	p := peer{friend{Account: account, Root: root, ID: device, Hash: a.Hash}, bundle}
-	return p, int64(end) * 1000, nil
-}
-func (l *login) require(ctx context.Context, f friend) error {
-	p, until, e := l.status(ctx, f.Account, f.ID, f.Root)
-	if e != nil {
-		return e
-	}
-	if until <= nowMS() || !f.same(p.friend) {
-		return changed
-	}
-	return nil
-}
 func (l *login) refresh(ctx context.Context) error {
 	if err := l.refreshTrust(ctx); err != nil {
 		return err
@@ -265,78 +207,6 @@ func (l *login) refresh(ctx context.Context) error {
 	return l.readProfiles(ctx)
 }
 
-func (l *login) refreshTrust(ctx context.Context) error {
-	l.refreshMu.Lock()
-	defer l.refreshMu.Unlock()
-	if l.ctx.Err() != nil {
-		return context.Cause(l.ctx)
-	}
-	if old := l.auth.Load(); old != nil && old.remaining() == 0 {
-		l.cancel(stale)
-		return stale
-	}
-	next := &directory{peers: map[string]peer{}, until: ticks() + 60000, wall: nowMS() + 60000}
-	var targets []store.StatusAccount
-	if e := l.t.post(ctx, "/status/targets", nil, &targets); e != nil {
-		return e
-	}
-	seen, accounts := map[string]bool{}, map[string]bool{}
-	for _, a := range targets {
-		if len(a.Account) != 32 || len(a.Root) != 2592 || len(a.Devices) == 0 || accounts[hx(a.Account)] {
-			return invalid
-		}
-		accounts[hx(a.Account)] = true
-		for _, dev := range a.Devices {
-			name := hx(dev)
-			if seen[name] {
-				return changed
-			}
-			seen[name] = true
-			p, end, e := l.status(ctx, a.Account, dev, a.Root)
-			if e != nil && e != revoked {
-				return e
-			}
-			next.wall = min(next.wall, end)
-			if e == nil {
-				next.peers[name] = p
-			}
-		}
-	}
-	// A later device proof can ban the entire account, including earlier
-	// devices from this same refresh.
-	l.enforceHistory(next)
-	own, ok := next.peers[hx(l.own.ID)]
-	if !ok || !bytes.Equal(own.bundle, l.own.bundle()) {
-		l.cancel(revoked)
-		return revoked
-	}
-	// Apply removals before the optional profile read or any sync I/O.
-	// A failed sync may never extend the previous trust list's lifetime.
-	if old := l.auth.Load(); old != nil {
-		partial := *next
-		partial.friends = old.friends
-		partial.wall = min(old.wall, next.wall)
-		partial.until = min(old.until, next.until)
-		l.install(&partial)
-		if err := l.requireCurrent(); err != nil {
-			return err
-		}
-	}
-	list, _, e := l.readFriends(ctx)
-	if e != nil {
-		return e
-	}
-	next.friends = list
-	if next.remaining() == 0 || l.auth.Load() != nil && l.auth.Load().remaining() == 0 {
-		l.cancel(stale)
-		return stale
-	}
-	if err := context.Cause(l.ctx); err != nil {
-		return err
-	}
-	l.install(next)
-	return nil
-}
 func (l *login) readProfiles(ctx context.Context) error {
 	l.profileMu.Lock()
 	defer l.profileMu.Unlock()
@@ -399,7 +269,7 @@ func (l *login) revoke(ctx context.Context, device, fp string) error {
 	if e = l.t.post(ctx, "/revoke", obj{"device": p.ID, "statement": statement}, nil); e != nil {
 		return e
 	}
-	_, e = l.v.record(l.t, p.Account, p.ID, 0, false, true)
+	e = l.v.recordDenial(l.t, p.Account, p.ID, false, true)
 	l.prune()
 	if e != nil {
 		l.cancel(e)
@@ -412,7 +282,13 @@ func (l *login) friendsView() obj {
 	friends := []obj{}
 	for _, f := range d.friends {
 		p, ok := d.peers[hx(f.ID)]
-		friends = append(friends, obj{"account": hx(f.Account), "id": hx(f.ID), "label": f.Label, "name": l.profile(hx(f.Account)).DisplayName, "avatar": l.profile(hx(f.Account)).AvatarRevision, "fingerprint": hx(f.Hash), "authorized": ok && f.same(p.friend) && d.remaining() > 0})
+		profile := l.profile(hx(f.Account))
+		friends = append(friends, obj{
+			"account": hx(f.Account), "id": hx(f.ID), "label": f.Label,
+			"name": profile.DisplayName, "avatar": profile.AvatarRevision,
+			"platform": d.book.devices[hx(f.ID)].Platform, "fingerprint": hx(f.Hash),
+			"authorized": ok && f.same(p.friend) && d.verified(p),
+		})
 	}
 	members := []obj{}
 	if ps := l.profiles.Load(); ps != nil {
@@ -428,8 +304,14 @@ func (l *login) friendsView() obj {
 		}
 		return strings.Compare(a["name"].(string), b["name"].(string))
 	})
-	own := d.peers[hx(l.own.ID)]
-	return obj{"friends": friends, "members": members, "code": own.link(l.t.site), "sequence": sequence, "deadline": min(d.until, ticks()+d.remaining())}
+	blacklist := make([]obj, 0, len(d.blocked))
+	for _, id := range slices.Sorted(maps.Keys(d.blocked)) {
+		p := d.blocked[id]
+		blacklist = append(blacklist, obj{"account": p.account, "id": id, "fingerprint": p.fingerprint,
+			"name": l.profile(p.account).DisplayName, "banned": p.banned, "revoked": p.revoked})
+	}
+	return obj{"used": d.book.used, "limit": trustLimit, "friends": friends, "members": members, "blacklist": blacklist,
+		"sequence": sequence, "deadline": min(d.until, ticks()+d.remaining())}
 }
 func (l *login) watch(onUpdate func(string, any)) {
 	l.wg.Go(func() {
@@ -461,7 +343,250 @@ func (l *login) watch(onUpdate func(string, any)) {
 			}
 		}
 	}
-	l.wg.Go(func() { monitor(15*time.Second, l.refreshTrust, true) })
+	l.wg.Go(func() {
+		monitor(15*time.Second, func(ctx context.Context) error {
+			err := l.refreshTrust(ctx)
+			// An identity conflict quarantines the affected entries, without
+			// renewing the old grant or terminating unrelated live peers.
+			if errors.Is(err, changed) && len(l.auth.Load().conflicts) > 0 && l.requireCurrent() == nil {
+				onUpdate("warning", obj{"error": changed})
+				return nil
+			}
+			return err
+		}, true)
+	})
 	l.wg.Go(func() { monitor(20*time.Second, l.readProfiles, true) })
 	l.wg.Go(func() { monitor(time.Second, func(context.Context) error { return l.requireCurrent() }, false) })
+}
+
+type observation struct {
+	peer
+	end      int64
+	revision uint64
+	blocked  bool
+}
+
+// Positive revision floors are staged until the final sync comparison.
+// Permanent denial evidence is applied immediately, even on failed refreshes.
+func (l *login) observe(ctx context.Context, b trustBook, account, device, root []byte, floor uint64) (observation, error) {
+	if len(account) != 32 || len(device) != 32 || len(root) != 2592 {
+		return observation{}, invalid
+	}
+	if bytes.Equal(account, l.own.Account) && !bytes.Equal(root, l.own.Root) {
+		return observation{}, changed
+	}
+	f := friend{Account: account, Root: root, ID: device}
+	if err := l.compareIdentity(b, f); err != nil {
+		return observation{}, err
+	}
+	nonce := id()
+	h := l.v.snapshot().History[l.t.site.slot(account)]
+	var signed []byte
+	if err := l.t.post(ctx, "/status", obj{"account": account, "device": device, "nonce": nonce}, &signed); err != nil {
+		return observation{}, err
+	}
+	raw, err := l.t.core.call(verifyStatus, signed, account, device, root, nonce, scalar(max(h.Revision, floor)))
+	if err != nil {
+		return observation{}, err
+	}
+	var gen, rev, start, refresh, end uint64
+	var banned, removed bool
+	var bundle cbor.RawMessage
+	var issuer []byte
+	if fields(raw, &gen, &rev, &start, &refresh, &end, &banned, &removed, &bundle, &issuer) != nil || l.t.gen != gen || rev == 0 || end > l.t.expiry || end <= start || end-start > 60 {
+		return observation{}, invalid
+	}
+	a, err := l.t.core.verify(bundle)
+	if err != nil || !bytes.Equal(a.ID, device) || !bytes.Equal(a.Account, account) {
+		return observation{}, changed
+	}
+	f.Hash = a.Hash
+	blocked := h.Banned || h.Revoked[hx(device)]
+	if banned || removed {
+		blocked = true
+		err = l.v.recordDenial(l.t, account, device, banned, removed)
+		if err != nil {
+			l.cancel(err)
+			return observation{}, err
+		}
+		l.prune()
+	}
+	if err = l.compareIdentity(b, f); err != nil {
+		return observation{}, err
+	}
+	return observation{peer: peer{f, bundle}, end: int64(end) * 1000, revision: rev, blocked: blocked}, nil
+}
+
+func (l *login) commitRevisions(revisions map[string]uint64) error {
+	err := l.v.update(func(db *database) error {
+		if floor, e := db.floor(l.t.site); e != nil || floor != l.t.gen {
+			return stale
+		}
+		dirty := false
+		for slot, rev := range revisions {
+			h := db.History[slot]
+			if rev < h.Revision {
+				return stale
+			}
+			if rev > h.Revision {
+				h.Revision = rev
+				db.History[slot] = h
+				dirty = true
+			}
+		}
+		if !dirty {
+			return unchanged
+		}
+		return nil
+	})
+	if err != nil {
+		l.cancel(err)
+	}
+	return err
+}
+
+func (l *login) status(ctx context.Context, account, device, root []byte) (peer, int64, error) {
+	if err := l.requireCurrent(); err != nil {
+		return peer{}, 0, err
+	}
+	o, err := l.observe(ctx, l.auth.Load().book, account, device, root, 0)
+	if err != nil {
+		return peer{}, 0, err
+	}
+	if o.blocked {
+		return peer{}, o.end, revoked
+	}
+	if o.end <= nowMS() {
+		return peer{}, 0, stale
+	}
+	if err = l.commitRevisions(map[string]uint64{l.t.site.slot(account): o.revision}); err != nil {
+		return peer{}, 0, err
+	}
+	return o.peer, o.end, l.requireCurrent()
+}
+
+func (l *login) require(ctx context.Context, f friend) error {
+	if err := l.auth.Load().continuity(f); err != nil {
+		return err
+	}
+	o, err := l.observe(ctx, l.auth.Load().book, f.Account, f.ID, f.Root, 0)
+	if err != nil {
+		return err
+	}
+	if o.blocked {
+		return revoked
+	}
+	if !f.same(o.friend) {
+		return changed
+	}
+	if !bytes.Equal(f.Account, l.own.Account) {
+		if _, err = l.loadTrust(ctx); err != nil {
+			return err
+		}
+		if err = l.compareIdentity(l.auth.Load().book, f); err != nil {
+			return err
+		}
+	}
+	if o.end <= nowMS() {
+		return stale
+	}
+	return l.commitRevisions(map[string]uint64{l.t.site.slot(f.Account): o.revision})
+}
+
+func (l *login) refreshTrust(ctx context.Context) error {
+	l.refreshMu.Lock()
+	defer l.refreshMu.Unlock()
+	if err := context.Cause(l.ctx); err != nil {
+		return err
+	}
+	old := l.auth.Load()
+	if old != nil && old.remaining() == 0 {
+		l.cancel(stale)
+		return stale
+	}
+	next := &directory{peers: make(map[string]peer), until: ticks() + 60000, wall: nowMS() + 60000}
+	// Fetch and validate the complete finite sequence first. No challenges,
+	// sync reads or history mutations are triggered by a truncated stream.
+	targets, err := l.t.statusTargets(ctx, l.own)
+	if err != nil {
+		return err
+	}
+	var baseline trustBook
+	if old == nil {
+		baseline, err = l.readTrust(ctx)
+		if err != nil {
+			return err
+		}
+	} else {
+		baseline = old.book
+	}
+
+	revisions := make(map[string]uint64, len(targets))
+	var conflict bool
+	for _, a := range targets {
+		slot := l.t.site.slot(a.Account)
+		for _, dev := range a.Devices {
+			o, e := l.observe(ctx, baseline, a.Account, dev, a.Root, revisions[slot])
+			if e == changed {
+				// Keep checking the rest for independently signed denials.
+				conflict = true
+				continue
+			}
+			if e != nil {
+				return e
+			}
+			revisions[slot] = o.revision
+			next.wall = min(next.wall, o.end)
+			next.peers[hx(dev)] = o.peer
+		}
+	}
+	if conflict {
+		return changed
+	}
+	if old = l.auth.Load(); old != nil {
+		if err = l.requireCurrent(); err != nil {
+			return err
+		}
+		for id := range old.peers {
+			if _, ok := next.peers[id]; !ok {
+				return directoryInvalid
+			}
+		}
+	}
+	// A second cold read also covers changes during a long first scan.
+	// Bind every observed device, including revoked rows, before committing.
+	remote, err := l.readTrust(ctx)
+	if err != nil {
+		return err
+	}
+	if err = l.bindTrust(next, remote); err != nil {
+		return err
+	}
+	l.enforceHistory(next)
+	own, ok := next.peers[hx(l.own.ID)]
+	if !ok || !bytes.Equal(own.bundle, l.own.bundle()) {
+		l.cancel(revoked)
+		return revoked
+	}
+	if err = l.checkRefresh(ctx, next); err != nil {
+		return err
+	}
+	if err = l.commitRevisions(revisions); err != nil {
+		return err
+	}
+	if err = l.checkRefresh(ctx, next); err != nil {
+		return err
+	}
+	l.install(next)
+	return nil
+}
+func (l *login) checkRefresh(ctx context.Context, next *directory) error {
+	if next.remaining() == 0 || l.auth.Load() != nil && l.auth.Load().remaining() == 0 {
+		l.cancel(stale)
+		return stale
+	}
+	if err := context.Cause(l.ctx); err != nil {
+		return err
+	}
+	return ctx.Err()
 }

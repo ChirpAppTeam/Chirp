@@ -9,6 +9,23 @@ using Windows.Storage.Streams;
 using Windows.System;
 using Windows.UI.Core;
 
+if (args is ["--room-codec"])
+{
+    RoomCodec.Run();
+    return;
+}
+
+if (args is ["--check-sounds", var folder])
+{
+    await SecurityAudioChecks.Run(folder);
+    return;
+}
+if (args is ["--play-security"])
+{
+    await SecurityAudioChecks.PlayOutput();
+    return;
+}
+
 if (args.Contains("--smooth-join-capture"))
 {
     await CaptureHandoffChecks.Run();
@@ -50,7 +67,8 @@ Console.WriteLine("PASS main and keypad Enter, repeats, modified keys and IME co
 
 using (var service = new AudioService())
 {
-    Check(service.Preset == 1 && service.Communications && !service.Denoise, "default to Windows communications without RNNoise");
+    Check(service.Preset == 2 && !service.Communications && service.Denoise && service.AdaptiveGainDb > 0,
+        "default to software echo cancellation, auto gain and RNNoise");
     service.Preset = 0;
     Check(service.Communications && service.Denoise, "saved Windows communications and RNNoise preset");
     service.Preset = 2;
@@ -58,7 +76,7 @@ using (var service = new AudioService())
     service.Preset = 1;
     Check(service.Communications && !service.Denoise, "switch back to Windows communications");
     service.Preset = -1;
-    Check(service.Preset == 1 && !service.Denoise, "unknown preset falls back to Windows communications");
+    Check(service.Preset == 2 && !service.Communications && service.Denoise, "unknown preset falls back to software processing");
     Check(!service.Activation, "fresh installation should leave voice activation off");
     service.BeginEntry("entry-A");
     var until = AudioService.Now + 20_000;
@@ -66,10 +84,14 @@ using (var service = new AudioService())
     Check(!service.Renew("entry-B", "group", until, 9), "foreign admission renewal");
     Check(service.Renew("entry-A", "group", 0, 3) && !service.Renew("entry-A", "group", until, 2) && !service.Permitted("entry-A", "group"), "revocation beats delayed snapshot");
     service.StartCapture("group");
-    Check(!service.HasInput, "a withdrawn lease skips capture while the roster is verified");
+    Check(!service.HasInput && !service.CanTransmit("group"), "a withdrawn lease skips capture while the roster is verified");
     Check(service.Renew("entry-A", "new-group", until, 4), "fresh verified group");
     service.StartCapture("group");
-    Check(!service.HasInput && service.Permitted("entry-A", "new-group"), "a delayed start cannot capture for a previous roster");
+    Check(!service.HasInput && service.Permitted("entry-A", "new-group") && !service.CanTransmit("new-group"),
+        "a delayed start cannot capture for a previous roster or transmit from a lease alone");
+    service.RevokeCapture();
+    Check(!service.Permitted("entry-A", "new-group") && service.CanPlay("entry-A", "new-group"),
+        "local mute failed to revoke capture independently of playback");
     Check(service.Renew("entry-A", "trio", until, 5, "new-group") && service.Permitted("entry-A", "trio")
         && !service.Permitted("entry-A", "new-group"), "prepared admission switches the exact media permit");
     Check(!service.Renew("entry-A", "new-group", until, 4) && service.Permitted("entry-A", "trio"),
@@ -128,11 +150,6 @@ using (var decoder = OpusCodecFactory.CreateDecoder(48000, 1))
 }
 Console.WriteLine("PASS Opus speech, DTX, invalid packet recovery and resumed speech");
 
-foreach (var joined in new bool?[] { true, false, null })
-{
-    var cue = await Task.Run(() => AudioService.ReadCue(joined));
-    Check(cue.Length > 0 && cue.Any(sample => Math.Abs((int)sample) > 100), "room cue must decode to audible mono PCM from the application directory");
-}
 mixer.Master = 50;
 mixer.SetDeadline(deadline);
 mixer.Add("peer", [500, 500], deadline);
@@ -146,7 +163,8 @@ mixer.Listen = false;
 mixer.AddCue([2000], deadline);
 mixer.Read(output);
 Check(MemoryMarshal.Cast<byte, short>(output)[0] == 0, "room cues follow the listening control");
-Console.WriteLine("PASS entry, exit and verification sounds decode for the WASAPI mixer");
+Console.WriteLine("PASS room cue gain, cancellation and listening controls");
+await SecurityAudioChecks.Run(AppContext.BaseDirectory);
 
 using var audio = new AudioService();
 audio.BeginEntry("one"); audio.SetPeerVolume("peer", 175); audio.BeginEntry("one");

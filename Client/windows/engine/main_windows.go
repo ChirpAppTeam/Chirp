@@ -38,12 +38,16 @@ func lockStore(dir string) (windows.Handle, error) {
 	return h, nil
 }
 
+func profilePaths(dir, logs string) bool {
+	return localPath(dir) && logs == dir && filepath.Base(dir) == "RoomSecurityV1" && filepath.Base(filepath.Dir(dir)) == "Windows"
+}
+
 func main() {
 	debug.SetTraceback("none")
 	dir := flags.String("data", "", "private data directory")
 	logs := flags.String("log-cache", "", "private diagnostic cache")
 	flags.Parse()
-	if flags.NArg() != 0 || !localPath(*dir) || !localPath(*logs) {
+	if flags.NArg() != 0 || !profilePaths(*dir, *logs) {
 		os.Exit(2)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

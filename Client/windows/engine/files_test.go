@@ -89,7 +89,6 @@ func TestAttachmentDelivery(t *testing.T) {
 	g := gateway(t)
 	a, _ := g.register(t, "Robin", nil)
 	b, _ := g.register(t, "Sparrow", a)
-	verifyFriends(t, a, b)
 	x := enterTest(t, a)
 	x.liveRound(t, 1)
 	y := enterTest(t, b)
@@ -185,5 +184,106 @@ func TestAttachmentDelivery(t *testing.T) {
 	check(t, y.leave(ctx))
 	if _, e = os.Stat(d.dir); !os.IsNotExist(e) {
 		t.Fatal("cache survived leave")
+	}
+}
+
+func TestWindowsAudienceChanges(t *testing.T) {
+	ctx := t.Context()
+	g := gateway(t)
+	var logins []*login
+	var admin *login
+	for _, name := range []string{"Pine", "Willow", "Birch", "Elm"} {
+		l, _ := g.register(t, name, admin)
+		if admin == nil {
+			admin = l
+		}
+		logins = append(logins, l)
+	}
+	x := enterTest(t, logins[0])
+	x.liveRound(t, 1)
+	y := enterTest(t, logins[1])
+	ab := x.liveRound(t, 2)
+	y.liveRound(t, 2)
+	check(t, x.intent(ab, "mute", false))
+	check(t, y.intent(ab, "mute", false))
+	voicePath(t, x, y, ab)
+	voicePath(t, y, x, ab)
+	u, d := x.files.(*library), y.files.(*library)
+	path := filepath.Join(t.TempDir(), "sample.txt")
+	payload := bytes.Repeat([]byte{42}, 1<<18)
+	check(t, os.WriteFile(path, payload, 0600))
+	audience := x.viewData()["audience"].(string)
+	revision := x.l.lobby.Load().Maintenance.Revision
+	u.up.mu.Lock()
+	u.up.next = ticks() + 1500
+	u.up.mu.Unlock()
+	transferID, err := u.send(path, "", audience, 1, revision, nil)
+	check(t, err)
+	waitTransfer(t, u, transferID, func(v *transfer) bool { return v.sent })
+	check(t, u.control(ctx, transferID, "pause"))
+	var history obj
+	select {
+	case history = <-y.chat:
+		if history["author"].(obj)["trust"] != "seen" || history["author"].(obj)["name"] != "Pine" || len(history["audience"].([]obj)) != 1 {
+			t.Fatal("wrong attachment author or recipients")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no descriptor")
+	}
+	z := enterTest(t, logins[2])
+	abc := z.liveRound(t, 3)
+	x.liveRound(t, 3)
+	y.liveRound(t, 3)
+	if abc == ab || x.viewData()["audience"] == audience || x.viewData()["muted"] != false {
+		t.Fatal("membership or explicit mic intent lost")
+	}
+	for _, group := range []string{ab, abc} {
+		if !errors.Is(x.sendText(ctx, arguments{Text: "old draft", Group: group, Audience: audience}), failure("RECIPIENTS_CHANGED")) {
+			t.Fatal("sent without audience review")
+		}
+	}
+	if _, err := u.send(path, "", audience, 1, revision, nil); !errors.Is(err, noPermit) {
+		t.Fatal("stale file picker", err)
+	}
+	if _, err := z.files.(*library).catalog(ctx, transferID); !status(err, 403) && !status(err, 404) {
+		t.Fatal("new entry obtained old file", err)
+	}
+	select {
+	case <-z.chat:
+		t.Fatal("old attachment reached new member")
+	default:
+	}
+	check(t, u.control(ctx, transferID, "resume"))
+	waitTransfer(t, d, transferID, func(v *transfer) bool { return v.cached && v.reported })
+	waitTransfer(t, u, transferID, func(v *transfer) bool {
+		return v.state.Delivery != nil && v.state.Delivery.Received == 1 && v.count == 1
+	})
+	if len(history["audience"].([]obj)) != 1 || history["group"] != ab {
+		t.Fatal("old audience mutated")
+	}
+	check(t, z.intent(abc, "mute", false))
+	for _, sender := range []*roomTest{x, y, z} {
+		var frame []byte
+		if !sender.sealVoice(abc, []byte{0xf8, 0xff, 0xfe}, func(p []byte) { frame = bytes.Clone(p) }) {
+			t.Fatal("no three-way uplink")
+		}
+		for _, receiver := range []*roomTest{x, y, z} {
+			if receiver == sender {
+				continue
+			}
+			if !receiver.openVoice(sender.entry, "audio/opus", frame, func() bool { return true }, func(_ string, plain []byte, _ int64) {
+				if !bytes.Equal(plain, []byte{0xf8, 0xff, 0xfe}) {
+					t.Fatal("wrong three-way payload")
+				}
+			}) {
+				t.Fatal("no three-way downlink")
+			}
+		}
+	}
+	w := enterTest(t, logins[3])
+	for _, p := range []*roomTest{x, y, z, w} {
+		p.liveRound(t, 4)
+		p.expectSecurity(t, "limited", 0, 6)
+		p.noChange(t)
 	}
 }

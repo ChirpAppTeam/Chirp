@@ -23,6 +23,7 @@ import (
 	"github.com/skip2/go-qrcode"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/authorization"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpapi"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpserver"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/logging"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
@@ -91,7 +92,10 @@ func run(args []string, in io.Reader, out io.Writer) (result error) {
 			_, err := fmt.Fprintln(out, usage)
 			return err
 		case "version":
-			return json.NewEncoder(out).Encode(map[string]any{"version": version, "service": "chirp", "schema": store.SchemaVersion, "sqlite_target_version": store.SQLiteVersion, "protocol": 6})
+			return json.NewEncoder(out).Encode(map[string]any{
+				"version": version, "service": "chirp", "schema": store.SchemaVersion,
+				"sqlite_target_version": store.SQLiteVersion, "protocol": 6, "profile": httpapi.ApplicationProfile,
+			})
 		case "healthcheck":
 			c := http.Client{Timeout: 2 * time.Second}
 			r, err := c.Get("http://127.0.0.1:18115/healthz")

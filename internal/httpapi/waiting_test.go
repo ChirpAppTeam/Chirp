@@ -17,6 +17,7 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/config"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/testdb"
 )
@@ -69,6 +70,7 @@ func roomClients(t *testing.T, idle, build time.Duration, count int) []*waitingC
 		waitOK(t, err)
 		tunnel := s.Open(nil)
 		t.Cleanup(func() { tunnel.Close() })
+		declareProfile(t, tunnel)
 		session, cancel := context.WithCancel(ctx)
 		tunnel.replaceLogin(m.LoginID, session, cancel)
 		return &waitingClient{t: t, tunnel: tunnel, m: m}
@@ -100,7 +102,7 @@ func (p *waitingClient) reserve(subscribe bool) {
 	waitOK(p.t, httprequest.Decode(p.post("/room/reserve", q, 200), &p.entry))
 	if subscribe {
 		h := p.tunnel.server.groups
-		stream, err := h.Subscribe(p.t.Context(), p.m, "friends", p.entry)
+		stream, err := h.Subscribe(p.t.Context(), p.m, "friends", p.entry, "windows")
 		waitOK(p.t, err)
 		p.stream = stream
 		p.t.Cleanup(func() { h.Unsubscribe(stream) })
@@ -115,7 +117,29 @@ func (p *waitingClient) heartbeat(want int) {
 func (p *waitingClient) op(op string, q group.Request, want int) []byte {
 	p.t.Helper()
 	q.Room, q.Entry = "friends", p.entry
+	if op == "permit" {
+		n := 0
+		if q.AudioBoxes != nil {
+			n = len(*q.AudioBoxes)
+		}
+		return p.withBoxes(op, q, permitBoxes(p.m.Device[0], n), want)
+	}
 	return p.post("/room/group/"+op, q, want)
+}
+
+func (p *waitingClient) withBoxes(op string, q group.Request, boxes [][]byte, want int) []byte {
+	p.t.Helper()
+	q.Room, q.Entry = "friends", p.entry
+	return p.post("/room/group/"+op, group.ReportRequest{Request: q, TrustBoxes: boxes}, want)
+}
+
+func permitBoxes(marker byte, count int) [][]byte {
+	boxes := make([][]byte, count)
+	for i := range boxes {
+		boxes[i] = make([]byte, 42)
+		boxes[i][7], boxes[i][8], boxes[i][9] = 1, marker, byte(i)
+	}
+	return boxes
 }
 
 func (p *waitingClient) state() group.State {
@@ -162,7 +186,12 @@ func (p *waitingClient) finishSolo(round string) {
 	p.op("consent", group.Request{Round: round}, 200)
 	p.op("publish", group.Request{Round: round}, 200)
 	q := group.Request{Round: round, Hash: make([]byte, 48)}
-	p.op("ready", q, 200)
+	p.withBoxes("ready", q, [][]byte{}, 200)
+	var row group.Readies
+	waitOK(p.t, httprequest.Decode(p.op("readies", group.Request{Round: round}, 200), &row))
+	if row.Data == nil || row.TrustBoxes == nil || len(row.Data)+len(row.TrustBoxes) != 0 {
+		p.t.Fatal("solo readies must use an empty byte string and an empty array")
+	}
 	p.op("accept", q, 200)
 }
 
@@ -174,12 +203,14 @@ func (p *waitingClient) admit() string {
 	return round
 }
 
-func (p *waitingClient) invite(peer *waitingClient) []byte {
+func (p *waitingClient) tryVerification(peer *waitingClient, st group.State, want int) {
+	p.t.Helper()
 	account, err := hex.DecodeString(peer.m.ID)
 	waitOK(p.t, err)
-	var id []byte
-	waitOK(p.t, httprequest.Decode(p.post("/sas/open", map[string]any{"target": account}, 200), &id))
-	return id
+	// These fixtures store the device ID as the certificate.
+	room := SASRoomContext{Room: "friends", Session: st.Session, FromEntry: p.entry, ToEntry: peer.entry,
+		FromHash: identity.Hash(p.m.Device), ToHash: identity.Hash(peer.m.Device)}
+	p.post("/sas/open", map[string]any{"target": account, "target_device": peer.m.Device, "room_context": room}, want)
 }
 
 func TestWaitingWarningReleaseAndFreshRequest(t *testing.T) {
@@ -188,13 +219,13 @@ func TestWaitingWarningReleaseAndFreshRequest(t *testing.T) {
 		round := a.admit()
 		d.reserve(true)
 		st := d.next()
-		report := a.report(st, d, "missing", 1)
+		report := a.report(st, d, "unavailable", 1)
 		a.post("/room/group/report", report, 200)
-		if row := d.next().Waiting[0]; row.Status != "verification" || row.Expiring || row.ExpiresInMS != 8000 {
+		if row := d.next().Waiting[0]; row.Status != "checking" || row.Expiring || row.ExpiresInMS != 8000 {
 			t.Fatal("initial deadline or one-sided result")
 		}
-		// No stream read, heartbeat, duplicate reservation or unanswered
-		// invitation may postpone the warning. Run must wake an idle reader.
+		// Neither retries nor heartbeats may postpone the warning.
+		// Run must wake an idle reader.
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
 		go func() {
@@ -204,8 +235,7 @@ func TestWaitingWarningReleaseAndFreshRequest(t *testing.T) {
 		defer func() { cancel(); <-done }()
 		old := d.entry
 		for i := range 2 {
-			id := a.invite(d)
-			a.post("/sas/cancel", map[string]any{"id": id}, 200)
+			a.tryVerification(d, st, 403)
 			a.post("/room/group/report", report, 200)
 			d.reserve(false)
 			if d.entry != old || d.state().Waiting[0].Expiring {
@@ -221,12 +251,12 @@ func TestWaitingWarningReleaseAndFreshRequest(t *testing.T) {
 		if row := d.next().Waiting[0]; !row.Expiring || row.ExpiresInMS != 4000 {
 			t.Fatal("warning did not reach the waiting stream")
 		}
-		id := a.invite(d)
+		a.tryVerification(d, st, 403)
 		time.Sleep(store.RoomHeartbeat)
 		d.heartbeat(200)
 		// A fresh sequence number and a renewed display query are still
 		// not progress. The member must keep its permit after expiration.
-		a.post("/room/group/report", a.report(st, d, "missing", 2), 200)
+		a.post("/room/group/report", a.report(st, d, "unavailable", 2), 200)
 		if row := d.state().Waiting[0]; !row.Expiring || row.ExpiresInMS != 2000 {
 			t.Fatal("refresh postponed the idle deadline")
 		}
@@ -247,54 +277,41 @@ func TestWaitingWarningReleaseAndFreshRequest(t *testing.T) {
 			t.Fatal("new request inherited the previous one")
 		}
 		a.post("/room/group/report", report, 403)
-		a.post("/room/group/report", a.report(fresh, d, "missing", 1), 200)
-		d.post("/sas/join", map[string]any{"id": id}, 200)
+		a.post("/room/group/report", a.report(fresh, d, "unavailable", 1), 200)
+		a.tryVerification(d, fresh, 403)
 		if d.state().Waiting[0].ExpiresInMS != 8000 || a.state().Active != round {
-			t.Fatal("late friend invitation extended a different request or changed the round")
+			t.Fatal("verification attempt changed a fresh request or the active round")
 		}
-		d.post("/sas/cancel", map[string]any{"id": id}, 200)
 	})
 }
 
-func TestDecliningFriendInvitationLeavesRoomRequestAndRoundIntact(t *testing.T) {
+func TestVerificationRequiresTwoAdmittedMembers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b, d := waitingClients(t, 8*time.Second, 20*time.Second)
 		round := b.admit()
 		d.reserve(true)
 		st := d.next()
-		b.post("/room/group/report", b.report(st, d, "trusted", 1), 200)
-		d.post("/room/group/report", d.report(st, b, "missing", 1), 200)
+		if st.Members[0].Platform != "" || b.state().Members[0].Platform != "windows" {
+			t.Fatal("only formal members should see platform hints")
+		}
+		b.post("/room/group/report", b.report(st, d, "eligible", 1), 200)
+		d.post("/room/group/report", d.report(st, b, "unavailable", 1), 200)
 		account, err := hex.DecodeString(b.m.ID)
 		waitOK(t, err)
-		invite := func(device []byte, want int) []byte {
-			body := d.post("/sas/open", map[string]any{"target": account, "target_device": device}, want)
-			if want != 200 {
-				return nil
-			}
-			var id []byte
-			waitOK(t, httprequest.Decode(body, &id))
-			return id
+		d.post("/sas/open", map[string]any{"target": account}, 400)
+		d.post("/sas/open", map[string]any{"target": account, "target_device": b.m.Device}, 400)
+		d.tryVerification(b, st, 403)
+		b.tryVerification(d, st, 403)
+		if len(b.tunnel.server.sas.incoming(b.m)) != 0 || len(b.tunnel.server.sas.incoming(d.m)) != 0 {
+			t.Fatal("waiting device sent or received a verification invitation")
 		}
-		invite(b.m.Device[:31], 400)
-		wrong := invite(d.m.Device, 200)
-		b.post("/sas/join", map[string]any{"id": wrong}, 403)
-		b.post("/sas/decline", map[string]any{"id": wrong}, 403)
-		d.post("/sas/cancel", map[string]any{"id": wrong}, 200)
-		id := invite(b.m.Device, 200)
 		time.Sleep(time.Second)
-		b.post("/sas/decline", map[string]any{"id": id}, 200)
-		d.post("/sas/next", map[string]any{"id": id}, 403)
 		state := b.state()
-		if state.Active != round || len(state.Waiting) != 1 || state.Waiting[0].Status != "verification" ||
-			state.Waiting[0].ExpiresInMS != 7000 || state.Waiting[0].Pairs[0].MemberResult != "trusted" ||
-			state.Waiting[0].Pairs[0].WaitingResult != "missing" {
-			t.Fatal("decline changed the round, reservation, deadline or trust")
+		if state.Active != round || len(state.Waiting) != 1 || state.Waiting[0].Status != "checking" ||
+			state.Waiting[0].ExpiresInMS != 7000 || state.Waiting[0].Pairs[0].MemberResult != "eligible" ||
+			state.Waiting[0].Pairs[0].WaitingResult != "unavailable" {
+			t.Fatal("verification attempt changed the round, reservation, deadline or trust")
 		}
-		retry := b.invite(d)
-		d.post("/sas/join", map[string]any{"id": retry}, 200)
-		d.post("/sas/decline", map[string]any{"id": retry}, 403)
-		b.post("/sas/next", map[string]any{"id": retry}, 200)
-		d.post("/sas/cancel", map[string]any{"id": retry}, 200)
 	})
 }
 
@@ -330,17 +347,17 @@ func TestUnsubscribedReservationAndBuildDeadlines(t *testing.T) {
 			t.Fatal("unsubscribed request was renewed past its deadline")
 		}
 		st := d.next()
-		a.post("/room/group/report", a.report(st, d, "trusted", 1), 200)
+		a.post("/room/group/report", a.report(st, d, "eligible", 1), 200)
 		time.Sleep(4 * time.Second)
-		d.post("/room/group/report", d.report(st, a, "trusted", 1), 200)
+		d.post("/room/group/report", d.report(st, a, "eligible", 1), 200)
 		row := d.next().Waiting[0]
 		if row.Status != "preparing" || row.ExpiresInMS != 10000 || d.state().CandidateKind != "add" {
 			t.Fatal("selected request should use its own build clock")
 		}
 		time.Sleep(4 * time.Second)
-		d.post("/room/group/report", d.report(st, a, "trusted", 2), 200)
+		d.post("/room/group/report", d.report(st, a, "eligible", 2), 200)
 		d.post("/room/group/report", d.report(st, a, "unavailable", 3), 200)
-		d.post("/room/group/report", d.report(st, a, "trusted", 4), 200)
+		d.post("/room/group/report", d.report(st, a, "eligible", 4), 200)
 		time.Sleep(4 * time.Second)
 		if row := d.state().Waiting[0]; !row.Expiring || row.ExpiresInMS != 2000 {
 			t.Fatal("queue deadline followed idle time or was renewed by duplicate work")
@@ -350,39 +367,6 @@ func TestUnsubscribedReservationAndBuildDeadlines(t *testing.T) {
 		d.reserve(true)
 		if d.entry == old || d.next().Waiting[0].Status != "checking" {
 			t.Fatal("expired queued request was returned on reapplication")
-		}
-	})
-}
-
-func TestAcceptedVerificationUsesRelayLifetime(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		a, d := waitingClients(t, 8*time.Second, 20*time.Second)
-		a.admit()
-		d.reserve(true)
-		st := d.next()
-		d.post("/room/group/report", d.report(st, a, "missing", 1), 200)
-		id := d.invite(a)
-		time.Sleep(6 * time.Second)
-		a.post("/sas/join", map[string]any{"id": id}, 200)
-		if row := d.state().Waiting[0]; row.ExpiresInMS != 594000 || row.Expiring || row.Status != "verification" {
-			t.Fatal("accepted verification did not use the original invitation expiry")
-		}
-		time.Sleep(4 * time.Second)
-		a.post("/sas/cancel", map[string]any{"id": id}, 200)
-		if row := d.state().Waiting[0]; row.ExpiresInMS != 4000 || row.Pairs[0].MemberResult != "" {
-			t.Fatal("cancellation refreshed or confirmed a pair")
-		}
-		id = a.invite(d)
-		d.post("/sas/join", map[string]any{"id": id}, 200)
-		time.Sleep(9*time.Minute + 31*time.Second)
-		if row := d.state().Waiting[0]; !row.Expiring || row.ExpiresInMS != 29000 {
-			t.Fatal("verification was lost to idle expiry or missed the warning")
-		}
-		time.Sleep(29 * time.Second)
-		d.tunnel.server.sas.prune(time.Now(), "")
-		d.heartbeat(403)
-		if len(a.state().Waiting) != 0 {
-			t.Fatal("expired verification retained a reservation")
 		}
 	})
 }
@@ -397,7 +381,7 @@ func TestWaitingLimitsLeaveRotationPermitAndChatAvailable(t *testing.T) {
 		if st.CandidateKind != "rotate" || st.Active != round {
 			t.Fatal("expected a live round preparing its rotation")
 		}
-		q := a.report(st, d, "missing", 1)
+		q := a.report(st, d, "unavailable", 1)
 		for i := range 16 {
 			q.Results[0].Seq = uint64(i + 1)
 			if wire := a.post("/room/group/report", q, 200); !bytes.Equal(wire, []byte{0xa0}) {
@@ -410,13 +394,10 @@ func TestWaitingLimitsLeaveRotationPermitAndChatAvailable(t *testing.T) {
 		}
 		a.op("state", group.Request{}, 429)
 		for range 10 {
-			id := a.invite(d)
-			a.post("/sas/cancel", map[string]any{"id": id}, 200)
+			a.tryVerification(d, st, 403)
 		}
-		target, err := hex.DecodeString(d.m.ID)
-		waitOK(t, err)
-		a.post("/sas/open", map[string]any{"target": target}, 429)
-		d.post("/room/group/report", d.report(st, a, "trusted", 1), 200)
+		a.tryVerification(d, st, 429)
+		d.post("/room/group/report", d.report(st, a, "eligible", 1), 200)
 		for range 8 {
 			a.heartbeat(200)
 		}
@@ -434,7 +415,8 @@ func TestWaitingLimitsLeaveRotationPermitAndChatAvailable(t *testing.T) {
 		a.finishSolo(st.Candidate)
 		a.op("permit", group.Request{Round: st.Candidate, Session: st.Session, AudioBoxes: &empty}, 200)
 		time.Sleep(time.Second)
-		if row := a.state().Waiting[0]; row.Status != "verification" || row.Pairs[0].WaitingResult != "trusted" {
+		if row := a.state().Waiting[0]; row.Status != "checking" || row.Pairs[0].WaitingResult != "eligible" ||
+			row.Pairs[0].MemberResult != "unavailable" {
 			t.Fatal("rotation discarded reports")
 		}
 		a.post("/room/group/report", q, 200)
@@ -448,9 +430,9 @@ func TestReportHTTPRejectsUnboundFields(t *testing.T) {
 		d.reserve(false)
 		st := d.state()
 		const path = "/room/group/report"
-		d.post(path, d.report(st, a, "trusted", 1), 403) // no stream
+		d.post(path, d.report(st, a, "eligible", 1), 403) // no stream
 		d.reserve(true)
-		q := d.report(st, a, "trusted", 1)
+		q := d.report(st, a, "eligible", 1)
 		wire, err := httprequest.Encode(q)
 		waitOK(t, err)
 		var fields map[string]any
@@ -467,18 +449,78 @@ func TestReportHTTPRejectsUnboundFields(t *testing.T) {
 		fields["results"] = []any{}
 		d.post(path, fields, 400)
 		fields["results"] = []any{map[string]any{
-			"peer": a.entry, "device": a.m.Device, "seq": 1, "result": "trusted", "extra": true,
+			"peer": a.entry, "device": a.m.Device, "seq": 1, "result": "eligible", "extra": true,
 		}}
 		d.post(path, fields, 400)
 		a.post(path, q, 403) // wrong login
+		a.post(path, a.report(st, d, "eligible", 1), 200)
+		for _, value := range []string{"unknown", "trusted", "missing", ""} {
+			d.post(path, d.report(st, a, value, 1), 400)
+		}
 		q.Session = make([]byte, 32)
 		d.post(path, q, 409)
 		q.Session, q.Room = st.Session, "other"
 		d.post(path, q, 403)
-		if d.state().Waiting[0].Pairs[0].WaitingResult != "" {
+		if view := d.state(); view.Waiting[0].Pairs[0].WaitingResult != "" ||
+			view.Candidate != "" || view.Waiting[0].Status != "checking" {
 			t.Fatal("rejected report was applied")
 		}
 	})
+}
+
+func TestBlockedReportReleasesOnlyMatchingReservation(t *testing.T) {
+	for _, side := range []string{"formal", "applicant", "retry SQL release"} {
+		t.Run(side, func(t *testing.T) {
+			ps := roomClients(t, time.Minute, time.Minute, 3)
+			a, d, e := ps[0], ps[1], ps[2]
+			old := a.admit()
+			a.event()
+			st, final := stageAddition(t, a, d)
+			e.reserve(true)
+			const path = "/room/group/report"
+			from, peer := a, d
+			if side == "applicant" {
+				from, peer = d, a
+			}
+			from.post(path, from.report(st, peer, "eligible", 2), 200)
+			from.post(path, from.report(st, peer, "blocked", 1), 200)
+			from.post(path, from.report(st, peer, "blocked", 2), 409)
+			if a.state().Candidate != final.Round {
+				t.Fatal("stale or conflicting block cancelled the candidate")
+			}
+			block := from.report(st, peer, "blocked", 3)
+			if side == "retry SQL release" {
+				db, err := sql.Open("sqlite", a.tunnel.server.store.Path())
+				waitOK(t, err)
+				defer db.Close()
+				_, err = db.Exec("CREATE TRIGGER reject_release BEFORE DELETE ON room_join_reservations BEGIN SELECT RAISE(ABORT,'fixture'); END")
+				waitOK(t, err)
+				from.post(path, block, 500)
+				d.op("accept", final, 500)
+				_, err = db.Exec("DROP TRIGGER reject_release")
+				waitOK(t, err)
+			} else {
+				from.post(path, block, 200)
+			}
+			d.op("accept", final, 403)
+			a.op("accept", final, 409)
+			d.heartbeat(403)
+			e.heartbeat(200)
+			view := a.next()
+			if view.Active != old || view.Candidate != "" || view.Revision != st.Revision ||
+				len(view.Waiting) != 1 || view.Waiting[0].Entry != e.entry {
+				t.Fatal("blocked request reached cutover or disturbed an unrelated place")
+			}
+			a.op("permit", group.Request{Round: old, Session: st.Session, AudioBoxes: &[][]byte{}}, 200)
+			oldID := d.entry
+			d.reserve(true)
+			from.post(path, block, 403)
+			fresh := d.next()
+			if d.entry == oldID || fresh.Candidate != "" || fresh.Waiting[0].Pairs[0] != (group.PairView{Peer: a.entry}) {
+				t.Fatal("new reservation inherited the block or stale approvals")
+			}
+		})
+	}
 }
 
 // Simulate a peer stuck at HTTP flow control. Use the actual deadline set
@@ -524,7 +566,7 @@ func TestStalledWaitingWriterReleasesOnlyItsEntry(t *testing.T) {
 		if time.Until(end) != 3*time.Second {
 			t.Fatal("missing bounded write deadline")
 		}
-		a.post("/room/group/report", a.report(st, d, "missing", 1), 200)
+		a.post("/room/group/report", a.report(st, d, "unavailable", 1), 200)
 		empty := [][]byte{}
 		a.op("permit", group.Request{Round: round, Session: st.Session, AudioBoxes: &empty}, 200)
 		a.offer(st.Candidate)
@@ -542,55 +584,30 @@ func TestStalledWaitingWriterReleasesOnlyItsEntry(t *testing.T) {
 	})
 }
 
-func TestDeliveredVerificationStillNeedsBothReports(t *testing.T) {
+func TestWaitingNeedsBothReportsBeforeAddition(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, d := waitingClients(t, 8*time.Second, 20*time.Second)
 		a.admit()
 		d.reserve(true)
 		st := d.next()
-		a.post("/room/group/report", a.report(st, d, "missing", 1), 200)
-		id := a.invite(d)
-		read := func(p *waitingClient) {
-			p.post("/sas/next", map[string]any{"id": id}, 200)
+		a.post("/room/group/report", a.report(st, d, "unavailable", 1), 200)
+		time.Sleep(6 * time.Second)
+		d.tryVerification(a, st, 403)
+		if row := d.state().Waiting[0]; row.Status != "checking" || row.ExpiresInMS != 2000 || !row.Expiring ||
+			row.Pairs[0].MemberResult != "unavailable" || row.Pairs[0].WaitingResult != "" {
+			t.Fatal("verification attempt changed the deadline or supplied an eligibility result")
 		}
-		d.post("/sas/join", map[string]any{"id": id}, 200)
-		read(a)
-		// Only exercise relay delivery here. TestSASRelayInterop checks the
-		// actual endpoint exchange. Opaque rows alone must never imply trust.
-		send := func(p *waitingClient, kind string, wire []byte) {
-			p.post("/sas/send", map[string]any{"id": id, "kind": kind, "wire": wire}, 200)
-		}
-		for i, sizes := range [][]int{{32, 48, 48, 48, 1568, 48}, {32, 32, 48}, {32, 1568, 32, 1568}, {32, 1568, 1568}} {
-			fields := make([][]byte, len(sizes))
-			for j, n := range sizes {
-				fields[j] = make([]byte, n)
-			}
-			wire, err := httprequest.Encode(fields)
-			waitOK(t, err)
-			if i%2 == 0 {
-				send(a, "flight", wire)
-				read(d)
-			} else {
-				send(d, "flight", wire)
-				read(a)
-			}
-		}
-		time.Sleep(12 * time.Second)
-		send(a, "tag", make([]byte, 48))
-		send(d, "tag", make([]byte, 48))
-		read(a)
-		read(d)
-		if row := d.state().Waiting[0]; row.Status != "verification" || row.ExpiresInMS != 8000 {
-			t.Fatal("delivery should allow saving results without changing trust")
-		}
-		a.post("/room/group/report", a.report(st, d, "trusted", 2), 200)
+		a.post("/room/group/report", a.report(st, d, "eligible", 2), 200)
 		if d.state().Waiting[0].Status != "checking" {
-			t.Fatal("one saved result counted for both devices")
+			t.Fatal("one eligibility result counted for both devices")
 		}
-		d.post("/room/group/report", d.report(st, a, "trusted", 1), 200)
+		d.post("/room/group/report", d.report(st, a, "eligible", 1), 200)
 		if st := d.state(); st.Waiting[0].Status != "preparing" || st.CandidateKind != "add" {
 			t.Fatal("two fresh results did not start addition")
 		}
+		// A candidate is still not an admitted room participant.
+		a.tryVerification(d, st, 403)
+		d.tryVerification(a, st, 403)
 	})
 }
 
@@ -600,8 +617,8 @@ func TestAdditionAbortRetriesOnceThenProtectsRotation(t *testing.T) {
 		old := a.admit()
 		d.reserve(true)
 		st := d.next()
-		a.post("/room/group/report", a.report(st, d, "trusted", 1), 200)
-		d.post("/room/group/report", d.report(st, a, "trusted", 1), 200)
+		a.post("/room/group/report", a.report(st, d, "eligible", 1), 200)
+		d.post("/room/group/report", d.report(st, a, "eligible", 1), 200)
 		first := d.next()
 		if first.CandidateKind != "add" || first.Base != "" || a.state().Base != old {
 			t.Fatal("last report did not schedule immediately with a private base")
@@ -640,8 +657,8 @@ func TestAdditionAbortRetriesOnceThenProtectsRotation(t *testing.T) {
 		d.post("/room/leave", roomAccess{Room: "friends", Entry: d.entry}, 200)
 		d.reserve(true)
 		fresh := d.next()
-		a.post("/room/group/report", a.report(fresh, d, "trusted", 1), 200)
-		d.post("/room/group/report", d.report(fresh, a, "trusted", 1), 200)
+		a.post("/room/group/report", a.report(fresh, d, "eligible", 1), 200)
+		d.post("/room/group/report", d.report(fresh, a, "eligible", 1), 200)
 		if d.state().Waiting[0].Status != "queued" {
 			t.Fatal("reapplication bypassed the shared retry limit")
 		}
@@ -667,8 +684,8 @@ func TestAdditionInvalidatedByCertificateChange(t *testing.T) {
 	old := a.admit()
 	d.reserve(true)
 	st := d.next()
-	a.post("/room/group/report", a.report(st, d, "trusted", 1), 200)
-	d.post("/room/group/report", d.report(st, a, "trusted", 1), 200)
+	a.post("/room/group/report", a.report(st, d, "eligible", 1), 200)
+	d.post("/room/group/report", d.report(st, a, "eligible", 1), 200)
 	selected := d.next()
 	if selected.CandidateKind != "add" {
 		t.Fatal("missing addition")

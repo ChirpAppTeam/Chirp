@@ -13,7 +13,7 @@ import (
 )
 
 func TestOrderedLobbyAndDirectory(t *testing.T) {
-	l := &login{own: &device{Account: id()}}
+	l := &login{own: &device{Account: id(), Chain: [][]byte{id()}}}
 	l.ctx, l.cancel = context.WithCancelCause(t.Context())
 	defer l.cancel(context.Canceled)
 	l.install(&directory{until: ticks() + 60000, wall: nowMS() + 60000})
@@ -29,11 +29,14 @@ func TestOrderedLobbyAndDirectory(t *testing.T) {
 		t.Fatal("partial profile update")
 	}
 	peer := store.RoomMember{Account: other.ID, EntryID: hx(id()), DisplayName: other.DisplayName}
+	me := store.RoomMember{Account: self.ID, EntryID: hx(id()), DisplayName: self.DisplayName}
 	inv := httpapi.FriendInvitation{ID: id(), Device: id(), Account: other.ID, Fingerprint: digest(id())}
+	inv.RoomContext = &httpapi.SASRoomContext{Room: "friends", Session: id(), FromEntry: peer.EntryID, ToEntry: me.EntryID,
+		FromHash: inv.Fingerprint, ToHash: l.own.fingerprint()}
 	base := func() httpapi.LobbyState {
 		return httpapi.LobbyState{Profile: self,
 			Maintenance: store.MaintenanceWindow{Revision: 2, Active: true, StartedAt: 100, DeadlineAt: 200},
-			Rooms:       []store.LobbyRoom{{RoomConfig: store.RoomConfig{RoomID: "friends", DisplayName: "朋友", IsDefault: true}, Members: []store.RoomMember{peer}, MaxMembers: 10}},
+			Rooms:       []store.LobbyRoom{{RoomConfig: store.RoomConfig{RoomID: "friends", DisplayName: "朋友", IsDefault: true}, Members: []store.RoomMember{peer, me}, MaxMembers: 10, HasPlace: true}},
 			Invitations: []httpapi.FriendInvitation{inv}}
 	}
 	check(t, l.setLobby(base()))
@@ -42,7 +45,7 @@ func TestOrderedLobbyAndDirectory(t *testing.T) {
 		func(s *httpapi.LobbyState) { s.Maintenance.Revision-- },
 		func(s *httpapi.LobbyState) { s.Maintenance.DeadlineAt++ },
 		func(s *httpapi.LobbyState) { s.Maintenance.Active = false },
-		func(s *httpapi.LobbyState) { s.Rooms[0].HasPlace = true },
+		func(s *httpapi.LobbyState) { s.Rooms[0].HasPlace = false },
 		func(s *httpapi.LobbyState) { s.Rooms[0].IsDefault = false },
 		func(s *httpapi.LobbyState) { s.Rooms[0].DisplayName = "" },
 		func(s *httpapi.LobbyState) { s.Rooms[0].Description = "invalid\u0000" },
@@ -52,6 +55,8 @@ func TestOrderedLobbyAndDirectory(t *testing.T) {
 		func(s *httpapi.LobbyState) { s.Rooms[0].WaitingCount = 10 },
 		func(s *httpapi.LobbyState) { s.Invitations = append(s.Invitations, inv) },
 		func(s *httpapi.LobbyState) { s.Invitations[0].Account = self.ID },
+		func(s *httpapi.LobbyState) { s.Invitations[0].RoomContext = nil },
+		func(s *httpapi.LobbyState) { s.Invitations[0].Fingerprint = digest(id()) },
 		func(s *httpapi.LobbyState) { s.Profile.ID = other.ID },
 	} {
 		s := base()
@@ -62,7 +67,6 @@ func TestOrderedLobbyAndDirectory(t *testing.T) {
 	}
 	next := base()
 	next.Maintenance = store.MaintenanceWindow{Revision: 3}
-	next.Rooms[0].HasPlace = true
 	next.Rooms[0].WaitingCount = 1
 	next.Profile.DisplayName = "旧昵称"
 	next.Profile.ProfileRevision = 1
@@ -84,14 +88,13 @@ func TestFreshTrustSurvivesConflictingEdit(t *testing.T) {
 	previous := a.auth.Load()
 	original := previous.friends[0]
 	// Simulate a newer private list received after the confirmation opened.
-	empty, err := cryptBox(a.own.Sync, pack([]friend{}), array(a.own.Account, uint64(2)), true)
-	check(t, err)
-	var reply store.Sync
-	check(t, a.t.post(t.Context(), "/sync/put", store.Sync{Version: 1, Sealed: empty}, &reply))
+	renamed := previous.book.devices[hx(original.ID)]
+	renamed.Label = "舟"
+	writeTrust(t, a, trustRecords(renamed))
 	if err := a.editFriend(t.Context(), "rename", original, "船"); !errors.Is(err, changed) {
 		t.Fatal("stale edit", err)
 	}
-	if len(a.auth.Load().friends) != 0 || len(previous.friends) != 1 || previous.friends[0].Label != original.Label {
+	if len(a.auth.Load().friends) != 1 || a.auth.Load().friends[0].Label != renamed.Label || len(previous.friends) != 1 || previous.friends[0].Label != original.Label {
 		t.Fatal("failed edit either restored old trust or mutated an earlier snapshot")
 	}
 }
@@ -133,9 +136,9 @@ func TestRoomPlanMatchesUserChoice(t *testing.T) {
 }
 
 func TestIdentityReplacementRequiresBothApprovals(t *testing.T) {
-	accountID := id()
+	accountID, syncKey, root := id(), id(), make([]byte, 2592)
 	create := func(kind string) *device {
-		return &device{ID: id(), Account: accountID, Secret: id(), Sync: id(), Kind: kind, Confirmed: true, Chain: [][]byte{id()}}
+		return &device{ID: id(), Account: accountID, Root: bytes.Clone(root), Secret: id(), Sync: bytes.Clone(syncKey), Kind: kind, Confirmed: true, Chain: [][]byte{id()}}
 	}
 	active, staged, incoming := create(""), create("recover"), create("pair")
 	a := &account{Active: active, Pending: staged}
@@ -145,6 +148,19 @@ func TestIdentityReplacementRequiresBothApprovals(t *testing.T) {
 		if !errors.Is(a.savePending(incoming, approval), failure("REPLACEMENT_REQUIRED")) || a.Active != active || a.Pending != staged {
 			t.Fatal("incomplete consent replaced an identity")
 		}
+	}
+	for _, field := range []string{"root", "sync"} {
+		t.Run(field, func(t *testing.T) {
+			other := create("pair")
+			if field == "root" {
+				other.Root[0] ^= 1
+			} else {
+				other.Sync[0] ^= 1
+			}
+			if a.savePending(other, expected) != changed || a.Active != active || a.Pending != staged {
+				t.Fatal("approval allowed a different account identity")
+			}
+		})
 	}
 	check(t, a.savePending(incoming, expected))
 	incoming.wipe()

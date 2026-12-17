@@ -20,6 +20,33 @@ func rosterRoom(places ...store.Place) *room {
 	return r
 }
 
+func TestPlatformHintsFollowTheStreamOnly(t *testing.T) {
+	t.Parallel()
+	for _, platform := range []string{"windows", "ios", "macos", "android", "unrecognized"} {
+		t.Run(platform, func(t *testing.T) {
+			now := time.Now()
+			member := store.Place{Entry: "a", Admitted: true}
+			r := rosterRoom(member, store.Place{Entry: "b", Admitted: true}, store.Place{Entry: "c"})
+			r.streams["a"].platform = DevicePlatform(platform)
+			r.commit(&candidate{id: "round", members: r.members, start: now}, now)
+			want := platform
+			if platform == "unrecognized" {
+				want = ""
+			}
+			ev, ok := r.poll(r.streams["b"], now)
+			if !ok || ev.Kind != "switch" || ev.Members[0].Platform != want {
+				t.Fatal("wrong platform at cutover")
+			}
+			if !ev.Members[0].SameIdentity(member) || r.members[0].Platform != "" {
+				t.Fatal("hint affected the participant identity")
+			}
+			if r.state("b", now).Members[0].Platform != want || r.state("c", now).Members[0].Platform != "" {
+				t.Fatal("wrong platform visibility in room snapshot")
+			}
+		})
+	}
+}
+
 func TestFirstTargetFollowsReservationOrderAndSurvivesUnrelatedChanges(t *testing.T) {
 	now := time.Now()
 	a := store.Place{Entry: "z", ReservationOrder: 1}

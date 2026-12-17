@@ -81,19 +81,24 @@ func TestFirstAdmissionAcrossCommitDeadline(t *testing.T) {
 		s := &Server{store: db, keys: keys, logger: slog.New(slog.DiscardHandler), groups: group.New(db, config.RoomTimeouts{Idle: 5 * time.Minute, Build: 3 * time.Minute})}
 		tunnel := s.Open(nil)
 		defer tunnel.Close()
+		declareProfile(t, tunnel)
 		session, cancel := context.WithCancel(ctx)
 		tunnel.replaceLogin(m.LoginID, session, cancel)
 		const room = "friends"
 		entry, err := db.Reserve(ctx, m, room, 0)
 		check(err)
-		stream, err := s.groups.Subscribe(ctx, m, room, entry)
+		stream, err := s.groups.Subscribe(ctx, m, room, entry, "windows")
 		check(err)
 		defer s.groups.Unsubscribe(stream)
 
 		post := func(op string, q group.Request, want int) []byte {
 			t.Helper()
 			q.Room, q.Entry = room, entry
-			wire, err := httprequest.Encode(q)
+			var body any = q
+			if op == "ready" || op == "permit" {
+				body = group.ReportRequest{Request: q, TrustBoxes: [][]byte{}}
+			}
+			wire, err := httprequest.Encode(body)
 			check(err)
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/room/group/"+op, bytes.NewReader(wire))
 			req.Header.Set("Content-Type", "application/cbor")
@@ -158,7 +163,7 @@ func TestFirstAdmissionAcrossCommitDeadline(t *testing.T) {
 		check(err)
 		waiting, err := db.Reserve(ctx, other, room, 0)
 		check(err)
-		second, err := s.groups.Subscribe(ctx, other, room, waiting)
+		second, err := s.groups.Subscribe(ctx, other, room, waiting, "ios")
 		check(err)
 		event, err := s.groups.Next(ctx, second)
 		check(err)
@@ -176,7 +181,7 @@ func TestFirstAdmissionAcrossCommitDeadline(t *testing.T) {
 		s.groups.Unsubscribe(second)
 		entry, err = db.Reserve(ctx, m, room, 0)
 		check(err)
-		replacement, err := s.groups.Subscribe(ctx, m, room, entry)
+		replacement, err := s.groups.Subscribe(ctx, m, room, entry, "android")
 		check(err)
 		defer s.groups.Unsubscribe(replacement)
 		post("accept", first, 409)
@@ -200,6 +205,9 @@ func TestFirstAdmissionAcrossCommitDeadline(t *testing.T) {
 		// A late timeout for this exact entry cannot undo the committed admission.
 		check(db.ReleaseReservation(ctx, room, store.Place{Entry: entry, Account: m.ID, Login: m.LoginID}))
 		st := state(true)
+		if len(st.Members) != 1 || st.Members[0].Platform != "android" {
+			t.Fatal("expected the current admission's reported platform")
+		}
 		if st.Active != final.Round || !bytes.Equal(st.Hash, final.Hash) ||
 			st.Candidate == "" || st.Candidate == final.Round || st.Candidate == first.Round || st.Creator != entry || st.VerifyReady {
 			t.Fatalf("expected committed round and fresh recovery candidate: %+v", st)

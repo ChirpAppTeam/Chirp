@@ -27,6 +27,7 @@ import (
 	"golang.org/x/net/http2/hpack"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/authorization"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpapi"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httpserver"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
@@ -162,6 +163,18 @@ func (f *gatewayFixture) connect(t *testing.T) *nativeTunnel {
 	return f.open(t, false)
 }
 func (f *gatewayFixture) open(t *testing.T, multiplex bool) *nativeTunnel {
+	n := f.transport(t, multiplex)
+	n.declareProfile()
+	return n
+}
+
+func (n *nativeTunnel) declareProfile() {
+	n.t.Helper()
+	form := fieldsMap{"profile": httpapi.ApplicationProfile}
+	equal(n.t, n.post(httpapi.ProfilePath, form, 200), must(enc.Marshal(form)))
+}
+
+func (f *gatewayFixture) transport(t *testing.T, multiplex bool) *nativeTunnel {
 	c := Launch(t, f.exe, f.instance.Site)
 	n := &nativeTunnel{t: t, c: c, ws: f.socket(t), revisions: make(map[[32]byte]uint64)}
 	hello := f.start(t, c)
@@ -217,6 +230,10 @@ func (n *nativeTunnel) roundTrip(ctx context.Context, path, challenge string, wi
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if path == httpapi.ProfilePath && resp.Header.Get("Content-Type") != "application/cbor" {
+		resp.Body.Close()
+		return nil, fmt.Errorf("unexpected profile response type")
+	}
 	if resp.StatusCode != want {
 		resp.Body.Close()
 		return nil, fmt.Errorf("%s returned %d, want %d", path, resp.StatusCode, want)
@@ -264,6 +281,20 @@ func (n *nativeTunnel) request(path, challenge string, body any, want int) []byt
 				check(n.t, n.frames.WriteSettingsAck())
 			}
 		case *http2.MetaHeadersFrame:
+			if v.StreamID != n.stream {
+				n.t.Fatalf("%s: status %s on stream %d, want stream %d", path, v.PseudoValue("status"), v.StreamID, n.stream)
+			}
+			if path == httpapi.ProfilePath {
+				contentType := ""
+				for _, field := range v.RegularFields() {
+					if field.Name == "content-type" {
+						contentType = field.Value
+					}
+				}
+				if contentType != "application/cbor" {
+					n.t.Fatal("unexpected profile response type")
+				}
+			}
 			status = must(strconv.Atoi(v.PseudoValue("status")))
 			end = v.StreamEnded()
 		case *http2.DataFrame:

@@ -105,7 +105,7 @@ type RoundReplaced struct {
 
 func (e *RoundReplaced) Error() string { return e.Code }
 
-func (r *room) permit(q Request, now time.Time) (any, error) {
+func (r *room) permit(q ReportRequest, now time.Time) (any, error) {
 	a := r.current()
 	if a == nil || !slices.Contains(a.entries, q.Entry) || !now.Before(a.start.Add(hardStop)) {
 		return nil, store.ErrDenied
@@ -120,14 +120,14 @@ func (r *room) permit(q Request, now time.Time) (any, error) {
 	if !bytes.Equal(q.Session, r.session) {
 		return nil, store.ErrConflict
 	}
+	count := len(a.entries) - 1
+	if replaced && a.joining != "" {
+		count--
+	}
+	if !validBoxes(q.AudioBoxes, count) || !validTrustBoxes(q.TrustBoxes, count, activeBoxSize) {
+		return nil, store.ErrInvalid
+	}
 	if replaced {
-		count := len(a.entries) - 1
-		if a.joining != "" {
-			count--
-		}
-		if !validBoxes(q.AudioBoxes, count) {
-			return nil, store.ErrInvalid
-		}
 		return nil, &RoundReplaced{Code: "ROUND_REPLACED", Session: r.session, Entry: q.Entry,
 			Round: q.Round, Replacement: a.id, Hash: a.hash}
 	}
@@ -135,13 +135,17 @@ func (r *room) permit(q Request, now time.Time) (any, error) {
 	if ttl <= 0 {
 		return nil, store.ErrDenied
 	}
+	trust, err := a.trustSnapshot(q.Entry, q.TrustBoxes, now, ttl)
+	if err != nil {
+		return nil, err
+	}
 	audio, err := a.audioSnapshot(q.Entry, q.AudioBoxes, now, ttl)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
 		"session": r.session, "entry_id": q.Entry, "round": a.id, "refresh_ms": 1000,
-		"ttl_ms": ttl.Milliseconds(), "audio_boxes": audio, "rotation": r.rotationInfo(a, now),
+		"ttl_ms": ttl.Milliseconds(), "audio_boxes": audio, "trust_boxes": trust, "rotation": r.rotationInfo(a, now),
 	}, nil
 }
 
@@ -164,6 +168,7 @@ type Event struct {
 }
 type Stream struct {
 	room, entry string
+	platform    string
 	queue       []Event
 	changed     bool
 	beforeState int // Number of queued events ahead of the coalesced snapshot.
@@ -199,6 +204,7 @@ type State struct {
 }
 type active struct {
 	audio                  map[string]audioReport
+	trust                  map[[2]string]trustReport
 	id                     string
 	base, joining          string // Only the immediate predecessor. The new entry never held it.
 	entries                []string
@@ -471,7 +477,47 @@ func (h *Hub) access(ctx context.Context, m store.Member, room, entry string) (*
 	return r, nil
 }
 
-func (h *Hub) Subscribe(ctx context.Context, m store.Member, name, entry string) (*Stream, error) {
+// FormalPair survives unrelated roster changes and key rotations. Closing
+// either original subscription invalidates even an outstanding SAS read.
+type FormalPair struct {
+	From, To         store.Place
+	FromDone, ToDone <-chan struct{}
+}
+
+func (h *Hub) SASPair(ctx context.Context, name string, session []byte, from, to string) (*FormalPair, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.rooms[name]
+	if r == nil || !bytes.Equal(session, r.session) || from == to || !r.paired[from] || !r.paired[to] ||
+		r.streams[from] == nil || r.streams[to] == nil {
+		return nil, store.ErrDenied
+	}
+	// Read both places in one snapshot. SAS never drives the scheduler,
+	// renews a heartbeat or extends a reservation.
+	places, err := h.db.Places(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range []string{from, to} {
+		old, p := find(r.members, entry), find(places, entry)
+		if old == nil || p == nil || !p.Admitted || !p.SameIdentity(*old) {
+			return nil, store.ErrDenied
+		}
+	}
+	return &FormalPair{*find(r.members, from), *find(r.members, to), r.streams[from].done, r.streams[to].done}, nil
+}
+
+// DevicePlatform restricts the untrusted display hint to known client families.
+func DevicePlatform(value string) string {
+	switch value {
+	case "windows", "ios", "macos", "android":
+		return value
+	default:
+		return ""
+	}
+}
+
+func (h *Hub) Subscribe(ctx context.Context, m store.Member, name, entry, platform string) (*Stream, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r, err := h.access(ctx, m, name, entry)
@@ -482,7 +528,8 @@ func (h *Hub) Subscribe(ctx context.Context, m store.Member, name, entry string)
 		return nil, store.ErrConflict
 	}
 	s := &Stream{
-		room: name, entry: entry, queue: make([]Event, 0, queueLimit),
+		platform: DevicePlatform(platform),
+		room:     name, entry: entry, queue: make([]Event, 0, queueLimit),
 		wake: make(chan struct{}, 1), done: make(chan struct{}), limit: rate.NewLimiter(32, 48),
 	}
 	r.streams[entry] = s
@@ -597,14 +644,27 @@ func (r *room) content(entry, round string, now time.Time) *active {
 	return a
 }
 
+// Decorate only the outgoing roster. The stored and candidate identities
+// never depend on the platform, and applicants don't get these hints.
+func (r *room) memberView(formal bool) []store.Place {
+	members := slices.Clone(r.members)
+	for i := range members {
+		p := &members[i]
+		if !formal {
+			p.Alias = ""
+		} else if s := r.streams[p.Entry]; s != nil {
+			p.Platform = s.platform
+		}
+	}
+	return members
+}
+
 func (r *room) state(entry string, now time.Time) State {
-	st := State{VoiceProfile: VoiceProfile, Session: r.session, Revision: r.revision, Members: slices.Clone(r.members)}
-	if find(r.members, entry) == nil {
+	formal := find(r.members, entry) != nil
+	st := State{VoiceProfile: VoiceProfile, Session: r.session, Revision: r.revision, Members: r.memberView(formal)}
+	if !formal {
 		if find(r.waiting, entry) == nil {
 			return State{}
-		}
-		for i := range st.Members {
-			st.Members[i].Alias = ""
 		}
 	} else if a := r.current(); a != nil {
 		st.Active = a.id
@@ -623,7 +683,7 @@ func (r *room) state(entry string, now time.Time) State {
 	return st
 }
 
-func (h *Hub) Handle(ctx context.Context, m store.Member, op string, q Request) (any, error) {
+func (h *Hub) Handle(ctx context.Context, m store.Member, op string, q ReportRequest) (any, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r, err := h.access(ctx, m, q.Room, q.Entry)
@@ -645,7 +705,7 @@ func (h *Hub) Handle(ctx context.Context, m store.Member, op string, q Request) 
 	}
 	switch op {
 	case "pair":
-		return nil, r.pair(q)
+		return nil, r.pair(q.Request)
 	case "permit":
 		return r.permit(q, time.Now())
 	case "chat":
@@ -761,10 +821,11 @@ func (r *room) commit(c *candidate, now time.Time) {
 	r.active = a
 	// A coalesced view is always delivered after the newest queued decision.
 	// It can describe later waiting activity without changing that decision.
+	members := r.memberView(true)
 	for _, entry := range a.entries {
 		s := r.streams[entry]
 		ev := Event{Kind: "switch", Session: r.session, Revision: r.revision, Round: a.id,
-			CandidateKind: c.kind, Target: a.entries, Members: r.members, Hash: a.hash}
+			CandidateKind: c.kind, Target: a.entries, Members: members, Hash: a.hash}
 		if entry != a.joining {
 			ev.Base = a.base
 		}

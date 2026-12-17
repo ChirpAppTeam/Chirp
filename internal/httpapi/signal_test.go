@@ -66,6 +66,7 @@ func TestSignalProxyPinsUpstreamGrantAndRevokesOpenStream(t *testing.T) {
 	}
 	tun := s.Open(make([]byte, 48))
 	defer tun.Close()
+	declareProfile(t, tun)
 	session, cancel := context.WithCancel(ctx)
 	defer cancel()
 	tun.replaceLogin(m.LoginID, session, cancel)

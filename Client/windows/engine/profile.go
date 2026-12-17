@@ -25,13 +25,27 @@ func windowView(w store.MaintenanceWindow) obj {
 	return obj{"active": w.Active, "revision": w.Revision, "start": w.StartedAt, "end": w.DeadlineAt}
 }
 func (l *login) invitationView(v httpapi.FriendInvitation) obj {
-	return obj{"id": hx(v.ID), "account": hx(v.Account), "device": hx(v.Device), "fingerprint": hx(v.Fingerprint), "name": l.profile(hx(v.Account)).DisplayName}
+	c, r := v.RoomContext, l.active.Load()
+	if c == nil || r == nil {
+		return nil
+	}
+	r.gate.Lock()
+	room := r.sasTarget(r.view.Load(), c.FromEntry)
+	r.gate.Unlock()
+	if room == nil || !room.matches(v) {
+		return nil
+	}
+	out := obj{"id": hx(v.ID)}
+	room.describe(out)
+	return out
 }
 func (l *login) lobbyView() obj {
 	state := l.lobby.Load()
 	invitations := []obj{}
 	for _, v := range state.Invitations {
-		invitations = append(invitations, l.invitationView(v))
+		if row := l.invitationView(v); row != nil {
+			invitations = append(invitations, row)
+		}
 	}
 	rooms := []obj{}
 	for _, room := range state.Rooms {

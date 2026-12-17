@@ -163,10 +163,11 @@ func (s *signal) read(body io.ReadCloser) {
 			if !v.Mute.GetMuted() {
 				continue
 			}
-			if s.r.intent("", "mute", true) != nil {
+			if s.r.intent("", "forceMute", true) != nil {
 				return
 			}
 			s.r.publish()
+			s.r.wakePermit()
 		}
 		if s.handler.HandleMessage(m) != nil {
 			return

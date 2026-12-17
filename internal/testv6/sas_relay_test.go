@@ -16,15 +16,25 @@ import (
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
+func sasScope(from, to *occupant) httpapi.SASRoomContext {
+	return httpapi.SASRoomContext{Room: "friends", Session: from.session, FromEntry: from.entry, ToEntry: to.entry,
+		FromHash: identity.Hash(from.d.chain[len(from.d.chain)-1]), ToHash: identity.Hash(to.d.chain[len(to.d.chain)-1])}
+}
+
+func sasOpening(from, to *occupant) fieldsMap {
+	return fieldsMap{"target": to.d.account, "target_device": to.d.id, "room_context": sasScope(from, to)}
+}
+
 func TestThirdCallerGetsPeerBusyAndCanInviteAgain(t *testing.T) {
 	people := enrollRoom(t, startGateway(t), 3)
+	admitInTurn(t, people)
 	a, b, c := people[0], people[1], people[2]
 	var id []byte
-	unpackInto(t, a.post("/sas/open", fieldsMap{"target": b.d.account}, 200), &id)
-	b.post("/sas/join", fieldsMap{"id": id}, 200)
+	unpackInto(t, a.post("/sas/open", sasOpening(a, b), 200), &id)
+	b.post("/sas/join", fieldsMap{"id": id, "room_context": sasScope(a, b)}, 200)
 	for _, peer := range []*occupant{a, b} {
 		var code string
-		unpackInto(t, c.post("/sas/open", fieldsMap{"target": peer.d.account}, 409), &code)
+		unpackInto(t, c.post("/sas/open", sasOpening(c, peer), 409), &code)
 		if code != "SAS_PEER_BUSY" {
 			t.Fatalf("unexpected invitation result %q", code)
 		}
@@ -43,13 +53,67 @@ func TestThirdCallerGetsPeerBusyAndCanInviteAgain(t *testing.T) {
 		t.Fatal("original verification was interrupted")
 	}
 	b.post("/sas/cancel", fieldsMap{"id": id}, 200)
-	unpackInto(t, c.post("/sas/open", fieldsMap{"target": a.d.account}, 200), &id)
-	a.post("/sas/join", fieldsMap{"id": id}, 200)
+	unpackInto(t, c.post("/sas/open", sasOpening(c, a), 200), &id)
+	a.post("/sas/join", fieldsMap{"id": id, "room_context": sasScope(c, a)}, 200)
+}
+
+func TestFormalSASRelay(t *testing.T) {
+	ps := enrollRoom(t, startGateway(t), 3)
+	admitInTurn(t, ps[:2])
+	a, b, c := ps[0], ps[1], ps[2]
+	c.reserveAndSubscribe()
+	open := func(to *occupant, room httpapi.SASRoomContext, code int) []byte {
+		t.Helper()
+		wire := a.post("/sas/open", fieldsMap{"target": to.d.account, "target_device": to.d.id, "room_context": room}, code)
+		var id []byte
+		if code == 200 {
+			unpackInto(t, wire, &id)
+		}
+		return id
+	}
+	room := sasScope(a, b)
+	open(c, sasScope(a, c), 403) // reservation only
+	open(c, room, 403)           // account/device do not own the formal entry
+	a.post("/sas/open", fieldsMap{"target": b.d.account, "room_context": room}, 400)
+	wrong := room
+	wrong.Session = seed(9)
+	open(b, wrong, 403)
+	wrong = room
+	wrong.FromHash = room.ToHash
+	open(b, wrong, 403)
+	wrong = room
+	wrong.ToHash = room.FromHash
+	open(b, wrong, 403)
+	wrong = room
+	wrong.ToEntry = wrong.FromEntry
+	open(b, wrong, 400)
+	id := open(b, room, 200)
+	var state httpapi.LobbyState
+	unpackInto(t, b.post("/state", fieldsMap{}, 200), &state)
+	if len(state.Invitations) != 1 || !state.Invitations[0].RoomContext.Equal(&room) ||
+		!bytes.Equal(state.Invitations[0].ID, id) || !bytes.Equal(state.Invitations[0].Fingerprint, room.FromHash) {
+		t.Fatal("invitation lost its origin")
+	}
+	b.post("/sas/join", fieldsMap{"id": id}, 400)
+	b.post("/sas/join", fieldsMap{"id": id, "room_context": nil}, 400)
+	b.post("/sas/join", fieldsMap{"id": id, "room_context": room, "hash": room.FromHash}, 400)
+	b.post("/sas/join", fieldsMap{"id": id, "room_context": sasScope(a, c)}, 403)
+	c.post("/sas/join", fieldsMap{"id": id, "room_context": room}, 403)
+	eligibleAddition(t, ps, 1)
+	b.post("/sas/join", fieldsMap{"id": id, "room_context": room}, 200)
+	// A pending peer packet cannot escape after the recipient leaves,
+	// even when the coordinator hasn't processed its notification yet.
+	b.room("leave", 200)
+	a.post("/sas/next", fieldsMap{"id": id}, 403)
+	open(b, room, 403)
+	// Leaving cannot switch the sender to an account-only or device-only invitation.
+	b.post("/sas/open", fieldsMap{"target": a.d.account}, 400)
+	b.post("/sas/open", fieldsMap{"target": a.d.account, "target_device": a.d.id}, 400)
 }
 
 func TestSASRelayInterop(t *testing.T) {
 	f := startGateway(t)
-	old, newcomer, other := f.connect(t), f.connect(t), f.open(t, true)
+	old, newcomer, other := f.open(t, true), f.connect(t), f.open(t, true)
 	sec := old.c.OK(1)
 	admin := rootDevice(old, sec, seed(42))
 	r := old.register(admin, "Robin")
@@ -62,7 +126,13 @@ func TestSASRelayInterop(t *testing.T) {
 	old.admin("/admin/approve", fieldsMap{"request": r.ID, "fingerprint": r.Fingerprint})
 	other.activate(friend, u)
 	other.login(friend)
-	checkInvitationEvents(t, old, other, admin, friend.account)
+	a := &occupant{nativeTunnel: old, d: admin, verified: make(map[string][]byte)}
+	b := &occupant{nativeTunnel: other, d: friend, verified: make(map[string][]byte)}
+	admitInTurn(t, []*occupant{a, b})
+	// Keep heartbeat writes out of the relay-only SQLite assertion below.
+	a.stopHeartbeat()
+	b.stopHeartbeat()
+	checkInvitationEvents(t, a, b)
 	watch := must(sql.Open("sqlite", f.db.Path()))
 	defer watch.Close()
 	connection := must(watch.Conn(t.Context()))
@@ -83,9 +153,9 @@ func TestSASRelayInterop(t *testing.T) {
 			tuple = pack(6, "pair-candidate", f.instance.Site.SID[:], f.instance.Site.Origin, seed(61), i.c.OK(3, keys[:32]), i.c.OK(4, keys[32:96]), i.c.OK(4, keys[96:]))
 			opening = fieldsMap{"candidate": tuple}
 		} else {
-			opening = fieldsMap{"target": friend.account}
+			opening = sasOpening(a, b)
 		}
-		for _, field := range []string{"room_id", "signature"} {
+		for _, field := range []string{"room_id", "signature", "room_context"} {
 			withExtra := maps.Clone(opening)
 			withExtra[field] = []byte{1}
 			i.post("/sas/open", withExtra, 400)
@@ -98,6 +168,7 @@ func TestSASRelayInterop(t *testing.T) {
 			z.post("/sas/join", fieldsMap{"id": id, "hash": seed(0)}, 403)
 			args["hash"] = identity.Hash(tuple)
 		} else {
+			args["room_context"] = sasScope(a, b)
 			newcomer.post("/sas/join", args, 403)
 		}
 		var initial []byte
@@ -164,14 +235,27 @@ func TestSASRelayInterop(t *testing.T) {
 			t.Fatal("sync key changed")
 		}
 		child := nativeDevice{account: p.Account, root: p.Root, id: seed(61), chain: p.Chain, secret: keys}
+		// The access watcher cancels the old session asynchronously. Observe
+		// that cancellation on a known in-flight stream before asserting the
+		// response to a fresh request on the same tunnel.
+		z.post("/me", fieldsMap{}, 200)
+		z.stallUpload()
 		i.login(child)
-		z.post("/me", fieldsMap{}, 403)
+		z.expectReset()
+		equal(t, z.post("/me", fieldsMap{}, 403), must(enc.Marshal("DENIED")))
 	}
 	t.Run("certified-friends", func(t *testing.T) { run(false) })
+	b.room("leave", 200)
+	a.room("leave", 200)
+	// The stalled-upload check needs the frame-level transport.
+	old = f.connect(t)
+	old.login(admin)
 	t.Run("unsigned-candidate", func(t *testing.T) { run(true) })
 }
 
-func checkInvitationEvents(t *testing.T, sender, recipient *nativeTunnel, from nativeDevice, target []byte) {
+func checkInvitationEvents(t *testing.T, sender, recipient *occupant) {
+	from := sender.d
+	room := sasScope(sender, recipient)
 	t.Helper()
 	// Stay below the periodic lobby recheck. Every transition must wake the stream.
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -193,6 +277,9 @@ func checkInvitationEvents(t *testing.T, sender, recipient *nativeTunnel, from n
 			}
 			if len(state.Invitations) == 1 && bytes.Equal(state.Invitations[0].ID, id) {
 				row := state.Invitations[0]
+				if !row.RoomContext.Equal(&room) {
+					t.Fatal("invitation missing its formal room binding")
+				}
 				equal(t, row.Account, from.account)
 				equal(t, row.Device, from.id)
 				equal(t, row.Fingerprint, identity.Hash(from.chain[len(from.chain)-1]))
@@ -202,7 +289,7 @@ func checkInvitationEvents(t *testing.T, sender, recipient *nativeTunnel, from n
 	}
 	expect(nil)
 	var id []byte
-	unpackInto(t, sender.post("/sas/open", fieldsMap{"target": target}, 200), &id)
+	unpackInto(t, sender.post("/sas/open", sasOpening(sender, recipient), 200), &id)
 	expect(id)
 	var theirs, ours httpapi.LobbyState
 	unpackInto(t, recipient.post("/state", fieldsMap{}, 200), &theirs)
@@ -212,16 +299,16 @@ func checkInvitationEvents(t *testing.T, sender, recipient *nativeTunnel, from n
 	}
 	sender.post("/sas/cancel", fieldsMap{"id": id}, 200)
 	expect(nil)
-	unpackInto(t, sender.post("/sas/open", fieldsMap{"target": target}, 200), &id)
+	unpackInto(t, sender.post("/sas/open", sasOpening(sender, recipient), 200), &id)
 	expect(id)
 	sender.post("/sas/decline", fieldsMap{"id": id}, 403)
 	recipient.post("/sas/decline", fieldsMap{"id": id, "watch": true}, 400)
 	recipient.post("/sas/decline", fieldsMap{"id": id}, 200)
 	expect(nil)
 	sender.post("/sas/next", fieldsMap{"id": id}, 403)
-	unpackInto(t, sender.post("/sas/open", fieldsMap{"target": target}, 200), &id)
+	unpackInto(t, sender.post("/sas/open", sasOpening(sender, recipient), 200), &id)
 	expect(id)
-	recipient.post("/sas/join", fieldsMap{"id": id}, 200)
+	recipient.post("/sas/join", fieldsMap{"id": id, "room_context": room}, 200)
 	expect(nil)
 	recipient.post("/sas/decline", fieldsMap{"id": id}, 403)
 	recipient.post("/sas/cancel", fieldsMap{"id": id}, 200)

@@ -22,7 +22,6 @@
     <PackageReference Include="QRCoder" />
     <Compile Include="../Chirp/AudioService.cs" Link="AudioService.cs" />
     <Compile Include="../Chirp/DefaultAudioDevices.cs" Link="DefaultAudioDevices.cs" />
-    <Content Include="../../apple/Shared/Resources/Sounds/*.mp3;../../apple/Shared/Resources/Sounds/*.m4a" Link="Sounds/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="NAudio.Wasapi" />
     <PackageReference Include="Concentus" />
     <PackageReference Include="OpusSharp.Natives" />

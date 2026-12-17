@@ -2,6 +2,8 @@ using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 
 namespace Chirp;
 
@@ -22,11 +24,23 @@ public sealed partial class MainPage
     private int roomUnread;
     private bool showingDetail, renderingRooms;
     private EntryAttempt? joining;
-    private sealed class EntryAttempt(string target)
+    private sealed class EntryAttempt(int login, string target, string previous, bool open)
     {
         internal readonly string Id = Guid.NewGuid().ToString("N");
+        internal readonly int Login = login;
         internal readonly string Target = target;
+        internal readonly string Previous = previous;
+        internal bool Open = open;
         internal bool Cancelled, Reserving;
+        internal JsonNode? Snapshot;
+        internal CallMicrophone? Receipt;
+        internal bool WantsMic => Receipt?.Wanted ?? Open;
+        internal string Entry => Receipt?.Entry ?? Snapshot.Str("entry");
+        internal void Revoke()
+        {
+            Open = false;
+            Receipt?.Mute();
+        }
     }
     private sealed class Columns
     {
@@ -172,6 +186,25 @@ public sealed partial class MainPage
             if (args.ClickedItem is not FrameworkElement { Tag: string id }) return;
             InspectRoom(id);
         };
+        roomList.ContainerContentChanging += (_, args) =>
+        {
+            args.ItemContainer.ContextFlyout = !args.InRecycleQueue && args.Item is FrameworkElement { Tag: string id } item
+                ? RoomMenu(item, id) : null;
+        };
+        // ListViewItem handles its own pointer gestures. Only a double tap
+        // inside the selected container may use the same path as JoinRoom.
+        roomList.AddHandler(DoubleTappedEvent, new DoubleTappedEventHandler(async (_, args) =>
+        {
+            if (section != "rooms" || roomList.SelectedItem is not FrameworkElement { Tag: string id } item ||
+                roomList.ContainerFromItem(item) is not ListViewItem container) return;
+            for (var target = args.OriginalSource as DependencyObject; target != null; target = VisualTreeHelper.GetParent(target))
+            {
+                if (target != container) continue;
+                args.Handled = true;
+                await Run(() => OpenRoom(id));
+                return;
+            }
+        }), true);
         roomQuery.TextChanged += (sender, _) =>
         {
             if (!ReferenceEquals(sender, roomQuery)) return;
@@ -341,6 +374,7 @@ public sealed partial class MainPage
         if (indicator != null) indicator.ColumnSpacing = 5;
         var card = Line(text, picture, indicator ?? label);
         card.Padding = new Thickness(14, 11, 14, 11);
+        Identify(row.Host, "Room_" + result.Id);
         row.Host.Content = card;
         var access = room.Bool("password") ? T("需要密码", "Password required") : T("无需密码", "No password");
         Label(row.Host, $"{room.Str("name")} · {access}\n{details}\n{Occupancy(room)}");
@@ -364,6 +398,33 @@ public sealed partial class MainPage
     private bool MayJoin(JsonNode room) =>
         !(lobby?["maintenance"]).Bool("active") && RoomCapacity.From(room).CanRequest
         && joining == null && exchange == null && (call == null || call.Bool("formal"));
+
+    private MenuFlyout RoomMenu(FrameworkElement item, string id)
+    {
+        var menu = new MenuFlyout();
+        var enter = Identify(new MenuFlyoutItem(), "EnterRoom_" + id);
+        menu.Items.Add(enter);
+        bool current = false;
+        bool Available() => Online && section == "rooms" && roomRows.Get(id) == item &&
+            current == (call.Str("room") == id) && lobby.Rows("rooms").FirstOrDefault(r => r.Str("room") == id) is { } room &&
+            (current || MayJoin(room));
+        menu.Opening += (_, _) =>
+        {
+            current = call.Str("room") == id;
+            enter.Text = current ? T("返回通话", "Return to call") : T("进入房间", "Join room");
+            enter.Icon = Glyph(current ? "\uE717" : "\uE72A");
+            enter.IsEnabled = Available();
+        };
+        enter.Click += async (_, _) =>
+        {
+            // A right click need not select the row. Bind preflight to the
+            // original target even if the lobby changed while the menu was open.
+            if (roomList == null || !Available()) return;
+            roomList.SelectedItem = item;
+            await Run(() => OpenRoom(id));
+        };
+        return menu;
+    }
 
     private void ShowRoomDetail()
     {
@@ -407,13 +468,12 @@ public sealed partial class MainPage
         };
         var button = ActionButton(current ? T("返回通话", "Return to call") :
             protectedRoom ? T("输入房间密码", "Enter password") :
-            call != null ? T("切换到此房间", "Switch to this room") : T("静音加入", "Join muted"),
+            call != null ? T("切换到此房间", "Switch to this room") : T("加入房间", "Join room"),
             async () =>
             {
                 if (selectedRoom != id || roomDetailStamp != stamp) return;
-                if (current && call.Str("room") == id) Navigate("stage");
-                else if (!current) await Join(room);
-            }, true, current ? "\uE717" : protectedRoom ? "\uE72E" : "\uEC54");
+                await OpenRoom(id);
+            }, true, current ? "\uE717" : protectedRoom ? "\uE72E" : "\uE72A");
         var canJoin = MayJoin(room);
         Identify(button, "JoinRoom");
         button.IsEnabled = current || canJoin;
@@ -437,7 +497,7 @@ public sealed partial class MainPage
                 !capacity.CanRequest ? T("暂时没有空位。", "The room is full.") : joining != null ? T("正在检查入房条件。", "Checking room access.") :
                 T("请先取消原房间的候场申请。", "Cancel the current room request first.")));
         else if (!current)
-            actions.Children.Add(Secondary(T("默认关闭麦克风加入", "Your mic starts muted.")));
+            actions.Children.Add(Secondary(T("语音接通后默认开麦。", "Your mic turns on by default when audio is ready.")));
         var summary = Stack(actions, Rule(), Heading(T("房间成员", "In the room"), 17));
         var interior = Split(summary, RoomMembers(members, canJoin && !current && capacity.Waiting == 0));
         var detail = Split(cover, interior);
@@ -523,20 +583,45 @@ public sealed partial class MainPage
         return meter;
     }
 
+    private Task OpenRoom(string id)
+    {
+        if (id == call.Str("room")) Navigate("stage");
+        else if (lobby.Rows("rooms").FirstOrDefault(r => r.Str("room") == id) is { } room) return Join(room);
+        return Task.CompletedTask;
+    }
+
+    private void RefreshEntryNotice()
+    {
+        if (joining is not { } attempt) return;
+        EntryNotice.Message = attempt.Cancelled ? T("正在取消…", "Cancelling…") :
+            !attempt.Reserving ? T($"正在检查「{RoomName(attempt.Target)}」", $"Checking {RoomName(attempt.Target)}") :
+            attempt.WantsMic ? T("正在加入，语音就绪后将开麦。", "Joining. Your mic will turn on when audio is ready.") :
+            T("正在加入，麦克风将保持静音。", "Joining. Your mic will stay muted.");
+    }
+
+    private void RevokeEntryMic()
+    {
+        if (joining is not { } attempt) return;
+        attempt.Revoke();
+        if (attempt.Entry != "") StopMicrophone(attempt.Entry);
+        RefreshEntryNotice();
+    }
+
     private async Task Join(JsonNode room)
     {
         if (!Online || !MayJoin(room)) return;
         var owner = sessionNumber;
         var target = room.Str("room");
         var previous = Entry;
-        var attempt = joining = new EntryAttempt(target);
+        var attempt = joining = new EntryAttempt(owner, target, previous, !routeSuspended);
         var input = Identify(new PasswordBox { Header = T("房间密码", "Room password"), MaxLength = 256 }, "RoomPassword");
         string plan = "";
         try
         {
             if (room.Bool("password"))
             {
-                var box = Dialogs.Box(XamlRoot, room.Str("name"), input, T("取消", "Cancel"), T("检查密码", "Check password"));
+                var box = Dialogs.Box(XamlRoot, room.Str("name"), input,
+                    T("取消", "Cancel"), T("检查密码", "Check password"));
                 box.IsPrimaryButtonEnabled = false;
                 input.PasswordChanged += (_, _) => box.IsPrimaryButtonEnabled = input.Password.Length > 0;
                 box.Opened += (_, _) => input.Focus(FocusState.Programmatic);
@@ -544,45 +629,74 @@ public sealed partial class MainPage
             }
             RequireSession(owner);
             if (!Checking()) return;
-            EntryNotice.Message = T($"正在检查「{room.Str("name")}」", $"Checking {room.Str("name")}");
+            RefreshEntryNotice();
             EntryNotice.IsOpen = true;
-            EntryNotice.ActionButton = ActionButton(T("取消", "Cancel"), CancelEntry);
+            EntryNotice.ActionButton = Identify(ActionButton(T("取消加入", "Cancel joining"),
+                () => joining == attempt ? CancelEntry() : Task.CompletedTask), "CancelEntry");
             RefreshLobby();
             var result = await Rpc("preflight", new { room = target, name = room.Str("name"), password = input.Password, entry = previous, attempt = attempt.Id });
             input.Password = "";
             plan = result.Str("id");
             if (!Checking()) return;
+            if (plan == "" || result.Str("room") != target || result.Str("entry") != previous ||
+                result.Bool("switching") != (previous != "")) throw new IOException("ROOM_CHANGED");
             if (result.Bool("switching"))
             {
                 var panel = Stack(Heading($"{RoomName(call.Str("room"))}  →  {room.Str("name")}", 18), Text(LeaveWarning()),
                     Secondary(T("确认后会再检查一次。检查通过再离开原房，之后申请新位置可能失败。", "Access will be checked again before leaving. A place in the new room cannot be guaranteed.")));
-                if (!await Ask(T("离开并申请加入？", "Leave and request entry?"), panel, T("切换并静音加入", "Switch and join muted"), true)) return;
+                if (!await Ask(T("切换房间？", "Switch rooms?"), panel, T("切换房间", "Switch rooms"), true)) return;
             }
             RequireSession(owner);
             if (!Checking()) return;
+            if (AudioService.Now >= result.Num("deadline")) throw new IOException("CONFIRMATION_EXPIRED");
             attempt.Reserving = true;
-            EntryNotice.Message = T("正在申请位置…", "Requesting a place…");
+            RefreshEntryNotice();
             var admitted = await Rpc("enter", new { id = plan, attempt = attempt.Id });
             plan = "";
             var id = admitted.Str("entry");
-            if (attempt.Cancelled && id != "") await Rpc("leave", new { entry = id });
-            else if (id == Entry) Navigate("stage");
+            if (id == "" || id == previous || admitted.Str("room") != target) throw new IOException("ROOM_CHANGED");
+            if (attempt.Cancelled || joining != attempt)
+            {
+                StopMicrophone(id);
+                await Rpc("leave", new { entry = id });
+                return;
+            }
+            attempt.Receipt = new(owner, target, id, attempt.Open);
+            attempt.Open = false;
+            if (!attempt.WantsMic) StopMicrophone(id);
+            FinishEntry(attempt);
         }
         catch (IOException e) when (attempt.Cancelled && e.Message != "ROOM_RELEASE_UNCONFIRMED") { }
         finally
         {
             input.Password = "";
             if (plan != "" && owner == sessionNumber) protocol?.Notify("cancelPlan", new { id = plan });
-            if (joining == attempt)
-            {
-                joining = null;
-                EntryNotice.IsOpen = false;
-                EntryNotice.ActionButton = null;
-                RefreshLobby();
-            }
+            if (attempt.Receipt == null) ClearAttempt(attempt);
         }
         bool Checking() => !attempt.Cancelled && joining == attempt && owner == sessionNumber &&
             previous == Entry && section == "rooms" && selectedRoom == target;
+    }
+
+    // Allow cancellation until the receipt and snapshot match. Never apply
+    // a target snapshot to the previous call.
+    private void FinishEntry(EntryAttempt attempt)
+    {
+        if (joining != attempt || attempt.Cancelled || attempt.Login != sessionNumber || call != null ||
+            attempt.Receipt is not { } receipt || attempt.Snapshot is not { } snapshot ||
+            !receipt.Matches(sessionNumber, snapshot)) return;
+        callMic = receipt;
+        ClearAttempt(attempt);
+        UpdateCall(snapshot);
+    }
+
+    private void ClearAttempt(EntryAttempt attempt)
+    {
+        if (joining != attempt) return;
+        if (attempt.Receipt == null || attempt.Receipt != callMic) attempt.Revoke();
+        joining = null;
+        EntryNotice.IsOpen = false;
+        EntryNotice.ActionButton = null;
+        RefreshLobby();
     }
     // Bind the read-only check to its original selection. Once the reservation
     // has been sent, cancellation and the exact release receipt belong to Join.
@@ -594,8 +708,17 @@ public sealed partial class MainPage
     {
         if (joining is not { } attempt || attempt.Cancelled) return;
         attempt.Cancelled = true;
-        EntryNotice.Message = T("正在取消…", "Cancelling…");
-        await Rpc("cancelEnter", new { attempt = attempt.Id });
+        RevokeEntryMic();
+        var receipt = attempt.Receipt;
+        try { await Rpc("cancelEnter", new { attempt = attempt.Id }); }
+        finally
+        {
+            if (receipt != null && joining == attempt && attempt.Login == sessionNumber)
+            {
+                ClearAttempt(attempt);
+                await Rpc("leave", new { entry = receipt.Entry });
+            }
+        }
     }
     private string LeaveWarning() => T("离开会清空本次聊天、草稿和附件缓存，并停止传输。需要保留的文件请先另存。", "Leaving clears this chat, draft and attachment cache, and stops transfers. Save any files you want to keep first.");
     private async Task<bool> ConfirmLeave()
@@ -603,7 +726,7 @@ public sealed partial class MainPage
         var question = Heading(T("您确认要离开房间吗？", "Do you want to leave this room?"), 18);
         question.TextAlignment = TextAlignment.Center;
         var box = Dialogs.Box(XamlRoot, "", question, T("取消", "Cancel"), T("离开房间", "Leave room"),
-            defaultPrimary: false, minWidth: 296, danger: true, showMute: false);
+            defaultPrimary: false, minWidth: 296, danger: true);
         box.Resources["ContentDialogMinHeight"] = 0d;
         box.Resources["ContentDialogTitleMargin"] = new Thickness(0);
         box.Resources["ContentDialogPadding"] = new Thickness(20, 18, 20, 18);
@@ -616,9 +739,9 @@ public sealed partial class MainPage
         if (entry == "") return;
         if (call.Bool("formal") && !await ConfirmLeave()) return;
         if (Entry != entry) return;
+        MuteLocally();
         await CancelEntry();
         if (Entry != entry) return;
-        MuteLocally();
         await Rpc("leave", new { entry });
     }
 }

@@ -20,6 +20,7 @@ type link struct {
 	received        map[int][]byte
 }
 type candidate struct {
+	session                                                                          []byte
 	name, kind, base                                                                 string
 	round                                                                            []byte
 	revision                                                                         uint64
@@ -28,31 +29,39 @@ type candidate struct {
 	peers                                                                            map[string]peer
 	links                                                                            map[string]*link
 	started, offered, consented, built, published, ready, checked, accepted, aborted bool
+	trustBoxes                                                                       [][]byte
+	pinned, uncertain                                                                bool
+	scopeHash                                                                        []byte
 	consentPrepared                                                                  bool
 	offer, packageData, consentRow, welcome, hash, readyRow, tags                    []byte
 }
 
 func newCandidate(s *group.State, target []store.Place) *candidate {
 	return &candidate{
-		name: s.Candidate, kind: s.CandidateKind, base: s.Base, round: key(s.Candidate), revision: s.Revision,
+		session: bytes.Clone(s.Session), name: s.Candidate, kind: s.CandidateKind, base: s.Base, round: key(s.Candidate), revision: s.Revision,
 		roster: target, peers: map[string]peer{}, links: map[string]*link{},
 	}
 }
 
 func (c *candidate) preparing(s *group.State, target []store.Place) bool {
-	return c.name == s.Candidate && c.kind == s.CandidateKind && c.base == s.Base && c.revision == s.Revision &&
+	return bytes.Equal(c.session, s.Session) && c.name == s.Candidate && c.kind == s.CandidateKind && c.base == s.Base && c.revision == s.Revision &&
 		sameRoster(c.roster, target) && (!c.checked || s.VerifyReady)
 }
 func (r *admission) trustsCandidate(c *candidate) bool {
-	if c.aborted {
+	if c.aborted || r.ctx.Err() != nil || r.next != c || r.l.active.Load() != r {
 		return false
 	}
+	d := r.l.auth.Load()
 	for _, p := range c.roster {
-		v, ok := r.authorized(p)
+		v, ok := r.authorized(d, p)
 		if !ok {
 			return false
 		}
-		if old, ok := c.peers[p.Entry]; ok && !bytes.Equal(old.bundle, v.bundle) {
+		if p.Entry == r.entry {
+			continue
+		}
+		old, frozen := c.peers[p.Entry]
+		if !frozen || !v.same(old.friend) || !bytes.Equal(old.bundle, v.bundle) || c.pinned && !d.pinned(old) {
 			return false
 		}
 	}
@@ -103,7 +112,7 @@ func conflictingStep(err error) bool {
 
 func (r *admission) failedCandidate(err error) error {
 	c := r.next
-	if c == nil || c.checked || r.ctx.Err() != nil {
+	if c == nil || c.accepted || c.checked && (c.kind != "add" || err != changed && err != invalid) || r.ctx.Err() != nil {
 		return err
 	}
 	if c.aborted {
@@ -116,7 +125,7 @@ func (r *admission) failedCandidate(err error) error {
 		if temporary && (status(err, 409) || status(err, 429)) && (c.kind == "first" || c.kind == "rebuild") {
 			return nil
 		}
-		if c.kind != "rotate" || !temporary && err != invalid {
+		if c.kind != "rotate" || !temporary && err != invalid && err != reportInvalid {
 			return err
 		}
 		r.gate.Lock()
@@ -126,7 +135,8 @@ func (r *admission) failedCandidate(err error) error {
 			return err
 		}
 	} else {
-		if !temporary && err != invalid && err != changed && !(status(err, 403) && errors.Is(err, denied)) {
+		if !temporary && !errors.Is(err, invalid) && err != changed && err != trustFull && err != trustChanged && err != reportInvalid &&
+			!(status(err, 403) && errors.Is(err, denied)) {
 			return err
 		}
 		if err := r.checkFormal(r.current); err != nil {
@@ -144,6 +154,9 @@ func (r *admission) failedCandidate(err error) error {
 	}
 	if v := r.view.Load(); v != nil {
 		r.view.Store(v.withFailedAddition())
+	}
+	if err == trustFull || err == trustChanged || err == reportInvalid || err == changed {
+		r.notify("warning", obj{"error": errorCode(err)})
 	}
 	q := group.Request{Room: r.room, Entry: r.entry, Round: c.name}
 	e := r.l.t.post(r.ctx, "/room/group/abort", q, nil)
@@ -165,11 +178,28 @@ func (r *admission) query(c *candidate, op string, q group.Request, dst any) err
 	q.Entry = r.entry
 	q.Round = c.name
 	send := func() error {
-		if c.end <= ticks() || r.ctx.Err() != nil || !r.trustsCandidate(c) {
+		if c.end <= ticks() || !r.trustsCandidate(c) || !c.preparing(r.current, c.roster) {
+			return changed
+		}
+		if (op == "ready" || op == "publish" || op == "accept") && (!c.built || !c.pinned || c.trustBoxes == nil) {
 			return changed
 		}
 		ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
 		defer cancel()
+		if op == "accept" {
+			if err := r.setCandidateTrust(c); err != nil {
+				return err
+			}
+			if e := r.l.t.core.run(trustCheck, c.round); e != nil {
+				return e
+			}
+			if !r.trustsCandidate(c) {
+				return changed
+			}
+		}
+		if op == "ready" {
+			return r.l.t.post(ctx, "/room/group/"+op, group.ReportRequest{Request: q, TrustBoxes: c.trustBoxes}, dst)
+		}
 		return r.l.t.post(ctx, "/room/group/"+op, q, dst)
 	}
 	e := send()
@@ -263,21 +293,31 @@ func (r *admission) advance(c *candidate) error {
 		c.end = ticks() + 120000
 		roster := make([][][]byte, 0, len(c.roster))
 		for _, m := range c.roster {
-			v, ok := r.authorized(m)
-			if !ok {
-				return changed
-			}
-			roster = append(roster, [][]byte{key(m.Entry), m.Device, v.Hash})
+			hash := c.peers[m.Entry].Hash
 			if m.Entry == r.entry {
-				continue
+				hash = r.l.own.fingerprint()
 			}
-			c.peers[m.Entry] = v
-			if r.links[m.Entry] != nil {
+			roster = append(roster, [][]byte{key(m.Entry), key(m.Account), m.Device, hash})
+			if m.Entry == r.entry || r.links[m.Entry] != nil {
 				continue
 			}
 			c.links[m.Entry] = &link{initiated: bytes.Compare(r.l.own.ID, m.Device) < 0, received: map[int][]byte{}}
 		}
-		if e := core.run(roundStart, c.round, pack(roster)); e != nil {
+		revision := c.revision
+		var base any
+		switch c.kind {
+		case "first", "add":
+			// Joining members cannot see the old round. Existing members
+			// still check the actual base in validateState and validSwitch.
+			revision++
+		case "rotate":
+			base = key(c.base)
+		case "rebuild":
+		default:
+			return invalid
+		}
+		c.scopeHash = r.scopeHash(c.session, revision, roster)
+		if e := core.run(roundStart, c.round, pack(roster), array(c.kind, base, revision)); e != nil {
 			return e
 		}
 		c.started = true
@@ -397,6 +437,9 @@ func (r *admission) advance(c *candidate) error {
 				return invalid
 			}
 		}
+		if !r.trustsCandidate(c) {
+			return changed
+		}
 		b, e := core.call(build, c.round, tags, input)
 		if e != nil {
 			return e
@@ -405,6 +448,29 @@ func (r *admission) advance(c *candidate) error {
 			return invalid
 		}
 		c.built = true
+	}
+	if !c.pinned {
+		// Never hold gate across refreshMu, /sync or vault writes. The
+		// current round continues to renew independently during this step.
+		ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+		_, err := r.pinBuilt(ctx, c)
+		cancel()
+		if err != nil {
+			return err
+		}
+		c.pinned = true
+	}
+	if c.trustBoxes == nil {
+		if err := r.setCandidateTrust(c); err != nil {
+			return err
+		}
+		boxes, e := core.call(trustReady, c.round)
+		if e != nil {
+			return e
+		}
+		if unpack(boxes, &c.trustBoxes) != nil || !validTrustBoxes(c.trustBoxes, len(c.roster)-1, false) {
+			return reportInvalid
+		}
 	}
 	if creator && !c.published {
 		if e := r.query(c, "publish", group.Request{Data: c.welcome}, nil); e != nil {
@@ -422,13 +488,18 @@ func (r *admission) advance(c *candidate) error {
 		return nil
 	}
 	if !c.checked {
-		if e := r.query(c, "readies", empty, &c.tags); e != nil {
+		var inbox group.Readies
+		if e := r.query(c, "readies", empty, &inbox); e != nil {
 			return e
 		}
-		if len(c.tags) != 32*(len(c.roster)-1) {
-			return invalid
+		c.tags = inbox.Data
+		if c.tags == nil || len(c.tags) != 32*(len(c.roster)-1) || !validTrustBoxes(inbox.TrustBoxes, len(c.roster)-1, false) {
+			return reportInvalid
 		}
-		if e := core.run(verifyReady, c.round, c.hash, c.tags); e != nil {
+		if e := core.run(verifyReady, c.round, c.hash, c.tags, pack(inbox.TrustBoxes)); e != nil {
+			if e == invalid {
+				return reportInvalid
+			}
 			return e
 		}
 		c.checked = true
@@ -448,14 +519,20 @@ func (c *candidate) accept(send func() error) error {
 		// this checked candidate while its roster, trust and lifetime hold.
 		return nil
 	}
-	if temporaryRoundError(e) {
+	if uncertainAccept(e) {
 		// An ambiguous first result might already have committed. Even if
 		// this retry is busy, wait for the authenticated ordered decision.
+		c.accepted, c.uncertain = true, true
 		e = send()
 	}
-	if e != nil && !temporaryRoundError(e) {
+	if e != nil && !uncertainAccept(e) {
 		return e
 	}
 	c.accepted = true
 	return nil
+}
+
+func uncertainAccept(err error) bool {
+	var response *serviceError
+	return temporaryRoundError(err) || errors.As(err, &response) && response.status >= 500 && response.status < 600
 }

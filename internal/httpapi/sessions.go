@@ -133,7 +133,11 @@ func (s *Server) roomAction(ctx context.Context, m store.Member, path string, wi
 
 func (t *Tunnel) roomEvents(w http.ResponseWriter, r *http.Request, login string, session context.Context, wire []byte) {
 	s := t.server
-	var q roomAccess
+	var q struct {
+		Room     string `cbor:"room"`
+		Entry    string `cbor:"entry_id"`
+		Platform string `cbor:"platform,omitempty"`
+	}
 	if httprequest.Decode(wire, &q) != nil || !store.ValidRoomID(q.Room) || !store.ValidEntryID(q.Entry) {
 		w.WriteHeader(400)
 		return
@@ -154,7 +158,13 @@ func (t *Tunnel) roomEvents(w http.ResponseWriter, r *http.Request, login string
 	}
 	defer cancel()
 	defer interruptStream(ctx, w)()
-	stream, err := s.groups.Subscribe(ctx, m, q.Room, q.Entry)
+	stream, err := s.groups.Subscribe(
+		ctx,
+		m,
+		q.Room,
+		q.Entry,
+		q.Platform,
+	)
 	if err != nil {
 		w.WriteHeader(409)
 		return

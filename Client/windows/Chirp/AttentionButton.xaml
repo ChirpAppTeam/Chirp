@@ -1,0 +1,30 @@
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <!-- Scoped to the return shortcut and incoming invitations. Accent buttons stay blue. -->
+  <ResourceDictionary.ThemeDictionaries>
+    <ResourceDictionary x:Key="Light">
+      <SolidColorBrush x:Key="ButtonBackground" Color="#FFD54F"/>
+      <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#FFCA28"/>
+      <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#F6BB16"/>
+      <SolidColorBrush x:Key="ButtonForeground" Color="#382800"/>
+      <StaticResource x:Key="ButtonForegroundPointerOver" ResourceKey="ButtonForeground"/>
+      <StaticResource x:Key="ButtonForegroundPressed" ResourceKey="ButtonForeground"/>
+      <StaticResource x:Key="ButtonBorderBrush" ResourceKey="ButtonBackground"/>
+      <StaticResource x:Key="ButtonBorderBrushPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
+      <StaticResource x:Key="ButtonBorderBrushPressed" ResourceKey="ButtonBackgroundPressed"/>
+    </ResourceDictionary>
+    <ResourceDictionary x:Key="Dark">
+      <SolidColorBrush x:Key="ButtonBackground" Color="#FFDB66"/>
+      <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#FFE58F"/>
+      <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#F5C743"/>
+      <SolidColorBrush x:Key="ButtonForeground" Color="#302300"/>
+      <StaticResource x:Key="ButtonForegroundPointerOver" ResourceKey="ButtonForeground"/>
+      <StaticResource x:Key="ButtonForegroundPressed" ResourceKey="ButtonForeground"/>
+      <StaticResource x:Key="ButtonBorderBrush" ResourceKey="ButtonBackground"/>
+      <StaticResource x:Key="ButtonBorderBrushPointerOver" ResourceKey="ButtonBackgroundPointerOver"/>
+      <StaticResource x:Key="ButtonBorderBrushPressed" ResourceKey="ButtonBackgroundPressed"/>
+    </ResourceDictionary>
+    <ResourceDictionary x:Key="HighContrast"/>
+  </ResourceDictionary.ThemeDictionaries>
+</ResourceDictionary>

@@ -203,6 +203,11 @@ func (a *account) replacement() (identityReplacement, error) {
 	return r, nil
 }
 func (a *account) savePending(d *device, approved identityReplacement) error {
+	for _, old := range []*device{a.Active, a.Pending} {
+		if old != nil && (!bytes.Equal(d.Account, old.Account) || !bytes.Equal(d.Root, old.Root) || !bytes.Equal(d.Sync, old.Sync)) {
+			return changed
+		}
+	}
 	if !d.Confirmed || len(d.leaf()) == 0 {
 		return failure("BACKUP_NOT_CONFIRMED")
 	}
@@ -366,6 +371,7 @@ func (v *vault) promote(s site, d *device, name string, remember *bool) error {
 		a := db.slot(s, d.Account)
 		if a.Pending != nil && bytes.Equal(d.ID, a.Pending.ID) {
 			a.Active, a.Pending = a.Pending, nil
+			a.LocalUnverified = nil
 		}
 		if a.Active == nil || !bytes.Equal(a.Active.ID, d.ID) {
 			return changed

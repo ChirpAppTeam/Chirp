@@ -72,3 +72,37 @@ func TestWindowsFileExport(t *testing.T) {
 		t.Fatal("replaced an existing export")
 	}
 }
+
+func TestWindowsTrustNamespace(t *testing.T) {
+	windowsDir := filepath.Join(t.TempDir(), "Windows")
+	old, dir := filepath.Join(windowsDir, "V6"), filepath.Join(windowsDir, "RoomSecurityV1")
+	if profilePaths(old, old) || profilePaths(dir, old) || !profilePaths(dir, dir) {
+		t.Fatal("unguarded storage arguments")
+	}
+	check(t, os.MkdirAll(old, 0700))
+	check(t, os.MkdirAll(dir, 0700))
+	for _, root := range []string{old, dir} {
+		check(t, os.WriteFile(filepath.Join(root, "identities.v6"), []byte("isolated sentinel"), 0600))
+	}
+	app := newApplication(dir, testProtection, func(string, any) {})
+	if app.v == nil || app.v.snapshot().lastIdentity() != nil || filepath.Base(app.v.path) != "identities.room-security-v1" {
+		t.Fatal("read a legacy identity")
+	}
+	s, _ := trustSample()
+	check(t, app.v.remember(s, 1))
+	check(t, app.lock(t.Context()))
+	if !app.v.snapshot().Last.same(s) {
+		t.Fatal("new profile not persisted")
+	}
+	check(t, app.erase(t.Context()))
+	if app.v.snapshot().Last != nil {
+		t.Fatal("current profile not erased")
+	}
+	for _, root := range []string{old, dir} {
+		raw, err := os.ReadFile(filepath.Join(root, "identities.v6"))
+		check(t, err)
+		if string(raw) != "isolated sentinel" {
+			t.Fatal("overwrote legacy test data")
+		}
+	}
+}

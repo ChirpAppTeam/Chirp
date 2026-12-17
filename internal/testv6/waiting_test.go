@@ -2,6 +2,7 @@ package testv6
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -11,10 +12,11 @@ import (
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
 
-func trustResult(peer *occupant, seq uint64, value string) group.ReportResult {
+func eligibilityResult(peer *occupant, seq uint64, value string) group.ReportResult {
 	return group.ReportResult{Peer: peer.entry, Device: peer.d.id, Seq: seq, Result: value}
 }
 
@@ -32,7 +34,7 @@ func TestWaitingHeartbeatExpiry(t *testing.T) {
 	round, _ := establish(t, ps[:1], "", 0)
 	q := fieldsMap{"room": "friends", "voice_profile": group.VoiceProfile}
 	unpackInto(t, d.post("/room/reserve", q, 200), &d.entry)
-	report := roomReport(a.state(), a, d, trustResult(d, 1, "missing"))
+	report := roomReport(a.state(), a, d, eligibilityResult(d, 1, "unavailable"))
 	a.post("/room/group/report", report, 200)
 	d.room("heartbeat", 200)
 	// No stream and no further heartbeat. The real SQL clock, independent
@@ -54,10 +56,11 @@ func TestWaitingHeartbeatExpiry(t *testing.T) {
 	permit(t, a, round)
 }
 
-// Supply a starting roster for tests that isolate rebuild and waiting behavior.
-// Only test fixtures call AdmitRound outside the normal confirmation path.
-func seedFormalRoster(t *testing.T, f *gatewayFixture, ps []*occupant) {
-	t.Helper()
+// A database-only roster does not give a new core the committed history
+// required for a rebuild. Only this negative fixture bypasses confirmation.
+func TestRebuildRequiresPriorRoster(t *testing.T) {
+	f := startGateway(t)
+	ps := enrollRoom(t, f, 3)
 	for _, p := range ps {
 		q := fieldsMap{"room": "friends", "voice_profile": group.VoiceProfile}
 		unpackInto(t, p.post("/room/reserve", q, 200), &p.entry)
@@ -67,6 +70,24 @@ func seedFormalRoster(t *testing.T, f *gatewayFixture, ps []*occupant) {
 		check(t, f.db.AdmitRound(t.Context(), store.DefaultRoomID, roster, time.Now().Add(time.Minute)))
 	}
 	slices.SortFunc(ps, func(a, b *occupant) int { return bytes.Compare(a.raw, b.raw) })
+	for _, p := range ps {
+		p.subscribe()
+		p.enter()
+	}
+	st := ps[0].state()
+	if st.Active != "" || st.CandidateKind != "rebuild" || len(st.Target) != len(ps) {
+		t.Fatal("expected a recovery candidate without an active round")
+	}
+	roster := make([][][]byte, len(ps))
+	for i, p := range ps {
+		roster[i] = [][]byte{p.raw, p.d.account, p.d.id, identity.Hash(p.d.chain[0])}
+	}
+	target := pack("rebuild", nil, st.Revision)
+	for _, p := range ps {
+		p.authorize(ps)
+		p.c.Reject(63, must(hex.DecodeString(st.Candidate)), must(enc.Marshal(roster)), target)
+		p.action("permit", group.Request{Round: st.Candidate}, 403)
+	}
 }
 
 func joinVerifiedCallers(t *testing.T, ps []*occupant) string {
@@ -154,7 +175,117 @@ func requireReleased(t *testing.T, p *occupant) {
 	p.room("heartbeat", 403)
 }
 
-// Keep the same unverified request through two ordinary 60 s rotations.
+// Compare every endpoint's authenticated view. Do not derive progress from
+// the presence, size or sequence of an opaque envelope at the gateway.
+func checkReportRows(t *testing.T, ps []*occupant, round string, revisions []uint64, pending bool) {
+	t.Helper()
+	for i, p := range ps {
+		var view struct {
+			_        struct{} `cbor:",toarray"`
+			Revision uint64
+			Hash     []byte
+			Rows     [][4]any
+		}
+		unpackInto(t, p.c.OK(73, must(hex.DecodeString(round))), &view)
+		if len(view.Rows) != len(ps) || len(view.Hash) != 48 || view.Revision == 0 {
+			t.Fatal("incomplete native report view")
+		}
+		for j, row := range view.Rows {
+			if row[0] != revisions[j] {
+				t.Fatalf("receiver %d row %d revision %v, want %d", i, j, row[0], revisions[j])
+			}
+			if p != ps[j] && pending {
+				if row[1] != nil || row[2] != uint64(0) || row[3] != "pending" {
+					t.Fatal("late or superseded candidate revived a remote report")
+				}
+				continue
+			}
+			if row[1] != uint64(ps[j].verifiedMask(ps)) ||
+				(p == ps[j] && row[3] != "local") ||
+				(p != ps[j] && (row[3] != "fresh" || row[2] == uint64(0))) {
+				t.Fatalf("receiver %d row %d status %v, want authenticated current row", i, j, row[3])
+			}
+		}
+	}
+}
+
+// A permit sends before it reads. In roster order, A sends its challenge,
+// B reads it, B sends the echo on the next pass and A reads it on the third.
+// The previous echo may already have been consumed by the regular renewal.
+func refreshReportRows(t *testing.T, ps []*occupant, round string, revisions []uint64) {
+	t.Helper()
+	for range 3 {
+		for _, p := range ps {
+			permit(t, p, round)
+		}
+	}
+	checkReportRows(t, ps, round, revisions, false)
+}
+
+// Returning to the same two entries after an addition and a removal is a
+// different roster revision. The original pair keys can be reused, but the
+// old report floor, echo window and mailbox must not be.
+func TestReportMembershipBaseline(t *testing.T) {
+	f := startGateway(t)
+	ps := enrollRoom(t, f, 3)
+	ab, c := ps[:2:2], ps[2]
+	old, _ := admitInTurn(t, ab)
+	site := f.instance.Site
+	scope := func(peers []*occupant, round string, revision uint64) {
+		t.Helper()
+		var roster [][][]byte
+		for _, p := range peers {
+			roster = append(roster, [][]byte{p.raw, p.d.account, p.d.id, identity.Hash(p.d.chain[0])})
+		}
+		s := []any{reportProfile, site.SID[:], site.Origin, "friends", peers[0].session}
+		want := identity.Hash(pack("roster", s, revision, roster))
+		for _, p := range peers {
+			var view [3]any
+			unpackInto(t, p.c.OK(73, must(hex.DecodeString(round))), &view)
+			if view[0] != revision || !bytes.Equal(view[1].([]byte), want) {
+				t.Fatal("report belongs to a different roster")
+			}
+		}
+	}
+	scope(ab, old, 3)
+	sas(t, ab[0], ab[1])
+	for _, p := range ab {
+		equal(t, p.c.OK(70, must(hex.DecodeString(old)), binary.BigEndian.AppendUint16(nil, p.verifiedMask(ab))), scalar(2))
+	}
+	refreshReportRows(t, ab, old, []uint64{2, 2})
+	// Removing one local confirmation changes just that sender's report.
+	// Use normal renewal intervals between the fixture's three-pass probes.
+	time.Sleep(time.Second)
+	delete(ab[0].verified, string(ab[1].d.id))
+	raw := must(hex.DecodeString(old))
+	equal(t, ab[0].c.OK(70, raw, binary.BigEndian.AppendUint16(nil, ab[0].verifiedMask(ab))), scalar(3))
+	refreshReportRows(t, ab, old, []uint64{3, 2})
+	scope(ab, old, 3)
+	chat(t, ab, old, 0, []byte("after local removal"), false)
+	time.Sleep(time.Second)
+	sas(t, ab[0], ab[1])
+	equal(t, ab[0].c.OK(70, raw, binary.BigEndian.AppendUint16(nil, ab[0].verifiedMask(ab))), scalar(4))
+	refreshReportRows(t, ab, old, []uint64{4, 2})
+	scope(ab, old, 3)
+	c.reserveAndSubscribe()
+	abc := append(ab, c)
+	three, _ := eligibleAddition(t, abc, 1)
+	scope(abc, three, 4)
+	refreshReportRows(t, abc, three, []uint64{1, 1, 1})
+	c.room("leave", 200)
+	for _, p := range ab {
+		p.remove(c)
+	}
+	restored, _ := establish(t, ab, "", 0)
+	scope(ab, restored, 5)
+	refreshReportRows(t, ab, restored, []uint64{1, 1})
+	for _, p := range ab {
+		p.c.Reject(73, must(hex.DecodeString(old)))
+		p.c.Reject(73, must(hex.DecodeString(three)))
+	}
+}
+
+// Keep the same request awaiting authorization through two ordinary 60 s rotations.
 // ABC join normally. Only the media hop is local to the test driver.
 func TestWaitingAcrossScheduledRotations(t *testing.T) {
 	f := startGateway(t)
@@ -164,7 +295,9 @@ func TestWaitingAcrossScheduledRotations(t *testing.T) {
 		p.audio = 4 // All three are sending and listening throughout.
 	}
 	prepareWaitingVoice(t, abc)
-	round := joinVerifiedCallers(t, abc)
+	round, _ := admitInTurn(t, abc)
+	revisions := []uint64{1, 1, 1}
+	checkReportRows(t, abc, round, revisions, false)
 	// Start on each grant, before any reservation or file work. The last
 	// round is shorter but must also renew through password change and leave.
 	stop := refreshPermits(t, abc, round, 50)
@@ -175,11 +308,11 @@ func TestWaitingAcrossScheduledRotations(t *testing.T) {
 	defer voice.stop()
 	subscribeWaiting(t, d, "")
 	start := time.Now()
-	report := roomReport(initial, a, d, trustResult(d, 1, "missing"))
+	report := roomReport(initial, a, d, eligibilityResult(d, 1, "unavailable"))
 	a.post("/room/group/report", report, 200)
 	original := d.state().Waiting[0]
-	if original.Status != "verification" {
-		t.Fatal("missing pair did not enter verification")
+	if original.Status != "checking" || original.Pairs[0].MemberResult != "unavailable" {
+		t.Fatal("pending refresh did not keep the request in checking")
 	}
 	for n := 1; n <= 2; n++ {
 		subscribeWaiting(t, e, "")
@@ -219,11 +352,39 @@ func TestWaitingAcrossScheduledRotations(t *testing.T) {
 			t.Fatal("ending the other request changed the pending rotation or remaining place")
 		}
 		chat(t, abc, round, 0, []byte("still preparing"), false)
-		round, _ = confirmRound(t, abc, st, func() {
+		// On the first rotation seal near second 49, update the active pair
+		// at second 55 and defer the read until verify_ready. On the second
+		// one update a different pair after all three VERIFY_READY calls.
+		untilSwitch := time.Now().Add(time.Duration(permit(t, a, round).Rotation.NextInMS) * time.Millisecond)
+		time.Sleep(time.Until(untilSwitch.Add(-11 * time.Second)))
+		digest := buildReady(t, abc, st.Candidate)
+		update := func() {
+			sas(t, abc[n-1], abc[n])
+			for _, j := range []int{n - 1, n} {
+				p := abc[j]
+				revisions[j]++
+				m := binary.BigEndian.AppendUint16(nil, p.verifiedMask(abc))
+				equal(t, p.c.OK(70, must(hex.DecodeString(round)), m), scalar(revisions[j]))
+			}
+			refreshReportRows(t, abc, round, revisions)
+		}
+		if n == 1 {
+			time.Sleep(time.Until(untilSwitch.Add(-5 * time.Second)))
+			if a.state().VerifyReady {
+				t.Fatal("rotation opened confirmation early")
+			}
+			update()
+		}
+		round, _ = acceptReady(t, abc, st, digest, func() {
+			if n == 2 {
+				update()
+			}
 			stop()
 			voice.switching.Add(1)
 		})
 		voice.switching.Add(1)
+		checkReportRows(t, abc, round, revisions, true)
+		refreshReportRows(t, abc, round, revisions)
 		minimum := 50
 		if n == 2 {
 			minimum = 2
@@ -262,7 +423,7 @@ func TestWaitingAcrossScheduledRotations(t *testing.T) {
 	subscribeWaiting(t, d, "changed room password")
 	a.post("/room/group/report", report, 403)
 	if row := d.state().Waiting[0]; row.Entry == original.Entry || row.Status != "checking" || row.Pairs[0].MemberResult != "" {
-		t.Fatal("new request inherited the old verification")
+		t.Fatal("new request inherited the old eligibility result")
 	}
 	d.room("leave", 200)
 	requireReleased(t, d)
@@ -282,7 +443,7 @@ func TestFormalDepartureWhileWaiting(t *testing.T) {
 			old := joinVerifiedCallers(t, abc)
 			d.reserveAndSubscribe()
 			st := abc[0].state()
-			report := roomReport(st, abc[0], d, trustResult(d, 1, "missing"))
+			report := roomReport(st, abc[0], d, eligibilityResult(d, 1, "unavailable"))
 			abc[0].post("/room/group/report", report, 200)
 			checkDeparture(t, abc, mode, old, st.Hash)
 			now := d.state()
@@ -291,30 +452,21 @@ func TestFormalDepartureWhileWaiting(t *testing.T) {
 				t.Fatal("waiting request did not follow the surviving formal roster")
 			}
 			abc[0].post("/room/group/report", report, 409)
-			abc[0].post("/room/group/report", roomReport(now, abc[0], d, trustResult(d, 1, "missing")), 200)
-			if d.state().Waiting[0].Status != "verification" {
-				t.Fatal("revised roster cannot resume verification")
+			abc[0].post("/room/group/report", roomReport(now, abc[0], d, eligibilityResult(d, 1, "unavailable")), 200)
+			if row := d.state().Waiting[0]; row.Status != "checking" || row.Pairs[0].MemberResult != "unavailable" {
+				t.Fatal("revised roster cannot resume eligibility checks")
 			}
 		})
 	}
 }
 
-// Start from an already formal roster, as after loss of a coordinator's
-// in-memory round. Only the fixture writes admissions. The rebuild, rotation,
-// content, revocation and subsequent rebuild go through the real gateway.
+// Observe the middle recipient's real stream from the three-person
+// cutover through scheduled rotation, revocation and survivor rebuild.
 func TestFormalRotationWithWaitingEntries(t *testing.T) {
 	f := startGateway(t)
 	ps := enrollRoom(t, f, 5)
 	admin, victim, d, e := ps[0], ps[2], ps[3], ps[4]
 	abc := ps[:3]
-	for i, p := range abc {
-		for _, peer := range abc[i+1:] {
-			sas(t, p, peer)
-		}
-	}
-	seedFormalRoster(t, f, abc)
-	// Observe the actual stream before the native test driver filters
-	// snapshots. Keep only the relative order, never a packet or identity.
 	order := make(chan string, 8)
 	record := func(kind string) {
 		select {
@@ -323,30 +475,27 @@ func TestFormalRotationWithWaitingEntries(t *testing.T) {
 			t.Error("unexpected extra ordered events")
 		}
 	}
-	var last string
-	observe := func(ev group.Event) {
-		switch {
-		case ev.Kind == "switch":
-			last = ev.Round
-			record("commit")
-		case ev.Kind == "chat":
-			if ev.Round != last {
-				record("wrong round")
-			} else {
-				record("chat")
+	for _, p := range abc {
+		var last string
+		p.observe = func(ev group.Event) {
+			if last == "" && !(ev.Kind == "switch" && len(ev.Target) == 3 && ev.Target[1] == p.entry) {
+				return
+			}
+			switch ev.Kind {
+			case "switch":
+				last = ev.Round
+				record("commit")
+			case "chat":
+				if ev.Round != last {
+					record("wrong round")
+				} else {
+					record("chat")
+				}
 			}
 		}
 	}
-	for i, p := range abc {
-		if i == 1 {
-			p.subscribeObserving(observe)
-		} else {
-			p.subscribe()
-		}
-		p.enter()
-	}
+	old := joinVerifiedCallers(t, abc)
 	a := abc[0]
-	old, _ := establish(t, abc, "", 3)
 	before := a.state()
 	stop := refreshPermits(t, abc, old, 50)
 	defer stop()
@@ -356,17 +505,17 @@ func TestFormalRotationWithWaitingEntries(t *testing.T) {
 	// Synthetic reports exercise coordination only. Neither applicant
 	// receives a native channel, a permit, or the other's details.
 	d.post(path, roomReport(before, d, d,
-		trustResult(abc[0], 1, "unavailable"),
-		trustResult(abc[1], 1, "trusted"),
-		trustResult(abc[2], 1, "trusted"),
+		eligibilityResult(abc[0], 1, "unavailable"),
+		eligibilityResult(abc[1], 1, "eligible"),
+		eligibilityResult(abc[2], 1, "eligible"),
 	), 200)
 	for _, p := range abc[1:] {
-		p.post(path, roomReport(before, p, d, trustResult(d, 2, "missing")), 200)
-		p.post(path, roomReport(before, p, d, trustResult(d, 1, "trusted")), 200)
+		p.post(path, roomReport(before, p, d, eligibilityResult(d, 2, "unavailable")), 200)
+		p.post(path, roomReport(before, p, d, eligibilityResult(d, 1, "eligible")), 200)
 	}
 	row := d.state().Waiting[0]
-	if row.Status != "verification" || len(row.Pairs) != 3 || row.Pairs[0].MemberResult != "" ||
-		row.Pairs[1].MemberResult != "missing" || row.Pairs[2].MemberResult != "missing" {
+	if row.Status != "checking" || len(row.Pairs) != 3 || row.Pairs[0].MemberResult != "" ||
+		row.Pairs[1].MemberResult != "unavailable" || row.Pairs[2].MemberResult != "unavailable" {
 		t.Fatal("one silent member masked another pair, or an old report won")
 	}
 	for i, p := range abc {
@@ -378,8 +527,8 @@ func TestFormalRotationWithWaitingEntries(t *testing.T) {
 	}
 	var results []group.ReportResult
 	for _, p := range abc {
-		p.post(path, roomReport(before, p, e, trustResult(e, 1, "trusted")), 200)
-		results = append(results, trustResult(p, 1, "trusted"))
+		p.post(path, roomReport(before, p, e, eligibilityResult(e, 1, "eligible")), 200)
+		results = append(results, eligibilityResult(p, 1, "eligible"))
 	}
 	queued := roomReport(before, e, e, results...)
 	e.post(path, queued, 200)

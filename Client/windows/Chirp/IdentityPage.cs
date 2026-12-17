@@ -67,7 +67,7 @@ public sealed partial class MainPage
         var connect = link.StartsWith("chirp://connect?", StringComparison.Ordinal);
         LinkNotice.Message = connect ?
             (Online ? T("收到连接码。切换服务器前请先退出登录。", "Server connection code received. Sign out first to switch servers.") : T("收到服务器连接码", "Server connection code received")) :
-            (Online ? T("收到设备核验链接", "Device verification link received") : T("收到核验链接。请先登录对应的服务器。", "Verification link received. Sign in to the corresponding server first."));
+            (Online ? T("收到设备配对链接", "Device pairing link received") : T("收到配对链接。请先登录对应的服务器。", "Pairing link received. Sign in to the corresponding server first."));
         var action = connect ? T("填入连接码", "Fill in code") : T("查看", "Review");
         if (connect && !Online && state["site"] != null)
             LinkNotice.Message = T("收到新的服务器连接码。填入后将返回连接页。", "New server connection code received. Filling it in takes you back to the connection page.");
@@ -79,7 +79,7 @@ public sealed partial class MainPage
             LinkNotice.ActionButton = null;
             if (link == "") return;
             if (connect) await AtAccess(() => ImportSiteCode(link));
-            else await InspectPeer(link);
+            else await InspectPairingCode(link);
         }) : null;
         if (LinkNotice.ActionButton is Button button) Identify(button, "ReviewLink");
         LinkNotice.IsOpen = true;
@@ -535,15 +535,18 @@ public sealed partial class MainPage
     private StackPanel DeviceIdentity(JsonNode row)
     {
         var panel = DeviceFields(row);
-        panel.Children.Insert(0, Line(Heading(MemberName(row), 17), Portrait(row, 44)));
+        if (row.Str("trust") is "seen" or "verified" or "newDevice")
+            panel.Children.Insert(0, Secondary(DeviceDescription(row)));
+        var name = Heading(MemberName(row), 17);
+        panel.Children.Insert(0, Line(row["platform"] == null ? name : WithActions(name, PlatformBadge(row), 200), Portrait(row, 44)));
         return panel;
     }
-    private StackPanel DeviceFields(JsonNode row)
+    private StackPanel DeviceFields(JsonNode row, bool includeFingerprint = true)
     {
         var panel = Stack(CodeField(T("账号编号", "Account ID"), row.Str("account")));
         var id = row.Str("device") == "" ? row.Str("id") : row.Str("device");
         if (id.Length != 0) panel.Children.Add(CodeField(T("设备编号", "Device ID"), id));
-        panel.Children.Add(CodeField(T("设备指纹", "Device fingerprint"), row.Str("fingerprint")));
+        if (includeFingerprint) panel.Children.Add(CodeField(T("设备指纹", "Device fingerprint"), row.Str("fingerprint")));
         if (row.Str("request").Length != 0) panel.Children.Add(CodeField(T("申请编号", "Request ID"), row.Str("request")));
         return panel;
     }

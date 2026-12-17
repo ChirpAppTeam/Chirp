@@ -16,18 +16,38 @@ import (
 
 type roomTest struct {
 	*admission
-	chat chan obj
+	chat, changes chan obj
 }
 
 func enterTest(t *testing.T, l *login) *roomTest {
+	t.Helper()
+	return enterRoomTest(t, l, "friends", "")
+}
+
+func enterRoomTest(t *testing.T, l *login, room, password string) *roomTest {
+	t.Helper()
+	return enterWithMedia(
+		t,
+		l,
+		room,
+		password,
+		nil,
+	)
+}
+
+func enterWithMedia(t *testing.T, l *login, room, password string, media roomMedia) *roomTest {
+	t.Helper()
 	ctx := t.Context()
 	check(t, l.refresh(ctx))
-	_, e := l.preflight(ctx, "friends", "", false)
+	_, e := l.preflight(ctx, room, password, false)
 	check(t, e)
-	entry, e := l.preflight(ctx, "friends", "", true)
+	entry, e := l.preflight(ctx, room, password, true)
 	check(t, e)
-	out := &roomTest{chat: make(chan obj, 20)}
-	out.admission = l.admission("friends", entry, nil, func(kind string, v any) {
+	out := &roomTest{chat: make(chan obj, 20), changes: make(chan obj, 20)}
+	out.admission = l.admission(room, entry, media, func(kind string, v any) {
+		if kind == "securityChanged" {
+			out.changes <- v.(obj)
+		}
 		if kind == "chat" {
 			select {
 			case out.chat <- v.(obj):
@@ -54,9 +74,9 @@ func (r *roomTest) wait(t *testing.T, condition func(obj) bool) obj {
 		}
 		select {
 		case <-r.ctx.Done():
-			t.Fatalf("room %s: %v, state %s, candidate %v", r.l.user.Name, context.Cause(r.ctx), view["status"], view["candidate"])
+			t.Fatalf("room %s: %v, state %s", r.l.user.Name, context.Cause(r.ctx), view["status"])
 		case <-limit:
-			t.Fatalf("room timeout: %v, %v, %v", r.l.user.Name, view["status"], view["candidate"])
+			t.Fatalf("room timeout: %v, %v", r.l.user.Name, view["status"])
 		case <-time.After(15 * time.Millisecond):
 		}
 	}
@@ -83,6 +103,7 @@ func TestRoomLifecycle(t *testing.T) {
 	b, _ := f.register(t, "Birch", a)
 	c, _ := f.register(t, "Cherry", a)
 	verifyFriends(t, a, b)
+	verifyFriends(t, a, c)
 	x := enterTest(t, a)
 	first := x.liveRound(t, 1)
 	check(t, x.sendMessage(ctx, first, chatText, []byte("before")))
@@ -95,16 +116,25 @@ func TestRoomLifecycle(t *testing.T) {
 	if e := x.sendMessage(ctx, first, chatText, []byte("stale")); !errors.Is(e, noPermit) {
 		t.Fatal("stale send")
 	}
+	wait, resume := holdReport(t, c)
 	z := enterTest(t, c)
-	z.wait(t, func(v obj) bool { return v["status"] == "verification" })
+	wait()
+	if z.viewData()["ready"] == true || z.sendMessage(ctx, second, chatText, []byte("early")) == nil {
+		t.Fatal("waiting entry received permission")
+	}
 	check(t, x.sendMessage(ctx, second, chatText, []byte("仍可交谈")))
 	x.message(t, "仍可交谈", 1)
 	y.message(t, "仍可交谈", 1)
-	verifyFriends(t, a, c)
-	verifyFriends(t, b, c)
+	resume()
 	third := z.liveRound(t, 3)
 	if third != x.liveRound(t, 3) || third != y.liveRound(t, 3) {
 		t.Fatal("addition failed")
+	}
+	for _, r := range []*roomTest{x, y, z} {
+		r.expectSecurity(t, "limited", 2, 3)
+		if r != z {
+			r.expectChange(t, 1, "verified", "limited", 2, 3)
+		}
 	}
 	check(t, z.sendMessage(ctx, third, chatText, []byte("joined")))
 	for _, p := range []*roomTest{x, y, z} {
@@ -115,10 +145,88 @@ func TestRoomLifecycle(t *testing.T) {
 	if fourth == third || y.liveRound(t, 2) != fourth {
 		t.Fatal("rebuild")
 	}
+	for _, r := range []*roomTest{x, y} {
+		r.expectSecurity(t, "verified", 1, 1)
+		r.expectChange(t, 2, "limited", "verified", 1, 1)
+	}
 	check(t, y.leave(ctx))
 	x.liveRound(t, 1)
+	x.expectSecurity(t, "solo", 0, 0)
+	for _, r := range []*roomTest{x, y, z} {
+		r.noChange(t)
+	}
 	check(t, x.leave(ctx))
 }
+
+func TestWindowsPasswordRoomTargets(t *testing.T) {
+	ctx := t.Context()
+	f := gateway(t)
+	a, _ := f.register(t, "Pine", nil)
+	b, _ := f.register(t, "Maple", a)
+	c, _ := f.register(t, "Spruce", a)
+	create, err := a.prepare(ctx, "room/create", obj{"name": "Forest"})
+	check(t, err)
+	check(t, a.commit(ctx, create))
+	panel, err := a.admin(ctx)
+	check(t, err)
+	var room string
+	for _, row := range panel["rooms"].([]obj) {
+		if row["name"] == "Forest" {
+			room = row["room"].(string)
+		}
+	}
+	if room == "" || room == "friends" {
+		t.Fatal("expected a separate room")
+	}
+	const password = "synthetic-forest-passphrase"
+	set, err := a.prepare(ctx, "room/password", obj{"room": room, "password": password})
+	check(t, err)
+	check(t, a.commit(ctx, set))
+	if _, err := b.preflight(ctx, room, "wrong-passphrase", false); errorCode(err) != "DENIED" {
+		t.Fatal("wrong password did not fail at preflight", err)
+	}
+
+	x := enterRoomTest(t, a, room, password)
+	previous := x.liveRound(t, 1)
+	y := enterRoomTest(t, b, room, password)
+	confirmed := func(done int, peers ...*roomTest) {
+		t.Helper()
+		n := len(peers)
+		round := x.liveRound(t, n)
+		if round == previous {
+			t.Fatal("reused the previous round after membership change")
+		}
+		previous = round
+		for _, p := range peers {
+			if p.liveRound(t, n) != round {
+				t.Fatal("different rounds in the password room")
+			}
+			p.expectSecurity(t, "limited", done, n*(n-1)/2)
+			p.noChange(t)
+		}
+	}
+	confirmed(0, x, y)
+	z := enterRoomTest(t, c, room, password)
+	confirmed(0, x, y, z)
+	check(t, z.sendMessage(ctx, previous, chatText, []byte("forest")))
+	for _, p := range []*roomTest{x, y, z} {
+		p.message(t, "forest", 2)
+	}
+	left, right := sasClient(t, x), sasClient(t, z)
+	l, r := beginRoomSAS(t, left, right)
+	finishRoomSAS(t, left, right, l, r)
+	for _, p := range []*roomTest{x, y, z} {
+		p.expectSecurity(t, "limited", 1, 3)
+	}
+	check(t, z.leave(ctx))
+	confirmed(0, x, y)
+	rejoined := enterRoomTest(t, c, room, password)
+	if rejoined.entry == z.entry {
+		t.Fatal("reused an old entry")
+	}
+	confirmed(1, x, y, rejoined)
+}
+
 func TestGroupBoundaries(t *testing.T) {
 	self := store.Place{Account: hx(id()), Entry: hx(id()), Device: id(), Admitted: true}
 	d := &device{Account: key(self.Account), ID: self.Device}
@@ -190,14 +298,14 @@ func TestActiveRoundPinsVerifiedBundle(t *testing.T) {
 	self := store.Place{Entry: hx(id()), Account: hx(l.own.Account), Device: l.own.ID}
 	peerID := id()
 	other := store.Place{Entry: hx(id()), Account: hx(id()), Device: peerID}
-	own := peer{friend: friend{Account: l.own.Account, ID: l.own.ID}}
-	expected := peer{friend: friend{ID: peerID, Account: key(other.Account), Hash: digest(id()), Root: id()}, bundle: id()}
+	own := peer{friend: friend{Account: l.own.Account, ID: l.own.ID, Hash: l.own.fingerprint()}, bundle: l.own.bundle()}
+	expected := peer{friend: friend{ID: peerID, Account: key(other.Account), Hash: digest(id()), Root: make([]byte, 2592)}, bundle: id()}
 	pins := map[string]peer{other.Entry: expected}
 	r := &admission{l: l, entry: self.Entry, ctx: t.Context()}
 	members := []store.Place{self, other}
 	install := func(p peer) {
 		l.install(&directory{until: ticks() + 30000, wall: nowMS() + 30000,
-			peers: map[string]peer{hx(self.Device): own, hx(peerID): p}, friends: []friend{p.friend}})
+			peers: map[string]peer{hx(self.Device): own, hx(peerID): p}, book: trustBook{devices: map[string]trustRecord{hx(peerID): pinOf(p.friend, verifiedDevice)}, roots: map[string][]byte{other.Account: digest(p.Root)}}})
 	}
 	install(expected)
 	if !r.trustsRoster(members, pins) {

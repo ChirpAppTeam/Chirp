@@ -11,6 +11,7 @@ namespace Chirp;
 internal sealed partial class ActionDialog : ContentDialog
 {
     internal bool StretchCloseButton { get; set; }
+    internal bool StretchTitle { get; set; }
 
     protected override void OnApplyTemplate()
     {
@@ -23,6 +24,11 @@ internal sealed partial class ActionDialog : ContentDialog
                 state.Setters.Clear();
         }
         base.OnApplyTemplate();
+
+        // The stock title sizes to its text. A two-column header needs
+        // the full dialog width for the clock and window actions.
+        if (StretchTitle && GetTemplateChild("Title") is ContentControl title)
+            title.HorizontalAlignment = title.HorizontalContentAlignment = HorizontalAlignment.Stretch;
 
         // A single acknowledgement can use the whole command row, while
         // keeping the native Close button's keyboard and dismissal behavior.
@@ -63,12 +69,11 @@ internal static class Dialogs
     private static long generation;
     public static ActionDialog Box(XamlRoot root, string title, FrameworkElement content, string close, string primary = "",
         bool defaultPrimary = true, double minWidth = DefaultMinWidth, bool danger = false, SelectorBar? tabs = null,
-        double preferredHeight = 0, Action<double>? fitContent = null, bool showMute = true)
+        double preferredHeight = 0, Action<double>? fitContent = null, bool compactPadding = false)
     {
         var notice = new InfoBar { IsOpen = false, IsClosable = true };
         var layout = new Grid();
         layout.RowDefinitions.Add(new RowDefinition());
-        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         var scroll = new ScrollViewer
         {
@@ -94,19 +99,15 @@ internal static class Dialogs
         {
             layout.MinWidth = Math.Min(minWidth, Math.Max(0, sender.Size.Width - 120));
             // Leave clear space for the system caption buttons above a centered dialog.
-            viewport.MaxHeight = Math.Max(100, sender.Size.Height - 244);
+            // The content and command rows each use ContentDialogPadding on both sides.
+            var reserved = !compactPadding ? 244 : close.Length == 0 && primary.Length == 0 ? 164 : 190;
+            viewport.MaxHeight = Math.Max(100, sender.Size.Height - reserved);
             if (preferredHeight > 0) viewport.Height = Math.Min(viewport.MaxHeight, preferredHeight);
             fitContent?.Invoke(preferredHeight > 0 ? viewport.Height : viewport.MaxHeight);
         }
         Fit(root, null);
         layout.Children.Add(viewport);
-        if (showMute && App.Page is { } active && active.XamlRoot == root && active.DialogMute() is { } mute)
-        {
-            mute.Margin = new Thickness(3, 8, 3, 0);
-            Grid.SetRow(mute, 1);
-            layout.Children.Add(mute);
-        }
-        Grid.SetRow(notice, 2);
+        Grid.SetRow(notice, 1);
         layout.Children.Add(notice);
         var defaultBtn = primary.Length == 0 ? ContentDialogButton.None :
             defaultPrimary ? ContentDialogButton.Primary : ContentDialogButton.Close;
@@ -118,6 +119,11 @@ internal static class Dialogs
             SecondaryButtonStyle = (Style)Application.Current.Resources["ChirpDialogButton"],
             CloseButtonText = close, PrimaryButtonText = primary, DefaultButton = defaultBtn
         };
+        if (compactPadding)
+        {
+            box.Resources["ContentDialogPadding"] = new Thickness(24, 12, 24, 12);
+            box.Resources["ContentDialogTitleMargin"] = new Thickness(0, 0, 0, 6);
+        }
         if (root.Content is FrameworkElement owner) box.RequestedTheme = owner.RequestedTheme;
         if (App.Page is { } page && page.XamlRoot == root) box.Language = page.Language;
         long stamp = generation;
