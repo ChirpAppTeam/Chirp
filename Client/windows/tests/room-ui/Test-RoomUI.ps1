@@ -342,17 +342,17 @@ try {
 
     Invoke-Scenario both
     Invoke-Scenario contacts
-    Wait-Element FriendsSearch
+    Wait-Element ContactDirectory
+    Assert-Absent FriendsSearch
+    Assert-Absent '成员目录'
     Assert-Absent VerifyFriend
     Assert-Absent ShowMyCode
     Assert-Absent ViewVerifications
     Assert-Absent ReviewInvitation
     Save-Evidence friends
-    Invoke-Scenario members
-    Wait-Element Robin
-    Assert-Absent '邀请核验'
     Invoke-Scenario blacklist
     Wait-Element '黑名单为空'
+    Assert-Absent FriendsSearch
     Assert-Absent ReviewInvitation
     Assert-Absent ManageTrust
     Invoke-Scenario blockedDevices
@@ -381,7 +381,7 @@ try {
     }
     Invoke-Scenario password
     Invoke-Ui click Room_test --right | Out-Null
-    Wait-Element EnterRoom_test
+    Invoke-Ui wait-for EnterRoom_test -p Name --value '加入房间' -t 3500 | Out-Null
     Save-Evidence room-menu
     Invoke-Control EnterRoom_test
     Wait-Element RoomPassword
@@ -430,7 +430,7 @@ try {
     Invoke-Control CloseButton
     Assert-Absent ProgressLevel
     Invoke-Scenario contacts
-    Wait-Element FriendsSearch
+    Wait-Element ContactDirectory
     Assert-Absent FriendsRooms
     Test-ReturnCall Blue
     Invoke-Control ReturnCall
@@ -747,7 +747,9 @@ public static class RoomProbe {
     Test-ReturnCall Yellow 'Return to room'
     Save-Evidence return-compact
     Invoke-Scenario wide
-    Wait-Element FriendsSearch
+    Wait-Element FriendsCategoryTab0
+    Wait-Element FriendsCategoryTab1 'Blacklist'
+    Assert-Absent FriendsCategoryTab2
     Test-ReturnCall Yellow 'Return to room'
     Invoke-Scenario verified
     Test-ReturnCall Blue 'Return to room'

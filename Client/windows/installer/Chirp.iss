@@ -78,6 +78,35 @@ Type: dirifempty; Name: "{localappdata}\{#AppDataPublisher}\Windows"
 Type: dirifempty; Name: "{localappdata}\{#AppDataPublisher}"
 
 [Code]
+var
+  UpgradingChirp: Boolean;
+
+{ Replacing the uninstall log would strand components from the old SDK.
+  Only retire unchanged copies after the new files have been installed. }
+procedure RemoveRetiredSdkFile(const Name, Digest: String);
+var
+  Path: String;
+begin
+  Path := ExpandConstant('{app}\') + Name;
+  if not FileExists(Path) then Exit;
+  try
+    if CompareText(GetSHA256OfFile(Path), Digest) = 0 then
+      if not DeleteFile(Path) then Log('Could not remove old SDK file: ' + Name);
+  except
+    Log('Could not verify old SDK file: ' + Name);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    UpgradingChirp := FileExists(ExpandConstant('{app}\Chirp.exe')) and
+                      FileExists(ExpandConstant('{app}\Chirp.dll'));
+  if (CurStep = ssPostInstall) and UpgradingChirp then begin
+#include ChirpRetiredSdk
+  end;
+end;
+
 function NoFileIcon(const Extension: String): Boolean;
 begin
   Result := not RegValueExists(HKCR, Extension + '\DefaultIcon', '');

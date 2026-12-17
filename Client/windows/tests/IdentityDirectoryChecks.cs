@@ -89,11 +89,10 @@ internal static class IdentityDirectoryChecks
                 {"account":"v","id":"d4","fingerprint":"fourth","name":"Different","label":"Robin","platform":"ios"}]}
             """)!;
         var devices = directory.Rows("friends");
-        var groups = IdentityDirectory.Friends(devices, "");
-        Check(groups.Length == 2 && groups[0].Devices.Length == 3 && groups[1].Devices.Single().Str("id") == "d4",
+        var groups = IdentityDirectory.Friends(devices);
+        Check(groups.Length == 2 && groups[0].Devices.Select(d => d.Str("id")).SequenceEqual(["d1", "d2", "d3"]) &&
+            groups[1].Devices.Single().Str("id") == "d4",
             "different accounts with the same label merged or repeated platforms dropped");
-        foreach (var search in new[] { "second", "安卓", "Android", "Mac", "Site" })
-            Check(IdentityDirectory.Friends(devices, search).Single().Devices.Length == 3, "lost siblings when searching " + search);
         var candidate = JsonNode.Parse("""{"account":"u","name":"Site","device":"new","fingerprint":"different","trust":"newDevice","platform":"windows"}""")!;
         Check(IdentityDirectory.VerificationLabel(null, candidate) == "Site" &&
             IdentityDirectory.VerificationLabel(directory, candidate) == "Robin" && IdentityDirectory.PrivateLabel(candidate) == "",

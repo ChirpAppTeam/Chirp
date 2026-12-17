@@ -37,9 +37,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
         & (Join-Path $PSScriptRoot 'Stage-Runtime.ps1') -Payload $payload
         $directories = Join-Path $stage 'directories.iss'
-        python -X utf8 (Join-Path $PSScriptRoot 'Check-Payload.py') $payload --dirs $directories
+        $retiredSdk = Join-Path $stage 'retired-sdk.iss'
+        python -X utf8 (Join-Path $PSScriptRoot 'Check-Payload.py') $payload --dirs $directories --retired-sdk $retiredSdk
         if ($LASTEXITCODE -ne 0) { throw 'Invalid native x64 release payload.' }
-        & $compiler /Qp "/O$stage" "/DChirpSourceDir=$payload" "/DChirpDirectories=$directories" $scriptFile
+        & $compiler /Qp "/O$stage" "/DChirpSourceDir=$payload" "/DChirpDirectories=$directories" "/DChirpRetiredSdk=$retiredSdk" $scriptFile
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)" }
         $installers = @(Get-ChildItem -LiteralPath $stage -File -Filter 'Chirp-Windows-*-x64-Setup.exe')
         if ($installers.Count -ne 1) { throw 'Expected one Windows installer' }

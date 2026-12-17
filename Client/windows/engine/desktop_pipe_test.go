@@ -25,6 +25,7 @@ func TestDesktopPipe(t *testing.T) {
 	}
 	g := gateway(t)
 	first := activeApp(t, g, nil, "北海")
+	invoke(t, first, "profile", arguments{Action: "avatar/set", Data: portraitPNG(t, 150)})
 	invoke(t, first, "setLaunch", arguments{Enabled: true})
 	invoke(t, first, "shutdown", arguments{})
 	e := testApplication(t, g)

@@ -23,7 +23,9 @@ if ((Test-Path -LiteralPath "$headers/ucrt/stdlib.h") -and (Test-Path -LiteralPa
 }
 
 $versionFile = Join-Path $Output 'rnnoise.build'
-if ((Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $versionFile) -and [IO.File]::ReadAllText($versionFile) -eq ($stamp -join ':')) { return }
+if ((Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $versionFile) -and
+    (Test-Path -LiteralPath "$package/COPYING") -and (Test-Path -LiteralPath "$package/Sources/CRNNoise/denoise.c") -and
+    [IO.File]::ReadAllText($versionFile) -eq ($stamp -join ':')) { return }
 python -X utf8 $prepare --output $package
 if (!(Get-Command cl.exe -ErrorAction SilentlyContinue) -or ($env:VSCMD_ARG_TGT_ARCH -and $env:VSCMD_ARG_TGT_ARCH -ne 'x64')) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'

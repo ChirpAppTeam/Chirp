@@ -17,7 +17,7 @@ import (
 var systemVersion string // Numeric Windows release only, initialized before logging starts.
 
 func logEnvironment() obj {
-	info := obj{"platform": runtime.GOOS, "app_version": "2026.12.17", "app_build": 6, "protocol": 6, "profile": httpapi.ApplicationProfile}
+	info := obj{"platform": runtime.GOOS, "app_version": "2026.12.18", "app_build": 2, "protocol": 6, "profile": httpapi.ApplicationProfile}
 	if systemVersion != "" {
 		info["os_version"] = systemVersion
 	}

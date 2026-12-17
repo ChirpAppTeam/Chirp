@@ -67,7 +67,7 @@ public sealed partial class MainPage
             {"rooms":[{"room":"test","name":"Twilight","capacity":10,"members":[{"name":"Finch"},{"name":"Robin"}]}],
              "invitations":[]}
             """);
-        directory = JsonNode.Parse("""{"friends":[],"members":[{"account":"demo-c","name":"Robin"}]}""");
+        directory = JsonNode.Parse("""{"friends":[],"blacklist":[]}""");
         resolvedInput = "mic";
         audio.Encoded += Transmit;
         audio.Failed += AudioFailed;
@@ -180,8 +180,7 @@ public sealed partial class MainPage
                             throw new Exception("Stopping playback should leave a warning without a second mic button");
                         break;
                     case "contacts": Navigate("friends"); contactCategory!.SelectedIndex = 0; break;
-                    case "members": Navigate("friends"); contactCategory!.SelectedIndex = 1; break;
-                    case "blacklist": Navigate("friends"); contactCategory!.SelectedIndex = 2; break;
+                    case "blacklist": Navigate("friends"); contactCategory!.SelectedIndex = 1; break;
                     case "blockedDevices":
                         directory!["blacklist"] = new JsonArray(
                             FixtureRow(new {account="demo-d", id="device-d", fingerprint="D-DEMO", name="Sparrow", banned=false, revoked=true}),

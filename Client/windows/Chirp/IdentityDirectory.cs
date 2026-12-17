@@ -22,10 +22,8 @@ internal static class IdentityDirectory
             .Any(k => item.Str(k).Contains(term, StringComparison.CurrentCultureIgnoreCase)) ||
         item.Str("platform") == "android" && "安卓".Contains(term, StringComparison.Ordinal);
 
-    // Search after grouping so a fingerprint match still opens the whole account.
-    internal static FriendAccount[] Friends(IEnumerable<JsonNode> rows, string term) =>
+    internal static FriendAccount[] Friends(IEnumerable<JsonNode> rows) =>
         rows.GroupBy(d => d.Str("account"), StringComparer.Ordinal)
-            .Where(g => g.Any(d => Matches(d, term)))
             .Select(g => g.OrderByDescending(d => d.Bool("authorized"))
                 .ThenBy(d => d.Str("platform"), StringComparer.Ordinal).ThenBy(d => d.Str("id"), StringComparer.Ordinal).ToArray())
             .Select(devices => new FriendAccount(devices[0], devices))

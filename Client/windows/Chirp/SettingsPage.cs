@@ -16,7 +16,7 @@ public sealed partial class MainPage
         lobbyPage = peoplePage = adminPage = null;
         adminRosters.Clear();
         roomList = contacts = adminList = null;
-        roomQuery = friendQuery = adminQuery = null;
+        roomQuery = adminQuery = null;
         roomCount = contactCount = null;
         contactIllustration = null;
         roomDetail = summaryHost = devicesHost = null;

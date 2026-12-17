@@ -8,7 +8,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -107,7 +106,7 @@ func (t *tunnel) signIn(ctx context.Context, v *vault, d *device, cond loginCond
 	if e = ctx.Err(); e != nil {
 		return nil, e
 	}
-	if e = v.promote(t.site, d, l.profile(hx(d.Account)).DisplayName, cond.remember); e != nil {
+	if e = v.promote(t.site, d, l.profile(hx(d.Account)), cond.remember); e != nil {
 		return nil, e
 	}
 	l.own = v.snapshot().Accounts[t.site.slot(d.Account)].Active
@@ -290,27 +289,13 @@ func (l *login) friendsView() obj {
 			"authorized": ok && f.same(p.friend) && d.verified(p),
 		})
 	}
-	members := []obj{}
-	if ps := l.profiles.Load(); ps != nil {
-		for id, p := range *ps {
-			if id != hx(l.own.Account) {
-				members = append(members, obj{"account": id, "name": p.DisplayName, "avatar": p.AvatarRevision})
-			}
-		}
-	}
-	slices.SortFunc(members, func(a, b obj) int {
-		if a["name"] == b["name"] {
-			return strings.Compare(a["account"].(string), b["account"].(string))
-		}
-		return strings.Compare(a["name"].(string), b["name"].(string))
-	})
 	blacklist := make([]obj, 0, len(d.blocked))
 	for _, id := range slices.Sorted(maps.Keys(d.blocked)) {
 		p := d.blocked[id]
 		blacklist = append(blacklist, obj{"account": p.account, "id": id, "fingerprint": p.fingerprint,
 			"name": l.profile(p.account).DisplayName, "banned": p.banned, "revoked": p.revoked})
 	}
-	return obj{"used": d.book.used, "limit": trustLimit, "friends": friends, "members": members, "blacklist": blacklist,
+	return obj{"used": d.book.used, "limit": trustLimit, "friends": friends, "blacklist": blacklist,
 		"sequence": sequence, "deadline": min(d.until, ticks()+d.remaining())}
 }
 func (l *login) watch(onUpdate func(string, any)) {

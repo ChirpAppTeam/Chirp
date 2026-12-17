@@ -94,7 +94,7 @@ func (d *database) slot(s site, a []byte) *account {
 	}
 	return d.Accounts[k]
 }
-func (d *database) choices(s site) []obj {
+func (d *database) choices(s site, showAvatar bool) []obj {
 	var keys []string
 	for k := range d.Accounts {
 		keys = append(keys, k)
@@ -109,8 +109,12 @@ func (d *database) choices(s site) []obj {
 			}
 			row := item.summary()
 			row["pending"] = item == a.Pending
-			row["selected"] = item == a.Active && d.Launch != nil && d.Launch.Slot == k && d.Launch.Device == hx(item.ID)
-			row["restore"] = row["selected"] == true && d.Launch.Enabled
+			selected := item == a.Active && d.Launch.matches(k, hx(item.ID))
+			row["selected"] = selected
+			row["restore"] = selected && d.Launch.Enabled
+			if showAvatar && selected {
+				d.Launch.showAvatar(row)
+			}
 			rows = append(rows, row)
 		}
 	}
@@ -380,6 +384,9 @@ func (v *vault) wipe() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.db != nil {
+		if c := v.db.Launch; c != nil && c.Avatar != nil {
+			clear(c.Avatar.PNG)
+		}
 		for _, a := range v.db.Accounts {
 			a.Active.wipe()
 			a.Pending.wipe()

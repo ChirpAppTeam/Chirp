@@ -43,6 +43,8 @@ def check_build():
     require(project.findtext(".//WindowsPackageType") == "None" and
             project.findtext(".//WindowsAppSDKSelfContained") == "true" and
             project.findtext(".//SelfContained") == "true", "Expected a self-contained desktop executable")
+    require(project.findtext(".//PublishTrimmed") == "false",
+            "Keep .NET untrimmed for protocol JSON and localized errors")
     require(launch["profiles"]["Chirp"]["commandName"] == "Project" and
             "DISABLE_XAML_GENERATED_MAIN" in project.findtext(".//DefineConstants") and
             "static int Main(" in read(APP / "Program.cs"), "Incorrect standalone launch entry point")

@@ -80,7 +80,10 @@ static async Task ExerciseProtocol()
     var account = start["lastLogin"] ?? throw new InvalidDataException();
     Expect(order.Advance(start) && start.Bool("restore") && start["me"] == null &&
         start["clock"].Str("status") == "ready", "cold state");
+    Expect(PngFrames.Single(account.Data("savedAvatar")), "offline sign-in portrait");
     var signedIn = await pipe.Send("resumeSaved", account.Selector(enabled: true)) ?? throw new InvalidDataException();
+    Expect(signedIn["lastLogin"] == null && signedIn.Rows("accounts").All(p => p["savedAvatar"] == null),
+        "offline portrait escaped into online state");
     var me = signedIn["me"];
     Expect(order.Advance(signedIn) && me.Bool("admin") && me.Str("id") == account.Str("id") &&
         me.Str("name") == "北海" && me.Str("fingerprint") == account.Str("fingerprint"), "idle login");

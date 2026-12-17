@@ -8,7 +8,6 @@ namespace Chirp;
 public sealed partial class MainPage
 {
     private Grid? peoplePage;
-    private TextBox? friendQuery;
     private ComboBox? contactCategory;
     private ListView? contacts;
     private TextBlock? contactCount;
@@ -19,19 +18,13 @@ public sealed partial class MainPage
     private Grid FriendsView()
     {
         if (peoplePage != null) { RefreshContacts(); return peoplePage; }
-        var searchHint = T("昵称、备注、平台、编号或指纹", "Name, label, platform, ID or fingerprint");
-        friendQuery = Identify(SearchBox(searchHint, T("搜索联系人", "Find a contact")), "FriendsSearch");
-        friendQuery.SizeChanged += (sender, args) => ((TextBox)sender).PlaceholderText =
-            args.NewSize.Width < 185 * systemUI.TextScaleFactor ? T("搜索", "Search") :
-            args.NewSize.Width < 305 * systemUI.TextScaleFactor
-            ? T("搜索联系人", "Find a contact") : searchHint;
         var large = systemUI.TextScaleFactor > 1.5;
         contactCategory = Identify(Choice(T("查看", "Show"), [T("已核验设备", large ? "Verified" : "Verified devices"),
-            T("成员目录", large ? "Members" : "Member directory"), T("黑名单", "Blacklist")], 0), "FriendsCategory");
+            T("黑名单", "Blacklist")], 0), "FriendsCategory");
         contactCategory.Header = null;
-        Label(contactCategory, T("联系人类别", "Contact group"));
+        Label(contactCategory, T("好友分类", "Friends category"));
         contactCount = Secondary("");
-        contacts = Identify(ListBoxView(T("好友与成员", "Friends and members")), "ContactDirectory");
+        contacts = Identify(ListBoxView(T("已核验设备和黑名单", "Verified devices and blacklist")), "ContactDirectory");
         var refresh = Identify(Tool("\uE72C", T("刷新好友", "Refresh friends"), Refresh), "RefreshFriends");
         var manage = Identify(Tool("\uE8B7", T("管理未核验设备", "Manage unverified devices"), ManageTrust), "ManageTrust");
         var actions = Row(manage, refresh);
@@ -43,14 +36,13 @@ public sealed partial class MainPage
         var label = Line(title, illustration);
         illustration.RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => label.ColumnSpacing = illustration.Visibility == Visibility.Visible ? 12 : 0);
         var header = Line(label, trailing: actions);
-        friendQuery.TextChanged += (_, _) => RefreshContacts(true);
         contactCategory.SelectionChanged += (_, _) =>
         {
             manage.Visibility = Visible(contactCategory.SelectedIndex == 0);
             RefreshContacts(true);
             if (contacts.IsLoaded) Reveal(contacts, 5, 165);
         };
-        peoplePage = DirectoryPage(header, contactCategory, friendQuery, contacts, english ? 625 : 530);
+        peoplePage = DirectoryPage(header, contactCategory, contacts, english ? 440 : 360);
         peoplePage.SizeChanged += (_, args) =>
         {
             var compact = args.NewSize.Height < 470;
@@ -65,67 +57,56 @@ public sealed partial class MainPage
         validDirectoryUntil = directory.Num("deadline");
         RefreshContacts();
     }
-    private static bool Matches(JsonNode item, string term) => IdentityDirectory.Matches(item, term);
-
     private void RefreshContacts(bool force = false)
     {
-        if (contacts is null || contactCategory == null || friendQuery == null || contactCount == null || !Online) return;
-        var kind = contactCategory.SelectedIndex;
+        if (contacts is null || contactCategory == null || contactCount == null || !Online) return;
+        var blacklist = contactCategory.SelectedIndex == 1;
         if (contactIllustration != null && peoplePage is { ActualWidth: >= 720, ActualHeight: >= 470 })
             contactIllustration.Visibility = Visible(directory.List("friends").Count != 0);
-        var rows = directory.List(kind switch { 1 => "members", 2 => "blacklist", _ => "friends" });
-        var digest = $"{directory.Num("used")}|{kind}|{call == null}|{validDirectoryUntil > AudioService.Now}|{rows.ToJsonString()}";
+        var rows = directory.List(blacklist ? "blacklist" : "friends");
+        var digest = $"{directory.Num("used")}|{blacklist}|{call == null}|{validDirectoryUntil > AudioService.Now}|{rows.ToJsonString()}";
         if (!force && contactsKey == digest) return;
         contactsKey = digest;
-        var search = friendQuery.Text.Trim();
-        var friends = kind == 0 ? IdentityDirectory.Friends(rows.OfType<JsonNode>(), search) : [];
+        if (blacklist)
+        {
+            contacts.Items.Clear();
+            var devices = rows.OfType<JsonNode>().OrderBy(MemberName, StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(p => p.Str("id"), StringComparer.Ordinal).ToArray();
+            contactCount.Text = T($"{devices.Length} 台设备 · 由服务器提供，仅供查看", $"{devices.Length} devices · Read-only list from the server");
+            if (devices.Length == 0)
+                contacts.Items.Add(Card(EmptyState(Gull.Friends, T("黑名单为空", "The blacklist is empty"),
+                    T("服务器没有列出被封禁或撤销的设备。", "The server lists no banned or revoked devices."))));
+            else PageItems(contacts, devices, BlockedDeviceCard);
+            return;
+        }
+        var friends = IdentityDirectory.Friends(rows.OfType<JsonNode>());
         var deviceCount = friends.Sum(f => f.Devices.Length);
-        var filtered = kind == 0 ? [] : rows.OfType<JsonNode>().Where(p => Matches(p, search))
-            .OrderByDescending(p => p.Bool("authorized"))
-            .ThenBy(MemberName, StringComparer.CurrentCultureIgnoreCase).ThenBy(p => p.Str("id"), StringComparer.Ordinal).ToArray();
         var expanded = contacts.Items.OfType<Expander>().Where(e => e.IsExpanded).Select(e => e.Tag).ToHashSet();
         contacts.Items.Clear();
-        contactCount.Text = kind switch
-        {
-            1 => T($"{filtered.Length} 位成员 · 加入同一房间后可互相核验。", $"{filtered.Length} members · Join the same room to verify each other."),
-            2 => T($"{filtered.Length} 台设备 · 由服务器提供，仅供查看", $"{filtered.Length} devices · Read-only list from the server"),
-            _ => T($"{friends.Length} 位好友 · {deviceCount} 台设备 · 备注仅自己可见",
-                $"{friends.Length} friends · {deviceCount} devices · Labels are private")
-        };
+        contactCount.Text = T($"{friends.Length} 位好友 · {deviceCount} 台设备 · 备注仅自己可见",
+            $"{friends.Length} friends · {deviceCount} devices · Labels are private");
         var used = directory.Num("used");
         var limit = directory.Num("limit");
-        if (kind == 0 && limit > 0 && used >= limit)
+        if (limit > 0 && used >= limit)
         {
             var manage = ActionButton(T("管理未核验设备", "Manage unverified devices"), ManageTrust);
             contacts.Items.Add(Card(Text(T($"信任库已用 {used:N0} 字节，上限为 {limit:N0} 字节。",
                 $"Trust storage uses {used:N0} bytes. The limit is {limit:N0} bytes.")), manage));
         }
-        if (friends.Length == 0 && filtered.Length == 0)
+        if (friends.Length == 0)
         {
             var rooms = call == null ? Identify(ActionButton(T("查看房间", "Browse rooms"), () =>
             {
                 Navigate("rooms");
                 return Task.CompletedTask;
             }, glyph: "\uE80F"), "FriendsRooms") : null;
-            var clear = ActionButton(T("清除搜索", "Clear search"), () =>
-            {
-                friendQuery.Text = "";
-                friendQuery.Focus(FocusState.Keyboard);
-                return Task.CompletedTask;
-            });
-            var empty = search.Length != 0 ? EmptyState(Gull.Search, T("没有匹配项", "No matches"),
-                    T("试试其他昵称或编号。", "Try another name or ID."), clear) :
-                kind == 0 ? EmptyState(Gull.Friends, T("还没有核验过的好友", "No verified friends yet"),
-                    call == null ? T("加入同一房间，在对方的卡片上点「发起核验」。", "Join the same room and select Verify on your friend's card.") :
-                        T("在房间里，点对方卡片上的「发起核验」。", "Select Verify on your friend's card in the room."), rooms) :
-                kind == 1 ? EmptyState(Gull.Search, T("暂无成员", "No members yet"), T("成员加入后会显示在这里。", "Members will appear here when they join.")) :
-                    EmptyState(Gull.Friends, T("黑名单为空", "The blacklist is empty"),
-                        T("服务器没有列出被封禁或撤销的设备。", "The server lists no banned or revoked devices."));
+            var empty = EmptyState(Gull.Friends, T("还没有核验过的好友", "No verified friends yet"),
+                call == null ? T("加入同一房间，在对方的卡片上点「发起核验」。", "Join the same room and select Verify on your friend's card.") :
+                    T("在房间里，点对方卡片上的「发起核验」。", "Select Verify on your friend's card in the room."), rooms);
             contacts.Items.Add(Card(empty));
             return;
         }
-        if (kind == 0) PageItems(contacts, friends, f => FriendCard(f, expanded.Contains(f.Profile.Str("account"))));
-        else PageItems(contacts, filtered, row => Contact(row, kind));
+        PageItems(contacts, friends, f => FriendCard(f, expanded.Contains(f.Profile.Str("account"))));
     }
     private void PageItems<TItem>(ListView list, TItem[] rows, Func<TItem, FrameworkElement> make)
     {
@@ -144,11 +125,9 @@ public sealed partial class MainPage
         }
         Append();
     }
-    private FrameworkElement Contact(JsonNode row, int kind)
+    private Expander BlockedDeviceCard(JsonNode row)
     {
         var who = MemberName(row);
-        if (kind == 1)
-            return Card(Line(Caption(who, Short(row.Str("account"), 16)), Portrait(row, 46)));
         var reason = DeviceStatus(row);
         var summary = Caption(who, T("设备编号 ", "Device ID ") + Short(row.Str("id"), 16));
         var blockedHeader = WithActions(summary, Pill(reason, Tone.Rose), english ? 228 : 192);

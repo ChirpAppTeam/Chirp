@@ -162,6 +162,9 @@ func TestDirectoryGateway(t *testing.T) {
 			wantProfiles--
 		}
 		friends := l.friendsView()
+		if _, ok := friends["members"]; ok {
+			t.Fatal("friends view includes the site member directory")
+		}
 		list := friends["blacklist"].([]obj)
 		if banned == nil {
 			if len(list) != 0 {
@@ -177,7 +180,8 @@ func TestDirectoryGateway(t *testing.T) {
 				t.Fatal("blacklist does not match the signed directory")
 			}
 		}
-		if len(profiles) != wantProfiles || len(friends["members"].([]obj)) != wantProfiles-1 ||
+		cached := l.profiles.Load()
+		if len(profiles) != wantProfiles || cached == nil || len(*cached) != wantProfiles ||
 			len(devices) != n || len(panel["members"].([]obj)) != n {
 			t.Fatal("incomplete profile or admin view")
 		}
@@ -254,8 +258,9 @@ func TestDirectoryConcurrentRefresh(t *testing.T) {
 			d := l.auth.Load()
 			h := l.v.snapshot().History
 			view := l.friendsView()
+			profiles := l.profiles.Load()
 			if d == s.before || len(d.peers) != 130 || !h[f.s.slot(banned.Account)].Banned ||
-				!h[f.s.slot(child.Account)].Revoked[hx(child.ID)] || len(view["members"].([]obj)) != 98 || len(view["blacklist"].([]obj)) != 2 {
+				!h[f.s.slot(child.Account)].Revoked[hx(child.ID)] || profiles == nil || len(*profiles) != 99 || len(view["blacklist"].([]obj)) != 2 {
 				t.Fatal("incomplete concurrent refresh", i)
 			}
 			old, fresh = min(old, s.before.remaining()), min(fresh, d.remaining())
