@@ -49,18 +49,55 @@ func TestServeHomeLanguage(t *testing.T) {
 				t.Errorf("Vary = %q, want Accept-Language", got)
 			}
 			body := w.Body.String()
-			if !strings.Contains(body, "Windows x64") || !strings.Contains(body, "Android") ||
-				strings.Contains(body, "静音加入") || strings.Contains(body, "Join muted") {
-				t.Error("missing platform limits or obsolete join instructions")
-			}
 			if !strings.Contains(body, `<html lang="`+tt.want+`">`) {
 				t.Errorf("missing HTML language %q", tt.want)
 			}
-			if strings.Contains(body, "查看安全状态") != (tt.want == "zh-CN") ||
-				strings.Contains(body, "View security status") != (tt.want == "en") {
-				t.Errorf("guide does not match the selected language %q", tt.want)
+			if strings.Contains(body, "开发者留言") != (tt.want == "zh-CN") ||
+				strings.Contains(body, "A note from the developer") != (tt.want == "en") {
+				t.Errorf("content does not match the selected language %q", tt.want)
 			}
 		})
+	}
+}
+
+func TestServeHomeContent(t *testing.T) {
+	t.Parallel()
+	for lang, page := range homePages {
+		body := string(page)
+		for _, want := range []string{
+			`href="https://github.com/YouZiFeiLe/Chirp"`, `<svg role="img"`,
+			`href="#architecture"`, `id="architecture"`, `href="#note"`, `id="note"`,
+			`value="voice"`, `value="control"`, "OpenMLS", "LiveKit", "TLS 1.3", "AES-256-GCM",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s homepage missing %q", lang, want)
+			}
+		}
+		for _, unwanted := range []string{`id="join"`, `id="faq"`, "ZgotmplZ"} {
+			if strings.Contains(body, unwanted) {
+				t.Errorf("%s homepage contains %q", lang, unwanted)
+			}
+		}
+	}
+}
+
+func TestServeHomeAssets(t *testing.T) {
+	t.Parallel()
+	assets, err := homeFiles.ReadDir("home/assets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, asset := range assets {
+		path := "/assets/" + asset.Name()
+		w := httptest.NewRecorder()
+		if !serveHome(w, httptest.NewRequest(http.MethodGet, path, nil)) || w.Code != http.StatusOK || w.Body.Len() == 0 {
+			t.Errorf("GET %s did not serve the embedded asset", path)
+		}
+	}
+	for _, path := range []string{"/assets/", "/assets/unknown.webp", "/diagram.svg", "/index.html"} {
+		if serveHome(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil)) {
+			t.Errorf("unexpected public route %s", path)
+		}
 	}
 }
 

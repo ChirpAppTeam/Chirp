@@ -11,14 +11,14 @@ import (
 	"golang.org/x/text/language"
 )
 
-//go:embed home/index.html home/assets
+//go:embed home/index.html home/diagram.svg home/assets
 var homeFiles embed.FS
 
 // Render both versions once. Requests only select between the two static pages.
 var homePages = renderHomePages()
 
 func renderHomePages() map[string][]byte {
-	page := template.Must(template.ParseFS(homeFiles, "home/index.html"))
+	page := template.Must(template.ParseFS(homeFiles, "home/index.html", "home/diagram.svg"))
 	pages := make(map[string][]byte)
 	for _, lang := range []string{"en", "zh-CN"} {
 		var buf bytes.Buffer
@@ -51,7 +51,8 @@ func serveHome(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 		http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(homePages[lang]))
-	case "/assets/home.css", "/assets/chirp.png", "/assets/tide.avif", "/assets/tide-night.avif", "/assets/tide.jpg":
+	case "/assets/coast.css", "/assets/chirp.png", "/assets/app-icon.png",
+		"/assets/horizon.webp", "/assets/horizon-night.webp", "/assets/cape.webp", "/assets/cape-night.webp":
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		http.ServeFileFS(w, r, homeFiles, "home"+r.URL.Path)
 	default:

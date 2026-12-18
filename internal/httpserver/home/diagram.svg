@@ -1,0 +1,433 @@
+<svg role="img" aria-labelledby="flow-title" aria-describedby="flow-labels" viewBox="0 0 1040 374" xmlns="http://www.w3.org/2000/svg">
+  <title id="flow-title">{{if .}}Chirp V6 安全与通信架构原理图{{else}}Chirp V6 security and transport architecture diagrams{{end}}</title>
+  <defs>
+    <linearGradient id="blue" x2=".8" y2="1">
+      <stop stop-color="#4eabff"/>
+      <stop offset="1" stop-color="#125fe1"/>
+    </linearGradient>
+    <linearGradient id="pipe" x2="1" y2="0">
+      <stop stop-color="#196fe6"/>
+      <stop offset=".5" stop-color="#1059cc"/>
+      <stop offset="1" stop-color="#196fe6"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".3" y2="1">
+      <stop stop-color="#f7fcff"/>
+      <stop offset="1" stop-color="#badfff"/>
+    </linearGradient>
+    <linearGradient id="side">
+      <stop stop-color="#1a67dd"/>
+      <stop offset="1" stop-color="#409bf9"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1" class="svg-dot"/>
+    </pattern>
+    <clipPath id="board-clip">
+      <rect x="2" y="2" width="1036" height="370" rx="19"/>
+    </clipPath>
+    <g id="mini-rack" stroke-linejoin="round" stroke-width="1.2">
+      <g transform="translate(0 12)">
+        <path d="M-22-4 0-10 22-4v7L0 9-22 3Z" fill="url(#blue)" stroke="#2876e1"/>
+        <path d="M0 2 22-4v7L0 9Z" fill="url(#side)"/>
+        <path d="M-22-4 0-10 22-4 0 2Z" fill="url(#glass)" stroke="#75b8ff"/>
+        <circle cx="-5" cy="4.2" r="1.3" fill="#97fbdf"/>
+      </g>
+      <g transform="translate(0 0)">
+        <path d="M-22-4 0-10 22-4v7L0 9-22 3Z" fill="url(#blue)" stroke="#2876e1"/>
+        <path d="M0 2 22-4v7L0 9Z" fill="url(#side)"/>
+        <path d="M-22-4 0-10 22-4 0 2Z" fill="url(#glass)" stroke="#75b8ff"/>
+        <circle cx="-5" cy="4.2" r="1.3" fill="#97fbdf"/>
+      </g>
+      <g transform="translate(0 -12)">
+        <path d="M-22-4 0-10 22-4v7L0 9-22 3Z" fill="url(#blue)" stroke="#2876e1"/>
+        <path d="M0 2 22-4v7L0 9Z" fill="url(#side)"/>
+        <path d="M-22-4 0-10 22-4 0 2Z" fill="url(#glass)" stroke="#75b8ff"/>
+        <circle cx="-5" cy="4.2" r="1.3" fill="#97fbdf"/>
+        <path d="m-8-4 8-2.3L8-4 0-1.7Z" fill="#fff"/>
+      </g>
+    </g>
+    <g id="mini-lock">
+      <circle r="13" class="lock-bg"/>
+      <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M-3.5-1.5v-2.2a3.5 3.5 0 0 1 7 0v2.2"/>
+        <rect x="-6" y="-1.8" width="12" height="9" rx="2.4" fill="currentColor"/>
+        <path d="M0 1.6v2" stroke="#fff" stroke-width="1.8"/>
+      </g>
+    </g>
+  </defs>
+
+  <rect x="1" y="1" width="1038" height="372" rx="20" class="svg-canvas" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1036" height="370" fill="url(#dots)" clip-path="url(#board-clip)"/>
+
+  <!-- 1. Voice E2EE & per-frame pipeline -->
+  <g class="voice">
+    <path d="M180 62V35h104M756 35h104v27" fill="none" class="svg-accent-stroke" stroke-width="1.4" stroke-dasharray="5 4" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="284" y="21" width="472" height="28" rx="14" class="svg-badge svg-accent-stroke" stroke-width="1.2"/>
+    <text x="520" y="39" text-anchor="middle" font-size="12" font-weight="650" class="svg-badge-ink">
+      {{if .}}端到端加密信任边界 · 仅成员持有密钥（OpenMLS 0x0022）{{else}}E2EE Trust Boundary · Member-only keys (OpenMLS 0x0022){{end}}
+    </text>
+
+    <!-- Sender -->
+    <rect x="36" y="64" width="288" height="194" rx="14" class="svg-card-active" stroke-width="1.5"/>
+    <circle cx="60" cy="86" r="13" fill="url(#blue)"/>
+    <g fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="57" y="79" width="6" height="9" rx="3" fill="#fff"/>
+      <path d="M54.5 86a5.5 5.5 0 0 0 11 0M60 91.5v2.2"/>
+    </g>
+    <text x="81" y="84" font-size="13.5" font-weight="700" class="svg-ink">{{if .}}发送端 · Rust 核心{{else}}Sender · Rust Core{{end}}</text>
+    <text x="81" y="99" font-size="10.8" class="svg-muted">{{if .}}你的设备{{else}}Your device{{end}}</text>
+    <rect x="244" y="75" width="66" height="20" rx="10" class="svg-badge"/>
+    <text x="277" y="88.5" text-anchor="middle" font-size="9.2" font-weight="700" class="svg-mono svg-badge-ink">CLIENT A</text>
+    <line x1="50" y1="108" x2="310" y2="108" class="svg-wire-muted" stroke-width="1" stroke-opacity=".55"/>
+
+    <rect x="50" y="116" width="260" height="36" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="62" y="131.5" font-size="11.5" font-weight="650" class="svg-ink">{{if .}}1. Opus 音频编码帧{{else}}1. Opus Encoded Frame{{end}}</text>
+    <text x="62" y="145" font-size="10" class="svg-muted">{{if .}}1B 首字节 + 原始音频载荷{{else}}1B TOC + raw audio payload{{end}}</text>
+    <path d="M180 153v7m-3-3 3 3 3-3" fill="none" class="svg-wire" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="50" y="162" width="260" height="36" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="62" y="177.5" font-size="11.5" font-weight="650" class="svg-ink">{{if .}}2. 二叉树派生叶密钥 K<tspan dy="2" font-size="8.5">i</tspan><tspan dy="-2"></tspan>{{else}}2. Binary Tree → Leaf Key K<tspan dy="2" font-size="8.5">i</tspan><tspan dy="-2"></tspan>{{end}}</text>
+    <text x="62" y="191" font-size="10" class="svg-muted">{{if .}}HKDF-SHA384 · 消费后原地置零{{else}}HKDF-SHA384 · zeroized after use{{end}}</text>
+    <path d="M180 199v7m-3-3 3 3 3-3" fill="none" class="svg-wire" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="50" y="208" width="260" height="38" rx="8" class="svg-step-hi" stroke-width="1.1"/>
+    <text x="62" y="224" font-size="11.5" font-weight="700" class="svg-ink">{{if .}}3. AES-256-GCM 逐帧封装{{else}}3. AES-256-GCM Seal{{end}}</text>
+    <text x="62" y="238" font-size="10" class="svg-badge-ink">{{if .}}随机 12B Nonce · 绑定 AAD{{else}}Random 12B nonce · bound AAD{{end}}</text>
+
+    <!-- Left wire -->
+    <path class="stream" d="M324 161h72" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="3 6" stroke-linecap="round"/>
+    <path d="m392 156 7 5-7 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <use href="#mini-lock" x="362" y="161"/>
+    <text x="362" y="139" text-anchor="middle" font-size="10" font-weight="700" class="svg-mono svg-accent">7882/UDP</text>
+    <text x="362" y="188" text-anchor="middle" font-size="10" class="svg-muted">WebRTC</text>
+
+    <!-- LiveKit SFU -->
+    <rect x="402" y="80" width="236" height="162" rx="14" class="svg-card-blind" stroke-width="1.5" stroke-dasharray="6 4"/>
+    <rect x="442" y="68" width="156" height="22" rx="11" class="svg-amber-bg" stroke-width="1"/>
+    <text x="520" y="82.5" text-anchor="middle" font-size="10" font-weight="700" class="svg-amber">{{if .}}盲转发 · 无房间密钥{{else}}BLIND · NO ROOM KEYS{{end}}</text>
+    <use href="#mini-rack" x="520" y="118"/>
+    <text x="520" y="156" text-anchor="middle" font-size="14" font-weight="700" class="svg-ink">LiveKit SFU</text>
+    <rect x="418" y="168" width="204" height="26" rx="7" class="svg-step" stroke-width="1"/>
+    <text x="520" y="184.5" text-anchor="middle" font-size="10.4" class="svg-muted">{{if .}}✓ 仅见首字节 · 帧号 · 密文{{else}}✓ Sees TOC · seq · ciphertext{{end}}</text>
+    <rect x="418" y="200" width="204" height="26" rx="7" class="svg-step" stroke-width="1"/>
+    <text x="520" y="216.5" text-anchor="middle" font-size="10.4" class="svg-muted">{{if .}}✕ 无法解开语音与密钥{{else}}✕ Blind to audio &amp; all keys{{end}}</text>
+    <text x="520" y="257" text-anchor="middle" font-size="10.4" class="svg-muted">{{if .}}单路上传 → 按订阅扇出（≤ 10 人）{{else}}Single uplink → fan-out (≤ 10 peers){{end}}</text>
+
+    <!-- Right wire -->
+    <path class="stream" d="M638 161h72" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="3 6" stroke-linecap="round"/>
+    <path d="m706 156 7 5-7 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <use href="#mini-lock" x="676" y="161"/>
+    <text x="676" y="139" text-anchor="middle" font-size="10" font-weight="700" class="svg-accent">{{if .}}密文扇出{{else}}Fan-out{{end}}</text>
+    <text x="676" y="188" text-anchor="middle" font-size="10" class="svg-muted">{{if .}}不解密{{else}}No decrypt{{end}}</text>
+
+    <!-- Receiver -->
+    <rect x="716" y="64" width="288" height="194" rx="14" class="svg-card-active" stroke-width="1.5"/>
+    <circle cx="740" cy="86" r="13" fill="url(#blue)"/>
+    <g fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M733.5 87v-1.8a6.5 6.5 0 0 1 13 0V87"/>
+      <rect x="732.5" y="86.2" width="3.5" height="6" rx="1.5" fill="#fff"/>
+      <rect x="744" y="86.2" width="3.5" height="6" rx="1.5" fill="#fff"/>
+    </g>
+    <text x="761" y="84" font-size="13.5" font-weight="700" class="svg-ink">{{if .}}接收端 · Rust 核心{{else}}Receiver · Rust Core{{end}}</text>
+    <text x="761" y="99" font-size="10.8" class="svg-muted">{{if .}}朋友的设备{{else}}Friend’s device{{end}}</text>
+    <rect x="924" y="75" width="66" height="20" rx="10" class="svg-badge"/>
+    <text x="957" y="88.5" text-anchor="middle" font-size="9.2" font-weight="700" class="svg-mono svg-badge-ink">CLIENT B</text>
+    <line x1="730" y1="108" x2="990" y2="108" class="svg-wire-muted" stroke-width="1" stroke-opacity=".55"/>
+
+    <rect x="730" y="116" width="260" height="36" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="742" y="131.5" font-size="11.5" font-weight="650" class="svg-ink">{{if .}}1. 核对音轨 · 轮次 · 许可{{else}}1. Check Track · Round · Permit{{end}}</text>
+    <text x="742" y="145" font-size="10" class="svg-muted">{{if .}}按入房号匹配活动或宽限轮{{else}}Match sender entry &amp; active round{{end}}</text>
+    <path d="M860 153v7m-3-3 3 3 3-3" fill="none" class="svg-wire" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="730" y="162" width="260" height="36" rx="8" class="svg-step-hi" stroke-width="1.1"/>
+    <text x="742" y="177.5" font-size="11.5" font-weight="700" class="svg-ink">{{if .}}2. AAD 与 GCM 标签验签{{else}}2. Verify AAD &amp; GCM Tag{{end}}</text>
+    <text x="742" y="191" font-size="10" class="svg-badge-ink">{{if .}}通过后才推进 · 32 槽乱序窗{{else}}Commit on pass · 32-slot late window{{end}}</text>
+    <path d="M860 199v7m-3-3 3 3 3-3" fill="none" class="svg-wire" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="730" y="208" width="260" height="38" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="742" y="224" font-size="11.5" font-weight="650" class="svg-ink">{{if .}}3. 解密播放并置零 K<tspan dy="2" font-size="8.5">i</tspan><tspan dy="-2"></tspan>{{else}}3. Decrypt &amp; Zeroize K<tspan dy="2" font-size="8.5">i</tspan><tspan dy="-2"></tspan>{{end}}</text>
+    <text x="742" y="238" font-size="10" class="svg-muted">{{if .}}交付 Opus 解码 · 帧号永不回退{{else}}Deliver to Opus · never rolled back{{end}}</text>
+
+    <!-- Wire layout -->
+    <rect x="36" y="274" width="968" height="82" rx="12" class="svg-card" stroke-width="1.2"/>
+    <text x="52" y="293" font-size="11.5" font-weight="700" class="svg-ink">{{if .}}线上语音帧封装格式{{else}}On-Wire Voice Frame Layout{{end}}</text>
+    <text x="988" y="293" text-anchor="end" font-size="10.4" class="svg-muted">{{if .}}每帧仅增加 30 字节开销（不含网络头）{{else}}+30 bytes overhead per frame (excl. transport headers){{end}}</text>
+
+    <rect x="52" y="301" width="156" height="30" rx="6" class="svg-amber-bg" stroke-width="1"/>
+    <text x="130" y="320" text-anchor="middle" font-size="10.6" font-weight="700" class="svg-amber">{{if .}}Opus 首字节 · 1B{{else}}Opus TOC · 1B{{end}}</text>
+
+    <rect x="212" y="301" width="318" height="30" rx="6" fill="url(#blue)"/>
+    <text x="371" y="320" text-anchor="middle" font-size="11" font-weight="700" fill="#fff">{{if .}}AES-256-GCM 密文载荷 · N B{{else}}AES-256-GCM Ciphertext · N B{{end}}</text>
+
+    <rect x="534" y="301" width="164" height="30" rx="6" fill="#0f4eb8"/>
+    <text x="616" y="320" text-anchor="middle" font-size="10.6" font-weight="700" fill="#fff">{{if .}}GCM 标签 · 16B{{else}}GCM Tag · 16B{{end}}</text>
+
+    <rect x="702" y="301" width="134" height="30" rx="6" class="svg-front-bg" stroke-width="1"/>
+    <text x="769" y="320" text-anchor="middle" font-size="10.6" font-weight="700" class="svg-badge-ink">{{if .}}帧号 i · 2B{{else}}Frame ID i · 2B{{end}}</text>
+
+    <rect x="840" y="301" width="148" height="30" rx="6" class="svg-front-bg" stroke-width="1"/>
+    <text x="914" y="320" text-anchor="middle" font-size="10.6" font-weight="700" class="svg-badge-ink">Nonce · 12B</text>
+
+    <text x="520" y="347" text-anchor="middle" font-size="10.3" class="svg-muted">
+      {{if .}}AAD 联合认证：Opus 首字节（明文可见） + 本轮确认摘要 + 发送入房号 + 帧号 + Nonce — 任意 1 bit 篡改即丢弃{{else}}AAD-authenticated: Opus TOC (visible) + round digest + sender entry ID + frame ID + nonce — any 1-bit flip drops the frame{{end}}
+    </text>
+  </g>
+
+  <!-- 2. Dual-scale ratchet & 16-layer binary key tree -->
+  <g class="ratchet">
+    <!-- Outer ratchet strip -->
+    <rect x="36" y="16" width="968" height="88" rx="14" class="svg-card" stroke-width="1.2"/>
+    <text x="52" y="36" font-size="11.8" font-weight="700" class="svg-ink">{{if .}}外层棘轮 · 房间轮次独立重演（OpenMLS 0x0022）{{else}}Outer Ratchet · Independent Epoch Rotation (OpenMLS 0x0022){{end}}</text>
+    <text x="988" y="36" text-anchor="end" font-size="10.4" class="svg-muted">{{if .}}新轮不沿旧内容密钥派生 · 减员零宽限{{else}}Fresh group per round (not chained) · zero removal grace{{end}}</text>
+
+    <rect x="52" y="48" width="194" height="44" rx="10" class="svg-spent-bg" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="149" y="66.5" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-mono svg-spent-ink">Round n − 1</text>
+    <text x="149" y="81.5" text-anchor="middle" font-size="10" class="svg-spent-ink">{{if .}}已废弃 · 旧树清空{{else}}Retired · tree zeroized{{end}}</text>
+
+    <path d="M250 70h118m-6-4.5 6 4.5-6 4.5" fill="none" class="svg-wire" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="309" y="62.5" text-anchor="middle" font-size="9.6" class="svg-muted">{{if .}}~60s / 成员变更{{else}}~60s / change{{end}}</text>
+    <text x="309" y="84" text-anchor="middle" font-size="9.2" class="svg-muted">{{if .}}~48s 提前预建{{else}}pre-staged ~48s{{end}}</text>
+
+    <rect x="372" y="48" width="296" height="44" rx="10" class="svg-step-hi" stroke-width="1.6"/>
+    <text x="520" y="66.5" text-anchor="middle" font-size="11.8" font-weight="700" class="svg-mono svg-accent">{{if .}}Round n · 当前活动{{else}}Round n · ACTIVE{{end}}</text>
+    <text x="520" y="81.5" text-anchor="middle" font-size="10" class="svg-ink">{{if .}}独立 OpenMLS 组 · 临时 ML-DSA-87 叶密钥{{else}}Fresh OpenMLS group · ephemeral ML-DSA-87{{end}}</text>
+
+    <path d="M672 70h118m-6-4.5 6 4.5-6 4.5" fill="none" class="svg-wire" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="731" y="62.5" text-anchor="middle" font-size="9.6" class="svg-muted">{{if .}}全员 accept → switch{{else}}all accept → switch{{end}}</text>
+    <text x="731" y="84" text-anchor="middle" font-size="9.2" class="svg-muted">{{if .}}120s 硬截止{{else}}120s hard cutoff{{end}}</text>
+
+    <rect x="794" y="48" width="194" height="44" rx="10" class="svg-card-soft" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="891" y="66.5" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-mono svg-badge-ink">Round n + 1</text>
+    <text x="891" y="81.5" text-anchor="middle" font-size="10" class="svg-muted">{{if .}}下一轮候选组 · 待切换{{else}}Next candidate · staging{{end}}</text>
+
+    <!-- Connector from Round n to binary tree -->
+    <path d="M520 104v12H369v10m-4-4 4 4 4-4" fill="none" class="svg-accent-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="394" y="106.5" width="102" height="19" rx="9.5" class="svg-badge"/>
+    <text x="445" y="119" text-anchor="middle" font-size="9.2" font-weight="650" class="svg-badge-ink">{{if .}}导出语音树根{{else}}Export tree root{{end}}</text>
+
+    <!-- Inner ratchet binary tree -->
+    <rect x="36" y="128" width="666" height="226" rx="14" class="svg-card" stroke-width="1.2"/>
+    <text x="52" y="148" font-size="11.5" font-weight="700" class="svg-ink">{{if .}}内层棘轮 · 16 层二叉密钥树（局部：帧 0–7）{{else}}Inner Ratchet · 16-Layer Binary Key Tree (frames 0–7){{end}}</text>
+
+    <!-- Legend -->
+    <rect x="450" y="139" width="10" height="10" rx="2.5" class="svg-spent-bg" stroke-width="1" stroke-dasharray="2 1.5"/>
+    <text x="464" y="147.5" font-size="9.6" class="svg-muted">{{if .}}已置零{{else}}Zeroized{{end}}</text>
+    <rect x="526" y="139" width="10" height="10" rx="2.5" class="svg-front-bg" stroke-width="1"/>
+    <text x="540" y="147.5" font-size="9.6" class="svg-muted">{{if .}}保留子树{{else}}Frontier{{end}}</text>
+    <rect x="602" y="139" width="10" height="10" rx="2.5" fill="url(#blue)"/>
+    <text x="616" y="147.5" font-size="9.6" class="svg-muted">{{if .}}下一帧{{else}}Next key{{end}}</text>
+
+    <!-- Tree edges -->
+    <g fill="none" stroke-linecap="round">
+      <path d="M294 196 196 214" class="svg-wire-muted" stroke-width="1.4" stroke-dasharray="3 3"/>
+      <path d="M366 196 462 214" class="svg-accent-stroke" stroke-width="1.6"/>
+      <path d="M168 240 130 258M224 240 262 258" class="svg-wire-muted" stroke-width="1.4" stroke-dasharray="3 3"/>
+      <path d="M438 240 406 258M486 240 518 258" class="svg-wire" stroke-width="1.2" stroke-dasharray="3 3"/>
+      <path d="M114 282 95 300M146 282 162 300M246 282 229 300" class="svg-wire-muted" stroke-width="1.3" stroke-dasharray="3 3"/>
+      <path d="M278 282 299 300" class="svg-accent-stroke" stroke-width="1.6"/>
+    </g>
+
+    <!-- Level labels -->
+    <text x="52" y="185" font-size="9.2" class="svg-mono svg-spent-ink">h=3</text>
+    <text x="52" y="230" font-size="9.2" class="svg-mono svg-spent-ink">h=2</text>
+    <text x="52" y="273" font-size="9.2" class="svg-mono svg-spent-ink">h=1</text>
+    <text x="52" y="316" font-size="9.2" class="svg-mono svg-spent-ink">h=0</text>
+
+    <!-- Level 3: 0..7 -->
+    <rect x="252" y="168" width="156" height="28" rx="8" class="svg-spent-bg" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="330" y="185.5" text-anchor="middle" font-size="10.4" font-weight="650" class="svg-spent-ink">{{if .}}0 .. 7 · 已拆分置零{{else}}0 .. 7 · split &amp; wiped{{end}}</text>
+
+    <!-- HKDF pill -->
+    <rect x="290" y="200" width="80" height="15" rx="7.5" class="svg-card-soft" stroke-width=".9"/>
+    <text x="330" y="210.5" text-anchor="middle" font-size="8.2" font-weight="700" class="svg-mono svg-badge-ink">HKDF-SHA384</text>
+
+    <!-- Level 2: 0..3 & 4..7 -->
+    <rect x="134" y="214" width="124" height="26" rx="7" class="svg-spent-bg" stroke-width="1.1" stroke-dasharray="4 3"/>
+    <text x="196" y="230.5" text-anchor="middle" font-size="10" font-weight="650" class="svg-spent-ink">{{if .}}0 .. 3 · 已拆分{{else}}0 .. 3 · split{{end}}</text>
+
+    <rect x="392" y="214" width="140" height="26" rx="7" class="svg-front-bg" stroke-width="1.4"/>
+    <text x="462" y="230.5" text-anchor="middle" font-size="10.2" font-weight="700" class="svg-badge-ink">{{if .}}4 .. 7 · 保留整段{{else}}4 .. 7 · kept whole{{end}}</text>
+
+    <!-- Level 1 -->
+    <rect x="78" y="258" width="104" height="24" rx="6" class="svg-spent-bg" stroke-width="1" stroke-dasharray="3 2.5"/>
+    <text x="130" y="273.5" text-anchor="middle" font-size="9.6" class="svg-spent-ink">{{if .}}0 .. 1 · 已用{{else}}0 .. 1 · spent{{end}}</text>
+
+    <rect x="210" y="258" width="104" height="24" rx="6" class="svg-spent-bg" stroke-width="1" stroke-dasharray="3 2.5"/>
+    <text x="262" y="273.5" text-anchor="middle" font-size="9.6" class="svg-spent-ink">{{if .}}2 .. 3 · 已拆{{else}}2 .. 3 · split{{end}}</text>
+
+    <rect x="364" y="258" width="84" height="24" rx="6" class="svg-card-soft" stroke-width="1" stroke-dasharray="3 2.5"/>
+    <text x="406" y="273.5" text-anchor="middle" font-size="9.6" class="svg-mono svg-muted">4 .. 5</text>
+
+    <rect x="476" y="258" width="84" height="24" rx="6" class="svg-card-soft" stroke-width="1" stroke-dasharray="3 2.5"/>
+    <text x="518" y="273.5" text-anchor="middle" font-size="9.6" class="svg-mono svg-muted">6 .. 7</text>
+    <text x="462" y="299" text-anchor="middle" font-size="9.5" class="svg-muted">{{if .}}尚未触达 · 按需向下派生{{else}}Unreached · lazy split on demand{{end}}</text>
+
+    <!-- Leaves -->
+    <rect x="68" y="300" width="54" height="26" rx="6" class="svg-spent-bg" stroke-width="1" stroke-dasharray="3 2"/>
+    <text x="95" y="317" text-anchor="middle" font-size="10.6" font-weight="650" class="svg-mono svg-spent-ink">K<tspan dy="2" font-size="8">0</tspan><tspan dy="-2"></tspan></text>
+    <text x="95" y="339" text-anchor="middle" font-size="8.8" class="svg-spent-ink">{{if .}}已毁{{else}}wiped{{end}}</text>
+
+    <rect x="135" y="300" width="54" height="26" rx="6" class="svg-spent-bg" stroke-width="1" stroke-dasharray="3 2"/>
+    <text x="162" y="317" text-anchor="middle" font-size="10.6" font-weight="650" class="svg-mono svg-spent-ink">K<tspan dy="2" font-size="8">1</tspan><tspan dy="-2"></tspan></text>
+    <text x="162" y="339" text-anchor="middle" font-size="8.8" class="svg-spent-ink">{{if .}}已毁{{else}}wiped{{end}}</text>
+
+    <rect x="202" y="300" width="54" height="26" rx="6" class="svg-amber-bg" stroke-width="1.1" stroke-dasharray="3 2"/>
+    <text x="229" y="317" text-anchor="middle" font-size="10.6" font-weight="700" class="svg-mono svg-amber">K<tspan dy="2" font-size="8">2</tspan><tspan dy="-2"></tspan></text>
+    <text x="229" y="339" text-anchor="middle" font-size="8.8" class="svg-amber">{{if .}}刚销毁{{else}}just spent{{end}}</text>
+
+    <rect x="269" y="300" width="60" height="26" rx="6" fill="url(#blue)"/>
+    <text x="299" y="317" text-anchor="middle" font-size="11" font-weight="700" class="svg-mono" fill="#fff">K<tspan dy="2" font-size="8">3</tspan><tspan dy="-2"></tspan></text>
+    <text x="299" y="339" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-accent">{{if .}}下一帧{{else}}next{{end}}</text>
+
+    <!-- Other retained subtrees -->
+    <rect x="578" y="168" width="108" height="170" rx="10" class="svg-card-soft" stroke-width="1" stroke-dasharray="4 3"/>
+    <text x="632" y="186" text-anchor="middle" font-size="9.4" font-weight="700" class="svg-muted">{{if .}}其余保留前沿{{else}}Other frontiers{{end}}</text>
+    <rect x="590" y="196" width="84" height="20" rx="5" class="svg-front-bg" stroke-width="1"/>
+    <text x="632" y="209.5" text-anchor="middle" font-size="9.4" font-weight="650" class="svg-mono svg-badge-ink">8 .. 15</text>
+    <rect x="590" y="222" width="84" height="20" rx="5" class="svg-front-bg" stroke-width="1"/>
+    <text x="632" y="235.5" text-anchor="middle" font-size="9.4" font-weight="650" class="svg-mono svg-badge-ink">16 .. 31</text>
+    <rect x="590" y="248" width="84" height="20" rx="5" class="svg-front-bg" stroke-width="1"/>
+    <text x="632" y="261.5" text-anchor="middle" font-size="9.4" font-weight="650" class="svg-mono svg-badge-ink">32 .. 63</text>
+    <text x="632" y="281" text-anchor="middle" font-size="11" font-weight="700" class="svg-muted">⋮</text>
+    <rect x="588" y="288" width="88" height="20" rx="5" class="svg-front-bg" stroke-width="1"/>
+    <text x="632" y="301.5" text-anchor="middle" font-size="8.4" font-weight="650" class="svg-mono svg-badge-ink">32768..65535</text>
+    <text x="632" y="326" text-anchor="middle" font-size="8.8" font-weight="650" class="svg-badge-ink">{{if .}}不含 0–2 父密钥{{else}}no 0–2 ancestor{{end}}</text>
+
+    <!-- Invariant cards -->
+    <rect x="720" y="128" width="284" height="49" rx="11" class="svg-card" stroke-width="1.2"/>
+    <text x="735" y="158" font-size="16.5" font-weight="750" class="svg-mono svg-accent">65,536</text>
+    <text x="828" y="148" font-size="11" font-weight="700" class="svg-ink">{{if .}}单轮叶密钥上限{{else}}Leaf keys / round{{end}}</text>
+    <text x="828" y="163" font-size="9.5" class="svg-muted">{{if .}}2¹⁶ 帧 · 绝不回绕复用{{else}}2¹⁶ frames · never wraps{{end}}</text>
+
+    <rect x="720" y="187" width="284" height="49" rx="11" class="svg-card" stroke-width="1.2"/>
+    <text x="735" y="217" font-size="16.5" font-weight="750" class="svg-mono svg-accent">≤ 17</text>
+    <text x="828" y="207" font-size="11" font-weight="700" class="svg-ink">{{if .}}内存前沿槽位{{else}}Frontier slots{{end}}</text>
+    <text x="828" y="222" font-size="9.5" class="svg-muted">{{if .}}O(log N) · 原地 zeroize{{else}}O(log N) · in-place zeroize{{end}}</text>
+
+    <rect x="720" y="246" width="284" height="49" rx="11" class="svg-card" stroke-width="1.2"/>
+    <text x="735" y="275.5" font-size="13.5" font-weight="750" class="svg-mono svg-accent">32 / 0.5s</text>
+    <text x="828" y="266" font-size="11" font-weight="700" class="svg-ink">{{if .}}乱序容错窗口{{else}}Late-frame window{{end}}</text>
+    <text x="828" y="281" font-size="9.5" class="svg-muted">{{if .}}32 槽 · 500 ms 超时清除{{else}}32 slots · 500 ms cap{{end}}</text>
+
+    <rect x="720" y="305" width="284" height="49" rx="11" class="svg-card" stroke-width="1.2"/>
+    <text x="735" y="335" font-size="16.5" font-weight="750" class="svg-mono svg-teal">0 ms</text>
+    <text x="828" y="325" font-size="11" font-weight="700" class="svg-ink">{{if .}}减员旧轮宽限{{else}}Removal grace{{end}}</text>
+    <text x="828" y="340" font-size="9.5" class="svg-muted">{{if .}}离房即停用 · 无延迟接收{{else}}Immediate cutoff on leave{{end}}</text>
+  </g>
+
+  <!-- 3. Nested post-quantum TLS 1.3 tunnel & signaling -->
+  <g class="control">
+    <!-- Top E2EE relayed span -->
+    <path d="M139 54V31h101M800 31h102v23" fill="none" class="svg-teal-stroke" stroke-width="1.4" stroke-dasharray="5 4" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="240" y="18" width="560" height="26" rx="13" class="svg-teal-bg" stroke-width="1.1"/>
+    <text x="520" y="34.5" text-anchor="middle" font-size="10.8" font-weight="700" class="svg-teal">
+      {{if .}}端到端中继：pqKK (ML-KEM-1024) · OpenMLS Welcome · 密文聊天与逐人 HMAC{{else}}E2EE relayed: pqKK (ML-KEM-1024) · OpenMLS Welcome · chat &amp; per-peer HMAC{{end}}
+    </text>
+
+    <!-- Conduits drawn behind cards so pipes plug cleanly into borders -->
+    <rect x="234" y="70" width="286" height="148" class="svg-outer-sheath" stroke-width="1.3" stroke-dasharray="5 4"/>
+    <rect x="234" y="160" width="286" height="46" fill="url(#pipe)"/>
+    <rect x="718" y="160" width="90" height="46" fill="url(#pipe)"/>
+
+    <!-- Client -->
+    <rect x="36" y="56" width="206" height="188" rx="14" class="svg-card-active" stroke-width="1.5"/>
+    <text x="52" y="80" font-size="13" font-weight="700" class="svg-ink">{{if .}}你的客户端{{else}}Your Client{{end}}</text>
+    <rect x="174" y="67" width="54" height="18" rx="9" class="svg-badge"/>
+    <text x="201" y="79.5" text-anchor="middle" font-size="9" font-weight="700" class="svg-mono svg-badge-ink">rustls</text>
+    <line x1="50" y1="92" x2="228" y2="92" class="svg-wire-muted" stroke-width="1" stroke-opacity=".55"/>
+
+    <rect x="50" y="101" width="178" height="39" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="60" y="117" font-size="10.8" font-weight="650" class="svg-ink">{{if .}}离线根指纹固定{{else}}Pinned Root Key{{end}}</text>
+    <text x="60" y="131" font-size="9.5" class="svg-muted">{{if .}}SHA-384 · 不依赖公网 CA{{else}}SHA-384 · no public CA{{end}}</text>
+
+    <rect x="50" y="147" width="178" height="39" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="60" y="163" font-size="10.8" font-weight="650" class="svg-ink">{{if .}}连接码核验清单{{else}}Signed Manifest{{end}}</text>
+    <text x="60" y="177" font-size="9.5" class="svg-mono svg-muted">chirp://connect</text>
+
+    <rect x="50" y="193" width="178" height="39" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="60" y="209" font-size="10.8" font-weight="650" class="svg-ink">{{if .}}无客户端证书签名{{else}}No TLS Client Cert{{end}}</text>
+    <text x="60" y="223" font-size="9.5" class="svg-muted">{{if .}}保留登录可否认性{{else}}Preserves login deniability{{end}}</text>
+
+    <!-- Nested tunnel labels & Nginx -->
+    <text x="273" y="99" text-anchor="middle" font-size="9" font-weight="700" class="svg-mono svg-muted">WSS</text>
+    <text x="273" y="111" text-anchor="middle" font-size="8.4" class="svg-mono svg-muted">443/TCP</text>
+    <text x="481" y="99" text-anchor="middle" font-size="9" font-weight="700" class="svg-mono svg-muted">WS</text>
+    <text x="481" y="111" text-anchor="middle" font-size="8.4" class="svg-muted">{{if .}}内网转发{{else}}internal{{end}}</text>
+
+    <rect x="304" y="80" width="146" height="50" rx="10" class="svg-card-blind" stroke-width="1.3" stroke-dasharray="5 3"/>
+    <text x="377" y="101" text-anchor="middle" font-size="12" font-weight="700" class="svg-ink">Nginx</text>
+    <text x="377" y="117" text-anchor="middle" font-size="9.4" class="svg-muted">{{if .}}终止外层 WSS · 盲转帧{{else}}Outer WSS · blind hop{{end}}</text>
+    <line x1="377" y1="130" x2="377" y2="158" class="svg-wire-muted" stroke-width="1.2" stroke-dasharray="2.5 2.5"/>
+    <rect x="328" y="136.5" width="98" height="17" rx="8.5" class="svg-amber-bg" stroke-width=".9"/>
+    <text x="377" y="148" text-anchor="middle" font-size="8.6" font-weight="700" class="svg-amber">{{if .}}✕ 无法窥视内层{{else}}✕ cannot inspect{{end}}</text>
+
+    <!-- Inner TLS 1.3 pipe text -->
+    <path d="m256 178-5 5 5 5M498 178l5 5-5 5" fill="none" stroke="#b9deff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="377" y="179.5" text-anchor="middle" font-size="11" font-weight="700" fill="#fff">{{if .}}内层 TLS 1.3 后量子隧道{{else}}Inner TLS 1.3 PQ Tunnel{{end}}</text>
+    <text x="377" y="195.5" text-anchor="middle" font-size="9.2" font-weight="600" class="svg-mono" fill="#d7ecff">ML-KEM-1024 · ML-DSA-87 · h2</text>
+
+    <text x="377" y="236" text-anchor="middle" font-size="9.8" font-weight="650" class="svg-accent">{{if .}}48B Exporter 通道绑定登录挑战{{else}}48B exporter channel-bound login{{end}}</text>
+
+    <!-- Go Gateway + SQLite -->
+    <rect x="512" y="56" width="214" height="188" rx="14" class="svg-card-active" stroke-width="1.5"/>
+    <text x="528" y="80" font-size="13" font-weight="700" class="svg-ink">{{if .}}Go 网关 + SQLite{{else}}Go + SQLite{{end}}</text>
+    <rect x="656" y="67" width="56" height="18" rx="9" class="svg-badge"/>
+    <text x="684" y="79.5" text-anchor="middle" font-size="8.6" font-weight="700" class="svg-mono svg-badge-ink">GATEWAY</text>
+    <line x1="526" y1="92" x2="712" y2="92" class="svg-wire-muted" stroke-width="1" stroke-opacity=".55"/>
+
+    <rect x="526" y="101" width="186" height="39" rx="8" class="svg-step-hi" stroke-width="1"/>
+    <text x="536" y="117" font-size="10.8" font-weight="700" class="svg-ink">{{if .}}单一套件零降级{{else}}Singleton-Only Offer{{end}}</text>
+    <text x="536" y="131" font-size="9" class="svg-mono svg-badge-ink">AES-256-GCM-SHA384</text>
+
+    <rect x="526" y="147" width="186" height="39" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="536" y="163" font-size="10.8" font-weight="650" class="svg-ink">{{if .}}禁用恢复与 0-RTT{{else}}No Resume / 0-RTT{{end}}</text>
+    <text x="536" y="177" font-size="9.5" class="svg-muted">{{if .}}每条连接独立握手{{else}}Fresh handshake only{{end}}</text>
+
+    <rect x="526" y="193" width="186" height="39" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="536" y="209" font-size="10.8" font-weight="650" class="svg-ink">{{if .}}鉴权与房间协调{{else}}Auth &amp; Room Hub{{end}}</text>
+    <text x="536" y="223" font-size="9.5" class="svg-muted">{{if .}}无聊天历史落盘{{else}}Zero chat history stored{{end}}</text>
+
+    <!-- Friend's separate tunnel labels -->
+    <text x="763" y="149" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-accent">{{if .}}独立隧道{{else}}Separate{{end}}</text>
+    <text x="763" y="180" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-mono" fill="#fff">TLS 1.3</text>
+    <text x="763" y="194" text-anchor="middle" font-size="8.6" class="svg-mono" fill="#d7ecff">PQ · h2</text>
+    <text x="763" y="222" text-anchor="middle" font-size="9.2" class="svg-muted">{{if .}}不共用连接{{else}}Isolated{{end}}</text>
+
+    <!-- Friend's Device -->
+    <rect x="800" y="56" width="204" height="188" rx="14" class="svg-card-active" stroke-width="1.5"/>
+    <text x="816" y="80" font-size="13" font-weight="700" class="svg-ink">{{if .}}朋友的设备{{else}}Friend’s Device{{end}}</text>
+    <rect x="936" y="67" width="54" height="18" rx="9" class="svg-badge"/>
+    <text x="963" y="79.5" text-anchor="middle" font-size="9" font-weight="700" class="svg-mono svg-badge-ink">rustls</text>
+    <line x1="814" y1="92" x2="990" y2="92" class="svg-wire-muted" stroke-width="1" stroke-opacity=".55"/>
+
+    <rect x="814" y="101" width="176" height="39" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="824" y="117" font-size="10.8" font-weight="650" class="svg-ink">{{if .}}独立后量子连接{{else}}Own PQ Tunnel{{end}}</text>
+    <text x="824" y="131" font-size="9.5" class="svg-muted">{{if .}}各自固定同一站点根{{else}}Pins the same site root{{end}}</text>
+
+    <rect x="814" y="147" width="176" height="39" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="824" y="163" font-size="10.8" font-weight="650" class="svg-ink">{{if .}}两两 pqKK 协商{{else}}Pairwise pqKK{{end}}</text>
+    <text x="824" y="177" font-size="9.5" class="svg-muted">{{if .}}派生方向认证密钥{{else}}Directional MAC keys{{end}}</text>
+
+    <rect x="814" y="193" width="176" height="39" rx="8" class="svg-step" stroke-width="1"/>
+    <text x="824" y="209" font-size="10.8" font-weight="650" class="svg-ink">{{if .}}房内 SAS 核验{{else}}In-Room SAS{{end}}</text>
+    <text x="824" y="223" font-size="9.5" class="svg-muted">{{if .}}3 组短码随时比对{{else}}3-group short code{{end}}</text>
+
+    <!-- Bottom 3 data planes -->
+    <rect x="36" y="264" width="310" height="88" rx="12" class="svg-step-hi" stroke-width="1.2"/>
+    <rect x="52" y="278" width="136" height="20" rx="10" class="svg-badge"/>
+    <text x="120" y="291.5" text-anchor="middle" font-size="9.2" font-weight="700" class="svg-mono svg-badge-ink">{{if .}}内层隧道 · HTTP/2{{else}}INNER · HTTP/2{{end}}</text>
+    <text x="52" y="317" font-size="11.2" font-weight="700" class="svg-ink">{{if .}}登录挑战 · 审批 · 事件流{{else}}Login · approvals · event streams{{end}}</text>
+    <text x="52" y="335" font-size="10" class="svg-muted">{{if .}}建组握手 · 密文聊天 · 媒体信令{{else}}MLS setup · chat · media signaling{{end}}</text>
+
+    <rect x="365" y="264" width="310" height="88" rx="12" class="svg-card" stroke-width="1.2"/>
+    <rect x="381" y="278" width="144" height="20" rx="10" class="svg-teal-bg" stroke-width=".9"/>
+    <text x="453" y="291.5" text-anchor="middle" font-size="9.2" font-weight="700" class="svg-mono svg-teal">{{if .}}隧道外 · 独立 HTTPS{{else}}OUTSIDE · HTTPS{{end}}</text>
+    <text x="381" y="317" font-size="11.2" font-weight="700" class="svg-ink">{{if .}}大文件 1 MiB 密文分块{{else}}1 MiB encrypted file chunks{{end}}</text>
+    <text x="381" y="335" font-size="10" class="svg-muted">{{if .}}短期票据续传 · 密钥随描述交付{{else}}Ticketed resume · key in chat desc{{end}}</text>
+
+    <rect x="694" y="264" width="310" height="88" rx="12" class="svg-card" stroke-width="1.2"/>
+    <rect x="710" y="278" width="136" height="20" rx="10" class="svg-amber-bg" stroke-width=".9"/>
+    <text x="778" y="291.5" text-anchor="middle" font-size="9.2" font-weight="700" class="svg-mono svg-amber">{{if .}}隧道外 · 7882/UDP{{else}}OUTSIDE · 7882/UDP{{end}}</text>
+    <text x="710" y="317" font-size="11.2" font-weight="700" class="svg-ink">{{if .}}直连 LiveKit SFU 语音媒体{{else}}Direct audio to LiveKit SFU{{end}}</text>
+    <text x="710" y="335" font-size="10" class="svg-muted">{{if .}}不经 Nginx 与 Go · 逐帧加密{{else}}Bypasses Nginx &amp; Go · frame-E2EE{{end}}</text>
+  </g>
+</svg>
