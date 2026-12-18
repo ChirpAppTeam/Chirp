@@ -1,5 +1,6 @@
 {{- $zh := eq . "zh-CN" -}}
 {{- $repo := "https://github.com/YouZiFeiLe/Chirp" -}}
+{{- $knowledge := "https://chirp.youzifeile.com/" -}}
 <!doctype html>
 <html lang="{{.}}">
 <head>
@@ -54,16 +55,25 @@
       <p class="description">为熟人小团体打造的开源自托管语音房。<br>语音、文字与文件，皆由后量子端到端加密守护。</p>
       {{else}}
       <h1>Talk freely <br>with friends.</h1>
-      <p class="description">Self-hosted voice rooms for small groups.<br>Effortless to join. Post-quantum E2EE by design.</p>
+      <p class="description">Self-hosted voice rooms for small groups. <br>Effortless to join. Post-quantum E2EE by design.</p>
       {{end}}
-      <a class="repo" href="{{$repo}}" target="_blank" rel="noopener noreferrer">
-        <svg class="github" viewBox="0 0 24 24" aria-hidden="true">
-          <path id="github" d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/>
-        </svg>
-        <span class="sr-only">{{if $zh}}GitHub 开源仓库{{else}}GitHub repository{{end}} </span>
-        YouZiFeiLe/Chirp
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>
-      </a>
+      <div class="project-links">
+        <a class="repo" href="{{$repo}}" target="_blank" rel="noopener noreferrer">
+          <svg class="github" viewBox="0 0 24 24" aria-hidden="true">
+            <path id="github" d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/>
+          </svg>
+          <span class="sr-only">{{if $zh}}GitHub 开源仓库{{else}}GitHub repository{{end}} </span>
+          YouZiFeiLe/Chirp
+          <svg class="icon external" viewBox="0 0 24 24" aria-hidden="true"><path id="external" d="M5 19 19 5M6 5h13v13"/></svg>
+        </a>
+        <a class="knowledge" href="{{$knowledge}}" target="_blank" rel="noopener noreferrer">
+          <svg class="icon book" viewBox="0 0 24 24" aria-hidden="true">
+            <path id="book" d="M12 6C9 4 5 3.5 2 4.5v14c3-1 7-.5 10 1.5 3-2 7-2.5 10-1.5v-14C19 3.5 15 4 12 6Zm0 0v14"/>
+          </svg>
+          {{if $zh}}项目知识库{{else}}Knowledge base{{end}}
+          <svg class="icon external" viewBox="0 0 24 24" aria-hidden="true"><use href="#external"/></svg>
+        </a>
+      </div>
     </div>
     <a class="down" href="#architecture" aria-label="{{if $zh}}查看技术架构{{else}}Explore the architecture{{end}}">
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
@@ -230,10 +240,16 @@
   </main>
 
   <footer class="wrap">
-    <a href="{{$repo}}" target="_blank" rel="noopener noreferrer">
-      <svg class="github" viewBox="0 0 24 24" aria-hidden="true"><use href="#github"/></svg>
-      github.com/YouZiFeiLe/Chirp
-    </a>
+    <div class="footer-links">
+      <a href="{{$repo}}" target="_blank" rel="noopener noreferrer">
+        <svg class="github" viewBox="0 0 24 24" aria-hidden="true"><use href="#github"/></svg>
+        github.com/YouZiFeiLe/Chirp
+      </a>
+      <a href="{{$knowledge}}" target="_blank" rel="noopener noreferrer">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#book"/></svg>
+        {{if $zh}}项目知识库{{else}}Knowledge base{{end}}
+      </a>
+    </div>
     <a href="#top">{{if $zh}}回到顶部{{else}}Back to top{{end}}
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
     </a>

@@ -65,7 +65,8 @@ func TestServeHomeContent(t *testing.T) {
 	for lang, page := range homePages {
 		body := string(page)
 		for _, want := range []string{
-			`href="https://github.com/YouZiFeiLe/Chirp"`, `<svg role="img"`,
+			`href="https://github.com/YouZiFeiLe/Chirp"`, `href="https://chirp.youzifeile.com/"`,
+			`<svg role="img"`,
 			`href="#architecture"`, `id="architecture"`, `href="#note"`, `id="note"`,
 			`value="voice"`, `value="control"`, "OpenMLS", "LiveKit", "TLS 1.3", "AES-256-GCM",
 		} {
