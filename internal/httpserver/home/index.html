@@ -1,4 +1,5 @@
 {{- $zh := eq . "zh-CN" -}}
+{{- $repo := "https://github.com/YouZiFeiLe/Chirp" -}}
 <!doctype html>
 <html lang="{{.}}">
 <head>
@@ -6,32 +7,35 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   {{if $zh}}
-  <meta name="description" content="Chirp 是为朋友们准备的自托管语音房间。查看 Windows x64 测试版加入指南，从连接站点、注册账号到第一次开麦。">
-  <title>Chirp · 和朋友聊一会儿</title>
+  <title>Chirp V6 · 后量子端到端加密语音</title>
+  <meta name="description" content="Chirp V6 是为熟人小团体打造的开源自托管端到端加密语音工具。集成 ML-KEM-1024 / ML-DSA-87 嵌套 TLS 1.3 隧道、OpenMLS 双尺度棘轮与 16 层二叉密钥树逐帧前向保密。">
   {{else}}
-  <meta name="description" content="Chirp brings friends together in self-hosted voice rooms. Learn how to connect, register, and join your first call on Windows x64.">
-  <title>Chirp · Catch up with friends</title>
+  <title>Chirp V6 · Post-quantum E2EE voice</title>
+  <meta name="description" content="Chirp V6 is an open-source, self-hosted, end-to-end encrypted voice room for small groups, featuring a nested post-quantum TLS 1.3 tunnel, OpenMLS dual-scale ratcheting, and a 16-layer binary key tree.">
   {{end}}
   <link rel="icon" href="assets/chirp.png" type="image/png">
-  <link rel="stylesheet" href="assets/home.css">
+  <link rel="stylesheet" href="assets/coast.css">
 </head>
 <body id="top">
   <header class="hero">
+    <div class="panorama" aria-hidden="true"></div>
     <div class="wrap masthead">
-      <div class="brand"><img src="assets/chirp.png" alt="" width="44" height="44">Chirp</div>
+      <a class="brand" href="#top">
+        <img src="assets/app-icon.png" alt="" width="44" height="44">
+        Chirp
+      </a>
       <nav aria-label="{{if $zh}}页面导航{{else}}Page navigation{{end}}">
-        <a href="#join">{{if $zh}}加入指南{{else}}Guide{{end}}</a>
-        <a href="#faq">{{if $zh}}常见问题{{else}}FAQ{{end}}</a>
+        <a href="#architecture">{{if $zh}}技术架构{{else}}Architecture{{end}}</a>
+        <a href="#note">{{if $zh}}开发者留言{{else}}Developer’s note{{end}}</a>
       </nav>
-      <label class="scene" title="{{if $zh}}切换昼夜{{else}}Switch between light and dark modes{{end}}">
-        <input type="checkbox" id="scene" role="switch">
+      <label class="scene" title="{{if $zh}}切换昼夜{{else}}Switch day and night{{end}}">
+        <input type="checkbox" role="switch" id="scene">
         <span class="sr-only night-label">{{if $zh}}夜间模式{{else}}Dark mode{{end}}</span>
         <span class="sr-only day-label">{{if $zh}}日间模式{{else}}Light mode{{end}}</span>
-        <svg class="moon" viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/>
-          <path d="M17 3v6m-3-3h6"/>
+        <svg class="icon moon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14ZM17 3v6m-3-3h6"/>
         </svg>
-        <svg class="sun" viewBox="0 0 24 24" aria-hidden="true">
+        <svg class="icon sun" viewBox="0 0 24 24" aria-hidden="true">
           <circle cx="12" cy="12" r="4"/>
           <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/>
         </svg>
@@ -39,131 +43,200 @@
     </div>
 
     <div class="wrap intro">
-      <p class="eyebrow">
-        <svg viewBox="0 0 40 24" aria-hidden="true">
-          <path d="M2 11v2m6-6v10M14 2v20m6-14v8m6-12v16m6-10v4m6-3v2"/>
+      <p class="version">
+        <svg class="icon" viewBox="0 0 49 28" aria-hidden="true">
+          <path d="M2 13v2m5-6v10m5-15v20m5-14v8m5-12v16m5-20v24m5-17v10m5-12v14m5-10v6m5-4v2"/>
         </svg>
-        {{if $zh}}自托管语音房间{{else}}Self-hosted voice rooms{{end}}
+        Chirp V6
       </p>
       {{if $zh}}
-      <h1>和朋友<br>聊一会儿<span>。</span></h1>
-      <p class="description">最多 10 人一起通话、发消息、分享文件。</p>
+      <h1>和朋友，放心聊。</h1>
+      <p class="description">为熟人小团体打造的开源自托管语音房。<br>语音、文字与文件，皆由后量子端到端加密守护。</p>
       {{else}}
-      <h1>Catch up <br>with friends<span>.</span></h1>
-      <p class="description">Talk, text, and share files in groups of up to 10.</p>
+      <h1>Talk freely <br>with friends.</h1>
+      <p class="description">Self-hosted voice rooms for small groups.<br>Effortless to join. Post-quantum E2EE by design.</p>
       {{end}}
-      <a class="guide-link" href="#join">{{if $zh}}如何加入{{else}}How to join{{end}}
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16m-7-7 7 7 7-7"/></svg>
+      <a class="repo" href="{{$repo}}" target="_blank" rel="noopener noreferrer">
+        <svg class="github" viewBox="0 0 24 24" aria-hidden="true">
+          <path id="github" d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/>
+        </svg>
+        <span class="sr-only">{{if $zh}}GitHub 开源仓库{{else}}GitHub repository{{end}} </span>
+        YouZiFeiLe/Chirp
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>
       </a>
     </div>
+    <a class="down" href="#architecture" aria-label="{{if $zh}}查看技术架构{{else}}Explore the architecture{{end}}">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+    </a>
   </header>
 
-  <main class="wrap">
-    <section id="join" aria-labelledby="join-title" tabindex="-1">
-      <h2 id="join-title">{{if $zh}}用 Windows x64 测试版加入{{else}}Join with the Windows x64 test build{{end}}</h2>
-      {{if $zh}}
-      <p>旧版软件无法连接。Android、iPhone、iPad 和 Mac 客户端尚未适配，当前不可用。</p>
-      {{else}}
-      <p>Older versions cannot connect. The Android, iPhone, iPad and Mac apps do not yet support this server.</p>
-      {{end}}
+  <main>
+    <section class="wrap architecture" id="architecture" tabindex="-1" aria-labelledby="architecture-title">
+      <div class="diagram-heading">
+        <div>
+          <h2 id="architecture-title">{{if $zh}}技术架构{{else}}Architecture{{end}}</h2>
+          <p class="section-sub">{{if $zh}}盲中继媒体转发 · 双尺度棘轮 · 嵌套后量子密码套件{{else}}Blind media relay · Dual-scale ratchet · Nested post-quantum suite{{end}}</p>
+        </div>
+        <fieldset class="paths">
+          <legend class="sr-only">{{if $zh}}切换原理图{{else}}Choose a diagram{{end}}</legend>
+          <label>
+            <input type="radio" name="path" value="voice" checked>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10v4m4-8v12m4-16v20m4-14v8m4-12v16m4-10v4"/></svg>
+            {{if $zh}}语音加密{{else}}Voice{{end}}
+          </label>
+          <label>
+            <input type="radio" name="path" value="ratchet" id="ratchet">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="18" r="2.2"/><path d="M12 7.2V12l-6 3.8M12 12l6 3.8"/></svg>
+            {{if $zh}}密钥树{{else}}Key tree{{end}}
+          </label>
+          <label>
+            <input type="radio" name="path" value="control" id="control">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c3 1.8 5.5 2.7 8 3.2V11c0 4.8-3.4 8-8 10-4.6-2-8-5.2-8-10V6.2C6.5 5.7 9 4.8 12 3Z"/><path d="m8.8 11.8 2.2 2.2 4.2-4.6"/></svg>
+            {{if $zh}}后量子隧道{{else}}PQ tunnel{{end}}
+          </label>
+        </fieldset>
+      </div>
 
-      <ol class="steps" role="list">
-        <li>
-          <div class="step-icon" aria-hidden="true">
-            <svg viewBox="0 0 32 32">
-              <path d="M3 10V5a2 2 0 0 1 2-2h5m12 0h5a2 2 0 0 1 2 2v5M3 22v5a2 2 0 0 0 2 2h5m12 0h5a2 2 0 0 0 2-2v-5"/>
-              <path d="M9 9h4v4H9zM19 9h4v4h-4zM9 19h4v4H9zm10 0h1v2h3v2m-4 0h.1"/>
-            </svg>
-          </div>
+      <figure>
+        <div class="canvas">{{template "diagram.svg" $zh}}</div>
+        <figcaption id="flow-labels" aria-live="polite">
           {{if $zh}}
-          <h3>连接服务器</h3>
-          <p>向管理员索取「服务器连接码」，通过可信渠道核对地址和根指纹。粘贴完整连接码，再点「检查连接码」。检查通过后会自动连接。</p>
+          <div class="voice">发送端 Rust 核心<span>逐帧抽取叶密钥，AES&#8209;256&#8209;GCM 封装并绑定 AAD</span></div>
+          <div class="voice">LiveKit SFU 盲中继<span>仅转发密文与 1B 首字节，始终不持有房间密钥</span></div>
+          <div class="voice">接收端 Rust 核心<span>验签通过才推进状态，解密后立即原地置零</span></div>
+          <div class="ratchet">外层轮次棘轮<span>约 60 秒或成员变更时独立重建 OpenMLS 组</span></div>
+          <div class="ratchet">内层二叉密钥树<span>HKDF-SHA384 逐层拆分，父节点用后即置零</span></div>
+          <div class="ratchet">严格内存与界限<span>单轮至多 65,536 帧，内存仅留 ≤ 17 个前沿槽位</span></div>
+          <div class="control">嵌套后量子隧道<span>WSS 承载内层 TLS 1.3，穿透 Nginx 直达 Go 网关</span></div>
+          <div class="control">零降级与通道绑定<span>仅接受单一套件与无 0&#8209;RTT，48B Exporter 绑定登录</span></div>
+          <div class="control">三路隔离分流<span>信令、文件密文分块与 UDP 语音走各自独立通道</span></div>
           {{else}}
-          <h3>Connect to the server</h3>
-          <p>Ask your admin for the <strong>Server connection code</strong>. Confirm the address and root fingerprint through a trusted channel. Paste the entire code and select <strong>Check code</strong> to connect.</p>
+          <div class="voice">Sender Rust core<span>Draws a leaf key per frame and seals with AES&#8209;256&#8209;GCM</span></div>
+          <div class="voice">LiveKit SFU relay<span>Forwards ciphertext and 1B TOC with zero room keys</span></div>
+          <div class="voice">Receiver Rust core<span>Advances only after verification, then zeroizes in place</span></div>
+          <div class="ratchet">Outer epoch ratchet<span>Rebuilds a fresh OpenMLS group every ~60s or on change</span></div>
+          <div class="ratchet">Inner binary key tree<span>HKDF-SHA384 splits wipe parents and spent leaves</span></div>
+          <div class="ratchet">Strict memory bounds<span>Up to 65,536 frames per round, ≤ 17 frontier slots in RAM</span></div>
+          <div class="control">Nested PQ tunnel<span>Inner TLS 1.3 over WSS traverses Nginx straight to Go</span></div>
+          <div class="control">Zero-downgrade bind<span>Singleton offer, no 0&#8209;RTT, 48B exporter login binding</span></div>
+          <div class="control">Three isolated planes<span>Signaling, file chunks, and UDP voice stay separated</span></div>
           {{end}}
-        </li>
-        <li>
-          <div class="step-icon" aria-hidden="true">
-            <svg viewBox="0 0 32 32">
-              <circle cx="13" cy="10" r="5.5"/>
-              <path d="M3 27v-2a7 7 0 0 1 7-7h5.5M19 23l3 3 7-8"/>
-            </svg>
-          </div>
+        </figcaption>
+      </figure>
+
+      <div class="layers">
+        <div>
+          <h3>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2c3 2 6 3 9 3.5V11c0 5.5-4 9-9 11-5-2-9-5.5-9-11V5.5C6 5 9 4 12 2Z"/><path d="m8 12 3 3 5-6"/></svg>
+            {{if $zh}}后量子嵌套隧道{{else}}Nested PQ tunnel{{end}}
+          </h3>
+          <p class="spec">ML-KEM-1024 · ML-DSA-87 · TLS 1.3 · h2</p>
           {{if $zh}}
-          <h3>注册账号</h3>
-          <p>选「注册新账号」，填昵称，点「生成离线备份」。把文档文件夹里的 .chirpkey 和明文密码文件分开保管。点「提交注册申请」，私下与管理员核对申请编号和完整设备指纹。</p>
+          <p>登录与信令在外层 WSS（<code>/v6/tunnel</code>）内再嵌套一条无套接字 <span class="algorithm">TLS 1.3</span> 隧道，穿透 Nginx 直抵 Go 网关。客户端依据连接码固定离线根 <span class="algorithm">SHA-384</span> 指纹，不依赖公网 CA；网关仅接受单一套件 Offer、禁用会话恢复与 0-RTT，消除降级协商面，并在隧道内复用 HTTP/2，以 48 字节 Exporter 将登录挑战绑定至当前握手。</p>
           {{else}}
-          <h3>Register</h3>
-          <p>Select <strong>Create an account</strong>, enter your display name and select <strong>Create offline backup</strong>. Store the .chirpkey and plain-text password files from Documents separately. Select <strong>Submit registration</strong> and privately check the request ID and full device fingerprint with your admin.</p>
+          <p>Sign-in and signaling ride a socket-free <span class="algorithm">TLS 1.3</span> tunnel nested inside outer WSS (<code>/v6/tunnel</code>), crossing Nginx straight to the Go gateway. Clients pin the site’s offline root <span class="algorithm">SHA-384</span> fingerprint rather than trusting public CAs. The gateway enforces a singleton-only offer with no resumption or 0-RTT, multiplexing HTTP/2 and binding login challenges to a 48-byte exporter.</p>
           {{end}}
-        </li>
-        <li>
-          <div class="step-icon" aria-hidden="true">
-            <svg viewBox="0 0 32 32">
-              <rect x="11.5" y="3" width="9" height="17" rx="4.5"/>
-              <path d="M6.5 15v.5a9.5 9.5 0 0 0 19 0V15M16 25v4m-4 0h8"/>
-            </svg>
-          </div>
+        </div>
+        <div>
+          <h3>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8m0-4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16m0 4v-4h-4"/></svg>
+            {{if $zh}}双尺度棘轮架构{{else}}Dual-scale ratchet{{end}}
+          </h3>
+          <p class="spec">OpenMLS 0x0022 · ~60s · TreeKEM</p>
           {{if $zh}}
-          <h3>加入房间</h3>
-          <p>获批后在原电脑点「登录」。双击房间或右键选「进入房间」。麦克风默认开启，只想听可在加入过程中取消本次开麦。通话时点「查看安全状态」，就能看到谁还需要核对安全码。请等大家确认彼此的身份后再讨论敏感内容。</p>
+          <p>共享 Rust 核心直接调用未修改的上游 <span class="algorithm">OpenMLS</span>，锁定后量子套件 <span class="algorithm">0x0022</span>（ML-KEM-1024、AES-256-GCM、SHA-384、ML-DSA-87）。外层约每 60 秒（48 秒预建、120 秒硬截止）及任意成员变更时独立重建新组，不沿旧内容密钥派生；配合内层逐帧推进构成“双尺度棘轮”（不同于 Signal Double Ratchet），减员时旧轮零宽限停用。</p>
           {{else}}
-          <h3>Join a room</h3>
-          <p>Once approved, select <strong>Sign in</strong> on the same PC. Double-click a room or right-click it and choose <strong>Join room</strong>. Your mic turns on by default. You can mute it while joining. Select <strong>View security status</strong> to see who still needs to compare security codes. Save sensitive topics until everyone has confirmed each other’s identity.</p>
+          <p>The shared Rust core calls unmodified upstream <span class="algorithm">OpenMLS</span> pinned to post-quantum suite <span class="algorithm">0x0022</span> (ML-KEM-1024, AES-256-GCM, SHA-384, ML-DSA-87). An outer ratchet rebuilds a fresh independent group every ~60s (pre-staged at ~48s, 120s hard cutoff) and on any membership change, with zero grace on removal. Paired with the inner per-frame tree, it is distinct from Signal’s Double Ratchet.</p>
           {{end}}
-        </li>
-      </ol>
+        </div>
+        <div>
+          <h3>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5V12l-6 3.5M12 12l6 3.5"/></svg>
+            {{if $zh}}16 层二叉密钥树{{else}}16-layer binary key tree{{end}}
+          </h3>
+          <p class="spec">HKDF-SHA384 · 65,536 leaves · zeroize</p>
+          {{if $zh}}
+          <p>每轮、每位发言者独享一棵 16 层二叉密钥树，覆盖 65,536（2<sup>16</sup>）把一次性叶密钥。每次经 <span class="algorithm">HKDF-SHA384</span> 向下拆分后，父节点与已用叶密钥即在原地 <span class="algorithm">zeroize</span> 置零且不随元数据迁移，内存中至多保留 17 个前沿子树槽位（O(log N)）。32 槽 / 500 ms 乱序窗应对 UDP 抖动，帧号永不回绕复用。</p>
+          {{else}}
+          <p>Each speaker in each round owns an isolated 16-layer binary key tree spanning 65,536 (2<sup>16</sup>) one-time leaf keys. Every <span class="algorithm">HKDF-SHA384</span> split immediately clears parents and spent leaves in place via <span class="algorithm">zeroize</span> without moving secrets, leaving at most 17 frontier subtree slots in memory (O(log N)). Receivers keep a 32-slot / 500 ms late window for UDP jitter; indices never wrap.</p>
+          {{end}}
+        </div>
+        <div>
+          <h3>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10v4m4-8v12m4-16v20m4-14v8m4-12v16m4-10v4"/></svg>
+            {{if $zh}}语音逐帧前向保密{{else}}Per-frame voice E2EE{{end}}
+          </h3>
+          <p class="spec">AES-256-GCM · Opus · AAD · +30B</p>
+          {{if $zh}}
+          <p>每帧 Opus 音频进入 WebRTC（7882/UDP）前，均以独立 32 字节叶密钥与随机 12 字节 Nonce 执行 <span class="algorithm">AES-256-GCM</span> 加密，每帧仅增 30 字节开销。1 字节 Opus 首字节保持可见以兼容传输，并与本轮确认摘要、发送入房号、帧号及 Nonce 一同纳入 AAD 联合认证。<span class="algorithm">LiveKit</span> SFU 仅做盲密文扇出，接收端须先验签通过才推进接收树。</p>
+          {{else}}
+          <p>Before entering WebRTC (7882/UDP), every Opus frame is sealed with <span class="algorithm">AES-256-GCM</span> using a fresh 32-byte leaf key and random 12-byte nonce, adding just 30 bytes of overhead. The 1-byte Opus TOC stays visible for transport compatibility yet is authenticated in AAD alongside the round digest, sender entry ID, frame ID, and nonce. <span class="algorithm">LiveKit</span> SFU fans out blind ciphertext.</p>
+          {{end}}
+        </div>
+        <div>
+          <h3>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="16" cy="8" r="5.5"/><path d="m12 12-8.5 8.5M6 18l2.5 2.5m0-5 2 2"/></svg>
+            {{if $zh}}两两 pqKK 与可否认性{{else}}pqKK &amp; deniability{{end}}
+          </h3>
+          <p class="spec">pqKK · HMAC-SHA384 · Ephemeral keys</p>
+          {{if $zh}}
+          <p>建组前，每对设备先完成三包 <span class="algorithm">pqKK</span> 握手建立双向秘密，用于签发同意与就绪标签，以及聊天消息的逐接收者 32 字节 <span class="algorithm">HMAC-SHA384</span>。日常语音、文字与文件描述均不附带长期设备签名，OpenMLS 亦仅使用本轮临时 ML-DSA-87 叶密钥，登录采用无客户端证书的 KEM 挑战——当场可核验来源，事后却无法仅凭对称认证码向第三方举证。</p>
+          {{else}}
+          <p>Before forming a group, each pair runs a 3-flight <span class="algorithm">pqKK</span> handshake for directional secrets used in consent tags and per-recipient 32-byte <span class="algorithm">HMAC-SHA384</span> chat MACs. Routine voice, text, and file descriptors carry no long-term device signatures, OpenMLS uses ephemeral per-round ML-DSA-87 leaves, and login skips client certs—verifiable live, yet unprovable to third parties from MAC records alone.</p>
+          {{end}}
+        </div>
+        <div>
+          <h3>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7Z"/><path d="M14 2v5h5"/><rect x="8.5" y="13.5" width="7" height="5" rx="1.2"/><path d="M10 13.5v-1.7a2 2 0 0 1 4 0v1.7"/></svg>
+            {{if $zh}}文件分段加密与核验{{else}}Files &amp; verification{{end}}
+          </h3>
+          <p class="spec">SHA-384 · 256 KiB · 1 MiB · SAS</p>
+          {{if $zh}}
+          <p>每个文件独享随机 256 位密钥，按 256 KiB 明文记录分段执行 <span class="algorithm">AES-256-GCM</span>，并将文件密钥与整份密文的 <span class="algorithm">SHA-384</span> 摘要封入加密聊天描述，锁定预留时的接收名单；1 MiB 密文分块另走独立 HTTPS 凭短期票据续传，后入房者无法取得旧密钥。房内成员还可随时通过三组数字 <span class="algorithm">SAS</span> 短码逐对核验设备身份。</p>
+          {{else}}
+          <p>Every file gets a fresh random 256-bit key, encrypted in 256 KiB <span class="algorithm">AES-256-GCM</span> records. Its key and full-ciphertext <span class="algorithm">SHA-384</span> digest ride inside an encrypted chat descriptor locked to the recipient roster at reservation time, while 1 MiB ciphertext chunks travel over separate ticketed HTTPS. Inside any room, members can verify peers anytime with three-group <span class="algorithm">SAS</span> short codes.</p>
+          {{end}}
+        </div>
+      </div>
     </section>
 
-    <section id="faq" aria-labelledby="faq-title" tabindex="-1">
-      <h2 id="faq-title">{{if $zh}}常见问题{{else}}Common questions{{end}}</h2>
-      <div class="questions">
-        <details>
+    <section class="note" id="note" tabindex="-1" aria-labelledby="note-title">
+      <div class="wrap letter">
+        <div class="byline">
+          <h2 id="note-title">{{if $zh}}开发者留言{{else}}A note from the developer{{end}}</h2>
+          <p><img src="assets/chirp.png" width="36" height="36" alt="">YouZiFeiLe</p>
+        </div>
+        <div class="prose">
           {{if $zh}}
-          <summary>能直接在网页上通话吗？</summary>
-          <p>请用配套的 Windows 应用。这个页面仅提供说明，请勿在网页上提交连接码、恢复文件或密码。</p>
+          <p>把一群连“公钥”俩字都懒得听的朋友拉进语音房，顺便还不让安全性打半点折扣——做 Chirp V6 的这一路，差点没被这道题折磨疯。</p>
+          <p>当初的念头其实挺单纯：我想做一款能替掉 TeamSpeak、对电脑小白极其友好、同时又货真价实的端到端加密（E2EE）语音软件。真动起手来才发现，“好用”和“安全”简直像跷跷板的两头，按下这头、翘起那头。很长一段时间里，我的日常就是一轮接一轮的循环：建立方案、吭哧吭哧写完、越看越不妥、狠心推翻重写，然后再建立、再编写、再修改。客户端的每一处交互我都认真精调过，小到一句提示的措辞、一个按钮的落点，都逼着自己换位去想：如果朋友第一次打开它，会不会愣一下？</p>
+          <p>好在，所有烧脑又繁琐的活儿，最终都被我塞进了后台。表面上是点开即聊，底下其实悄悄垫上了语音逐帧加密、双尺度棘轮和 TLS 1.3 后量子加密隧道——苦是我吃完了，用起来就别再折腾打开软件的你们了。</p>
+          <p><strong>可否认性</strong>我也尽可能满足了，但必须老实承认，彻底的“对服务端隐身”（也就是元数据隐私）目前确实做得还不够好。它会作为我的远期目标，后面一点点慢慢往里啃。不过说句大实话，Chirp 的定位本来就是熟人小团体；在几个天天开黑吹水的朋友中间死磕对服务端的绝对隐私，说实话真没多大用。现实里，社会工程学永远比黑客手段管用——再硬的密码学，也扛不住哪个损友在录口供时，把兄弟们的名字当标点符号使……<em>（开个玩笑，各位兄弟高抬贵手。）</em></p>
+          <p>聊到这儿，也得把<strong>安全边界</strong>摊在台面上说清楚。像 Chirp 这类端到端加密语音软件，最核心的一条前提，就是<strong>必须假设参与通话的每一台端侧设备是可信的</strong>。设备一旦沦陷，再漂亮的 E2EE 也只是个笑话。举个例子，要是黑客已经钻进了你的电脑，他大可以直接窃听你的麦克风、顺手调摄像头给你抓拍一张照片，根本犯不着费劲去跟后量子密码学死磕。这是所有安全通讯工具共同的边界——当然，它也拦不住你的损友往音箱旁边悄悄放一支录音笔。</p>
+          <p>最后还有一件必须坦白的事：<strong>Chirp 目前没有做过第三方安全测评。</strong>原因特别朴素，甚至有点扎心——太贵了。正因如此，我没有对 OpenMLS 的加密核心动过哪怕一行代码，纯粹直接调用上游实现，尽最大可能降低“自己手滑写出安全漏洞”的风险；我自己写的那一层加密核心流程也刻意削减得尽可能简洁，少一分花哨，就少一分出错的空子。以后要是有空、也确实派得上用场，或许会抽时间给这套加密流程做做形式化验证。至少眼下，这套设计在理论上站得住脚，安全能力也尚未被证伪；当然，坦白代替不了独立审计，我也会一直持续维护下去。</p>
+          <p>如果某个深夜，它能让你们和朋友安安心心地多聊上几句，前面那些被我推翻重写的夜晚，就全都值了。</p>
           {{else}}
-          <summary>Can I join a call in my browser?</summary>
-          <p>Use the matching Windows app. This page is a guide. Keep connection codes, recovery files and passwords out of the browser.</p>
+          <p>Getting friends who glaze over the moment someone says “public key” into a voice room—without cutting a single corner on security—nearly broke me while building Chirp V6.</p>
+          <p>The original dream was simple enough: a genuine, end-to-end encrypted alternative to TeamSpeak that even the least tech-savvy friend could open and just use. In practice, usability and security sit on opposite ends of a very stubborn seesaw. For months, my routine was a loop of designing a scheme, writing it out, staring at it until I hated it, tearing it all down, and starting over again. Every screen, prompt, and button placement was tuned and retuned around one question: <em>would a friend pause here on their first try?</em></p>
+          <p>The good news is that all the headaches eventually got tucked neatly behind the curtain. On the surface you just click and talk; underneath, Chirp quietly runs per-frame voice encryption, a dual-scale ratchet, and a nested post-quantum TLS 1.3 tunnel. I already did the suffering so you don’t have to.</p>
+          <p>I also pushed <strong>deniability</strong> as far as I reasonably could. What I still haven’t nailed is full privacy <em>from the server itself</em>—hiding metadata completely—and I plan to chip away at that as a long-term goal. To be completely honest, though, Chirp is built for tight-knit friend groups. Obsessing over total anonymity from the server inside a circle of buddies who talk every night has diminishing returns. In the real world, social engineering beats hackers every time—and no amount of cryptography can save you from the friend who uses your name as punctuation during a police interview. <em>(Kidding. Mostly.)</em></p>
+          <p>Which brings us to the <strong>security boundary</strong>. Every end-to-end encrypted voice tool rests on one hard assumption: <strong>every participant’s device must be trusted.</strong> Once an endpoint is compromised, the finest cryptography in the world is just a punchline. If an attacker is already inside your computer, they can tap your microphone and snap a photo with your webcam—they aren’t going to waste an afternoon fighting post-quantum math. That’s the boundary every secure messenger shares. For the exact same reason, Chirp also can’t stop your friend from setting a voice recorder next to their speakers.</p>
+          <p>One last confession: <strong>Chirp has not undergone an independent third-party security audit.</strong> The reason is painfully simple—audits are very, very expensive. Knowing my own limits, I didn’t modify a single line of OpenMLS’s cryptographic core; I call the upstream crate directly to keep the odds of accidentally inventing a bug as low as possible, and I’ve kept the surrounding encryption glue as lean and boring as I could. Fewer moving parts, fewer places to trip. Down the road, if I find the time and it proves worthwhile, I’d love to try formally verifying the protocol flow. For now, the design holds up in theory and remains unfalsified—and while candor isn’t a substitute for an audit, I’m committed to maintaining it for the long haul.</p>
+          <p>If it helps you and your friends talk freely a little later into the night, every single scrapped draft was worth it.</p>
           {{end}}
-        </details>
-        <details>
-          {{if $zh}}
-          <summary>已有账号，换设备怎么登录？</summary>
-          <p>在同一测试站，新机选「配对这台电脑」，原机选「授权新设备」，扫描并核对数字。无法使用原机时，可用本站的备份和密码「恢复账号」，等待审批。新机登录会让旧机退出，其他人要单独核验新设备。</p>
-          {{else}}
-          <summary>How do I switch devices?</summary>
-          <p>On the same test server, select <strong>Pair this PC</strong> on the new device and <strong>Authorize new device</strong> on the original one. Scan and compare the digits. If you lost the original, choose <strong>Recover account</strong> with this server’s backup and password and request approval. Signing in ends the previous session. Others must verify the new device separately.</p>
-          {{end}}
-        </details>
-        <details>
-          {{if $zh}}
-          <summary>正在加入和安全等级受限有什么区别？</summary>
-          <p>候场期间应用自动检查资格、排队和建立密钥，暂时不能听说或收发消息。长时间无进展可取消，检查授权、网络、密码和空位再试。</p>
-          <p>受限时已可在许可内加密通话。有人加入时先停下敏感话题。警告播完前新人就可能听见你。选正式成员逐对核对三组四位数字，保留开头的零。房内其他人也能听见，优先使用独立可信渠道。双方分别确认保存。若数字不同，选「数字不一致」。通话继续，请核实身份后再试。</p>
-          {{else}}
-          <summary>What’s the difference between waiting and limited security?</summary>
-          <p>While waiting, the app checks eligibility, queues and sets up keys. You cannot hear the call or exchange messages yet. If stalled, cancel and check authorization, connectivity, the password and capacity.</p>
-          <p>Limited security allows encrypted calls with valid permissions. Pause sensitive topics when someone joins. They may hear you before the warning ends. Compare all three groups of four digits with each participant, including leading zeros. Others in the room can hear you, so prefer a separate trusted channel. Both people must confirm and save. If the digits differ, select <strong>Numbers differ</strong>. The call continues. Check the other person’s identity before trying again.</p>
-          {{end}}
-        </details>
-        <details>
-          {{if $zh}}
-          <summary>离开房间后还能看聊天和文件吗？</summary>
-          <p>离房会清空本机的本次聊天和房内附件缓存，重新加入也不会补发历史消息。想保留的文件请在离开前另存。其他人已经保存的副本不会随你离房而删除。</p>
-          {{else}}
-          <summary>What happens to messages and files when I leave?</summary>
-          <p>Leaving clears the room’s chat and cached attachments from your device. Rejoining won’t bring them back. Save any files you want to keep before you leave. Other people keep any copies they’ve saved.</p>
-          {{end}}
-        </details>
+        </div>
       </div>
     </section>
   </main>
 
   <footer class="wrap">
-    <div class="brand"><img src="assets/chirp.png" alt="" width="32" height="32">Chirp</div>
-    <a href="#top">{{if $zh}}回到顶部{{else}}Back to top{{end}}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></a>
+    <a href="{{$repo}}" target="_blank" rel="noopener noreferrer">
+      <svg class="github" viewBox="0 0 24 24" aria-hidden="true"><use href="#github"/></svg>
+      github.com/YouZiFeiLe/Chirp
+    </a>
+    <a href="#top">{{if $zh}}回到顶部{{else}}Back to top{{end}}
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
+    </a>
   </footer>
 </body>
 </html>
