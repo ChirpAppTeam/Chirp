@@ -92,7 +92,7 @@ class IdentityVaultTest {
         }
     }
 
-    @Test fun encryptedFriendListPinsTheAcceptedCandidateAcrossReopening() = runBlocking {
+    @Test fun encryptedTrustStorePinsTheAcceptedCandidateAcrossReopening() = runBlocking {
         val bytes = InstrumentationRegistry.getInstrumentation().context.assets.open("v6.cbor").use { it.readBytes() }
         val backup = Cbor.decode(bytes).array(15)[9].bytes()
         // A distinct test pin scopes the encrypted metadata away from other test runs.
@@ -106,26 +106,29 @@ class IdentityVaultTest {
                 assertEquals("IDENTITY_CLOSED", (closed as? ChirpException)?.code)
                 val peer = owner.ref.copy(account = randomBytes().hex(), id = randomBytes().hex(),
                     fingerprint = randomBytes(48).hex())
-                val friend = Friend(peer, "小林")
-                fun candidate(base: FriendList) =
-                    fields("version" to base.version + 1, "sealed" to base.seal(owner))
-                val initial = candidate(FriendList(4, listOf(friend)))
-                val removed = candidate(FriendList(5))
-                val concurrent = candidate(FriendList(5, listOf(friend)))
+                val seen = TrustBook().pin(listOf(peer))
+                val verified = seen.verified(peer, "小林", "windows")
+                fun candidate(base: Long, book: TrustBook) =
+                    TrustSnapshot(base).seal(site, owner.ref, owner.sync, book) + ("version" to base + 1)
+                val initial = candidate(4, seen)
+                val accepted = candidate(5, verified)
+                val concurrent = candidate(5, verified)
                 try {
                     val pins = Pins(vault)
-                    assertEquals(listOf(friend), pins.friends(site, owner, initial).entries)
-                    assertEquals(FriendList(6), pins.friends(site, owner, removed))
+                    assertEquals(seen, pins.acceptTrust(site, owner.ref, owner.sync, initial).book)
+                    assertEquals(verified, pins.acceptTrust(site, owner.ref, owner.sync, accepted).book)
                     val reopened = Pins(IdentityVault(context))
-                    assertEquals(FriendList(6), reopened.friends(site, owner, removed))
+                    assertEquals(verified, reopened.acceptTrust(site, owner.ref, owner.sync, accepted).book)
                     for (stale in listOf(initial, concurrent, fields("version" to 0L, "sealed" to null))) {
-                        val error = runCatching { reopened.friends(site, owner, stale) }.exceptionOrNull()
+                        val error = runCatching { reopened.acceptTrust(site, owner.ref, owner.sync, stale) }.exceptionOrNull()
                         assertEquals("AUTHORIZATION_STALE", (error as? ChirpException)?.code)
                     }
-                    val next = candidate(FriendList(6, listOf(friend)))
-                    assertEquals(listOf(friend), reopened.friends(site, owner, next).entries)
+                    val next = candidate(6, verified)
+                    assertEquals(verified, reopened.acceptTrust(site, owner.ref, owner.sync, next).book)
+                    val error = runCatching { reopened.setRemoved(site, owner.ref, peer, true) }.exceptionOrNull()
+                    assertEquals("IDENTITY_CHANGED", (error as? ChirpException)?.code)
                 } finally {
-                    vault.set("friends/${site.key}/${owner.account}", null)
+                    vault.set("trust/${site.key}/${owner.account}", null)
                 }
             }
         }
@@ -137,5 +140,52 @@ class IdentityVaultTest {
             vault.withGrant({ Cipher.getInstance("AES/GCM/NoPadding") }) { error("A different cipher must be rejected") }
         }.exceptionOrNull()
         assertEquals("UNLOCK_CANCELLED", (error as? ChirpException)?.code)
+    }
+
+    @Test fun multiSiteHistoryAndLaunchPreferenceRespectMruAndAvatarValidation() = runBlocking {
+        val first = Site("https://alpha.test", randomBytes().hex(), randomBytes(48).hex())
+        val second = Site("https://beta.test", randomBytes().hex(), randomBytes(48).hex())
+        val previousSites = vault.sites()
+        val previousLaunch = vault.get("launch")
+        try {
+            vault.selectSite(null)
+            assertTrue(vault.sites().isEmpty())
+            assertNull(vault.lastSite())
+            vault.selectSite(first)
+            vault.selectSite(second)
+            assertEquals(listOf(second, first), vault.sites())
+            assertEquals(second, vault.lastSite())
+            vault.selectSite(first)
+            assertEquals(listOf(first, second), vault.sites())
+            assertEquals(first, vault.lastSite())
+
+            // Reopening reads the same encrypted site MRU list.
+            val reopened = IdentityVault(context)
+            assertEquals(listOf(first, second), reopened.sites())
+            // With no matching promoted active slot, lastLogin resolves to null and setLaunchEnabled refuses.
+            assertNull(reopened.lastLogin(Pins(reopened)) { true })
+            val unknown = DeviceRef(randomBytes().hex(), randomBytes(2592).hex(), randomBytes().hex(), randomBytes(48).hex())
+            val setErr = runCatching { reopened.setLaunchEnabled(first, unknown, true) }.exceptionOrNull()
+            assertEquals("IDENTITY_CHANGED", (setErr as? ChirpException)?.code)
+            // Disabling launch when unset is a safe no-op.
+            reopened.disableLaunch(first)
+            assertNull(reopened.lastLogin(Pins(reopened)) { true })
+
+            // Validate stored avatar PNG check (240x240 PNG passes, arbitrary bytes fail).
+            val bmp = android.graphics.Bitmap.createBitmap(240, 240, android.graphics.Bitmap.Config.ARGB_8888)
+            val png = try {
+                java.io.ByteArrayOutputStream().use { out ->
+                    check(bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out))
+                    out.toByteArray()
+                }
+            } finally { bmp.recycle() }
+            assertTrue(cn.youzifeile.chirp.ui.isValidStoredAvatar(png))
+            assertTrue(!cn.youzifeile.chirp.ui.isValidStoredAvatar("not a png".utf8()))
+            assertTrue(!cn.youzifeile.chirp.ui.isValidStoredAvatar(ByteArray(0)))
+        } finally {
+            vault.set("launch", previousLaunch)
+            vault.selectSite(null)
+            for (site in previousSites.reversed()) vault.selectSite(site)
+        }
     }
 }

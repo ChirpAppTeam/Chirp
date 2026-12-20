@@ -45,6 +45,8 @@ internal class TestGateway(
     override val outer: OkHttpClient get() = error("Unexpected external request")
     override val isOpen = true
     override val onlineExpiry = Long.MAX_VALUE
+    override suspend fun statusTargets(own: DeviceRef) =
+        readDirectory(invoke("/status/targets", Cbor.encode(fields()), null).checked().bytes().inputStream(), own)
     override suspend fun request(path: String, wire: ByteArray, intent: String?) = invoke(path, wire, intent)
     override suspend fun events(path: String, body: Fields, receive: suspend (Fields) -> Unit): Nothing = error(path)
     override suspend fun signal(room: String, entry: String, offer: ByteArray?, outgoing: ReceiveChannel<ByteArray>,

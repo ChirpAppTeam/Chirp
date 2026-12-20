@@ -90,9 +90,8 @@ func approveFirst(t *testing.T, s *Store, f accountFixture, r Request) accountFi
 	ctx := t.Context()
 	requireOK(t, s.Bootstrap(ctx, f.site, r.ID, r.Fingerprint))
 	p, mac := f.proof(t, s, true)
-	requireOK(t, s.Finish(ctx, "activation", p, mac, true))
-	p, mac = f.proof(t, s, false)
-	requireOK(t, s.Finish(ctx, "original", p, mac, false))
+	requireOK(t, s.FinishActivation(ctx, "activation", p, mac))
+	f.signIn(t, s, "original")
 	return f
 }
 
@@ -106,6 +105,16 @@ func (f accountFixture) proof(t *testing.T, s *Store, activation bool) (*LoginPr
 	mac, err := f.device.LoginMAC(k, binding)
 	requireOK(t, err)
 	return p, mac
+}
+
+func (f accountFixture) signIn(t *testing.T, s *Store, login string) {
+	t.Helper()
+	p, mac := f.proof(t, s, false)
+	marker, err := s.FinishLogin(t.Context(), login, p, mac, LoginCondition{})
+	requireOK(t, err)
+	if len(marker) != 32 {
+		t.Fatal("missing login continuity marker")
+	}
 }
 
 func seedAdmission(t *testing.T, s *Store) {
@@ -154,7 +163,7 @@ func TestAdminBanAndCleanupCommitTogether(t *testing.T) {
 	if _, err = s.Current(ctx, "original"); !errors.Is(err, ErrDenied) {
 		t.Fatal("revoked session survived", err)
 	}
-	if err = s.Finish(ctx, "later", pending, mac, false); !errors.Is(err, ErrDenied) {
+	if _, err = s.FinishLogin(ctx, "later", pending, mac, LoginCondition{}); !errors.Is(err, ErrDenied) {
 		t.Fatal("stale proof survived revocation", err)
 	}
 	for _, q := range []string{"DELETE FROM revocations", "UPDATE revocations SET statement=NULL"} {
@@ -187,7 +196,7 @@ func TestConcurrentTakeoverAndSyncCASAcrossPools(t *testing.T) {
 		p, mac := f.proof(t, db, false)
 		group.Go(func() {
 			<-start
-			if err := db.Finish(ctx, fmt.Sprint(j), p, mac, false); err != nil {
+			if _, err := db.FinishLogin(ctx, fmt.Sprint(j), p, mac, LoginCondition{}); err != nil {
 				t.Error(err)
 			}
 		})
@@ -264,7 +273,7 @@ func TestExpiredOrPreRotationProofCannotTakeOver(t *testing.T) {
 	f := registered(t, s)
 	p, mac := f.proof(t, s, false)
 	p.until = time.Now().Add(-time.Second)
-	if err := s.Finish(ctx, "expired", p, mac, false); !errors.Is(err, ErrDenied) {
+	if _, err := s.FinishLogin(ctx, "expired", p, mac, LoginCondition{}); !errors.Is(err, ErrDenied) {
 		t.Fatal("expired proof", err)
 	}
 	if _, err := s.Current(ctx, "original"); err != nil {
@@ -275,7 +284,7 @@ func TestExpiredOrPreRotationProofCannotTakeOver(t *testing.T) {
 	requireOK(t, err)
 	i.Generation++
 	requireOK(t, s.Publish(ctx, i))
-	if err = s.Finish(ctx, "stale", p, mac, false); !errors.Is(err, ErrDenied) {
+	if _, err = s.FinishLogin(ctx, "stale", p, mac, LoginCondition{}); !errors.Is(err, ErrDenied) {
 		t.Fatal("pre-rotation proof", err)
 	}
 	if _, err = s.Current(ctx, "original"); !errors.Is(err, ErrDenied) {
@@ -408,14 +417,13 @@ func TestPairedDeviceRevokesPreviousLogin(t *testing.T) {
 	}
 	counts(t, s, 1, 1, 0, 0)
 	pending, oldMAC := first.proof(t, s, false)
-	p, mac := second.proof(t, s, false)
-	requireOK(t, s.Finish(ctx, "second", p, mac, false))
+	second.signIn(t, s, "second")
 	counts(t, s, 0, 0, 1, 0)
 	wire, err := second.device.Revoke(second.signing, first.device)
 	requireOK(t, err)
 	requireOK(t, s.Revoke(ctx, first.site, "second", first.device.ID[:], wire))
 	counts(t, s, 0, 0, 1, 1)
-	if err = s.Finish(ctx, "again", pending, oldMAC, false); !errors.Is(err, ErrDenied) {
+	if _, err = s.FinishLogin(ctx, "again", pending, oldMAC, LoginCondition{}); !errors.Is(err, ErrDenied) {
 		t.Fatal("old proof accepted", err)
 	}
 	m, err := s.Current(ctx, "second")
@@ -435,8 +443,7 @@ func TestRevocationSurvivesReopenAndRotation(t *testing.T) {
 	s := openTestStore(t)
 	parent := registered(t, s)
 	child := pairSecond(t, s, parent)
-	p, mac := child.proof(t, s, false)
-	requireOK(t, s.Finish(ctx, "child", p, mac, false))
+	child.signIn(t, s, "child")
 	statement, err := child.device.Revoke(child.signing, parent.device)
 	requireOK(t, err)
 	requireOK(t, s.Revoke(ctx, parent.site, "child", parent.device.ID[:], statement))
@@ -457,7 +464,8 @@ func TestRevocationSurvivesReopenAndRotation(t *testing.T) {
 	requireOK(t, err)
 	response, err := child.device.LoginMAC(k, binding)
 	requireOK(t, err)
-	requireOK(t, db.Finish(ctx, "reconnected", proof, response, false))
+	_, err = db.FinishLogin(ctx, "reconnected", proof, response, LoginCondition{})
+	requireOK(t, err)
 	id := hex.EncodeToString(parent.device.Account[:])
 	old, err := db.Status(ctx, "reconnected", id, parent.device.ID[:])
 	requireOK(t, err)
@@ -622,13 +630,12 @@ func TestBanCanLeaveAnotherActivatedAdministrator(t *testing.T) {
 		t.Fatal("inactive administrator counted", err)
 	}
 	p, mac := other.proof(t, s, true)
-	requireOK(t, s.Finish(ctx, "activate-other", p, mac, true))
+	requireOK(t, s.FinishActivation(ctx, "activate-other", p, mac))
 	requireOK(t, s.Ban(ctx, "original", id, nil))
 	if _, err = s.Current(ctx, "original"); !errors.Is(err, ErrDenied) {
 		t.Fatal("banned login survived", err)
 	}
-	p, mac = other.proof(t, s, false)
-	requireOK(t, s.Finish(ctx, "survivor", p, mac, false))
+	other.signIn(t, s, "survivor")
 	if err = s.Ban(ctx, "survivor", otherID, nil); !errors.Is(err, ErrDenied) {
 		t.Fatal("last account ban", err)
 	}

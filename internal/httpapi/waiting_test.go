@@ -96,6 +96,18 @@ func (p *waitingClient) post(path string, q any, want int) []byte {
 	return w.Body.Bytes()
 }
 
+func TestRoomVoiceProfile(t *testing.T) {
+	for _, op := range []string{"preflight", "reserve"} {
+		t.Run(op, func(t *testing.T) {
+			p := roomClients(t, time.Minute, time.Minute, 1)[0]
+			path := "/room/" + op
+			p.post(path, roomAccess{Room: "friends"}, 400)
+			p.post(path, roomAccess{Room: "friends", VoiceProfile: "chirp-voice-tree-v1"}, 400)
+			p.post(path, roomAccess{Room: "friends", VoiceProfile: "chirp-voice-tree-v2"}, 200)
+		})
+	}
+}
+
 func (p *waitingClient) reserve(subscribe bool) {
 	p.t.Helper()
 	q := roomAccess{Room: "friends", VoiceProfile: group.VoiceProfile}
@@ -182,13 +194,19 @@ func (p *waitingClient) offer(round string) {
 	p.op("offer", group.Request{Round: round, Data: data}, 200)
 }
 
-func (p *waitingClient) finishSolo(round string) {
+func (p *waitingClient) finishSolo(st group.State) {
+	round := st.Candidate
 	p.op("consent", group.Request{Round: round}, 200)
 	p.op("publish", group.Request{Round: round}, 200)
 	q := group.Request{Round: round, Hash: make([]byte, 48)}
 	p.withBoxes("ready", q, [][]byte{}, 200)
+	read := group.Request{Round: round}
+	if st.CandidateKind == "rotate" {
+		read.Challenge = p.m.Device
+		q.RotateBoxes = &[][]byte{}
+	}
 	var row group.Readies
-	waitOK(p.t, httprequest.Decode(p.op("readies", group.Request{Round: round}, 200), &row))
+	waitOK(p.t, httprequest.Decode(p.op("readies", read, 200), &row))
 	if row.Data == nil || row.TrustBoxes == nil || len(row.Data)+len(row.TrustBoxes) != 0 {
 		p.t.Fatal("solo readies must use an empty byte string and an empty array")
 	}
@@ -197,10 +215,10 @@ func (p *waitingClient) finishSolo(round string) {
 
 func (p *waitingClient) admit() string {
 	p.reserve(true)
-	round := p.state().Candidate
-	p.offer(round)
-	p.finishSolo(round)
-	return round
+	st := p.state()
+	p.offer(st.Candidate)
+	p.finishSolo(st)
+	return st.Candidate
 }
 
 func (p *waitingClient) tryVerification(peer *waitingClient, st group.State, want int) {
@@ -333,7 +351,7 @@ func TestUnsubscribedReservationAndBuildDeadlines(t *testing.T) {
 		if a.state().Waiting[0].ExpiresInMS != 6000 {
 			t.Fatal("reading the same offer renewed the request")
 		}
-		a.finishSolo(first.Candidate)
+		a.finishSolo(first)
 		d.reserve(false)
 		old := d.entry
 		for range 2 {
@@ -412,7 +430,7 @@ func TestWaitingLimitsLeaveRotationPermitAndChatAvailable(t *testing.T) {
 		waitOK(t, err)
 		a.op("chat", group.Request{Round: round, Data: chat}, 200)
 		a.offer(st.Candidate)
-		a.finishSolo(st.Candidate)
+		a.finishSolo(st)
 		a.op("permit", group.Request{Round: st.Candidate, Session: st.Session, AudioBoxes: &empty}, 200)
 		time.Sleep(time.Second)
 		if row := a.state().Waiting[0]; row.Status != "checking" || row.Pairs[0].WaitingResult != "eligible" ||
@@ -576,7 +594,7 @@ func TestStalledWaitingWriterReleasesOnlyItsEntry(t *testing.T) {
 		if len(after.Waiting) != 0 || after.Active != round || after.Candidate != st.Candidate {
 			t.Fatal("slow waiting stream disturbed a formal round or retained its slot")
 		}
-		a.finishSolo(st.Candidate)
+		a.finishSolo(st)
 		a.op("permit", group.Request{Round: st.Candidate, Session: st.Session, AudioBoxes: &empty}, 200)
 		if first, second := a.event(), a.event(); first.Kind != "switch" || first.Round != round || second.Kind != "switch" || second.Round != st.Candidate {
 			t.Fatal("slow waiting stream discarded an ordered decision")
@@ -671,7 +689,7 @@ func TestAdditionAbortRetriesOnceThenProtectsRotation(t *testing.T) {
 		a.op("abort", group.Request{Round: rotate.Candidate}, 409)
 		a.offer(rotate.Candidate)
 		time.Sleep(12 * time.Second)
-		a.finishSolo(rotate.Candidate)
+		a.finishSolo(rotate)
 		if after := a.state(); after.Active != rotate.Candidate || after.Base != rotate.Candidate || after.CandidateKind != "add" {
 			t.Fatal("rotation did not restore scheduling against its new base")
 		}

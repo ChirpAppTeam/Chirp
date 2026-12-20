@@ -31,7 +31,7 @@ func advanceSAS(t *testing.T, e *application, from string, success bool) obj {
 	}
 	return nil
 }
-func compareBoth(t *testing.T, x, y *application) {
+func compareBoth(t *testing.T, x, y *application) obj {
 	t.Helper()
 	for _, a := range []*application{x, y} {
 		advanceSAS(t, a, "exchanging", true)
@@ -74,12 +74,20 @@ func compareBoth(t *testing.T, x, y *application) {
 			}
 		}
 	}
+	var issued obj
 	for _, a := range []*application{y, x} {
-		advanceSAS(t, a, "confirming", true)
+		purpose := a.sas.x.purpose
+		result := advanceSAS(t, a, "confirming", true)
+		if purpose == "issuer" {
+			issued = result
+		} else if result != nil {
+			t.Fatal("unexpected device receipt")
+		}
 		if a.sas != nil {
 			t.Fatal("completed SAS retained")
 		}
 	}
+	return issued
 }
 
 func TestVerificationCommands(t *testing.T) {
@@ -194,13 +202,16 @@ func TestDeviceCommands(t *testing.T) {
 		t.Fatal("wrong device to authorize")
 	}
 	invoke(t, a, "startSAS", arguments{Action: "issuer", Link: link})
-	compareBoth(t, b, a)
+	issued := compareBoth(t, b, a)
 	state := b.v.snapshot()
 	account := state.Accounts[f.s.slot(a.l.own.Account)]
 	if account == nil || account.Active != nil || account.Pending == nil || !bytes.Equal(account.Pending.Sync, a.l.own.Sync) || len(state.Pickup) != 0 {
 		t.Fatal("paired identity not staged correctly")
 	}
 	pending := account.Pending
+	if issued["id"] != hx(pending.ID) || issued["fingerprint"] != hx(pending.fingerprint()) {
+		t.Fatal("issuer did not receive the paired device identity")
+	}
 	reminder := b.state()["pairAttempt"].(obj)
 	if reminder["saved"] != true || reminder["device"] != hx(pending.ID) || reminder["fingerprint"] != hx(pending.fingerprint()) {
 		t.Fatal("paired identity was not linked to its reminder")

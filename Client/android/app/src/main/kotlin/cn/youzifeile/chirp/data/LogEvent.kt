@@ -22,14 +22,14 @@ internal enum class LogEvent(val table: LogTable, private val exportedName: Stri
     login(LogTable.navigation), identitySetup(LogTable.navigation), rooms(LogTable.navigation),
     room(LogTable.navigation), roomChat(LogTable.navigation), friends(LogTable.navigation),
     settings(LogTable.navigation), profile(LogTable.navigation), audioSettings(LogTable.navigation),
-    logSettings(LogTable.navigation), storageSettings(LogTable.navigation, "attachmentCache"), devices(LogTable.navigation),
+    logSettings(LogTable.navigation), storageSettings(LogTable.navigation, "attachmentCache"), licenses(LogTable.navigation), devices(LogTable.navigation),
     pairingRequest(LogTable.navigation), disclosure(LogTable.navigation),
     signIn(LogTable.account, "login"), loginAccepted(LogTable.account), sessionEnded(LogTable.account), logout(LogTable.account),
     createIdentity(LogTable.identity), restoreIdentity(LogTable.identity), verifyBackup(LogTable.identity),
-    confirmBackup(LogTable.identity), addFriend(LogTable.identity), removeFriend(LogTable.identity),
+    confirmBackup(LogTable.identity), removeFriend(LogTable.identity),
     approveDevice(LogTable.identity),
     request(LogTable.network), connect(LogTable.network), administration(LogTable.network), groupAction(LogTable.network),
-    openTunnel(LogTable.network), register(LogTable.network), recover(LogTable.network),
+    openTunnel(LogTable.network), declareProfile(LogTable.network), register(LogTable.network), recover(LogTable.network),
     applicationStatus(LogTable.network), activate(LogTable.network), activationChallenge(LogTable.network),
     loginChallenge(LogTable.network), authenticate(LogTable.network), endSession(LogTable.network),
     getProfile(LogTable.network), personalDiagnostics(LogTable.network), updateProfile(LogTable.network),
@@ -51,6 +51,9 @@ internal enum class LogEvent(val table: LogTable, private val exportedName: Stri
     changeActivationThreshold(LogTable.audio), microphoneTestStarted(LogTable.audio),
     microphoneTestStopped(LogTable.audio), microphoneTestPlayback(LogTable.audio), captureInitialized(LogTable.audio),
     captureFailed(LogTable.audio), presenceSound(LogTable.audio),
+    warningIssued(LogTable.audio), warningStarted(LogTable.audio), warningReleased(LogTable.audio), warningMuted(LogTable.audio),
+    warningUnavailable(LogTable.audio), warningFailed(LogTable.audio), warningTimeout(LogTable.audio),
+    warningFirstFrame(LogTable.audio),
     voiceDecrypt(LogTable.crypto), voiceDropsWhileStaged(LogTable.crypto), voicePayloadTooLarge(LogTable.crypto),
     attachmentEncrypt(LogTable.crypto), attachmentDecrypt(LogTable.crypto),
     thumbnailEncrypt(LogTable.crypto), thumbnailDecrypt(LogTable.crypto),
@@ -63,7 +66,7 @@ internal enum class LogEvent(val table: LogTable, private val exportedName: Stri
     cancelUpload(LogTable.attachment), cancelPreparation(LogTable.attachment), previewAttachment(LogTable.attachment),
     exportAttachment(LogTable.attachment),
     permissionMicrophone(LogTable.settings), permissionCamera(LogTable.settings), permissionNetwork(LogTable.settings),
-    confirmServer(LogTable.settings), changeLanguage(LogTable.settings), clearAttachmentCache(LogTable.settings),
+    confirmServer(LogTable.settings), changeLanguage(LogTable.settings), changeTheme(LogTable.settings), clearAttachmentCache(LogTable.settings),
     clearLocalData(LogTable.settings), recordingEnabled(LogTable.settings), recordingDisabled(LogTable.settings),
     exportLogs(LogTable.settings);
 
@@ -91,6 +94,7 @@ internal enum class LogEvent(val table: LogTable, private val exportedName: Stri
 
 private fun fixedOperation(path: String) = when (path) {
     "/v6/tunnel" -> LogEvent.openTunnel
+    "/session/profile" -> LogEvent.declareProfile
     "/register" -> LogEvent.register
     "/recover" -> LogEvent.recover
     "/request" -> LogEvent.applicationStatus
@@ -172,8 +176,6 @@ internal class LogSpan(private val log: EventRecorder, private val event: LogEve
         }
         val code = when {
             error == null || cancelled -> null
-            error is kotlinx.coroutines.TimeoutCancellationException -> "CLIENT_NETWORK_TIMEOUT"
-            error is ChirpException -> error.diagnosticCode
             error is Exception -> error.clientFailure().code
             else -> "CLIENT_UNEXPECTED"
         }

@@ -29,6 +29,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.youzifeile.chirp.R
+import cn.youzifeile.chirp.data.ThemeMode
+
+@Composable
+internal fun ThemeMode.isDark(): Boolean = when (this) {
+    ThemeMode.System -> isSystemInDarkTheme()
+    ThemeMode.Light -> false
+    ThemeMode.Dark -> true
+}
 
 @Immutable
 internal data class AvatarSwatch(val fill: Color, val ink: Color)
@@ -59,12 +67,12 @@ private fun chirpAvatarPalette(dark: Boolean, contrast: Float): List<AvatarSwatc
 }
 
 // Carry the icon’s salt blue, slate and amber through the system contrast and wallpaper schemes.
-private fun chirpColors(
+internal fun chirpColors(
     dark: Boolean,
     canvas: Color,
     brand: Color,
     contrast: Float,
-    dynamic: ColorScheme? = null,
+    dynamic: ColorScheme?,
 ): ColorScheme {
     fun tone(light: Long, night: Long) = Color(if (dark) night else light)
     val emphasis = contrast.coerceIn(0f, 1f)
@@ -109,7 +117,7 @@ private fun chirpColors(
         onSecondary = onAccent,
         secondaryContainer = container(subtle, dynamic?.secondaryContainer),
         onSecondaryContainer = ink,
-        tertiary = blendAccent(gold, dynamic?.tertiary),
+        tertiary = lerp(blendAccent(gold, dynamic?.tertiary), strongestInk, emphasis * .45f),
         onTertiary = onAccent,
         tertiaryContainer = container(sand, dynamic?.tertiaryContainer),
         onTertiaryContainer = ink,
@@ -132,10 +140,10 @@ private fun chirpColors(
         inverseSurface = blendSurface(tone(0xFF152B38, 0xFFE4EFF3), dynamic?.inverseSurface),
         inverseOnSurface = blendSurface(tone(0xFFE4EFF3, 0xFF182B34), dynamic?.inverseOnSurface),
         inversePrimary = blendAccent(tone(0xFF94D2ED, 0xFF165F7A), dynamic?.inversePrimary),
-        error = tone(0xFFAF403D, 0xFFFFB4A8),
+        error = lerp(tone(0xFFAF403D, 0xFFFFB4A8), strongestInk, emphasis * .35f),
         onError = tone(0xFFFFFFFF, 0xFF44211D),
         errorContainer = tone(0xFFFBE1DD, 0xFF42282B),
-        onErrorContainer = tone(0xFF802B28, 0xFFFFD0C7),
+        onErrorContainer = lerp(tone(0xFF802B28, 0xFFFFD0C7), strongestInk, emphasis * .45f),
         primaryFixed = Color(0xFFCFE7EF),
         primaryFixedDim = Color(0xFF94D2ED),
         onPrimaryFixed = Color(0xFF072F42),

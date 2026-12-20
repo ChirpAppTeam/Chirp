@@ -230,7 +230,7 @@ func sendCutoverChat(t *testing.T, p *waitingClient, st group.State) group.Reque
 	entry, err := hex.DecodeString(p.entry)
 	waitOK(t, err)
 	head := cutoverWire(t, []any{6, st.Hash, entry, 0, 0})
-	var tags []byte
+	tags := []byte{}
 	for i, m := range st.Members {
 		if m.Entry != p.entry {
 			tags = append(tags, byte(i))

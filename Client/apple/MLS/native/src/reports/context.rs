@@ -139,10 +139,10 @@ impl Target {
 }
 
 pub(crate) struct Context {
-    site: V,
+    pub(super) site: V,
     pub binding: Hash,
     pub scope: Scope,
-    round: Id,
+    pub(super) round: Id,
 }
 impl Context {
     pub fn new(

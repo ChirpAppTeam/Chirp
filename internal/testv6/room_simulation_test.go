@@ -35,9 +35,11 @@ type receivedEvent struct {
 }
 
 type occupant struct {
-	permitMu    sync.Mutex
-	permitUntil time.Time // Conservative local deadline, protected by permitMu.
-	audio       byte      // Local switches reported by the continuous voice fixture.
+	permitMu             sync.Mutex
+	permitUntil          time.Time // Conservative local deadline, protected by permitMu.
+	authUntil, hardUntil time.Time
+	rotation             *rotationStream
+	audio                byte // Local switches reported by the continuous voice fixture.
 	*nativeTunnel
 	d             nativeDevice
 	entry         string
@@ -87,7 +89,17 @@ func (p *occupant) next(kind string) receivedEvent {
 	return receivedEvent{}
 }
 func (p *occupant) subscribe() {
-	p.subscribeObserving(p.observe)
+	stream := &rotationStream{changed: make(chan struct{}, 1)}
+	p.rotation = stream
+	observe := p.observe
+	p.subscribeObserving(func(e group.Event) {
+		if e.Kind == "state" {
+			stream.observe(p.t, e.State)
+		}
+		if observe != nil {
+			observe(e)
+		}
+	})
 }
 
 func (p *occupant) subscribeObserving(observe func(group.Event)) {
@@ -98,14 +110,22 @@ func (p *occupant) subscribeObserving(observe func(group.Event)) {
 	body, err := p.roundTrip(ctx, "/room/events", "", entry, 200)
 	check(t, err)
 	evs := make(chan receivedEvent, 32)
+	drained := make(chan struct{})
 	p.events = evs
 	go func() {
+		defer close(drained)
 		defer close(evs)
 		defer body.Close()
 		dec := cbor.NewDecoder(body)
 		for {
+			var wire cbor.RawMessage
+			if err := dec.Decode(&wire); err != nil {
+				return
+			}
+			at := time.Now()
 			var e group.Event
-			if err := dec.Decode(&e); err != nil {
+			if err := httprequest.Decode(wire, &e); err != nil {
+				t.Error("invalid ordered room event")
 				return
 			}
 			if observe != nil {
@@ -115,7 +135,7 @@ func (p *occupant) subscribeObserving(observe func(group.Event)) {
 				continue
 			}
 			select {
-			case evs <- receivedEvent{e, time.Now()}:
+			case evs <- receivedEvent{e, at}:
 			case <-ctx.Done():
 				return
 			}
@@ -144,7 +164,7 @@ func (p *occupant) subscribeObserving(observe func(group.Event)) {
 			}
 		}
 	}(heartbeat)
-	p.stop = func() { stop(); <-done }
+	p.stop = func() { stop(); <-done; <-drained }
 	t.Cleanup(p.stop)
 }
 
@@ -187,6 +207,7 @@ func (p *occupant) checkIdentity(peer *occupant) {
 // rounding the same-process test site's issue time down to Unix seconds.
 func (p *occupant) authorize(ps []*occupant) {
 	p.t.Helper()
+	p.authUntil = time.Now().Add(59 * time.Second)
 	p.c.OK(66)
 	for _, peer := range ps {
 		p.checkIdentity(peer)
@@ -380,6 +401,7 @@ func startRound(t *testing.T, ps []*occupant, state group.State) []byte {
 	}
 	for _, p := range ps {
 		p.authorize(ps)
+		p.hardUntil = time.Now().Add(120 * time.Second)
 		p.c.OK(63, rid, must(enc.Marshal(roster)), target)
 	}
 	return rid
@@ -527,116 +549,11 @@ func confirmRound(t *testing.T, ps []*occupant, state group.State, beforeLast fu
 
 func acceptReady(t *testing.T, ps []*occupant, state group.State, digest []byte, beforeLast func()) (string, []byte) {
 	t.Helper()
-	c := ps[0]
-	previous := state.Active
-	observer := c
-	if previous != "" {
-		observer = formalPeers(t, ps, state)[0]
-	}
-	until := time.Now().Add(15 * time.Second)
-	rid := state.Candidate
-	call := func(p *occupant, op string, q group.Request) []byte { q.Round = rid; return p.action(op, q, 200) }
-	raw := must(hex.DecodeString(rid))
-	for !c.state().VerifyReady {
-		if time.Now().After(until) {
-			t.Fatal("ready verification did not open")
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	rows := make([]group.Readies, len(ps))
-	for i, p := range ps {
-		if state.CandidateKind == "rotate" {
-			p.authorize(ps)
-		}
-		unpackInto(t, call(p, "readies", group.Request{}), &rows[i])
-		if rows[i].Data == nil || len(rows[i].Data) != 32*(len(ps)-1) ||
-			rows[i].TrustBoxes == nil || len(rows[i].TrustBoxes) != len(ps)-1 {
-			t.Fatal("invalid directed ready row")
-		}
-	}
-	confirming := time.Now()
-	for i, p := range ps {
-		p.c.OK(60, raw, digest, rows[i].Data, must(enc.Marshal(rows[i].TrustBoxes)))
-		if i == len(ps)-1 && beforeLast != nil {
-			beforeLast()
-		}
-		if i == len(ps)-1 {
-			p.action("permit", group.Request{Round: rid}, 403)
-			if previous != "" {
-				lease := permit(t, observer, previous)
-				info := lease.Rotation
-				if info.Candidate != rid || info.CandidateKind != state.CandidateKind || info.Base != previous ||
-					info.TargetCount != len(ps) || info.Members != len(state.Members) || !info.VerifyReady || info.Ready != len(ps) || info.Accepted != i ||
-					(state.CandidateKind == "rotate" && info.NextInMS != 0) {
-					t.Fatal("permit must show the pending confirmations without advancing the round")
-				}
-			}
-			if st := observer.state(); st.Active != previous || !st.VerifyReady || !slices.EqualFunc(st.Members, state.Members, func(a, b store.Place) bool {
-				return a.Entry == b.Entry && a.Admitted == b.Admitted
-			}) {
-				t.Fatal("switched before every endpoint accepted its ready MACs")
-			}
-		}
-		p.c.OK(72, raw)
-		call(p, "accept", group.Request{Hash: digest})
-	}
-	t.Logf("all confirmations %s", time.Since(confirming))
-	revision := state.Revision
-	if state.CandidateKind == "first" || state.CandidateKind == "add" {
-		revision++
-	}
-	if previous != "" {
-		// An HTTP rejection can be observed before reading the ordered decision.
-		_, request := observer.beginPermit(previous, 0)
-		var replaced group.RoundReplaced
-		unpackInto(t, observer.post("/room/group/permit", request, 409), &replaced)
-		if replaced.Code != "ROUND_REPLACED" || !bytes.Equal(replaced.Session, state.Session) || replaced.Entry != observer.entry ||
-			replaced.Round != previous || replaced.Replacement != rid || !bytes.Equal(replaced.Hash, digest) {
-			t.Fatal("wrong replacement")
-		}
-	}
-	var live []*occupant
-	for i, p := range ps {
-		ev := p.next("switch")
-		base := ""
-		if slices.ContainsFunc(state.Members, func(m store.Place) bool { return m.Entry == p.entry }) {
-			base = previous
-		}
-		if ev.Round != rid || ev.Revision != revision || !bytes.Equal(ev.Session, p.session) || ev.CandidateKind != state.CandidateKind ||
-			!slices.Equal(ev.Target, state.Target) || !bytes.Equal(ev.Hash, digest) || ev.Base != base ||
-			ev.OldReceiveMS < 0 || ev.OldReceiveMS > 1000 || base == "" && ev.OldReceiveMS != 0 ||
-			!slices.EqualFunc(ev.Members, ps, func(m store.Place, peer *occupant) bool {
-				return m.Admitted && m.Entry == peer.entry && bytes.Equal(m.Device, peer.d.id) && m.Account == hex.EncodeToString(peer.d.account)
-			}) {
-			t.Fatal("invalid ordered switch or receive grace")
-		}
-		p.c.OK(68, raw)
-		remaining := max(0, time.Until(ev.at.Add(time.Duration(ev.OldReceiveMS)*time.Millisecond)).Milliseconds())
-		p.c.OK(53, raw, digest, rows[i].Data, scalar(uint64(remaining)))
-		p.c.Reject(56, c.raw)
-		p.c.Reject(101, p.raw, []byte{248, 1})
-		if p.audio != 0 {
-			live = append(live, p)
-		} else {
-			// The protocol-only fixtures exercise the initial null rows
-			// and a deterministic mailbox order.
-			permit(t, p, rid)
-		}
-	}
-	for _, err := range grantVoiceRound(t.Context(), live, rid) {
-		check(t, err)
-	}
-	t.Logf("confirm through all new permits %s", time.Since(confirming))
-	plain := []byte{248, 1, 2, 3}
-	wire := c.c.OK(101, c.raw, plain)
-	if len(wire) != len(plain)+30 {
-		t.Fatal("wrong overhead")
-	}
-	for _, p := range ps[1:] {
-		equal(t, plain, p.c.OK(102, c.raw, wire))
-		p.c.Reject(102, c.raw, wire)
-	}
-	return rid, digest
+	x := newConfirmation(t, ps, state, digest)
+	x.confirm(beforeLast)
+	x.switchAll()
+	x.probe()
+	return state.Candidate, digest
 }
 
 // Sample each honest endpoint every second throughout both the old round
@@ -727,7 +644,7 @@ func (p *occupant) renew(ctx context.Context, round string) (time.Time, time.Tim
 	defer p.permitMu.Unlock()
 	start, previous := time.Now(), p.permitUntil
 	var lease mediaLease
-	ticket, q, err := p.requestPermit(round, max(1, p.audio))
+	ticket, q, err := p.requestPermit(round, p.switches())
 	if err != nil {
 		return start, previous, lease, false, err
 	}
@@ -880,7 +797,7 @@ func permit(t *testing.T, p *occupant, round string) mediaLease {
 	p.permitMu.Lock()
 	defer p.permitMu.Unlock()
 	start := time.Now()
-	ticket, q := p.beginPermit(round, p.audio)
+	ticket, q := p.beginPermit(round, p.switches())
 	unpackInto(t, p.post("/room/group/permit", q, 200), &result)
 	if !result.valid(p, round) {
 		t.Fatal("invalid permit duration")
@@ -1175,7 +1092,7 @@ func TestAdditionPreservesNativeRound(t *testing.T) {
 				d.c.Reject(102, p.raw, late[i])
 				for _, peer := range formal {
 					if peer != p {
-						equal(t, []byte{248, byte(i), 1}, peer.c.OK(102, p.raw, late[i]))
+						equal(t, []byte{248, byte(i), 1}, peer.c.openVoice(p.raw, late[i], must(hex.DecodeString(old)), 1000))
 						peer.c.Reject(102, p.raw, late[i])
 					}
 				}
@@ -1194,7 +1111,7 @@ func TestAdditionPreservesNativeRound(t *testing.T) {
 	}
 }
 
-// Follow the v1 sequence through a solo round, a join and a departure.
+// Follow room admission through a solo round, a join and a departure.
 // Use only successful enrollment and login exchanges in this lifecycle test.
 func TestRoomAdmissionAtCutover(t *testing.T) {
 	f := startGateway(t)
@@ -1217,9 +1134,10 @@ func TestRoomAdmissionAtCutover(t *testing.T) {
 		for _, op := range []string{"preflight", "reserve"} {
 			p.post("/room/"+op, fieldsMap{"room": "friends"}, 400)
 			p.post("/room/"+op, fieldsMap{"room": "friends", "voice_profile": "unknown"}, 400)
+			p.post("/room/"+op, fieldsMap{"room": "friends", "voice_profile": "chirp-voice-tree-v1"}, 400)
 		}
-		p.post("/room/preflight", fieldsMap{"room": "friends", "voice_profile": "chirp-voice-tree-v1"}, 200)
-		unpackInto(t, p.post("/room/reserve", fieldsMap{"room": "friends", "voice_profile": "chirp-voice-tree-v1"}, 200), &p.entry)
+		p.post("/room/preflight", fieldsMap{"room": "friends", "voice_profile": group.VoiceProfile}, 200)
+		unpackInto(t, p.post("/room/reserve", fieldsMap{"room": "friends", "voice_profile": group.VoiceProfile}, 200), &p.entry)
 		p.raw = must(hex.DecodeString(p.entry))
 		p.subscribe()
 		p.enter()
@@ -1264,7 +1182,7 @@ func TestRoomAdmissionAtCutover(t *testing.T) {
 	if len(a.state().Waiting) != 0 {
 		t.Fatal("promoted entry still waiting")
 	}
-	checkReportRows(t, pair, together, []uint64{1, 1}, false)
+	checkReportRows(t, pair, together, []uint64{1, 1})
 	// Exchange real endpoint packets through the gateway without SAS.
 	// A peer needs a recent echo before it can display even an authentic report.
 	raw := must(hex.DecodeString(together))
@@ -1328,7 +1246,7 @@ func TestRoomAdmissionAtCutover(t *testing.T) {
 	c := join(3, "Carol", a)
 	trio := []*occupant{a, b, c}
 	three, _ := commitAddition(t, trio, selectAddition(t, trio, 1), keepPair)
-	checkReportRows(t, trio, three, []uint64{1, 1, 1}, false)
+	checkReportRows(t, trio, three, []uint64{1, 1, 1})
 	c.room("leave", 200)
 	a.remove(c)
 	b.remove(c)
@@ -1352,7 +1270,7 @@ func requireFull(t *testing.T, f *gatewayFixture, admin, victim, extra *occupant
 	changed := f.db.Changes().Admissions()
 	for _, op := range []string{"preflight", "reserve"} {
 		var code string
-		unpackInto(t, extra.post("/room/"+op, fieldsMap{"room": "friends", "voice_profile": "chirp-voice-tree-v1"}, 409), &code)
+		unpackInto(t, extra.post("/room/"+op, fieldsMap{"room": "friends", "voice_profile": group.VoiceProfile}, 409), &code)
 		if code != "ROOM_FULL" {
 			t.Fatalf("%s: got %q, want ROOM_FULL", op, code)
 		}
@@ -1391,7 +1309,7 @@ func TestTenConcurrentReservations(t *testing.T) {
 	admin, victim, extra := ps[0], ps[4], ps[10]
 	ps = ps[:10]
 	var joins sync.WaitGroup
-	wire := must(enc.Marshal(fieldsMap{"room": "friends", "voice_profile": "chirp-voice-tree-v1"}))
+	wire := must(enc.Marshal(fieldsMap{"room": "friends", "voice_profile": group.VoiceProfile}))
 	entries := make([][]byte, len(ps))
 	errs := make([]error, len(ps))
 	for i, p := range ps {

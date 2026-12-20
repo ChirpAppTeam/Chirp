@@ -120,13 +120,11 @@ func TestAttachmentDelivery(t *testing.T) {
 	check(t, os.Remove(file)) // retry cannot re-read or re-encrypt the source
 	check(t, u.control(ctx, transferID, "resume"))
 	waitTransfer(t, u, transferID, func(v *transfer) bool { return v.phase == "ready" && v.state.CompletedAt != 0 })
-	_, e = d.catalog(ctx, transferID)
-	check(t, e)
+	check(t, d.refreshCatalog(ctx, transferID))
 	waitTransfer(t, d, transferID, func(v *transfer) bool { return v.paused && !v.running })
 	check(t, d.control(ctx, transferID, "resume"))
 	waitTransfer(t, d, transferID, func(v *transfer) bool { return v.cached && v.reported && !v.running })
-	_, e = u.catalog(ctx, transferID)
-	check(t, e)
+	check(t, u.refreshCatalog(ctx, transferID))
 	waitTransfer(t, u, transferID, func(v *transfer) bool {
 		return v.state.Delivery != nil && v.state.Delivery.Received == 1 && v.state.Delivery.Pending == 0 && v.state.Delivery.Skipped == 0
 	})
@@ -245,7 +243,7 @@ func TestWindowsAudienceChanges(t *testing.T) {
 	if _, err := u.send(path, "", audience, 1, revision, nil); !errors.Is(err, noPermit) {
 		t.Fatal("stale file picker", err)
 	}
-	if _, err := z.files.(*library).catalog(ctx, transferID); !status(err, 403) && !status(err, 404) {
+	if err := z.files.(*library).refreshCatalog(ctx, transferID); !status(err, 403) && !status(err, 404) {
 		t.Fatal("new entry obtained old file", err)
 	}
 	select {
@@ -271,7 +269,7 @@ func TestWindowsAudienceChanges(t *testing.T) {
 			if receiver == sender {
 				continue
 			}
-			if !receiver.openVoice(sender.entry, "audio/opus", frame, func() bool { return true }, func(_ string, plain []byte, _ int64) {
+			if !receiver.openVoice(sender.entry, "audio/opus", frame, func() bool { return true }, func(_ voiceDelivery, plain []byte) {
 				if !bytes.Equal(plain, []byte{0xf8, 0xff, 0xfe}) {
 					t.Fatal("wrong three-way payload")
 				}

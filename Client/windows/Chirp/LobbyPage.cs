@@ -741,6 +741,7 @@ public sealed partial class MainPage
         if (entry == "") return;
         if (call.Bool("formal") && !await ConfirmLeave()) return;
         if (Entry != entry) return;
+        audio.EndEntry(entry);
         MuteLocally();
         await CancelEntry();
         if (Entry != entry) return;

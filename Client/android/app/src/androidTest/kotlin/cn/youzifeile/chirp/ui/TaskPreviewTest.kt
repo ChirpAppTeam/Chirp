@@ -98,4 +98,37 @@ class TaskPreviewTest {
             compose.runOnUiThread { preview.close() }
         }
     }
+
+    @Test fun privacyCoverFollowsExplicitLightAndDarkThemeWhileHidingContent() {
+        compose.setContent { Text("Private page") }
+        val decor = compose.activity.window.decorView
+        val page = decor.findViewById<View>(android.R.id.content)
+        val states = mutableListOf<Boolean>()
+        val ready = CountDownLatch(1)
+        compose.waitUntil(5_000) { decor.hasWindowFocus() }
+        val preview = compose.runOnIdle {
+            TaskPreview(decor) { allowed ->
+                assertEquals(View.INVISIBLE, page.visibility)
+                states += allowed
+                if (allowed) ready.countDown()
+            }
+        }
+        try {
+            compose.runOnIdle {
+                preview.setDark(true)
+                preview.setActive(false)
+                assertFalse(page.isShown)
+                preview.setDark(false)
+                assertFalse(page.isShown)
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
+            compose.runOnIdle {
+                preview.setActive(true)
+                assertEquals(listOf(true, false), states)
+                assertTrue(page.isShown)
+            }
+        } finally {
+            compose.runOnUiThread { preview.close() }
+        }
+    }
 }

@@ -120,12 +120,16 @@ impl Report {
 }
 #[derive(Default)]
 pub struct Fresh {
-    sent: u64,
+    pub(super) sent: u64,
     pub received: u64,
+    // High-water evidence is only for comparing a frozen base sequence.
+    // It survives display expiry but is never a source of display values.
+    authenticated: u8,
     reported: u32,
     used: u64,
     recent: [(u64, u64); 8],
     pub visible: Option<(u8, u64)>,
+    initial: Option<(u8, u64)>,
 }
 impl Fresh {
     #[cfg(test)]
@@ -136,6 +140,22 @@ impl Fresh {
     pub fn expire(&mut self, now: u64) {
         if self.visible.is_some_and(|(_, d)| now >= d) {
             self.visible = None
+        }
+        if self.initial.is_some_and(|(_, d)| now >= d) {
+            self.initial = None;
+        }
+    }
+    pub fn install(&mut self, base: &Self, sequence: u64, state: u8, until: u64) {
+        if until != 0 && state != 0 && (base.received <= sequence || base.authenticated == state) {
+            self.initial = Some((state, until));
+        }
+    }
+    pub fn display(&self) -> Option<(u8, u64)> {
+        self.visible.or(self.initial)
+    }
+    pub fn cap(&mut self, end: u64) {
+        for (_, until) in self.visible.iter_mut().chain(&mut self.initial) {
+            *until = (*until).min(end);
         }
     }
     pub fn send(&mut self, now: u64) -> Option<u64> {
@@ -150,11 +170,16 @@ impl Fresh {
             return None;
         }
         self.received = p.seq;
+        self.authenticated = p.state;
+        if self.initial.is_some_and(|(state, _)| state != p.state) {
+            self.initial = None;
+        }
         self.reported = p.next;
         let (seq, t) = self.recent[p.echo as usize % 8];
         self.visible = None;
         if p.echo != 0 && p.echo >= self.used && seq == p.echo && now >= t && now - t < 5 * SECOND {
             self.used = p.echo;
+            self.initial = None;
             let until = (t + 5 * SECOND).min(now + 3 * SECOND).min(permit_until);
             self.visible = (p.state != 0 && now < until).then_some((p.state, until));
         }

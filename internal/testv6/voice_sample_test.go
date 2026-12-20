@@ -17,7 +17,7 @@ import (
 // transcript. Rust reconstructs the pair from the flights and joins the
 // Welcome as a recipient. Never print or persist the pipe contents.
 func verifyVoiceSample(t *testing.T, raw []byte) {
-	var v [11][]byte
+	var v [15][]byte
 	unpackInto(t, raw, &v)
 	defer func() {
 		for _, b := range v {
@@ -43,7 +43,7 @@ func verifyVoiceSample(t *testing.T, raw []byte) {
 		equal(t, row[3], roster[i][2])
 	}
 	site := []any{"chirp-room-security-v1", ctx[1], ctx[2], ctx[3], ctx[4]}
-	target := []any{"add", nil, 11}
+	target := []any{"rotate", v[11], 11}
 	binding := hash(pack("round", site, ctx[5], target, members, hash(v[0])))
 	intent := hash([]byte("chirp-room-security-v1/intent"), binding, s, must(enc.Marshal(fingerprints)), v[1])
 	c := hash([]byte("chirp-v6-confirmation"), intent, v[2])
@@ -78,5 +78,15 @@ func verifyVoiceSample(t *testing.T, raw []byte) {
 	if !bytes.Equal(body, []byte{1, 2}) || len(progress) != 13 || progress[0] != 2 || binary.BigEndian.Uint64(progress[1:]) != 0 || binary.BigEndian.Uint32(progress[9:]) != 1 {
 		t.Fatal("synthetic media or progress mismatch")
 	}
-	t.Log("Go verified consent, ready, frame zero and progress from fresh pqKK and OpenMLS exports")
+	var challenges, row [][]byte
+	unpackInto(t, v[12], &challenges)
+	unpackInto(t, v[14], &row)
+	if len(challenges) != 10 || len(row) != 9 {
+		t.Fatal("incomplete synthetic rotation")
+	}
+	rh := hash(pack("roster", site, 11, members))
+	x := []any{site, binding, c, v[11], ctx[5], rh, s, r, hash(v[12]), challenges[1]}
+	plain := open(rotationKey(v[3], v[13], "rotate-key", x), make([]byte, 12), pack("rotate-report", x), row[0])
+	equal(t, plain, join(scalar(1), []byte{0, 0, 2}, scalar(1)))
+	t.Log("Go verified consent, ready, rotation, frame zero and progress from fresh pqKK and OpenMLS exports")
 }

@@ -158,14 +158,17 @@ func (r *room) refreshRounds(now time.Time) {
 	}
 }
 
-// The hub lock freezes the reports, streams and base until SQLite decides
-// the exact identities. A roster change outside the hub is caught there.
+// Check the frozen identities and stream eligibility under the hub lock.
+// A rotate repeats this check after waiting for SQLite outside the lock.
 func (r *room) canCommit(c *candidate) bool {
-	if !bytes.Equal(c.session, r.session) || !c.verifyReady || c.accepted != len(c.members) ||
-		c.readyCount != c.accepted || len(c.hash) != 48 {
+	if !bytes.Equal(c.session, r.session) || !c.verifyReady || len(c.accepts) != len(c.members) ||
+		c.readyCount != len(c.members) || len(c.hash) != 48 {
 		return false
 	}
 	for _, p := range c.members {
+		if _, ok := c.accepts[p.Entry]; !ok || r.streams[p.Entry] == nil {
+			return false
+		}
 		if current := r.place(p.Entry); current == nil || !current.SameIdentity(p) || (!p.Admitted && p.Entry != c.joining) {
 			return false
 		}
@@ -177,16 +180,17 @@ func (r *room) canCommit(c *candidate) bool {
 	case "rebuild":
 		return r.active == nil && c.base == "" && c.joining == ""
 	case "rotate":
-		return a != nil && c.base == a.id && c.joining == ""
+		return a != nil && c.base == a.id && c.joining == "" &&
+			slices.EqualFunc(r.members, c.members, store.Place.SameIdentity) && len(c.challenges) == len(c.members)
 	case "add":
 		return a != nil && c.base == a.id && r.eligible(c.joining)
 	}
 	return false
 }
 
-// Waiting for SQLite's writer counts against selection and key age. Once
-// admitted by the transaction we must publish that decision, even if the
-// write itself ran past this barrier. Hard expiry still uses creation time.
+// Waiting for SQLite's writer counts against selection and key age. A
+// committed promotion is final even if the write itself ran late. Rotation
+// changes no SQL places and must still be eligible on return to the hub.
 func (r *room) commitDeadline(c *candidate) time.Time {
 	end := c.start.Add(recoverAfter)
 	limit := func(t time.Time) {

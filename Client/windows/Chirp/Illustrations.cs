@@ -1,6 +1,5 @@
 using System.Numerics;
 using System.Xml.Linq;
-using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -48,7 +47,7 @@ public sealed partial class MainPage
         return (Coast)((seed + 3) % 4);
     }
 
-    private static Canvas Illustration(Gull pose, double size = 100) => GullFrame(gulls.Value, (int)pose, size);
+    private static Canvas Illustration(Gull pose, double size) => GullFrame(gulls.Value, (int)pose, size);
 
     private static Canvas Illustration(SettingsGull pose, double size) => GullFrame(settingsGulls.Value, (int)pose, size);
 

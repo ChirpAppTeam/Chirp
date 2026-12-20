@@ -2,6 +2,7 @@ package cn.youzifeile.chirp.media
 
 import cn.youzifeile.chirp.data.*
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 
 // Invalid protocol bytes and TLS failures are IOExceptions too. They cannot
@@ -32,6 +33,52 @@ internal suspend fun <T> retryBusy(current: () -> Boolean, send: suspend () -> T
     send()
 }
 
+/** One accept body per checked candidate. A switch can race even the first HTTP reply. */
+internal class RoundConfirmation {
+    private var submission = AtomicBoolean()
+    val possible get() = submission.get()
+    var finished = false
+        private set
+    private var ambiguous = false
+    val unresolved get() = possible && (!finished || ambiguous)
+
+    suspend fun confirm(recheck: suspend () -> Unit, send: suspend (written: () -> Unit) -> Unit) {
+        if (finished) return
+        repeat(2) { attempt ->
+            recheck()
+            val prior = possible
+            val attemptSent = AtomicBoolean(prior)
+            submission = attemptSent
+            try {
+                send { attemptSent.set(true) }
+                currentCoroutineContext().ensureActive()
+                verify(possible, "GROUP_STATE_CHANGED")
+                finished = true
+                return
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                when {
+                    e.busy -> {
+                        submission = AtomicBoolean(prior)
+                        if (prior) { finished = true; return }
+                        if (attempt == 1) throw e
+                        delay(250)
+                    }
+                    e is ChirpException && (e.status in 500..599 || e.status == 409 && e.code == "CONFLICT" ||
+                        e.status == 0 && e.transientRoom) || e.retryableTransport -> {
+                        // The original confirmation might already be committed.
+                        // Never abort, re-seal, or infer a decision from a later BUSY.
+                        if (attempt == 1 && !possible) throw e
+                        ambiguous = possible
+                        if (attempt == 1) finished = true
+                    }
+                    else -> throw e
+                }
+            }
+        }
+    }
+}
+
 internal enum class ReleasedPlace { reservation, admission, absent }
 internal suspend fun Gateway.leaveRoom(place: Admission): ReleasedPlace {
     val reply = try { post("/room/leave", place.fields) } catch (e: Exception) {
@@ -39,22 +86,48 @@ internal suspend fun Gateway.leaveRoom(place: Admission): ReleasedPlace {
         if (!isOpen || !e.transientRoom) throw e
         post("/room/leave", place.fields)
     }.obj()
-    verify(reply.id("entry_id") == place.entry)
+    verify(reply.keys == setOf("entry_id", "released") && reply.id("entry_id") == place.entry)
     return ReleasedPlace.entries.firstOrNull { it.name == reply.text("released") } ?: invalid()
 }
 internal suspend fun Gateway.group(place: Admission, op: String, round: String? = null, data: Fields = emptyMap()): Any? {
     val payload = place.fields.toMutableMap()
-    if (round != null) payload["round"] = round
+    if (round != null) payload["round"] = round.also { verify(entryIDPattern.matches(it)) }
+    verify(data.keys.none { it in setOf("room", "entry_id", "round") })
     for ((k, v) in data) if (v !is ByteArray || v.isNotEmpty()) payload[k] = v
     return post("/room/group/$op", payload)
+}
+
+internal fun candidateBoxes(value: Any?, peers: Int): List<ByteArray> {
+    verify(peers in 0..9)
+    return value.array(peers).map { it.bytes(26) }
+}
+
+internal fun readyFields(hash: ByteArray, data: ByteArray, boxes: Any?, peers: Int): Fields = reportFields {
+    val row = fields("hash" to hash.bytes(48), "trust_boxes" to candidateBoxes(boxes, peers))
+    verify(data.size == 32 * peers)
+    if (peers == 0) row else row + ("data" to data)
+}
+
+internal class Readies(val data: ByteArray, val trustBoxes: List<ByteArray>) {
+    companion object {
+        fun parse(value: Any?, peers: Int): Readies = reportFields {
+            val row = value.obj()
+            verify(row.keys == setOf("data", "trust_boxes"))
+            Readies(row.bin("data", 32 * peers), candidateBoxes(row["trust_boxes"], peers))
+        }
+    }
 }
 
 internal class RoundReplacement(val round: String, val hash: String) : Exception()
 
 internal suspend fun Gateway.permit(
-    place: Admission, session: String, round: String, boxes: List<*>, started: Long, elapsed: () -> Long,
+    place: Admission, session: String, round: String, upload: PermitUpload, started: Long, elapsed: () -> Long,
 ): MediaPermit {
-    val args = place.fields + fields("session" to session.unhex(), "round" to round, "audio_boxes" to boxes)
+    val args = permitFields {
+        verify(entryIDPattern.matches(round) && started in 0..elapsed())
+        place.fields + fields("session" to session.unhex(), "round" to round,
+            "audio_boxes" to upload.audio, "trust_boxes" to upload.trust)
+    }
     val result = Cbor.encode(args).using { wire ->
         withTimeoutOrNull(3000L - (elapsed() - started)) { request("/room/group/permit", wire) }
     } ?: invalid("GROUP_LEASE_EXPIRED")
@@ -67,9 +140,9 @@ internal suspend fun Gateway.permit(
                 row.id("round") == round && next != round, "INVALID_MEDIA_LEASE")
             throw RoundReplacement(next, row.bin("hash", 48).hex())
         }
-        val reply = result.checked().obj()
-        verify(reply.bin("session", 32).hex() == session && reply.id("entry_id") == place.entry, "INVALID_MEDIA_LEASE")
-        MediaPermit.parse(reply, round, boxes.size, started, elapsed())
+        MediaPermit.parse(result.checked().obj(), round, upload.audio.size, started, elapsed()).also {
+            verify(it.session == session && it.entry == place.entry)
+        }
     }
 }
 
@@ -84,21 +157,27 @@ internal class WaitingReports(
         var confirmed = false
         val wire get() = fields("peer" to peer.entry, "device" to peer.device.unhex(), "seq" to seq, "result" to result.name)
     }
+    private var requestID: String? = null
     private val answers = mutableMapOf<String, Answer>()
     private var sending: Job? = null
     fun cancel() { sending?.cancel(); sending = null }
-    suspend fun requireMissing(entry: String) {
-        if (answers[entry]?.confirmed != true) sending?.join()
-        val answer = answers[entry]
-        verify(answer?.result == TrustResult.missing && answer.confirmed, "GROUP_STATE_CHANGED")
-    }
-    fun update(request: WaitingRequest, trust: RoomTrust, saving: Set<String>, retry: Boolean) {
-        val peers = if (request.id == place.entry) request.pairs.map { it.member } else listOf(request.applicant)
+    fun update(request: WaitingRequest, trust: RoomTrust, retry: Boolean, denied: Set<String> = emptySet(),
+               refreshing: Boolean = false) {
+        verify(requestID == null || requestID == request.id)
+        requestID = request.id
+        val peers = request.peers(place.entry)
+        val now = elapsed()
+        if (now >= request.expires) { cancel(); return }
+        val results = peers.map { if (it.entry in denied) TrustResult.blocked else trust.result(it, now) }
+        // Never send a partial batch computed either side of a refresh.
+        if (refreshing && TrustResult.unavailable in results && TrustResult.blocked !in results) {
+            cancel()
+            return
+        }
         var changed = false
-        for (peer in peers) {
-            var result = trust.result(peer, elapsed())
-            if (result == TrustResult.trusted && peer.entry in saving) result = TrustResult.missing
+        for ((peer, result) in peers.zip(results)) {
             val old = answers[peer.entry]
+            verify(old == null || old.peer.same(peer))
             if (old?.result == result) continue
             val last = old?.seq ?: 0
             verify(last < Long.MAX_VALUE)
@@ -118,7 +197,7 @@ internal class WaitingReports(
                 val response = api.group(place, "report", data = body)
                 ensureActive()
                 verify(response.obj().isEmpty())
-                pending.forEach { it.confirmed = true }
+                if (elapsed() < deadline) pending.forEach { it.confirmed = true }
             } catch (e: Exception) {
                 if (isActive && !e.transientRoom && !e.denial) fail(e)
             } finally {
@@ -127,5 +206,44 @@ internal class WaitingReports(
         }
         sending = job
         job.start()
+    }
+}
+
+/** Refresh the signed directory once for simultaneous unknown peers. The owner
+ * republishes trust on the same actor. Always reread the live requests afterwards. */
+internal class WaitingRefresh(
+    private val scope: CoroutineScope, private val elapsed: () -> Long,
+    private val updated: () -> Unit, private val fail: (Exception) -> Unit,
+) {
+    private var next = 0L
+    private var job: Job? = null
+
+    fun pending(trust: RoomTrust, requests: List<WaitingRequest>, local: String, denied: Set<String>): Boolean {
+        val refresh = trust.refreshDirectory ?: return false
+        if (job != null) return true
+        val now = elapsed()
+        if (now < next || requests.none { request ->
+                request.expires > now && request.peers(local).any {
+                    it.entry !in denied && trust.result(it, now) == TrustResult.unavailable
+                }
+            }) return false
+        val work = scope.launch(start = CoroutineStart.LAZY) {
+            // Do not reenter a snapshot update through a synchronous publication.
+            yield()
+            try {
+                refresh()
+            } catch (e: Exception) {
+                ensureActive()
+                if (!e.transientRoom) { fail(e); return@launch }
+            } finally {
+                next = elapsed() + 5_000
+                job = null
+            }
+            ensureActive()
+            updated()
+        }
+        job = work
+        work.start()
+        return true
     }
 }

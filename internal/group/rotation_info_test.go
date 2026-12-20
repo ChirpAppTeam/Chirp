@@ -19,7 +19,7 @@ func TestRotationInfoTracksCommittedRoundsOnly(t *testing.T) {
 		info.NextInMS != 60_000 || info.Members != 2 || info.RotationProgress != nil {
 		t.Fatalf("unexpected first round: %+v", info)
 	}
-	r.next = &candidate{id: "next", kind: "rotate", base: a.id, members: make([]store.Place, 2), readyCount: 2, accepted: 1, verifyReady: true}
+	r.next = &candidate{id: "next", kind: "rotate", base: a.id, members: make([]store.Place, 2), readyCount: 2, accepts: acceptDigests{"a": {}}, verifyReady: true}
 	at := a.switched.Add(Rotate + time.Second)
 	pending := r.rotationInfo(a, at)
 	if pending.NextInMS != 0 || pending.Number != 1 || pending.SwitchedMS != info.SwitchedMS ||

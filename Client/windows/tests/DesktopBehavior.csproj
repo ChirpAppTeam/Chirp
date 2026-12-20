@@ -9,6 +9,14 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <Import Project="BehaviorSources.props" />
+  <!-- Only Test-RoomAudio.ps1 supplies these instrumented source copies. -->
+  <PropertyGroup Condition="'$(RoomProbe)' != ''">
+    <DefineConstants>$(DefineConstants);ROOM_PROBE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(RoomProbe)' != ''">
+    <Compile Remove="$(MSBuildThisFileDirectory)../Chirp/ProtocolClient.cs" />
+    <Compile Include="$(RoomProbe)/ProtocolClient.cs;$(RoomProbe)/AudioService.cs;$(RoomProbe)/AudioLease.cs" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Remove="CoreChecks/**/*.cs" />
     <Compile Include="../Chirp/ChatKeyboard.cs" Link="ChatKeyboard.cs" />
@@ -20,7 +28,8 @@
     <None Update="Fixtures/pairing-animated.png" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="ZXing.Net" />
     <PackageReference Include="QRCoder" />
-    <Compile Include="../Chirp/AudioService.cs" Link="AudioService.cs" />
+    <Compile Include="../Chirp/AudioService.cs" Link="AudioService.cs" Condition="'$(RoomProbe)' == ''" />
+    <Compile Include="../Chirp/AudioLease.cs" Link="AudioLease.cs" Condition="'$(RoomProbe)' == ''" />
     <Compile Include="../Chirp/DefaultAudioDevices.cs" Link="DefaultAudioDevices.cs" />
     <PackageReference Include="NAudio.Wasapi" />
     <PackageReference Include="Concentus" />

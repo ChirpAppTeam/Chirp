@@ -15,15 +15,51 @@ type report struct {
 	ack bool
 }
 
-func (r *admission) reportWaiting() error {
-	s := r.current
-	if s == nil || r.awaitingRemoval() {
-		return nil
+// Slow directory refreshes and qualification reports must not stall the
+// ordered switch or removal. Only this worker owns the per-peer sequence.
+type waitingReporter struct {
+	*admission
+	reports     map[string]*report
+	lastRefresh int64
+}
+
+func (r *admission) requestWaiting() {
+	select {
+	case r.waiting <- struct{}{}:
+	default:
 	}
+}
+
+func (r *admission) waitingReports() {
+	reporter := waitingReporter{admission: r}
+	var previous *snapshot
+	for {
+		select {
+		case <-r.ctx.Done():
+			return
+		case <-r.waiting:
+		}
+		v := r.view.Load()
+		if v == nil || r.awaitingRemoval() {
+			continue
+		}
+		if previous == nil || previous.Revision != v.Revision || !bytes.Equal(previous.Session, v.Session) {
+			reporter.reports = make(map[string]*report)
+		}
+		previous = v
+		if err := reporter.reportWaiting(v); err != nil {
+			r.stop(err)
+			return
+		}
+	}
+}
+
+func (r *waitingReporter) reportWaiting(current *snapshot) error {
+	s := current.State
 	formal := find(s.Members, r.entry) != nil
-	current := r.view.Load()
+	r.pruneReports(s, formal)
 	for _, w := range s.Waiting {
-		if current == nil || ticks()-current.received >= w.ExpiresInMS {
+		if ticks()-current.received >= w.ExpiresInMS {
 			continue
 		}
 		peers := s.Members
@@ -70,7 +106,7 @@ func (r *admission) reportWaiting() error {
 				q.Results = append(q.Results, a.row)
 			}
 		}
-		if len(q.Results) == 0 || r.awaitingRemoval() || ticks()-current.received >= w.ExpiresInMS {
+		if len(q.Results) == 0 || r.view.Load() != current || r.awaitingRemoval() || ticks()-current.received >= w.ExpiresInMS {
 			continue
 		}
 		e := r.l.t.post(r.ctx, "/room/group/report", q, nil)
@@ -89,7 +125,7 @@ func (r *admission) reportWaiting() error {
 
 // Called only on a full state. A switch notification may omit waiting
 // requests until the next ordered snapshot supplies their new reports.
-func (r *admission) pruneReports(s *group.State, formal bool) {
+func (r *waitingReporter) pruneReports(s *group.State, formal bool) {
 	active := map[string]bool{}
 	for _, w := range s.Waiting {
 		if formal {

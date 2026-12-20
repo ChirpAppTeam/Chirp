@@ -149,6 +149,22 @@ func TestDeclinedInvitationEndsVerification(t *testing.T) {
 	}
 }
 
+func TestVaultRequiresCurrentTables(t *testing.T) {
+	raw := pack(emptyDB())
+	_, err := readDB(raw)
+	check(t, err)
+	var record obj
+	check(t, vaultDecoder.Unmarshal(raw, &record))
+	for _, field := range []string{"Sites", "Attempts"} {
+		table := record[field]
+		delete(record, field)
+		if _, err := readDB(pack(record)); !errors.Is(err, storeError) {
+			t.Fatalf("missing %s: got %v, want storage error", field, err)
+		}
+		record[field] = table
+	}
+}
+
 func TestVaultLockAndFloors(t *testing.T) {
 	v, e := loadVault(t.TempDir(), testProtection)
 	check(t, e)

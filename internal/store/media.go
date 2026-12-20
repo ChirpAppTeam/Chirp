@@ -93,7 +93,7 @@ func (q *MediaCleanup) Drain(ctx context.Context) (int, time.Duration, error) {
 			cancel()
 		}
 		if err == nil {
-			_, err = q.store.write(ctx, "DELETE FROM session_cleanup WHERE entry_id=?", item.entry)
+			err = q.store.write(ctx, "DELETE FROM session_cleanup WHERE entry_id=?", item.entry)
 		}
 		if err != nil {
 			if retry.since.IsZero() {

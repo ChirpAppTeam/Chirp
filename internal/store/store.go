@@ -105,8 +105,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	return &Store{db: db, path: path}, nil
 }
 
-func (s *Store) Close() error                   { return s.db.Close() }
-func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+func (s *Store) Close() error { return s.db.Close() }
 
 // Path identifies the database file so other local storage cannot reclaim it.
 func (s *Store) Path() string { return s.path }
@@ -117,20 +116,16 @@ func (s *Store) beginWrite(ctx context.Context) (*sql.Tx, error) {
 	return s.db.BeginTx(ctx, nil)
 }
 
-func (s *Store) write(ctx context.Context, query string, args ...any) (sql.Result, error) {
+func (s *Store) write(ctx context.Context, query string, args ...any) error {
 	tx, err := s.beginWrite(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return err
 	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return tx.Commit()
 }
 
 func validHex(value string, bytes int) bool {

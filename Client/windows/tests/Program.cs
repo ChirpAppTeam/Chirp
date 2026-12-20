@@ -9,6 +9,14 @@ using Windows.Storage.Streams;
 using Windows.System;
 using Windows.UI.Core;
 
+#if ROOM_PROBE
+if (args is ["--rotation-probe"])
+{
+    await RoomAudioProbe.Run();
+    return;
+}
+#endif
+
 if (args is ["--room-codec"])
 {
     RoomCodec.Run();
@@ -39,6 +47,8 @@ if (args.Contains("--hello-probe") || args.Contains("--hello-unlock"))
 }
 await BehaviorChecks.Run();
 RoomBehaviorChecks.Run();
+RotationWaveChecks.Run();
+CaptureHandoffChecks.CheckFences();
 LoginResumptionChecks.CheckKeyDeletion();
 UninstallChecks.Run();
 await DefaultAudioDeviceChecks.Run();
@@ -80,38 +90,44 @@ using (var service = new AudioService())
     Check(!service.Activation, "fresh installation should leave voice activation off");
     service.BeginEntry("entry-A");
     var until = AudioService.Now + 20_000;
-    Check(service.Renew("entry-A", "group", until, 1) && service.Permitted("entry-A", "group"), "matching admission lease");
-    Check(!service.Renew("entry-B", "group", until, 9), "foreign admission renewal");
-    Check(service.Renew("entry-A", "group", 0, 3) && !service.Renew("entry-A", "group", until, 2) && !service.Permitted("entry-A", "group"), "revocation beats delayed snapshot");
+    bool Grant(string id, long revision, long generation = 1, string prior = "")
+    {
+        var view = CaptureHandoffChecks.Snapshot("entry-A", id, until, revision, generation, prior);
+        return service.Renew(view) && service.ConfirmCapture(service.CaptureEpoch, view);
+    }
+    Check(Grant("group", 1) && service.Permitted("entry-A", "group"), "matching admission lease");
+    Check(!service.Renew(CaptureHandoffChecks.Snapshot("entry-B", "group", until, 9)), "foreign admission renewal");
+    Check(service.Renew(CaptureHandoffChecks.Snapshot("entry-A", "group", 0, 3)) &&
+        !Grant("group", 2) && !service.Permitted("entry-A", "group"), "revocation beats delayed snapshot");
     service.StartCapture("group");
     Check(!service.HasInput && !service.CanTransmit("group"), "a withdrawn lease skips capture while the roster is verified");
-    Check(service.Renew("entry-A", "new-group", until, 4), "fresh verified group");
+    Check(Grant("new-group", 4, 2), "fresh verified group");
     service.StartCapture("group");
     Check(!service.HasInput && service.Permitted("entry-A", "new-group") && !service.CanTransmit("new-group"),
         "a delayed start cannot capture for a previous roster or transmit from a lease alone");
     service.RevokeCapture();
     Check(!service.Permitted("entry-A", "new-group") && service.CanPlay("entry-A", "new-group"),
         "local mute failed to revoke capture independently of playback");
-    Check(service.Renew("entry-A", "trio", until, 5, "new-group") && service.Permitted("entry-A", "trio")
+    Check(Grant("trio", 5, 3, "new-group") && service.Permitted("entry-A", "trio")
         && !service.Permitted("entry-A", "new-group"), "prepared admission switches the exact media permit");
-    Check(!service.Renew("entry-A", "new-group", until, 4) && service.Permitted("entry-A", "trio"),
+    Check(!Grant("new-group", 4, 2) && service.Permitted("entry-A", "trio"),
         "a delayed old grant cannot reopen the previous audience");
-    Check(service.Renew("entry-A", "trio", 0, 6, playbackDeadline: until)
+    Check(service.Renew(CaptureHandoffChecks.Snapshot("entry-A", "trio", 0, 6, 3, playback: until))
         && service.CanPlay("entry-A", "trio") && !service.Permitted("entry-A", "trio"), "receive grace cannot enable capture");
     service.StartCapture("trio");
     Check(!service.HasInput && !service.CanPlay("entry-A", "group"), "grace follows only the installed group");
-    Check(service.Renew("entry-A", "trio", 0, 7, playbackDeadline: 0) && !service.CanPlay("entry-A", "trio"),
+    Check(service.Renew(CaptureHandoffChecks.Snapshot("entry-A", "trio", 0, 7, 3)) && !service.CanPlay("entry-A", "trio"),
         "withdrawal closes both directions");
     service.BeginEntry("entry-B");
-    Check(!service.Renew("entry-A", "group", until, 4), "previous admission cannot renew");
+    Check(!Grant("group", 4), "previous admission cannot renew");
 }
 var mixer = new AudioService.Mixer { Listen = false };
 var deadline = AudioService.Now + 10_000;
-mixer.SetDeadline(deadline);
+mixer.Install("", deadline, "", new Dictionary<string, long>(), ["member", "peer"]);
 mixer.Add("peer", [500], deadline); mixer.Add("local-test", [1250], deadline);
 byte[] output = new byte[2]; mixer.Read(output);
 Check(MemoryMarshal.Cast<byte, short>(output)[0] == 1250, "local replay while room listening is off");
-mixer.Listen = true; mixer.Add("peer", [500], deadline); mixer.SetDeadline(AudioService.Now - 1); mixer.Read(output);
+mixer.Listen = true; mixer.Add("peer", [500], deadline); mixer.Install("", AudioService.Now - 1, "", new Dictionary<string, long>(), ["member", "peer"]); mixer.Read(output);
 Check(MemoryMarshal.Cast<byte, short>(output)[0] == 0, "withdrawal applies to already queued audio");
 Console.WriteLine("PASS local playback, VAD default and audio lease revocation");
 
@@ -151,7 +167,7 @@ using (var decoder = OpusCodecFactory.CreateDecoder(48000, 1))
 Console.WriteLine("PASS Opus speech, DTX, invalid packet recovery and resumed speech");
 
 mixer.Master = 50;
-mixer.SetDeadline(deadline);
+mixer.Install("", deadline, "", new Dictionary<string, long>(), ["member", "peer"]);
 mixer.Add("peer", [500, 500], deadline);
 mixer.AddCue([2000, 2000], deadline);
 mixer.Read(output);

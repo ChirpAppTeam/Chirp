@@ -6,18 +6,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PairingFrameTest {
-    @Test fun lightAndDarkCodesWorkForAllThreeScanPurposesAndImageImport() {
+    @Test fun lightAndDarkCodesWorkForSiteAndPairingAndImageImport() {
         val connect = "chirp://connect?v=6&origin=https%3A%2F%2Ffixture.test%3A443" +
             "&sid=${fixture.invitationID}&root=${fixture.rootFingerprint}"
         val session = ByteArray(32) { 7 }.url64()
         val hash = ByteArray(48) { 8 }.url64()
-        val pair = fixture.code("pair", "session" to session, "hash" to hash)
-        val friend = alice.code(fixture)
+        val pair = fixture.pairingCode(session.from64(32), hash.from64(48))
         val width = 960
         val height = 720
         val side = 512
         val stretched = side * 9 / 8
-        for (code in listOf(connect, pair, friend)) {
+        for (code in listOf(connect, pair)) {
             val square = qrPixels(code, side)
             for (inverted in listOf(false, true)) {
                 // A portrait screen seen by a landscape sensor, with non-square terminal cells.
@@ -33,17 +32,16 @@ class PairingFrameTest {
             }
         }
         assertEquals(fixture, Site.parse(connect))
-        assertTrue(PeerTarget.parse(fixture, friend).matches(alice))
-        val fields = fixture.readCode(pair, "pair", "session", "hash")
-        assertEquals(session, fields["session"])
-        assertEquals(hash, fields["hash"])
+        val fields = fixture.readPairingCode(pair)
+        assertEquals(session, fields.id.url64())
+        assertEquals(hash, fields.hash.url64())
         rejects("INVALID_CODE") { Site.parse(pair) }
-        rejects("INVALID_CODE") { PeerTarget.parse(fixture, connect) }
-        rejects("INVALID_CODE") { fixture.readCode(friend, "pair", "session", "hash") }
+        rejects("INVALID_CODE") { fixture.readPairingCode(connect) }
+        rejects("INVALID_CODE") { fixture.readPairingCode(pair.replace("pair?", "verify?")) }
     }
 
     @Test fun cameraAndImageUseTheSameCodeAndTheCallerChecksPurpose() {
-        val code = alice.code(fixture)
+        val code = fixture.pairingCode(alice.id.unhex(), bob.fingerprint.unhex(48))
         val size = 512
         val pixels = qrPixels(code, size)
         assertEquals(code, readPixels(pixels, size, size))
@@ -59,7 +57,7 @@ class PairingFrameTest {
             assertEquals(start, plane.position())
         }
         rejects("INVALID_CODE") { Site.parse(code) }
-        assertTrue(PeerTarget.parse(fixture, code).matches(alice))
+        assertEquals(alice.id, fixture.readPairingCode(code).id.hex())
         assertNull(scanPairingFrame(ByteBuffer.allocate(32), 20, 20, 48, 2))
         assertNull(scanPairingFrame(ByteBuffer.allocate(400), 20, 20, 19, 1))
     }
@@ -67,13 +65,13 @@ class PairingFrameTest {
     @Test fun unrelatedBlankAndAmbiguousFramesDoNotCloseTheScanner() {
         val size = 256
         val other = qrPixels("https://example.org", size)
-        val chirp = qrPixels("chirp://verify", size)
+        val chirp = qrPixels("chirp://pair?", size)
         val mixed = IntArray(size * size * 2)
         for (row in 0 until size) {
             chirp.copyInto(mixed, 2 * row * size, row * size, (row + 1) * size)
             other.copyInto(mixed, (2 * row + 1) * size, row * size, (row + 1) * size)
         }
-        assertEquals("chirp://verify", readPixels(chirp, size, size))
+        assertEquals("chirp://pair?", readPixels(chirp, size, size))
         // Do not accept the first match when a second code has the opposite polarity.
         val opposite = IntArray(mixed.size) { if (it % (size * 2) < size) mixed[it] else mixed[it] xor 0xffffff }
         val inverted = IntArray(opposite.size) { opposite[it] xor 0xffffff }
@@ -86,7 +84,7 @@ class PairingFrameTest {
     }
 
     @Test fun rotatedCameraAndImagePreserveTheSameUtf8Payload() {
-        val text = "chirp://verify?label=橙子🍊"
+        val text = "chirp://pair?label=橙子🍊"
         val size = 512
         val image = qrPixels(text, size)
         val rotated = IntArray(image.size) { image[(size - 1 - it % size) * size + it / size] }
@@ -96,7 +94,8 @@ class PairingFrameTest {
     }
 
     @Test fun payloadLimitsCountBytesAndRejectMalformedText() {
-        val maxInput = "chirp://" + "🍊".repeat(1022)
+        assertFalse(isChirpQrPayload("chirp://verify?account=obsolete"))
+        val maxInput = "chirp://pair?x=a" + "🍊".repeat(1020)
         assertTrue(isChirpQrPayload(maxInput))
         assertFalse(isChirpQrPayload(maxInput + "x"))
         assertFalse(isChirpQrPayload("chirp://\ud800"))

@@ -93,11 +93,12 @@ internal sealed class ControlPipe(Stream output, Func<Action, bool> dispatch)
     {
         try
         {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(new { id, op, args });
             await writer.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (closed is { } reason) throw new IOException(reason);
-                await Write(JsonSerializer.SerializeToUtf8Bytes(new { id, op, args })).ConfigureAwait(false);
+                if (closed is { } reason) { Array.Clear(bytes); throw new IOException(reason); }
+                await Write(bytes).ConfigureAwait(false);
             }
             finally { writer.Release(); }
         }
@@ -169,10 +170,13 @@ internal sealed class ProtocolClient : IAsyncDisposable
     private readonly Process process;
     private readonly ControlPipe pipe;
     private readonly Action<string, JsonNode?> notify;
+    private readonly Action<string, JsonNode?> updateAudio;
 
-    public ProtocolClient(string storage, string logCache, Action<string, JsonNode?> notify, Func<Action, bool> dispatch)
+    public ProtocolClient(string storage, Action<string, JsonNode?> notify, Func<Action, bool> dispatch,
+        Action<string, JsonNode?> updateAudio)
     {
         this.notify = notify;
+        this.updateAudio = updateAudio;
         var info = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "Chirp.Protocol.exe"))
         {
             WorkingDirectory = AppContext.BaseDirectory,
@@ -185,8 +189,6 @@ internal sealed class ProtocolClient : IAsyncDisposable
         };
         info.ArgumentList.Add("-data");
         info.ArgumentList.Add(storage);
-        info.ArgumentList.Add("-log-cache");
-        info.ArgumentList.Add(logCache);
 
         try { process = Process.Start(info) ?? throw new IOException("PROTOCOL_START_FAILED"); }
         catch (System.ComponentModel.Win32Exception ex) { throw new IOException("PROTOCOL_START_FAILED", ex); }
@@ -209,7 +211,12 @@ internal sealed class ProtocolClient : IAsyncDisposable
                         stopReason = reply["data"]?.GetValue<string>() ?? stopReason;
                         break;
                     }
-                    notify(name.ToString(), reply["data"]);
+                    var kind = name.ToString();
+                    var data = reply["data"];
+                    // Install on the single reader before any subsequent
+                    // audio frame, RPC completion or WinUI notification.
+                    updateAudio(kind, data);
+                    notify(kind, data);
                     continue;
                 }
                 if (reply["id"] is null) throw new InvalidDataException("PROTOCOL_STOPPED");
@@ -219,6 +226,7 @@ internal sealed class ProtocolClient : IAsyncDisposable
         catch (Exception error) when (error is IOException or InvalidDataException or JsonException or InvalidOperationException or FormatException) { }
         finally
         {
+            updateAudio("stopped", null);
             pipe.Stop(stopReason);
             notify("stopped", JsonValue.Create(stopReason));
             await pipe.CloseInput().ConfigureAwait(false);

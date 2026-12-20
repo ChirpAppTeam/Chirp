@@ -4,12 +4,25 @@ package testv6
 
 import (
 	"bytes"
+	"flag"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
 )
+
+var voiceSoakSample = flag.Bool("voice-soak-sample", false, "run two real rotations per load room instead of the full soak")
+
+func soakRounds(t *testing.T, full int) int {
+	t.Helper()
+	if *voiceSoakSample {
+		t.Logf("short sample: 2 of %d scheduled rotations per room", full)
+		return 2
+	}
+	return full
+}
 
 // Keep the same callers, file transfers and two real rotations in both
 // runs. Run sequentially so one measurement never loads the other. The
@@ -47,7 +60,7 @@ func TestWaitingVoiceControl(t *testing.T) {
 			for n := 1; n <= 2; n++ {
 				id := fmt.Sprintf("%032x", n)
 				chat(t, abc, round, n-1, []byte("three callers"), false)
-				_, _, finish := startFile(t, f, abc, a, round, id)
+				_, descriptor, finish := startFile(t, f, abc, a, round, id)
 				until := time.Now().Add(55 * time.Second)
 				st := a.state()
 				for st.Candidate == "" && time.Now().Before(until) {
@@ -66,11 +79,11 @@ func TestWaitingVoiceControl(t *testing.T) {
 					t.Fatal("unexpected reservation in the control")
 				}
 				offerRound(t, abc, st, 0)
-				round, _ = confirmRound(t, abc, st, func() {
-					stop()
-					voice.switching.Add(1)
-				})
-				voice.switching.Add(1)
+				x := newConfirmation(t, abc, st, buildReady(t, abc, st.Candidate))
+				voice.switchRound(x, stop)
+				round = st.Candidate
+				checkReportRows(t, abc, round, []uint64{1, 1, 1})
+				rejectOldContent(abc, a, st.Base, round, descriptor)
 				minimum := 50
 				if n == 2 {
 					minimum = 5
@@ -87,9 +100,8 @@ func TestWaitingVoiceControl(t *testing.T) {
 				requireReleased(t, d)
 			}
 			chat(t, abc, round, 0, []byte("after release"), false)
-			// A fresh echo needs several one-second exchanges in both
-			// directions. Observe the same interval in both cases and let
-			// refreshPermits check every peer's echo and every deadline.
+			// After the four quick requests check steady one-second
+			// exchanges and deadlines over the same interval in both cases.
 			time.Sleep(6 * time.Second)
 		})
 	}
@@ -98,6 +110,7 @@ func TestWaitingVoiceControl(t *testing.T) {
 // Wall-clock test. Run separately from the regular suite with -timeout=40m.
 // Each local gateway uses its ordinary rotation policy and real native peers.
 func TestScheduledVoiceSoak(t *testing.T) {
+	rounds := soakRounds(t, 30)
 	for _, count := range []int{2, 10} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			t.Parallel()
@@ -108,9 +121,11 @@ func TestScheduledVoiceSoak(t *testing.T) {
 				}
 			}
 			round, hash := admitInTurn(t, ps)
+			revisions := slices.Repeat([]uint64{1}, len(ps))
 			last := time.Now()
-			for n := 1; n <= 30; n++ {
+			for n := 1; n <= rounds; n++ {
 				next, digest := establish(t, ps, round, 0)
+				checkReportRows(t, ps, next, revisions)
 				now := time.Now()
 				info := permit(t, ps[0], next).Rotation
 				if next == round || bytes.Equal(digest, hash) || info.Number != n+1 || info.Reason != "scheduled_rotation" ||
@@ -127,6 +142,7 @@ func TestScheduledVoiceSoak(t *testing.T) {
 // Run with -parallel=5 to measure 30 scheduled rotations under concurrent
 // load. Each room keeps its previous permits alive until the last acceptance.
 func TestNineMemberRotationBudget(t *testing.T) {
+	rounds := soakRounds(t, 6)
 	for room := 1; room <= 5; room++ {
 		t.Run(fmt.Sprintf("room%d", room), func(t *testing.T) {
 			// Each gateway links the same Cargo archive. Finish linking before
@@ -135,9 +151,10 @@ func TestNineMemberRotationBudget(t *testing.T) {
 			t.Parallel()
 			peers := enrollRoom(t, gateway, 9)
 			round := joinVerifiedCallers(t, peers)
-			for rotation := 1; rotation <= 6; rotation++ {
+			for rotation := 1; rotation <= rounds; rotation++ {
 				t.Logf("measuring scheduled rotation %d", rotation)
 				round, _ = establish(t, peers, round, 0)
+				checkReportRows(t, peers, round, slices.Repeat([]uint64{1}, len(peers)))
 				if permit(t, peers[0], round).Rotation.Reason != "scheduled_rotation" {
 					t.Fatal("expected a same-roster scheduled rotation")
 				}

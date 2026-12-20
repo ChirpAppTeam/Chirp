@@ -147,14 +147,14 @@ func TestSQLiteWaitingWriterHonorsCancellation(t *testing.T) {
 	waitCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	_, err = s.write(waitCtx, "UPDATE registration_settings SET closed=1")
+	err = s.write(waitCtx, "UPDATE registration_settings SET closed=1")
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > 2*time.Second {
 		t.Fatal("waiting writer did not honor cancellation", time.Since(started), err)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.write(ctx, "UPDATE registration_settings SET closed=0"); err != nil {
+	if err := s.write(ctx, "UPDATE registration_settings SET closed=0"); err != nil {
 		t.Fatal("cancellation leaked a transaction or connection", err)
 	}
 }

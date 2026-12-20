@@ -14,8 +14,11 @@ internal data class AdminData(
     fun matches(action: AdminAction, lobby: Lobby): Boolean = when (action) {
         is AdminAction.Registration -> action.open != open
         is AdminAction.Decision -> action.receipt.state == "pending" && action.receipt in requests
-        is AdminAction.Member -> action.row in devices && (action.operation == AdminAction.Member.Operation.Reset ||
-            !action.row.banned && !action.row.revoked)
+        is AdminAction.Member -> action.row in devices && when (action.operation) {
+            AdminAction.Member.Operation.Reset -> true
+            AdminAction.Member.Operation.Ban -> !action.row.banned
+            AdminAction.Member.Operation.BanDevice -> !action.row.banned && !action.row.revoked
+        }
         is AdminAction.Window -> action.revision == maintenance.revision && lobby.maintenance == maintenance &&
             (action.minutes > 0 || maintenance.active)
         is AdminAction.Kick -> rooms.any { it.id == action.room } && action.matches(lobby)

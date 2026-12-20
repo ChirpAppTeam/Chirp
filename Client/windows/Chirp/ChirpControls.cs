@@ -32,7 +32,7 @@ public sealed partial class MainPage
         Style = Design(style), Text = value, FontSize = size, VerticalAlignment = VerticalAlignment.Center
     };
     private static TextBlock Secondary(string value, double size = 13) => Text(value, size, "ChirpSecondary");
-    private static TextBlock Heading(string value, double size = 20)
+    private static TextBlock Heading(string value, double size)
     {
         var result = Text(value, size, "ChirpHeading");
         AutomationProperties.SetHeadingLevel(result, size >= 26 ? AutomationHeadingLevel.Level1 : AutomationHeadingLevel.Level2);
@@ -469,16 +469,14 @@ public sealed partial class MainPage
     }
     // The deadline stays in view while the user scrolls through identities
     // or fingerprints. Its changes shouldn't replace the accessible title.
-    private static TextBlock TimedTitle(ContentDialog dialog, string title, TextBlock time)
+    private static void TimedTitle(ContentDialog dialog, string title, TextBlock time)
     {
         var timer = Line(time, Glyph("\uE823", 14));
         timer.ColumnSpacing = 7;
-        var heading = Heading(title, 20);
-        var caption = Stack(heading, timer);
+        var caption = Stack(Heading(title, 20), timer);
         caption.Spacing = 4;
         dialog.Title = caption;
         AutomationProperties.SetName(dialog, title);
-        return heading;
     }
     private async Task<bool> Ask(string title, FrameworkElement panel, string action, bool preferCancel = false, bool danger = false)
     {

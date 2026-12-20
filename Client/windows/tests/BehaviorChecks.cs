@@ -301,7 +301,7 @@ internal static class BehaviorChecks
         await Pipe();
     }
 
-    private sealed class HeldStream : MemoryStream
+    internal sealed class HeldStream : MemoryStream
     {
         internal readonly TaskCompletionSource Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Flushed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -390,7 +390,7 @@ internal static class BehaviorChecks
     {
         long now = 10;
         var mix = new AudioMix(() => now);
-        mix.SetDeadline(1000);
+        mix.Install("", 1000, "", new Dictionary<string, long>(), ["member", "peer"]);
         var output = new byte[2];
         short Read()
         {
@@ -426,13 +426,13 @@ internal static class BehaviorChecks
         Check(departing[0] == 0 && Read() == 0 && mix.RestoreVolume("departing") == 100 &&
               !mix.Speaking("departing") && mix.GetVolume("member") == 175, "volume or buffered audio crossed departure");
         mix.Add("member", [500], now + 700);
-        mix.SetDeadline(now);
+        mix.Install("", now, "", new Dictionary<string, long>(), ["member", "peer"]);
         Check(!mix.Speaking("member") && Read() == 0, "withdrawn permit audible");
         mix.ResetVolumes();
         Check(mix.GetVolume("member") == 100 && mix.RestoreVolume("member") == 100, "new room retained peer setting");
         Console.WriteLine("PASS sample-based activity, member mute and restore, deafen and lease expiry");
 
-        mix.SetDeadline(now + 1000);
+        mix.Install("", now + 1000, "", new Dictionary<string, long>(), ["member", "peer"]);
         mix.Master = 150;
         mix.Add("member", [400], now + 500);
         mix.AddCue([200], now + 500);

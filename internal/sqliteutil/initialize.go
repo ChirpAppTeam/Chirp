@@ -1,4 +1,4 @@
-// Package sqliteutil initializes and validates Chirp's SQLite databases.
+// Package sqliteutil initializes and validates Chirp's SQLite database.
 package sqliteutil
 
 import (
@@ -13,8 +13,8 @@ import (
 )
 
 // Initialize creates the schema in an empty database or checks that the existing
-// database matches it. Both stores configure BEGIN IMMEDIATE to serialize first
-// opens. check, if provided, verifies required rows in the same transaction.
+// database matches it. The caller configures BEGIN IMMEDIATE to serialize first
+// opens and supplies a check for required rows in the same transaction.
 func Initialize(ctx context.Context, db *sql.DB, schema string, check func(context.Context, *sql.Tx) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -41,10 +41,8 @@ func Initialize(ctx context.Context, db *sql.DB, schema string, check func(conte
 	} else if err := checkLayout(ctx, tx, schema, version); err != nil {
 		return err
 	}
-	if check != nil {
-		if err := check(ctx, tx); err != nil {
-			return err
-		}
+	if err := check(ctx, tx); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err

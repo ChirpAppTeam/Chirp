@@ -26,7 +26,7 @@ class AttachmentBandwidthTest {
     }
 
     @Test fun queuedRangeUsesNewVoiceBudgetAndRetriesShareTheDirection() = runTest {
-        val budget = AttachmentBandwidth({ testScheduler.currentTime }, { delay(it) })
+        val budget = AttachmentBandwidth { testScheduler.currentTime }
         assertEquals(128 * 1024, budget.acquire(NETWORK_CHUNK, false))
         val queued = async { budget.acquire(NETWORK_CHUNK, false) }
         runCurrent()
@@ -41,7 +41,7 @@ class AttachmentBandwidthTest {
     }
 
     @Test fun pausingClearsOldPacingDebtButDoesNotBankCredit() = runTest {
-        val budget = AttachmentBandwidth({ testScheduler.currentTime }, { delay(it) })
+        val budget = AttachmentBandwidth { testScheduler.currentTime }
         budget.policy = AttachmentPolicy.Constrained
         assertEquals(NETWORK_CHUNK, budget.acquire(NETWORK_CHUNK, true))
         budget.policy = AttachmentPolicy.Paused
@@ -57,7 +57,7 @@ class AttachmentBandwidthTest {
     }
 
     @Test fun pausedTransferRechecksItsMediaPermit() = runTest {
-        val budget = AttachmentBandwidth({ testScheduler.currentTime }, { delay(it) })
+        val budget = AttachmentBandwidth { testScheduler.currentTime }
         budget.policy = AttachmentPolicy.Paused
         var permitted = true
         val waiting = async {
@@ -71,7 +71,7 @@ class AttachmentBandwidthTest {
     }
 
     @Test fun queuedDownloadsCheckRevocationIndependentlyAndFreeCancelledSlots() = runTest {
-        val budget = AttachmentBandwidth({ testScheduler.currentTime }, { delay(it) })
+        val budget = AttachmentBandwidth { testScheduler.currentTime }
         budget.policy = AttachmentPolicy.Paused
         val first = async { budget.acquire(1024, upload = false) }
         var permission = true
@@ -92,7 +92,7 @@ class AttachmentBandwidthTest {
     }
 
     @Test fun directionsHaveSeparateBudgetsAndPausedRequestsAreCancellable() = runTest {
-        val budget = AttachmentBandwidth({ testScheduler.currentTime }, { delay(it) })
+        val budget = AttachmentBandwidth { testScheduler.currentTime }
         budget.policy = AttachmentPolicy.Constrained
         budget.acquire(NETWORK_CHUNK, true)
         budget.acquire(NETWORK_CHUNK, false)

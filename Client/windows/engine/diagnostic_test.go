@@ -14,7 +14,7 @@ import (
 
 func TestLogConsentAndVoiceSamples(t *testing.T) {
 	dir := t.TempDir()
-	log := openClientLog(dir, dir, time.Now)
+	log := openClientLog(dir, time.Now)
 	defer log.shutdown()
 	e := &application{log: log}
 	on := func(enable bool) { invoke(t, e, "logs", arguments{Action: "set", Enabled: enable}) }
@@ -93,7 +93,7 @@ func TestLogRetentionBoundary(t *testing.T) {
 	dir := t.TempDir()
 	var clock atomic.Int64
 	clock.Store(100*logHourMS + 72000)
-	log := openClientLog(dir, dir, func() time.Time { return time.UnixMilli(clock.Load()) })
+	log := openClientLog(dir, func() time.Time { return time.UnixMilli(clock.Load()) })
 	defer log.shutdown()
 	check(t, log.sync(func() error { return log.setEnabled(true) }))
 	log.measure(logActions["enter"])(nil)

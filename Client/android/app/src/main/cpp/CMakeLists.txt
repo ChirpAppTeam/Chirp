@@ -3,6 +3,9 @@ project(chirp_mls LANGUAGES C CXX)
 
 # Public frame encryptor/decryptor headers from webrtc-sdk/webrtc bcc1cac333 (M150).
 add_library(chirp_mls SHARED mls_jni.c voice_receiver.cpp)
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_sources(chirp_mls PRIVATE ../../../../host-tests/Frames.cpp)
+endif()
 target_include_directories(chirp_mls PRIVATE webrtc)
 target_compile_features(chirp_mls PRIVATE cxx_std_20)
 target_compile_options(chirp_mls PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti> -fvisibility=hidden)

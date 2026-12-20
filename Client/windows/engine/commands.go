@@ -258,11 +258,9 @@ func (e *application) command(ctx context.Context, c command) (value any, err er
 		if err := e.open(ctx, *e.site); err != nil {
 			return nil, err
 		}
-		d, err := e.t.collect(ctx, e.v)
-		if err != nil {
+		if err := e.t.collect(ctx, e.v); err != nil {
 			return nil, err
 		}
-		d.wipe()
 		return e.state(), nil
 	case "dismissPairing":
 		if err := e.v.update(func(db *database) error {
@@ -436,8 +434,8 @@ func (e *application) immediate(c command) (bool, error) {
 		err := r.intent(a.Group, c.Op, a.Enabled)
 		finish(err)
 		if err == nil {
-			r.publish()
 			r.wakePermit()
+			r.requestView()
 		}
 		return true, err
 	}

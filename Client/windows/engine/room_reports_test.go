@@ -31,6 +31,16 @@ func TestReportProjection(t *testing.T) {
 	if level, done, pairs, mine := full.progress(ten, ten[4].Entry, 1); level != "verified" || done != 45 || len(pairs) != 45 || len(mine) != 0 {
 		t.Fatal("incomplete ten member projection")
 	}
+	*full.rows[0].Mask &^= 2
+	*full.rows[1].Mask &^= 1
+	full.rows[0].Remaining = 30
+	for _, now := range []int64{1, 30, 99, 100} {
+		_, _, pairs, _ := full.progress(ten, ten[4].Entry, now)
+		if now < 100 && pairs[0]["incompleteDeadline"] != int64(100) ||
+			now == 100 && (pairs[0]["state"] != "pending" || pairs[0]["incompleteDeadline"] != nil) {
+			t.Fatal("remote incomplete evidence expiry", now, pairs[0])
+		}
+	}
 	a := &activeRound{rosterRevision: 4, scopeHash: digest(id())}
 	for i := 1; i <= 3; i++ {
 		a.members = append(a.members, store.Place{Entry: hx(trustID(i))})
@@ -166,7 +176,8 @@ func voicePath(t *testing.T, from, to *roomTest, groupID string) {
 		t.Fatal("no protected uplink")
 	}
 	receive := func(packet []byte) bool {
-		return to.openVoice(from.entry, webrtc.MimeTypeOpus, packet, func() bool { return true }, func(group string, plain []byte, end int64) {
+		return to.openVoice(from.entry, webrtc.MimeTypeOpus, packet, func() bool { return true }, func(d voiceDelivery, plain []byte) {
+			group, end := d.source, d.until
 			if group != groupID || end <= ticks() || !bytes.Equal(plain, opus) {
 				t.Fatal("bad downlink")
 			}
@@ -321,6 +332,39 @@ func TestWindowsAllVerified(t *testing.T) {
 	}
 }
 
+// Inspect every published frame, including unready states that a poll
+// for the first successful grant would miss.
+func (r *roomTest) checkRotationViews(t *testing.T, next, level string, done int, missing bool) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count, pending := 0, 0
+	for _, v := range r.snapshots {
+		if v["group"] != next {
+			continue
+		}
+		count++
+		security := v["security"].(obj)
+		if v["ready"] != true || v["continuous"] != true || v["deadline"].(int64) <= v["sampledAt"].(int64) {
+			t.Fatal("lost first permit during rotation", count)
+		}
+		if missing && security["level"] == "pending" && security["done"] == 0 {
+			pending++
+		} else if security["level"] != level || security["done"] != done {
+			t.Fatal("transient security change", count, security["level"], security["done"])
+		}
+		for _, peer := range v["peers"].([]obj) {
+			if !missing && (peer["mic"] == nil || peer["listening"] == nil) {
+				t.Fatal("missing confirmed controls", count)
+			}
+		}
+	}
+	if count == 0 || missing && pending == 0 {
+		t.Fatal("no cutover sample or missing pending evidence", count, pending)
+	}
+	t.Logf("%d rotation snapshots, %d pending", count, pending)
+}
+
 // Use real rotations for both invitation origins. A later save advances
 // the shared row, never the candidate ciphertext sealed at revision one.
 func TestWindowsRotationFloor(t *testing.T) {
@@ -331,8 +375,8 @@ func TestWindowsRotationFloor(t *testing.T) {
 		name          string
 		after, across bool
 	}{
-		{name: "room before readies"},
-		{name: "room after verify ready", after: true},
+		{name: "verified before readies"},
+		{name: "missing new revision after freeze", after: true},
 		{name: "compare across switch", across: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -344,18 +388,27 @@ func TestWindowsRotationFloor(t *testing.T) {
 			accept, release := make(chan struct{}), make(chan struct{})
 			releaseOnce := sync.OnceFunc(func() { close(release) })
 			defer releaseOnce()
-			observed := sync.OnceFunc(func() { close(accept) })
-			relayRoom(t, a, func(ctx context.Context, path string, data []byte) (int, []byte) {
-				if path == "/room/group/accept" && rotating.Load() {
-					observed()
-					select {
-					case <-release:
-					case <-ctx.Done():
-						return 503, pack("BUSY")
+			// For the missing-revision case both final rows must be frozen
+			// before the SAS save, independent of which peer wins the race.
+			var frozen atomic.Int32
+			for _, l := range []*login{a, b} {
+				observed := sync.OnceFunc(func() {
+					if frozen.Add(1) == 2 {
+						close(accept)
 					}
-				}
-				return 0, nil
-			}, nil)
+				})
+				relayRoom(t, l, func(ctx context.Context, path string, _ []byte) (int, []byte) {
+					if path == "/room/group/accept" && rotating.Load() {
+						observed()
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return 503, pack("BUSY")
+						}
+					}
+					return 0, nil
+				}, nil)
+			}
 			// The fixture owns the extra HTTP/2 hop. Stop monitoring before
 			// closing it, exactly as the application does on shutdown.
 			for _, l := range []*login{a, b} {
@@ -416,7 +469,11 @@ func TestWindowsRotationFloor(t *testing.T) {
 				if x.viewData()["muted"] != false || y.viewData()["muted"] != true {
 					t.Fatal("rotation during SAS changed microphone choices")
 				}
-				voicePath(t, x, y, x.liveRound(t, 2))
+				next := x.liveRound(t, 2)
+				voicePath(t, x, y, next)
+				for _, p := range []*roomTest{x, y} {
+					p.checkRotationViews(t, next, "limited", 0, false)
+				}
 			}
 			finishRoomSAS(t, left, right, l, r)
 			for _, p := range []*roomTest{x, y} {
@@ -445,8 +502,8 @@ func TestWindowsRotationFloor(t *testing.T) {
 			releaseOnce()
 			for _, p := range []*roomTest{x, y} {
 				v := p.wait(t, func(v obj) bool { return v["group"] != original && v["ready"] == true })
-				if v["security"].(obj)["level"] != "pending" {
-					t.Fatal("obsolete candidate became a stable grade")
+				if !tc.after && v["security"].(obj)["level"] != "verified" {
+					t.Fatal("fresh verification lost at cutover")
 				}
 				p.gate.Lock()
 				for _, row := range p.security.rows {
@@ -456,12 +513,17 @@ func TestWindowsRotationFloor(t *testing.T) {
 				}
 				p.gate.Unlock()
 			}
-			t.Logf("new round pending at %.2fs, both floors 2", time.Since(start).Seconds())
+			t.Logf("new round at %.2fs, both floors 2", time.Since(start).Seconds())
 			for _, p := range []*roomTest{x, y} {
 				p.expectSecurity(t, "verified", 1, 1)
 				p.noChange(t)
 			}
-			t.Logf("fresh again at %.2fs, no duplicate event", time.Since(start).Seconds())
+			time.Sleep(time.Second)
+			for _, p := range []*roomTest{x, y} {
+				p.checkRotationViews(t, p.liveRound(t, 2), "verified", 1, tc.after)
+				p.noChange(t)
+			}
+			t.Logf("verified at %.2fs, no duplicate event", time.Since(start).Seconds())
 		})
 	}
 }

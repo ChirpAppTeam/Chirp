@@ -165,7 +165,7 @@ internal fun Avatar(
     name: String,
     profile: Profile?,
     load: (suspend (Profile) -> android.graphics.Bitmap?)?,
-    size: Dp = 44.dp,
+    size: Dp,
     speaking: Boolean = false,
     padded: Boolean = true,
 ) {
@@ -240,11 +240,10 @@ internal fun AvatarStack(
     load: (suspend (Profile) -> android.graphics.Bitmap?)?,
     cutoutColor: Color,
     modifier: Modifier = Modifier,
-    avatarSize: Dp = 26.dp,
-    maxVisible: Int = 4,
 ) {
     if (members.isEmpty()) return
-    val visible = members.take(maxVisible)
+    val avatarSize = 26.dp
+    val visible = members.take(4)
     val overflow = members.size - visible.size
     Row(
         modifier = modifier.clearAndSetSemantics {},
@@ -331,13 +330,58 @@ private fun SettingIcon(@DrawableRes icon: Int, destructive: Boolean = false, en
 }
 
 @Composable
-internal fun SettingSwitchRow(@DrawableRes icon: Int, title: String, checked: Boolean, change: (Boolean) -> Unit) {
+internal fun SavedPortrait(
+    identity: String,
+    name: String,
+    png: ByteArray?,
+    size: Dp,
+) {
+    val index = remember(identity) { identity.take(2).toIntOrNull(16)?.and(3) ?: (identity.hashCode() and 3) }
+    val swatch = LocalChirpAvatarPalette.current[index]
+    val bitmap = produceState<android.graphics.Bitmap?>(null, identity, png) {
+        value = if (png == null) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            cn.youzifeile.chirp.media.PreparedAvatar.decodeStored(png)
+        }
+    }.value
+    val mark = remember(name) {
+        if (name.isEmpty()) "?" else String(Character.toChars(name.codePointAt(0))).uppercase()
+    }
+    val textStyle = when {
+        size < 32.dp -> MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+        size < 40.dp -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+        size >= 58.dp -> MaterialTheme.typography.headlineSmall
+        else -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+    }
+    Box(
+        Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(swatch.fill)
+            .border(.75.dp, swatch.ink.copy(alpha = .15f), CircleShape)
+            .clearAndSetSemantics {},
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bitmap != null) Image(bitmap.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Text(mark, color = swatch.ink, style = textStyle)
+    }
+}
+
+@Composable
+internal fun SettingSwitchRow(
+    @DrawableRes icon: Int,
+    title: String,
+    checked: Boolean,
+    change: (Boolean) -> Unit,
+    supporting: String,
+    enabled: Boolean = true,
+) {
     ListItem(
         content = { Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) },
-        leadingContent = { SettingIcon(icon) },
-        trailingContent = { Switch(checked = checked, onCheckedChange = null) },
-        modifier = Modifier.clip(RoundedCornerShape(6.dp))
-            .toggleable(checked, role = Role.Switch, onValueChange = change),
+        supportingContent = { Text(supporting, Modifier.padding(top = 2.dp)) },
+        leadingContent = { SettingIcon(icon, enabled = enabled) },
+        trailingContent = { Switch(checked = checked, onCheckedChange = null, enabled = enabled) },
+        modifier = Modifier.heightIn(min = 56.dp).clip(RoundedCornerShape(6.dp))
+            .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = change),
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
     )
 }
@@ -361,7 +405,7 @@ internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: Strin
         animationSpec = tween(180),
         label = "Disclosure rotation",
     )
-    val base = Modifier.clip(RoundedCornerShape(6.dp))
+    val base = Modifier.heightIn(min = 56.dp).clip(RoundedCornerShape(6.dp))
     val row = if (onClick == null) base else base.clickable(
         enabled = enabled, role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)
     ListItem(
@@ -446,7 +490,8 @@ internal fun errorMessage(failure: ClientFailure): String {
     val messages = remember(resources, androidx.compose.ui.platform.LocalConfiguration.current) {
         resources.getStringArray(R.array.client_error_messages).associate { it.substringBefore('=') to it.substringAfter('=') }
     }
-    return messages[failure.code] ?: messages.getValue("CLIENT_UNEXPECTED")
+    val message = messages[failure.code] ?: messages.getValue("CLIENT_UNEXPECTED")
+    return failure.leftRoom?.let { message + "\n" + stringResource(R.string.rejoin_manually, it) } ?: message
 }
 
 @Composable

@@ -7,6 +7,17 @@ using Concentus.Enums;
 // protocol-process tests. No input or output device is opened.
 internal static class RoomCodec
 {
+    // Absolute sample cursor. Neither tone repeats on 20 ms boundaries.
+    // Keep the packet membership fixture in Run independent of waveform tests.
+    internal static void Signal(Span<short> buffer, long cursor)
+    {
+        for (int i = 0; i < buffer.Length; ++i)
+        {
+            var t = 2 * Math.PI * (cursor + i) / 48000;
+            buffer[i] = (short)(7800 * Math.Sin(437 * t) + 2700 * Math.Sin(733 * t));
+        }
+    }
+
     internal static void Run()
     {
         const int samples = 960;

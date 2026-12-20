@@ -7,13 +7,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RoomChatTest {
-    private val audience = RoomAudience(fixture.sid, hexId(20), hexId(21, 48))
-    private val own = RoomAuthor(alice.account)
-    private val peer = RoomAuthor(bob.account, Friend(bob, "小满"))
-    private val chat = RoomChat(own) {}
+    private var roster = formalRoom(verified = listOf(Friend(bob, "小满")))
+    private val audience = roster.audience
+    private val peer = hexId(18)
+    private val chat = RoomChat(roster.place, alice, { roster }) {}
+
+    @Test fun removingTrustKeepsTheOriginalPeerAndNeverReusesThePreviousNote() {
+        chat.receive(peer, "before")
+        roster = formalRoom()
+        chat.receive(peer, "after")
+        val rows = chat.state.messages
+        assertEquals("小满", rows.first().author.label)
+        assertEquals(bob.fingerprint, rows.last().author.fingerprint)
+        assertNull(rows.last().author.label)
+        assertFalse(rows.last().own)
+        assertFalse(rows.last().continues(rows.first()))
+        rejects("INVALID_CHAT_TEXT") { chat.receive(alice.id, "wrong") }
+    }
 
     @Test fun clearingAnUploadDoesNotPermanentlyBlockTheRoomChat() = runTest {
-        val info = AttachmentInfo(audience, hexId(4, 16), "room", hexId(5), "file", "text/plain", 0, hexId(6, 48), false)
+        val info = AttachmentInfo(audience, hexId(4, 16), roster.place.room, roster.place.entry, "file", "text/plain", 0, hexId(6, 48), false)
         chat.edit("still editing", audience)
         val receipt = CompletableDeferred<Unit>()
         val upload = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -41,39 +54,37 @@ class RoomChatTest {
     }
 
     @Test fun groupOnlyTheSameVerifiedSenderInTheSameAdmission() {
-        val first = ChatMessage(peer.copy(entry = hexId(3)), "one", Delivery.Received, time = 1000)
+        val first = ChatMessage(roster.message(peer), "one", Delivery.Received, time = 1000)
         val next = first.copy(text = "two", time = 120999)
         assertTrue(next.continues(first))
         assertFalse(next.copy(time = 121000).continues(first))
         assertFalse(next.copy(time = 999).continues(first))
-        assertFalse(next.copy(author = peer.copy(entry = hexId(4))).continues(first))
-        assertFalse(next.copy(author = peer.copy(friend = Friend(bob, "小鸟"))).continues(first))
-        rejects("INVALID_CHAT_TEXT") { chat.receive(peer.copy(account = alice.account), "mismatch") }
+        val returned = formalRoom(listOf(4 to alice, 19 to bob, 24 to carol))
+        assertFalse(next.copy(scope = returned.message(hexId(19))).continues(first))
+        assertFalse(next.copy(scope = formalRoom(verified = listOf(Friend(bob, "小鸟"))).message(peer)).continues(first))
+        rejects("INVALID_CHAT_TEXT") { chat.receive(roster.place.entry, "mismatch") }
     }
 
-    @Test fun aVerifiedPeerCannotReuseTheLocalEntryOrRetargetAnAttachment() {
-        val local = hexId(5)
-        val transcript = RoomChat(own.copy(entry = local), "room") {}
-        val info = AttachmentInfo(audience, hexId(4, 16), "room", local, "file", "text/plain", 0, hexId(6, 48), false)
-        rejects("INVALID_CHAT_TEXT") { transcript.receive(peer, "missing entry") }
-        rejects("INVALID_CHAT_TEXT") { transcript.receive(peer.copy(entry = local), "same entry") }
-        rejects("INVALID_CHAT_TEXT") { transcript.receive(peer.copy(entry = local), info = info) }
-        rejects("INVALID_CHAT_TEXT") {
-            transcript.receive(peer.copy(entry = hexId(8)), info = info.copy(sender = hexId(8), room = "other"))
-        }
-        rejects("ATTACHMENT_INVALID") { transcript.start(info.copy(room = "other")) }
-        rejects("ATTACHMENT_INVALID") { transcript.start(info, audience.copy(session = hexId(7))) }
-        assertEquals(ChatState(), transcript.state)
-        transcript.receive(peer.copy(entry = hexId(8)), "ok")
-        assertEquals(1, transcript.state.unread)
+    @Test fun aVerifiedPeerCannotReuseTheLocalEntryOrRetargetAnAttachment() = runTest {
+        val local = roster.place.entry
+        val info = AttachmentInfo(audience, hexId(4, 16), "room_A", local, "file", "text/plain", 0, hexId(6, 48), false)
+        rejects("INVALID_CHAT_TEXT") { chat.receive("", "missing entry") }
+        rejects("INVALID_CHAT_TEXT") { chat.receive(local, "same entry") }
+        rejects("ATTACHMENT_INVALID") { chat.receiveAttachment(info) { true } }
+        rejects("ATTACHMENT_INVALID") { chat.receiveAttachment(info.copy(sender = peer, room = "other")) { true } }
+        rejects("ATTACHMENT_INVALID") { chat.submitAttachment(info.copy(room = "other")) {} }
+        rejects("RECIPIENTS_CHANGED") { chat.submitAttachment(info.copy(audience = audience.copy(session = hexId(7)))) {} }
+        assertEquals(ChatState(), chat.state)
+        chat.receive(peer, "ok")
+        assertEquals(1, chat.state.unread)
     }
 
     @Test fun staleCompletionsCannotFinishLaterEditsOrResetUnread() {
         chat.edit("one", audience)
-        val one = chat.start()
+        val one = chat.start(audience)
         chat.finish(one, true)
         chat.edit("two", audience)
-        val two = chat.start()
+        val two = chat.start(audience)
         chat.finish(one, false)
         assertTrue(chat.state.pending)
         assertEquals(Delivery.Sent, chat.state.messages.first().delivery)
@@ -81,12 +92,15 @@ class RoomChatTest {
         chat.finish(two, false)
         assertFalse(chat.state.pending)
         assertEquals(1, chat.state.unread)
-        repeat(1000) { chat.receive(peer, it.toString()) }
+        repeat(997) { chat.receive(peer, it.toString()) }
+        assertFalse(chat.state.trimmed)
+        repeat(3) { chat.receive(peer, it.toString()) }
+        assertTrue(chat.state.trimmed)
         assertEquals(1000, chat.state.messages.size)
         assertEquals(1000, chat.state.unread)
         assertEquals(chat.state.messages.first().id, chat.state.firstUnreadID)
         chat.edit("last", audience)
-        chat.finish(chat.start(), true)
+        chat.finish(chat.start(audience), true)
         assertEquals(999, chat.state.unread)
         assertEquals(chat.state.messages.first().id, chat.state.firstUnreadID)
         chat.markRead(chat.state.messages.last().id)
@@ -96,7 +110,7 @@ class RoomChatTest {
     @Test fun unreadBoundaryFollowsPeerMessagesAcrossInterleavedSendsAndReadReceipts() {
         fun send() {
             chat.edit("test", audience)
-            chat.finish(chat.start(), true)
+            chat.finish(chat.start(audience), true)
         }
         chat.receive(peer, "read")
         val old = chat.state.messages.last().id
@@ -112,9 +126,11 @@ class RoomChatTest {
         chat.markRead(chat.state.messages.last().id)
         assertNull(chat.state.firstUnreadID)
         chat.clear()
-        chat.receive(peer, "next admission")
-        chat.markRead(old)
-        assertEquals(chat.state.messages.single().id, chat.state.firstUnreadID)
+        rejects("CHAT_NOT_READY") { chat.receive(peer, "late") }
+        val next = formalRoom().chat()
+        next.receive(peer, "next admission")
+        next.markRead(old)
+        assertEquals(next.state.messages.single().id, next.state.firstUnreadID)
     }
 
     @Test fun zoomKeepsTheImageInBoundsAndCentersLetterboxedAxes() {
@@ -134,7 +150,7 @@ class RoomChatTest {
         val first = chat.start(audience = audience)
         assertEquals("", chat.state.draft)
         chat.edit("another draft", audience)
-        rejects("CHAT_NOT_READY") { chat.start() }
+        rejects("CHAT_NOT_READY") { chat.start(audience) }
         chat.finish(first, false)
         chat.restore(first.id)
         assertEquals("another draft", chat.state.draft)
@@ -163,10 +179,11 @@ class RoomChatTest {
     @Test fun nicknameIsCapturedAndOnlyTheNewestVisibleRowClearsUnread() {
         chat.receive(peer, "one")
         val first = chat.state.messages.single()
-        chat.receive(peer.copy(friend = Friend(bob, "云")), "two")
+        roster = formalRoom(verified = listOf(Friend(bob, "云")))
+        chat.receive(peer, "two")
         chat.markRead(first.id)
         assertEquals(2, chat.state.unread)
-        assertEquals("小满", first.author.friend?.label)
+        assertEquals("小满", first.author.label)
         chat.markRead(chat.state.messages.last().id)
         assertEquals(0, chat.state.unread)
         chat.clear()

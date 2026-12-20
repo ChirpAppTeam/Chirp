@@ -33,16 +33,18 @@ type rtc struct {
 	muted atomic.Bool
 	// The admission owns the join and refresh loop. Only that loop starts
 	// readers. Room callbacks just wake it, including re-publications.
-	s            *signal
-	room         *lk.Room
-	workers      sync.WaitGroup
-	mu           sync.Mutex
-	local, entry string
-	retired      []*lk.RemoteTrackPublication
-	slots        map[string]*reception
-	readers      map[*webrtc.TrackRemote]bool
+	s             *signal
+	room          *lk.Room
+	workers       sync.WaitGroup
+	mu            sync.Mutex
+	local, entry  string
+	retired       []*lk.RemoteTrackPublication
+	slots         map[string]*reception
+	readers       map[*webrtc.TrackRemote]bool
+	trackSequence uint64
 }
 type reception struct {
+	trackGeneration                uint64 // stable across diagnostic resets and key rotations
 	alias                          string
 	publication                    *lk.RemoteTrackPublication
 	track                          *webrtc.TrackRemote
@@ -78,6 +80,15 @@ func (m *rtc) available() bool {
 	defer m.mu.Unlock()
 	assigned := m.slots[m.entry]
 	return assigned != nil && m.local != "" && m.local == assigned.alias
+}
+func (m *rtc) trackID(entry, alias string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.slots[entry]
+	if a == nil || a.alias != alias || a.track == nil || a.retry {
+		return 0
+	}
+	return a.trackGeneration
 }
 func (m *rtc) roster(members []store.Place) {
 	m.mu.Lock()
@@ -187,14 +198,17 @@ func (m *rtc) run(ctx context.Context, r *admission, conn *http2.ClientConn) err
 		listen := group != "" && r.listen && !r.interrupted
 		muted := !send || !m.available() || m.muted.Load() || !r.mic || r.interrupted || r.txExhausted
 		r.gate.Unlock()
-		pub.SetMuted(muted)
+		if pub.IsMuted() != muted {
+			pub.SetMuted(muted)
+		}
 		if e = m.subscribe(r, group, listen); e != nil {
 			return e
 		}
-		if current != group {
-			current = group
-			r.publish()
+		// Rotation itself is published atomically by the actor.
+		if current == "" && group != "" {
+			r.requestView()
 		}
+		current = group
 		select {
 		case <-ctx.Done():
 			return nil
@@ -326,6 +340,8 @@ func (m *rtc) subscribe(r *admission, group string, listen bool) error {
 			a.reset(sampleGroup)
 			a.sampled = now
 			if track != nil && track.Kind() == webrtc.RTPCodecTypeAudio {
+				m.trackSequence++
+				a.trackGeneration = m.trackSequence
 				m.readers[track] = true
 				owner := a
 				m.workers.Go(func() { m.read(r, entry, owner, pub, track) })
@@ -379,12 +395,16 @@ func (m *rtc) read(r *admission, entry string, a *reception, pub *lk.RemoteTrack
 			continue
 		}
 		m.mu.Lock()
-		generation := a.generation
+		generation, trackID := a.generation, a.trackGeneration
 		m.mu.Unlock()
 		verifiedGroup := ""
-		ok := r.openVoice(entry, track.Codec().MimeType, pkt.Payload, current, func(group string, plain []byte, until int64) {
-			verifiedGroup = group
-			r.notify("audio", obj{"entry": r.entry, "group": group, "peer": entry, "packet": plain, "deadline": until})
+		ok := r.openVoice(entry, track.Codec().MimeType, pkt.Payload, current, func(d voiceDelivery, plain []byte) {
+			verifiedGroup = d.group
+			r.deliverAudio(entry, trackID, d, current, func() {
+				r.notify("audio", obj{"entry": r.entry, "peer": entry, "group": d.source, "deliveryGroup": d.group,
+					"deliveryGeneration": d.generation, "leaseRevision": d.revision, "deadline": d.until, "packet": plain,
+					"trackGeneration": trackID, "rtpSequence": pkt.SequenceNumber, "rtpTimestamp": pkt.Timestamp})
+			})
 		})
 		m.mu.Lock()
 		if a.track == track && m.slots[entry] == a && !a.retry && generation == a.generation &&

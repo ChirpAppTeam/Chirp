@@ -38,7 +38,6 @@ internal fun pastedSiteCode(text: CharSequence?): String? {
 @Composable
 internal fun Connect(activity: ComponentActivity, state: MainState, model: MainViewModel) {
     val site = state.proposed
-    val input = state.siteInput
     if (site != null) {
         key(site) {
             val request = rememberLocalNetwork(activity) { model.useSite(site) }
@@ -49,32 +48,49 @@ internal fun Connect(activity: ComponentActivity, state: MainState, model: MainV
         }
         return
     }
-    if (input != null) {
-        BackHandler(state.idle) { model.manualSite(null) }
-        ManualConnection(input, state.idle, model::manualSite, model::offerSite) {
+    if (state.lastLogin != null) {
+        BackHandler(state.idle) { model.showSiteChooser(false) }
+        TextButton({ model.showSiteChooser(false) }, enabled = state.idle,
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)) {
+            Glyph(R.drawable.ic_back, Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.back_to_saved_login))
+        }
+    }
+    ItemHeading(stringResource(R.string.connect_title), stringResource(R.string.connect_help))
+    val knownSites = state.sites.ifEmpty { listOfNotNull(state.site) }
+    if (knownSites.isNotEmpty()) {
+        val recent = knownSites.first()
+        SettingsGroup(stringResource(R.string.recent_server)) {
+            SettingRow(R.drawable.ic_lock, recent.authority, recent.rootFingerprint.take(18) + "…",
+                { model.reviewSaved(recent) }, enabled = state.idle)
+        }
+        if (knownSites.size > 1) {
+            SettingsGroup {
+                SettingsDisclosure(R.drawable.ic_link, stringResource(R.string.other_servers), null) {
+                    knownSites.drop(1).forEachIndexed { index, saved ->
+                        if (index > 0) SettingsDivider()
+                        SettingRow(R.drawable.ic_lock, saved.authority, saved.rootFingerprint.take(18) + "…",
+                            { model.reviewSaved(saved) }, enabled = state.idle)
+                    }
+                }
+            }
+        }
+    }
+    ConnectionCodeEntry(
+        input = state.siteInput,
+        enabled = state.idle,
+        edit = model::manualSite,
+        submit = model::offerSite,
+        paste = {
             val text = runCatching {
                 val clip = activity.getSystemService(android.content.ClipboardManager::class.java).primaryClip
                 pastedSiteCode(clip?.takeIf { it.itemCount == 1 }?.getItemAt(0)?.text)
             }.getOrNull()
             if (text == null) model.report("INVALID_CODE") else model.manualSite(text)
-        }
-        return
-    }
-    ItemHeading(stringResource(R.string.connect_title), stringResource(R.string.connect_help))
-    state.site?.let { saved ->
-        SettingsGroup {
-            SettingRow(R.drawable.ic_lock, stringResource(R.string.last_site), saved.authority,
-                { model.reviewSaved(saved) }, enabled = state.idle)
-        }
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        ScanButtons(activity, stringResource(R.string.scan_site), state.idle, model::offerSite, model::editSite, fullWidth = true)
-        TextButton({ model.manualSite("") }, Modifier.fillMaxWidth().heightIn(min = FormActionHeight), enabled = state.idle) {
-            Glyph(R.drawable.ic_link)
-            Spacer(Modifier.width(10.dp))
-            Text(stringResource(R.string.enter_site_code))
-        }
-    }
+        },
+    )
+    ScanButtons(activity, stringResource(R.string.scan_site), state.idle, model::offerSite, model::editSite)
     Column(Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Note(R.drawable.ic_lock, stringResource(R.string.room_encryption))
         Note(R.drawable.ic_shield, stringResource(R.string.post_quantum_encryption))
@@ -82,13 +98,16 @@ internal fun Connect(activity: ComponentActivity, state: MainState, model: MainV
 }
 
 @Composable
-internal fun ManualConnection(input: String, enabled: Boolean, edit: (String?) -> Unit,
-                              submit: (String) -> Unit, paste: () -> Unit) {
+internal fun ConnectionCodeEntry(
+    input: String,
+    enabled: Boolean,
+    edit: (String) -> Unit,
+    submit: (String) -> Unit,
+    paste: () -> Unit,
+) {
     val focus = LocalFocusManager.current
     val entry = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    // Only opening an empty editor or clearing it should bring the keyboard up.
-    LaunchedEffect(Unit) { if (enabled && input.isEmpty()) entry.requestFocus() }
     val valid = remember(input) { input.isNotBlank() && runCatching { Site.parse(input) }.isSuccess }
     val incorrect = input.isNotBlank() && !valid
     fun inspect() {
@@ -97,11 +116,18 @@ internal fun ManualConnection(input: String, enabled: Boolean, edit: (String?) -
             submit(input)
         }
     }
-    ItemHeading(stringResource(R.string.enter_site_code), stringResource(R.string.manual_connection_help))
-    FieldsWithActions(16.dp) {
-        OutlinedTextField(input, { edit(it) }, Modifier.fillMaxWidth().focusRequester(entry),
-            label = { Text(stringResource(R.string.connection_code)) }, placeholder = { Text("chirp://connect…") },
-            minLines = 2, maxLines = 5, shape = MaterialTheme.shapes.large, enabled = enabled, isError = incorrect,
+    FieldsWithActions(12.dp) {
+        OutlinedTextField(
+            value = input,
+            onValueChange = edit,
+            modifier = Modifier.fillMaxWidth().focusRequester(entry),
+            label = { Text(stringResource(R.string.connection_code)) },
+            placeholder = { Text("chirp://connect?…") },
+            minLines = 2,
+            maxLines = 4,
+            shape = MaterialTheme.shapes.large,
+            enabled = enabled,
+            isError = incorrect,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
             keyboardOptions = codeKeyboardOptions,
             keyboardActions = KeyboardActions(onDone = { inspect() }),
@@ -115,9 +141,9 @@ internal fun ManualConnection(input: String, enabled: Boolean, edit: (String?) -
                 }, enabled = enabled) {
                     Glyph(R.drawable.ic_close, label = stringResource(R.string.clear_input))
                 }
-            })
-        WideButton(stringResource(R.string.check_site), R.drawable.ic_link, enabled && valid) { inspect() }
-        TextButton({ edit(null) }, Modifier.fillMaxWidth(), enabled = enabled) { Text(stringResource(R.string.cancel)) }
+            },
+        )
+        WideButton(stringResource(R.string.check_site), R.drawable.ic_link, enabled = enabled && valid) { inspect() }
     }
 }
 
@@ -127,6 +153,9 @@ internal fun SitePreview(site: Site, enabled: Boolean, change: () -> Unit, local
     SettingsCard(containerColor = MaterialTheme.colorScheme.primaryContainer) {
         Note(R.drawable.ic_link, stringResource(R.string.site_address))
         SelectionContainer { Text(site.authority, style = MaterialTheme.typography.titleLarge) }
+        if (site.origin != "https://${site.authority}") {
+            SelectionContainer { Detail(site.origin) }
+        }
     }
     SettingsGroup {
         SettingsDisclosure(R.drawable.ic_fingerprint, stringResource(R.string.check_root), null) {
@@ -138,7 +167,7 @@ internal fun SitePreview(site: Site, enabled: Boolean, change: () -> Unit, local
         }
     }
     if (localAccessDenied) Notice(stringResource(R.string.lan_connection_denied), icon = R.drawable.ic_link)
-    WideButton(stringResource(R.string.connect), R.drawable.ic_lock, enabled, click = connect)
+    WideButton(stringResource(R.string.connect), R.drawable.ic_lock, enabled = enabled, click = connect)
     TextButton(change, Modifier.fillMaxWidth(), enabled = enabled) { Text(stringResource(R.string.change_connection_code)) }
 }
 

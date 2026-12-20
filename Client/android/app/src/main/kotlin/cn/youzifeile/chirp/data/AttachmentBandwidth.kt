@@ -14,8 +14,7 @@ internal suspend fun <T : Any> withinTransferLimit(block: suspend CoroutineScope
     withTimeoutOrNull(900_000, block) ?: invalid("CLIENT_NETWORK_TIMEOUT")
 
 /** Shared per-direction budgets include retried network chunks. No burst credit. */
-internal class AttachmentBandwidth(private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
-    private val sleep: suspend (Long) -> Unit = { delay(it) }) {
+internal class AttachmentBandwidth(private val clock: () -> Long = { System.nanoTime() / 1_000_000 }) {
     private val queues = arrayOf(ArrayDeque<Any>(), ArrayDeque<Any>())
     private val next = LongArray(2) { clock() }
     @Volatile var policy = AttachmentPolicy.Normal
@@ -51,7 +50,7 @@ internal class AttachmentBandwidth(private val clock: () -> Long = { System.nano
                     next[direction] = now + (count * 1000L + rate - 1) / rate
                     return count
                 }
-                sleep(wait)
+                delay(wait)
             }
         } finally { synchronized(this) { queue.remove(entry) } }
     }

@@ -20,6 +20,7 @@ type link struct {
 	received        map[int][]byte
 }
 type candidate struct {
+	confirmation
 	session                                                                          []byte
 	name, kind, base                                                                 string
 	round                                                                            []byte
@@ -72,6 +73,7 @@ func (r *admission) abandon() {
 	if c == nil {
 		return
 	}
+	r.cancelConfirmation()
 	if c.started {
 		_ = r.l.t.core.run(discard, c.round)
 		for entry := range c.links {
@@ -112,7 +114,7 @@ func conflictingStep(err error) bool {
 
 func (r *admission) failedCandidate(err error) error {
 	c := r.next
-	if c == nil || c.accepted || c.checked && (c.kind != "add" || err != changed && err != invalid) || r.ctx.Err() != nil {
+	if c == nil || c.accepted || c.sent() || c.checked && c.kind != "rotate" && (c.kind != "add" || err != changed && err != invalid) || r.ctx.Err() != nil {
 		return err
 	}
 	if c.aborted {
@@ -144,6 +146,7 @@ func (r *admission) failedCandidate(err error) error {
 		}
 	}
 	r.abandon()
+	c.confirmation = confirmation{}
 	c.aborted = true
 	c.started = false
 	r.next = c
@@ -181,22 +184,11 @@ func (r *admission) query(c *candidate, op string, q group.Request, dst any) err
 		if c.end <= ticks() || !r.trustsCandidate(c) || !c.preparing(r.current, c.roster) {
 			return changed
 		}
-		if (op == "ready" || op == "publish" || op == "accept") && (!c.built || !c.pinned || c.trustBoxes == nil) {
+		if (op == "ready" || op == "publish") && (!c.built || !c.pinned || c.trustBoxes == nil) {
 			return changed
 		}
 		ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
 		defer cancel()
-		if op == "accept" {
-			if err := r.setCandidateTrust(c); err != nil {
-				return err
-			}
-			if e := r.l.t.core.run(trustCheck, c.round); e != nil {
-				return e
-			}
-			if !r.trustsCandidate(c) {
-				return changed
-			}
-		}
 		if op == "ready" {
 			return r.l.t.post(ctx, "/room/group/"+op, group.ReportRequest{Request: q, TrustBoxes: c.trustBoxes}, dst)
 		}
@@ -276,7 +268,7 @@ func (r *admission) exchangePair(c *candidate, e group.Event) error {
 }
 func (r *admission) progress() error {
 	c := r.next
-	if c == nil || c.aborted || c.accepted {
+	if c == nil || c.aborted || c.accepted || r.confirmation != nil || r.retry != nil {
 		return nil
 	}
 	if err := r.advance(c); err != nil {
@@ -291,13 +283,8 @@ func (r *admission) advance(c *candidate) error {
 	core := r.l.t.core
 	if !c.started {
 		c.end = ticks() + 120000
-		roster := make([][][]byte, 0, len(c.roster))
+		roster := r.identityRows(c)
 		for _, m := range c.roster {
-			hash := c.peers[m.Entry].Hash
-			if m.Entry == r.entry {
-				hash = r.l.own.fingerprint()
-			}
-			roster = append(roster, [][]byte{key(m.Entry), key(m.Account), m.Device, hash})
 			if m.Entry == r.entry || r.links[m.Entry] != nil {
 				continue
 			}
@@ -487,49 +474,7 @@ func (r *admission) advance(c *candidate) error {
 	if !r.current.VerifyReady {
 		return nil
 	}
-	if !c.checked {
-		var inbox group.Readies
-		if e := r.query(c, "readies", empty, &inbox); e != nil {
-			return e
-		}
-		c.tags = inbox.Data
-		if c.tags == nil || len(c.tags) != 32*(len(c.roster)-1) || !validTrustBoxes(inbox.TrustBoxes, len(c.roster)-1, false) {
-			return reportInvalid
-		}
-		if e := core.run(verifyReady, c.round, c.hash, c.tags, pack(inbox.TrustBoxes)); e != nil {
-			if e == invalid {
-				return reportInvalid
-			}
-			return e
-		}
-		c.checked = true
-		r.gate.Lock()
-		r.replacing = &replacement{peers: c.peers, kind: c.kind, round: c.name, hash: c.hash, roster: c.roster}
-		r.gate.Unlock()
-	}
-	// Only accept is idempotent. Its response never installs keys.
-	q := group.Request{Hash: c.hash}
-	return c.accept(func() error { return r.query(c, "accept", q, nil) })
-}
-
-func (c *candidate) accept(send func() error) error {
-	e := send()
-	if status(e, 429) && errors.Is(e, busy) {
-		// Both tries were refused before commit. The heartbeat may retry
-		// this checked candidate while its roster, trust and lifetime hold.
-		return nil
-	}
-	if uncertainAccept(e) {
-		// An ambiguous first result might already have committed. Even if
-		// this retry is busy, wait for the authenticated ordered decision.
-		c.accepted, c.uncertain = true, true
-		e = send()
-	}
-	if e != nil && !uncertainAccept(e) {
-		return e
-	}
-	c.accepted = true
-	return nil
+	return r.confirm(c)
 }
 
 func uncertainAccept(err error) bool {

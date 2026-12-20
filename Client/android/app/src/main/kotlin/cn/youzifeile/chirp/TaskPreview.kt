@@ -1,11 +1,13 @@
 package cn.youzifeile.chirp
 
+import android.graphics.drawable.GradientDrawable
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.view.inspector.WindowInspector
+import android.widget.TextView
 import androidx.core.view.isVisible
 
 /** Recents can keep a live surface resumed. Cover the activity and its dialogs when focus leaves the task. */
@@ -19,6 +21,7 @@ internal class TaskPreview(rootView: View, private val allowPreview: (Boolean) -
     private var published = false
     private var closed = false
     private var welcome: View? = null
+    private var darkMode: Boolean? = null
     private val watched = mutableSetOf<View>()
     private val hidden = mutableMapOf<View, HiddenWindow>()
     private val refresh = Runnable { update() }
@@ -27,6 +30,21 @@ internal class TaskPreview(rootView: View, private val allowPreview: (Boolean) -
         // A dialog can be attaching or detaching during the focus transfer.
         decor.removeCallbacks(refresh)
         decor.post(refresh)
+    }
+
+    fun setDark(dark: Boolean) {
+        if (darkMode == dark) return
+        darkMode = dark
+        val ctx = decor.context
+        val sky = ctx.getColor(if (dark) R.color.chirp_welcome_sky_dark else R.color.chirp_welcome_sky_light)
+        val surface = ctx.getColor(if (dark) R.color.chirp_canvas_dark else R.color.chirp_canvas_light)
+        val ink = ctx.getColor(if (dark) R.color.chirp_icon_ink_dark else R.color.chirp_icon_ink_light)
+        artwork.background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(sky, surface, surface))
+        val group = artwork as? ViewGroup
+        for (i in 0 until (group?.childCount ?: 0)) {
+            (group?.getChildAt(i) as? TextView)?.setTextColor(ink)
+        }
+        if (decor in hidden) decor.invalidate()
     }
 
     fun checkingOnWake(value: Boolean) {

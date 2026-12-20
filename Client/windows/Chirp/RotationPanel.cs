@@ -15,12 +15,13 @@ public sealed partial class MainPage
 
     private RotationPresentation? RefreshRotation(long now)
     {
-        var view = RotationPresentation.Read(call, now, routeSuspended || call.Bool("interrupted"));
+        var current = CurrentCall;
+        var view = RotationPresentation.Read(current, now, routeSuspended || current.Bool("interrupted"));
         if (stageCountdown is { } ring)
         {
             // Keep the button available while the next valid schedule is pending.
             var fraction = view?.CountdownFraction;
-            ring.IsIndeterminate = !fraction.HasValue;
+            if (ring.IsIndeterminate == fraction.HasValue) ring.IsIndeterminate = !fraction.HasValue;
             if (fraction.HasValue) ring.Value = fraction.Value;
         }
         return view;
@@ -112,8 +113,8 @@ public sealed partial class MainPage
         {
             var now = AudioService.Now;
             var view = RefreshRotation(now);
-            var status = call.Str("status");
-            var lifetime = Math.Max(0, call.Num("deadline") - now) / 1000d;
+            var status = CurrentCall.Str("status");
+            var lifetime = Math.Max(0, CurrentCall.Num("deadline") - now) / 1000d;
             lease.Text = HasPermit ? T($"内容许可有效 · 余 {lifetime:0.0} 秒", $"Content permitted · {lifetime:0.0}s left") : Phase(call);
             details.Visibility = Visible(view != null);
             stateHint.Visibility = Visible(view == null);

@@ -30,6 +30,7 @@ pub(crate) struct MediaRound {
     c: Hash,
     hard: u64,
     grant: Option<u64>,
+    denied: bool,
     tx: Option<Mutex<Box<Tree>>>,
     rx: BTreeMap<Id, Mutex<Receiver>>,
 }
@@ -45,7 +46,7 @@ impl Receiver {
         let mut due = self.tree.expire(now);
         if let Some(channel) = &mut self.channel {
             channel.fresh.expire(now);
-            if let Some((_, until)) = channel.fresh.visible {
+            if let Some((_, until)) = channel.fresh.display() {
                 due = due.min(until);
             }
         }
@@ -59,6 +60,7 @@ impl MediaRound {
             c,
             hard,
             grant: None,
+            denied: false,
             tx: None,
             rx: BTreeMap::new(),
         }
@@ -106,6 +108,42 @@ impl MediaRound {
             rx.get_mut().map_err(|_| VOICE_INTERNAL)?.channel = None;
         }
         Ok(Some(self))
+    }
+    fn install_audio(
+        &mut self,
+        prev: &mut Self,
+        init: &reports::Activation,
+        proof: u64,
+    ) -> Result<Vec<V>> {
+        let mut audio = Vec::with_capacity(self.rx.len());
+        // The ordered directions are identical. Compare the last authenticated
+        // values before receive_only drops the previous status channels.
+        for ((old, new), row) in prev
+            .rx
+            .values_mut()
+            .zip(self.rx.values_mut())
+            .zip(&init.rows)
+        {
+            let mut value = V::Null;
+            if let Some(p) = row
+                && proof != 0
+            {
+                let old = old.get_mut().map_err(|_| VOICE_INTERNAL)?;
+                let new = new.get_mut().map_err(|_| VOICE_INTERNAL)?;
+                let fresh = &mut new.channel.as_mut().ok_or(VOICE_INTERNAL)?.fresh;
+                fresh.install(
+                    &old.channel.as_ref().ok_or(VOICE_INTERNAL)?.fresh,
+                    p.sequence,
+                    p.state,
+                    proof,
+                );
+                if let Some((state, _)) = fresh.display() {
+                    value = state.into();
+                }
+            }
+            audio.push(value);
+        }
+        Ok(audio)
     }
     fn expire(&mut self, now: u64) -> Result<u64> {
         let mut d = self.deadline();
@@ -319,11 +357,28 @@ impl Session {
     }
     // Stop delivery before waiting for in-flight readers. Refresh receipts
     // under the writer lock, without reviving a concurrently unbound track.
-    fn change(&self, f: impl FnOnce(&mut Book) -> Result<()>) -> Result<()> {
+    fn change<T>(&self, f: impl FnOnce(&mut Book) -> Result<T>) -> Result<T> {
+        self.change_round(None, f)
+    }
+    fn change_round<T>(
+        &self,
+        expected: Option<Id>,
+        f: impl FnOnce(&mut Book) -> Result<T>,
+    ) -> Result<T> {
         let _serial = self.transition.lock().map_err(|_| {
             self.close();
             VOICE_INTERNAL
         })?;
+        // A late 409 must not invalidate new receipts. Activation also
+        // holds transition, so the round cannot be replaced under this check.
+        if let Some(id) = expected
+            && self
+                .book
+                .read()
+                .is_ok_and(|book| book.active.as_ref().is_none_or(|r| r.id != id))
+        {
+            return Err(STATE);
+        }
         self.changing.store(true, SeqCst);
         let result = self.edit(|book| {
             for token in book.bindings.values() {
@@ -347,7 +402,7 @@ impl Session {
     // but permanently remove its sender and outstanding renewal. Only a
     // verified replacement can retain the existing receive grant.
     pub(crate) fn suspend(&self, id: Id, keep_receive: bool) -> Result<()> {
-        self.change(|b| {
+        self.change_round(Some(id), |b| {
             b.expire(self.sample()?)?;
             let r = b.active.as_mut().filter(|r| r.id == id).ok_or(STATE)?;
             b.ticket = None;
@@ -355,6 +410,7 @@ impl Session {
             r.tx = None;
             b.trust.cap(0);
             if !keep_receive {
+                r.denied = true;
                 r.hard = r.deadline();
                 r.grant = None;
             }
@@ -471,35 +527,109 @@ impl Session {
             Ok(())
         });
     }
+    // The host serializes the actual switch sample with 64/75. Take the
+    // immutable snapshot under the very same writer as Channel::packet,
+    // including in-flight allocations, without disturbing the permit ticket.
+    pub(crate) fn rotation_sample(
+        &self,
+        base: Id,
+        id: Id,
+        ready: &reports::Prepared,
+        state: u8,
+    ) -> Result<reports::Freeze> {
+        if state > 4 {
+            return Err(INVALID);
+        }
+        self.edit(|book| {
+            let at = self.sample()?;
+            book.expire(at)?;
+            let r = book
+                .active
+                .as_mut()
+                .filter(|r| r.id == base && r.tx.is_some())
+                .ok_or(STATE)?;
+            book.trust.check(id, ready, at)?;
+            let local = book.trust.local(id, at)?;
+            let granted = r.allowed(at);
+            let mut sequences = Vec::with_capacity(r.rx.len());
+            for rx in r.rx.values_mut() {
+                let rx = rx.get_mut().map_err(|_| VOICE_INTERNAL)?;
+                sequences.push(rx.channel.as_ref().ok_or(VOICE_INTERNAL)?.fresh.sent);
+            }
+            Ok(reports::Freeze {
+                at,
+                local,
+                granted,
+                state: if granted { state } else { 0 },
+                sequences,
+            })
+        })
+    }
+
     pub(crate) fn activate_verified(
         &self,
-        r: MediaRound,
+        mut r: MediaRound,
         base: Option<Id>,
         grace_until: u64,
         ready: reports::Prepared,
-    ) -> Result<()> {
-        self.change(|b| {
+        rotation: Option<reports::Activation>,
+    ) -> Result<Vec<u8>> {
+        let output = self.change(|b| {
             self.set_staged(false);
             let now = self.sample()?;
             b.expire(now)?;
             // The base can expire between the room check and this writer lock.
-            if b.active.as_ref().map(|prev| prev.id) != base
-                || now >= b.auth
-                || now >= r.hard
-                || grace_until > now + SECOND
-            {
+            if b.active.as_ref().map(|prev| prev.id) != base {
+                return Err(STATE);
+            }
+            if now >= b.auth || now >= r.hard || grace_until > now + SECOND {
+                b.clear();
                 return Err(STATE);
             }
             if b.active.as_ref().is_some_and(|prev| !r.continues(prev)) {
                 b.clear();
                 return Err(STATE);
             }
+            let end = r.hard.min(b.auth);
+            let mut proof = 0;
+            if let Some(init) = &rotation {
+                let prev = b.active.as_ref().ok_or(STATE)?;
+                if init.base != prev.id
+                    || prev.denied
+                    || now >= init.host_until
+                    || r.rx.len() != prev.rx.len()
+                    || init.rows.len() != r.rx.len()
+                {
+                    b.clear();
+                    return Err(STATE);
+                }
+                // A matching 409 consumed the sender but can leave a valid
+                // receive-only grant. It cannot authorize the new round.
+                let grant = init.grant_until.min(end);
+                if prev.tx.is_some() && prev.allowed(now) && grant.saturating_sub(now) / MS > 1000 {
+                    r.grant = Some(grant);
+                    let until = init.proof_until.min(grant);
+                    if until.saturating_sub(now) >= MS {
+                        proof = until;
+                    }
+                }
+            }
             // Re-read every floor with renewals excluded. Failure after
             // the ordered decision must not leave an old sender running.
-            if let Err(e) = b.trust.activate(r.id, ready, now, r.hard.min(b.auth)) {
-                b.clear();
-                return Err(e);
-            }
+            let trust_fresh = b
+                .trust
+                .activate(r.id, ready, now, end, rotation.as_ref().map(|a| (a, proof)))
+                .inspect_err(|_| b.clear())?;
+            let output = if let Some(init) = rotation {
+                let prev = b.active.as_mut().ok_or(VOICE_INTERNAL)?;
+                let audio = r.install_audio(prev, &init, proof)?;
+                let any = trust_fresh || audio.iter().any(|v| !matches!(v, V::Null));
+                let grant_ms = r.grant.map_or(0, |d| (d - now) / MS);
+                let proof_ms = if any { (proof - now) / MS } else { 0 };
+                Some([grant_ms.into(), proof_ms.into(), V::Array(audio)])
+            } else {
+                None
+            };
             b.ticket = None;
             b.old = None;
             if let Some(prev) = b.active.take() {
@@ -507,8 +637,9 @@ impl Session {
             }
             b.active = Some(r);
             self.notify();
-            Ok(())
-        })
+            Ok(output)
+        })?;
+        Ok(output.map(array).unwrap_or_default())
     }
     pub(crate) fn intent(&self, mic: bool, listen: bool) -> Result<()> {
         self.change(|b| {
@@ -639,10 +770,8 @@ impl Session {
                     rx.tree.progress(next, checked);
                 }
                 // A shorter permit also caps previously accepted UI state.
-                if let Some((_, until)) = &mut fresh.visible {
-                    *until = (*until).min(end);
-                }
-                visible.push(fresh.visible);
+                fresh.cap(end);
+                visible.push(fresh.display());
             }
             let done = self.sample()?;
             if done >= end || done >= r.deadline() {
@@ -685,7 +814,7 @@ impl Binding {
     }
     // Changes of binding, intent, authorization or round invalidate the
     // generation. Renewals may also shorten the active lease in place.
-    fn current(&self, r: Receipt, book: &Book) -> MediaResult<()> {
+    fn current(&self, r: Receipt, book: &Book) -> MediaResult<(Id, u64)> {
         let now = self.time()?;
         let active = book.active.as_ref().ok_or(Failure::Denied)?;
         let previous = r.generation & PREVIOUS != 0;
@@ -704,10 +833,28 @@ impl Binding {
         {
             return Err(Failure::Denied);
         }
-        Ok(())
+        let end = r
+            .until
+            .min(book.auth)
+            .min(active.deadline())
+            .min(source.deadline());
+        Ok((source.id, (end - now) / MS))
     }
     pub(super) fn check_receipt(&self, r: Receipt) -> MediaResult<()> {
-        self.session.with_media(|book| self.current(r, book))
+        self.session
+            .with_media(|book| self.current(r, book).map(|_| ()))
+    }
+    pub(super) fn valid_source(&self, receipt: Receipt) -> MediaResult<(Id, u64)> {
+        if self.tx() {
+            return Err(Failure::Denied);
+        }
+        self.session.with_media(|book| {
+            let source = self.current(receipt, book)?;
+            if source.1 == 0 {
+                return Err(Failure::Denied);
+            }
+            Ok(source)
+        })
     }
     pub(crate) fn valid(&self, r: Receipt) -> bool {
         self.check_receipt(r).is_ok()

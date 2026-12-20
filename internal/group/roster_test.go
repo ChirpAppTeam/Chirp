@@ -97,6 +97,7 @@ func TestChatOrderAcrossRosterAndCutover(t *testing.T) {
 		len(s.queue) != 2 || r.streams["e"].changed || len(r.streams["e"].queue) != 0 {
 		t.Fatal("waiting churn touched active content, pending rotation or unrelated stream")
 	}
+	seedRotationRows(rotation)
 	r.commit(rotation, now)
 	s.send(Event{Kind: "chat", Round: rotation.id, From: "a"})
 	r.updatePlaces([]store.Place{a, b})

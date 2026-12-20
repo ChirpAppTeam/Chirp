@@ -101,6 +101,7 @@ class AttachmentDocumentsTest {
 
     private suspend fun sealForExport(bytes: ByteArray): AttachmentInfo {
         val source = FixtureDocument(File(root, "source").apply { writeBytes(bytes) })
+        source.name = "report.txt"
         source.size = source.file.length()
         val selection = source.resolver.reviewAttachments(listOf(uri)).single()
         return source.resolver.attachment(selection).seal(id, audience, place, lease)
@@ -268,6 +269,8 @@ class AttachmentDocumentsTest {
         val rows = target.resolver.reviewAttachments(listOf(target.previous, target.destination))
         assertEquals(listOf(info.displayName, info.displayName), rows.map { it.name })
         lease.exportDocument(target.resolver, info, rows.last().uri)
+        lease.close()
+        assertFalse(lease.contains(info.id))
         assertEquals(listOf(target.destination to "wt"), target.requests)
         assertArrayEquals(bytes, target.file.readBytes())
         assertEquals("keep", target.original.readText())

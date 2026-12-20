@@ -9,7 +9,7 @@ import javax.crypto.spec.SecretKeySpec
 internal inline fun <T> ByteArray.using(block: (ByteArray) -> T): T =
     try { block(this) } finally { fill(0) }
 
-/** AES.GCM combined representation used by the Apple sync and candidate boxes. */
+/** AES-GCM combined representation shared by the trust store and candidate boxes. */
 internal fun aesBox(key: ByteArray, aad: ByteArray, data: ByteArray, open: Boolean): ByteArray {
     verify(key.size == 32 && (!open || data.size >= 28))
     val nonce = if (open) data.copyOfRange(0, 12) else randomBytes(12)
@@ -24,8 +24,6 @@ internal data class DeviceRef(val account: String, val root: String, val id: Str
         verify(entryIDPattern.matches(account) && entryIDPattern.matches(id) && digestPattern.matches(fingerprint) &&
             root.length == 5184 && root.all { it in "0123456789abcdef" })
     }
-    fun code(site: Site) = site.code("verify", "account" to account.unhex().url64(), "device" to id.unhex().url64(),
-        "fingerprint" to fingerprint.unhex(48).url64())
 }
 
 internal class DeviceBundle(val account: String, val root: String, val chain: List<ByteArray>) {

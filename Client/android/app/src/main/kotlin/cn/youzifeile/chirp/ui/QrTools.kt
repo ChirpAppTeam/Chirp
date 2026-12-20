@@ -68,7 +68,8 @@ internal fun qrPixels(text: String, size: Int): IntArray {
     return IntArray(size * size) { if (matrix[it % size, it / size]) 0xff000000.toInt() else -1 }
 }
 
-internal fun isChirpQrPayload(text: String) = text.startsWith("chirp://") && text.utf8Length(4096) > 0
+internal fun isChirpQrPayload(text: String) =
+    (text.startsWith("chirp://connect?") || text.startsWith("chirp://pair?")) && text.utf8Length(4096) > 0
 
 private fun readQrCodes(source: LuminanceSource) = try {
     QRCodeMultiReader().decodeMultiple(BinaryBitmap(HybridBinarizer(source)),
@@ -111,7 +112,7 @@ internal suspend fun ContentResolver.readQrImage(uri: Uri) =
 @Composable
 internal fun ScanButtons(
     activity: ComponentActivity, purpose: String, enabled: Boolean, result: (String) -> Unit,
-    onBegin: () -> Unit = {}, checkingOnWake: Boolean = false, fullWidth: Boolean = false,
+    onBegin: () -> Unit = {}, checkingOnWake: Boolean = false,
 ) {
     var scanning by remember { mutableStateOf(false) }
     var error by remember { mutableIntStateOf(0) }
@@ -155,7 +156,7 @@ internal fun ScanButtons(
         sources = true
     }
     if (sources) ReadOnlyDialog(purpose, { sources = false }, R.drawable.ic_image) {
-        WideButton(stringResource(R.string.pick_photo), R.drawable.ic_image, enabled) {
+        WideButton(stringResource(R.string.pick_photo), R.drawable.ic_image, enabled = enabled) {
             sources = false
             try { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
             catch (_: Exception) { error = R.string.qr_image_unavailable }
@@ -169,18 +170,16 @@ internal fun ScanButtons(
     val startScan = { onBegin(); error = 0; camera() }
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        val button = if (fullWidth) Modifier.fillMaxWidth().heightIn(min = FormActionHeight)
-            else Modifier.weight(1f).widthIn(min = 136.dp).heightIn(min = 48.dp)
-        val padding = if (fullWidth) ButtonDefaults.ContentPadding else PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-        if (fullWidth) WideButton(stringResource(R.string.scan_qr), R.drawable.ic_camera, canStart, click = startScan)
-        else FilledTonalButton(startScan, button, enabled = canStart, contentPadding = padding) {
+        val button = Modifier.weight(1f).widthIn(min = 136.dp).heightIn(min = 48.dp)
+        val padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+        FilledTonalButton(startScan, button, enabled = canStart, contentPadding = padding) {
             Glyph(R.drawable.ic_camera, Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.scan_qr))
         }
         OutlinedButton(choose, button, enabled = canStart, contentPadding = padding) {
-            Glyph(R.drawable.ic_image, Modifier.size(if (fullWidth) 24.dp else 20.dp))
-            Spacer(Modifier.width(if (fullWidth) 10.dp else 8.dp))
+            Glyph(R.drawable.ic_image, Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.pair_choose_image))
         }
     }
@@ -192,14 +191,8 @@ internal fun ScanButtons(
     }
 }
 
-internal sealed class QrPurpose(val description: Int, val filename: String, val savedMessage: Int) {
-    data object Friend : QrPurpose(R.string.my_friend_qr, "Chirp-verify.png", R.string.friend_qr_saved)
-    data class Pairing(val deadline: Long) :
-        QrPurpose(R.string.device_pair_qr, "Chirp-pair.png", R.string.pair_qr_saved)
-}
-
 @Composable
-internal fun ShowQr(value: String, purpose: QrPurpose) {
+internal fun ShowPairingQr(value: String, deadline: Long) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var bitmap by remember(value) { mutableStateOf<Bitmap?>(null) }
@@ -215,7 +208,7 @@ internal fun ShowQr(value: String, purpose: QrPurpose) {
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { error = true }
     }
-    fun expired() = purpose is QrPurpose.Pairing && SystemClock.elapsedRealtime() >= purpose.deadline
+    fun expired() = SystemClock.elapsedRealtime() >= deadline
     var exporting by remember(value) { mutableStateOf<Bitmap?>(null) }
     val create = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
         val current = exporting
@@ -244,7 +237,7 @@ internal fun ShowQr(value: String, purpose: QrPurpose) {
                 .clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.surfaceContainerLow),
                 contentAlignment = Alignment.Center) {
                 if (pixels == null) CircularProgressIndicator()
-                else Image(pixels.asImageBitmap(), stringResource(purpose.description), Modifier.fillMaxSize(),
+                else Image(pixels.asImageBitmap(), stringResource(R.string.device_pair_qr), Modifier.fillMaxSize(),
                     filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
             }
         }
@@ -254,7 +247,7 @@ internal fun ShowQr(value: String, purpose: QrPurpose) {
                 saved = false
                 error = false
                 exporting = pixels
-                try { create.launch(purpose.filename) } catch (_: Exception) { exporting = null; error = true }
+                try { create.launch("Chirp-pair.png") } catch (_: Exception) { exporting = null; error = true }
             }, enabled = exporting == null && !expired()) {
                 Glyph(R.drawable.ic_image)
                 Spacer(Modifier.width(8.dp))
@@ -263,6 +256,6 @@ internal fun ShowQr(value: String, purpose: QrPurpose) {
         }
         if (error) Notice(stringResource(if (pixels == null) R.string.qr_generate_failed else R.string.qr_save_failed),
             Modifier.semantics { liveRegion = LiveRegionMode.Polite }, isError = true)
-        if (saved) Detail(stringResource(purpose.savedMessage), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        if (saved) Detail(stringResource(R.string.pair_qr_saved), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     }
 }

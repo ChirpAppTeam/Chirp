@@ -10,6 +10,7 @@ const A: Id = [1; 32];
 const B: Id = [2; 32];
 const ROUND: Id = [7; 32];
 const P: [u8; 3] = [248, 1, 2];
+
 type ReadHook = Option<(usize, Box<dyn FnOnce()>)>;
 thread_local! {
     static TIME: Cell<u64> = const { Cell::new(0) };
@@ -44,6 +45,11 @@ fn round(me: Id, id: Id, c: u8) -> MediaRound {
     r.ready(TIME.get());
     r
 }
+impl MediaRound {
+    pub(crate) fn set_hard_for_test(&mut self, hard: u64) {
+        self.hard = hard;
+    }
+}
 fn host(me: Id) -> Arc<Session> {
     TIME.set(0);
     let s = Session::new(me, clock);
@@ -62,7 +68,8 @@ impl Session {
             b.trust.set(r.id, 0, 0)?;
             Ok(())
         })?;
-        self.activate_verified(r, base, until, ready)
+        self.activate_verified(r, base, until, ready, None)
+            .map(|_| ())
     }
     pub(crate) fn finish(
         &self,
@@ -102,6 +109,179 @@ fn send(tx: &Binding) -> [u8; 33] {
     assert_eq!(tx.process(&P, &mut out).unwrap().0, 33);
     out
 }
+fn source(binding: *const Binding, receipt: Receipt) -> (i32, Id, u64) {
+    let mut id = [0xff; 32];
+    let mut left = u64::MAX;
+    let code = unsafe { chirp_voice_valid_source(binding, receipt, &mut id, &mut left) };
+    (code, id, left)
+}
+
+#[test]
+fn checked_source_ffi_uses_the_receipted_direction_and_clears_failures() {
+    let (tx, rx) = pair();
+    let (_, receipt) = rx.process(&send(&tx), &mut [0; 3]).unwrap();
+    let denied = (Failure::Denied as i32, [0; 32], 0);
+    assert_eq!(source(&*rx, receipt), (0, ROUND, 3000));
+    assert_eq!(source(ptr::null(), receipt), denied);
+    assert_eq!(source(&*tx, receipt), denied);
+    assert_eq!(source(&*rx, Receipt::default()), denied);
+    let (_, sender) = tx.process(&P, &mut [0; 33]).unwrap();
+    assert_eq!(source(&*tx, sender), denied);
+    assert_eq!(source(&*rx, sender), denied);
+    let mut id = [9; 32];
+    let mut left = 7;
+    unsafe {
+        assert_eq!(
+            chirp_voice_valid_source(&*rx, receipt, ptr::null_mut(), &mut left),
+            4
+        );
+        assert_eq!(
+            chirp_voice_valid_source(&*rx, receipt, &mut id, ptr::null_mut()),
+            4
+        );
+    }
+    assert_eq!((id, left), ([0; 32], 0));
+    {
+        let _busy = rx.session.book.write().unwrap();
+        assert_eq!(source(&*rx, receipt), (7, [0; 32], 0));
+    }
+    TIME.set(500 * MS + 1);
+    grant(&rx.session, ROUND);
+    assert_eq!(source(&*rx, receipt), (0, ROUND, 2499));
+    let (ticket, _) = begin(&rx.session, ROUND);
+    finish_one(&rx.session, ticket, 100, &V::Array(vec![V::Null]));
+    assert_eq!(source(&*rx, receipt), (0, ROUND, 100));
+    TIME.set(599 * MS + 1);
+    assert_eq!(source(&*rx, receipt), (0, ROUND, 1));
+    TIME.set(599 * MS + 2);
+    assert!(rx.valid(receipt));
+    assert_eq!(source(&*rx, receipt), denied);
+    for reason in [
+        "listen",
+        "unbind",
+        "replace",
+        "revoke",
+        "authorization",
+        "clock",
+        "panic",
+    ] {
+        let (tx, rx) = pair();
+        let (_, receipt) = rx.process(&send(&tx), &mut [0; 3]).unwrap();
+        match reason {
+            "listen" => rx.session.intent(true, false).unwrap(),
+            "unbind" => rx.cancel(),
+            "replace" => {
+                rx.session.bind(A, false).unwrap();
+            }
+            "revoke" => unsafe { chirp_voice_revoke(&*rx.session) },
+            "authorization" => {
+                rx.session.auth_begin().unwrap();
+                rx.session.auth_finish(1).unwrap();
+                TIME.set(MS);
+            }
+            "clock" => TIME.set(u64::MAX),
+            _ => ON_READ.set(Some((1, Box::new(|| panic!("test clock panic"))))),
+        }
+        if matches!(reason, "clock" | "panic") {
+            assert_eq!(source(&*rx, receipt), (6, [0; 32], 0));
+            TIME.set(0);
+            assert_closed(&rx);
+        } else {
+            assert_eq!(source(&*rx, receipt), denied, "{reason}");
+        }
+    }
+}
+
+#[test]
+fn checked_source_previous_grace_never_inherits_new_permission() {
+    let (tx, rx) = pair();
+    let s = &rx.session;
+    let (_, first) = rx.process(&send(&tx), &mut [0; 3]).unwrap();
+    let late = send(&tx);
+    let later = send(&tx);
+    let next = [8; 32];
+    s.activate(round(B, next, 4), Some(ROUND), SECOND).unwrap();
+    assert_eq!(source(&*rx, first), (2, [0; 32], 0));
+    TIME.set(100 * MS);
+    let (_, old) = rx.process(&late, &mut [0; 3]).unwrap();
+    assert_eq!(source(&*rx, old), (0, ROUND, 900));
+    tx.session
+        .activate(round(A, next, 4), Some(ROUND), SECOND)
+        .unwrap();
+    grant(s, next);
+    grant(&tx.session, next);
+    let (_, new) = rx.process(&send(&tx), &mut [0; 3]).unwrap();
+    let (ticket, _) = begin(s, next);
+    assert!(s.suspend(ROUND, true).is_err());
+    assert_eq!(s.book.read().unwrap().ticket.unwrap().0, ticket);
+    assert_eq!(source(&*rx, new), (0, next, 3000));
+    assert_eq!(source(&*rx, old), (0, ROUND, 900));
+    TIME.set(SECOND);
+    assert_eq!(source(&*rx, old), (2, [0; 32], 0));
+    assert_eq!(source(&*rx, new), (0, next, 2100));
+    assert!(rx.process(&later, &mut [0; 3]).is_err());
+    s.remove_member(A);
+    assert_eq!(source(&*rx, new), (2, [0; 32], 0));
+}
+
+#[test]
+fn rotation_audio_last_authenticated_never_restores_expired_display() {
+    let matrix: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../../../internal/testv6/testdata/room-security-v1/rotation-clock.json"
+    ))
+    .unwrap();
+    let report = |seq, echo, state| Report {
+        seq,
+        echo,
+        state,
+        next: 0,
+    };
+    for c in matrix["evidence"].as_array().unwrap() {
+        if c["trust"] == "reject" {
+            continue;
+        }
+        let mut base = Fresh::default();
+        let mut fresh = Fresh::default();
+        let seq = c["last"][0].as_u64().unwrap();
+        let state = c["last"][1].as_u64().unwrap() as u8;
+        base.send(0).unwrap();
+        base.receive(report(seq, 1, state), 0, 3 * SECOND);
+        base.expire(3 * SECOND);
+        assert!(base.display().is_none());
+        if let Some(p) = c["box"].as_array() {
+            fresh.install(
+                &base,
+                p[3].as_u64().unwrap(),
+                p[2].as_u64().unwrap() as u8,
+                4 * SECOND,
+            );
+        }
+        assert_eq!(fresh.received, 0);
+        assert_eq!(
+            fresh.display().map_or(0, |v| v.0) as u64,
+            c["audio"].as_u64().unwrap()
+        );
+        fresh.expire(4 * SECOND);
+        assert_eq!(fresh.display(), None);
+    }
+    for state in [0, 3, 4] {
+        let mut f = Fresh::default();
+        f.install(&Fresh::default(), 0, 4, SECOND);
+        f.send(0);
+        f.receive(report(1, 0, state), MS, 4 * SECOND);
+        let expected = (state == 4).then_some((4, SECOND));
+        assert_eq!(f.display(), expected);
+        f.receive(report(2, 0, 4), 2 * MS, 4 * SECOND);
+        assert_eq!(f.display(), expected);
+        f.receive(report(3, 1, 4), 3 * MS, 4 * SECOND);
+        assert_eq!(f.display(), Some((4, 3 * SECOND + 3 * MS)));
+        f.receive(report(4, 0, 4), 4 * MS, 4 * SECOND);
+        assert!(f.display().is_none());
+        f.receive(report(5, 1, 4), 5 * SECOND, 7 * SECOND);
+        assert!(f.display().is_none());
+    }
+}
+
 #[test]
 fn suspended_base_cannot_send_or_renew_even_after_intent_changes() {
     for keep in [false, true] {

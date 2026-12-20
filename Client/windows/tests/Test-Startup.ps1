@@ -127,10 +127,8 @@ try {
     if (!$child) { throw 'The protocol process did not start.' }
     $isolated = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'cn.youzifeile.Chirp\Windows\RoomSecurityV1'
     $quoted = [regex]::Escape($isolated)
-    foreach ($argument in '-data', '-log-cache') {
-        if ($child.CommandLine -notmatch "(?:^|\s)$argument\s+(?:\x22$quoted\x22|$quoted)(?:\s|$)") {
-            throw "The protocol did not start with the isolated $argument path."
-        }
+    if ($child.CommandLine -notmatch "(?:^|\s)-data\s+(?:\x22$quoted\x22|$quoted)(?:\s|$)") {
+        throw 'The protocol did not start with the isolated -data path.'
     }
     if (!(Test-Path -LiteralPath (Join-Path $isolated 'identity.lock') -PathType Leaf)) {
         throw 'The isolated profile has no writer lock.'

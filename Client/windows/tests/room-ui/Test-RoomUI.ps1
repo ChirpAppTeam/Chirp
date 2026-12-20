@@ -205,6 +205,8 @@ try {
         return
     }
     if ($Security) {
+        Invoke-Scenario rotationMatrix
+        Write-Output $status
         Invoke-Scenario allNew
         Test-RoomStatus '安全等级受限'
         Assert-Absent RoomSecurityAdvice
@@ -291,6 +293,9 @@ try {
         Test-RoomStatus '安全等级已就绪'
         Invoke-Control MicButton
         Invoke-Ui wait-for MicButton -p Name --value 静音 -t 2500 | Out-Null
+        Invoke-Scenario sounds-slow
+        Write-Output $status
+        Save-Evidence slow-rotation
         Invoke-Scenario sounds-live
         Write-Output $status
         Save-Evidence sounds-zh
@@ -565,9 +570,13 @@ public static class RoomProbe {
         Invoke-Ui focus VerificationProgress | Out-Null
         Invoke-Scenario rotate
         Invoke-Scenario rotate
+        Test-RoomStatus '安全等级已就绪'
+        if ([RoomProbe]::Count -ne 0) { throw 'Continuous rotation announced a security change' }
+        Invoke-Scenario rotateMissing
+        Invoke-Scenario rotateMissing
         Wait-Element RoomSecurity '正在确认核验状态'
         if ($label.Current.Name.Contains('名单已变')) { throw 'Same-roster warning' }
-        Invoke-Scenario verified
+        Invoke-Scenario rotate
         Test-RoomStatus '安全等级已就绪'
         Invoke-Scenario changed
         Invoke-Scenario changed
@@ -580,7 +589,7 @@ public static class RoomProbe {
     } finally {
         [System.Windows.Automation.Automation]::RemoveAutomationEventHandler($live,$label,[RoomProbe]::Handler)
     }
-    Write-Output 'PASS UIA live-region events (3 changes, 2 duplicates), no focus theft'
+    Write-Output 'PASS silent continuous rotation, UIA live-region events on missing evidence, recovery and roster change only, no focus theft'
 
     Invoke-Scenario limited
     Invoke-Scenario file
@@ -718,6 +727,8 @@ public static class RoomProbe {
     Wait-Element ChatComposer
     Invoke-Scenario verified
     Invoke-Scenario rotate
+    Test-RoomStatus 'Security ready'
+    Invoke-Scenario rotateMissing
     Wait-Element RoomSecurity 'Checking verification'
     Invoke-Scenario checkSecurityStrip
     Invoke-Ui wait-for VerificationProgress -p Name --value 'View security status' -t 2500 | Out-Null

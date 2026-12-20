@@ -61,13 +61,12 @@ edit("DesktopStorage.cs", [
 # Keep Renew, StartInput, the actual PCM -> Opus callback, failure handling
 # and StopCapture. The disposable project has no physical audio endpoints.
 edit("AudioService.cs", [
-    ("internal sealed class AudioService", None, "internal sealed partial class AudioService"),
     ("    internal static string ActiveId", "    internal void SetAdaptiveGain",
      '    internal static string ActiveId(bool capture, string id) => capture ? (id == "" ? "mic" : id) : id;\n'),
     ("    internal bool InputAvailable", "    internal bool InputFaulted",
      '    internal bool InputAvailable(string expected) => !Denied && expected != "" && ActiveId(true, InputId) == expected;\n'),
     ("internal bool Playing {", "    internal void OpenOutput", "internal bool Playing => true;\n"),
-    ("    private void EnsureOutput()", "    internal void Play(string identity",
+    ("    private void EnsureOutput()", "    internal static short[] DecodePacket",
      '    private void EnsureOutput() { if (FailOutput) { OutputFailed?.Invoke(entry); throw new IOException(); } }\n'),
     ("                captureDevice = Device(true,", "            }\n            if (!probe",
      '                input = new FixtureRecorder();\n'),

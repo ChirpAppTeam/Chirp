@@ -153,11 +153,12 @@ internal class SilentPublisher(private val context: Context, private val group: 
         disconnectReported.complete(Unit)
     }
 
-    @Synchronized override fun installSender(sender: RtpSender, identity: String) {
+    @Synchronized override fun installSender(sender: RtpSender, identity: String): Boolean {
         check(!stopped && failure == null && identity == alias && frame == null)
         frame = voice.bind(group.place.entry, checkNotNull(target)) { handle ->
             sender.setFrameEncryptor(FrameEncryptor { handle })
         }
+        return true
     }
 
     override suspend fun connect() {
@@ -186,8 +187,8 @@ internal class SilentPublisher(private val context: Context, private val group: 
         val capture = if (beforeFirstMute == null) options else AudioPreset.EchoOnly.options()
         val track = room.localParticipant.createAudioTrack(options = capture)
         try {
-            // The app reuses one audio track after mute. Each publication must survive
-            // SDP answers, stop successfully, and disappear from the receiving peer.
+            // Exercise repeated publication of a single synthetic source.
+            // Each stream must stop and disappear from the receiving peer.
             repeat(2) {
                 try {
                     publishAndReceive(track, progress, received)
@@ -244,7 +245,7 @@ internal class SilentPublisher(private val context: Context, private val group: 
             previousChanged()
             // Keep the user's request across a normal rotation, but revoke the
             // sending intent until the new round has a fresh grant and input.
-            request.update(request.current != null && group.canPrepareMic, group.active, group.permitted)
+            request.update(true, group.active, group.permitted)
             if (!request.confirmed && !paused) {
                 voice.intent(false, false)
                 paused = true

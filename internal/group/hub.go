@@ -18,23 +18,25 @@ import (
 
 var ErrBusy = errors.New("room stream busy")
 
-const VoiceProfile = "chirp-voice-tree-v1"
+const VoiceProfile = "chirp-voice-tree-v2"
 const Rotate = 60 * time.Second
 const prepareAhead = 12 * time.Second
 const recoverAfter = 90 * time.Second
 const hardStop = 120 * time.Second
 
 type Request struct {
-	Room       string    `cbor:"room"`
-	Entry      string    `cbor:"entry_id"`
-	Session    []byte    `cbor:"session,omitempty"`
-	Round      string    `cbor:"round,omitempty"`
-	Peer       string    `cbor:"peer,omitempty"`
-	Flight     int       `cbor:"flight,omitempty"`
-	Data       []byte    `cbor:"data,omitempty"`
-	Package    []byte    `cbor:"package,omitempty"`
-	Hash       []byte    `cbor:"hash,omitempty"`
-	AudioBoxes *[][]byte `cbor:"audio_boxes,omitempty"`
+	Room        string    `cbor:"room"`
+	Entry       string    `cbor:"entry_id"`
+	Session     []byte    `cbor:"session,omitempty"`
+	Round       string    `cbor:"round,omitempty"`
+	Peer        string    `cbor:"peer,omitempty"`
+	Flight      int       `cbor:"flight,omitempty"`
+	Data        []byte    `cbor:"data,omitempty"`
+	Package     []byte    `cbor:"package,omitempty"`
+	Hash        []byte    `cbor:"hash,omitempty"`
+	AudioBoxes  *[][]byte `cbor:"audio_boxes,omitempty"`
+	Challenge   []byte    `cbor:"challenge,omitempty"`
+	RotateBoxes *[][]byte `cbor:"rotate_boxes,omitempty"`
 }
 
 // Only the endpoints interpret these packets. Route a different fixed-size
@@ -124,14 +126,14 @@ func (r *room) permit(q ReportRequest, now time.Time) (any, error) {
 	if replaced && a.joining != "" {
 		count--
 	}
-	if !validBoxes(q.AudioBoxes, count) || !validTrustBoxes(q.TrustBoxes, count, activeBoxSize) {
+	if !validBoxes(q.AudioBoxes, count) || !validReportBoxes(q.TrustBoxes, count, activeBoxSize) {
 		return nil, store.ErrInvalid
 	}
 	if replaced {
 		return nil, &RoundReplaced{Code: "ROUND_REPLACED", Session: r.session, Entry: q.Entry,
 			Round: q.Round, Replacement: a.id, Hash: a.hash}
 	}
-	ttl := min(3*time.Second, a.start.Add(hardStop).Sub(now)).Truncate(time.Millisecond)
+	ttl := a.permitTTL(now).Truncate(time.Millisecond)
 	if ttl <= 0 {
 		return nil, store.ErrDenied
 	}
@@ -144,7 +146,7 @@ func (r *room) permit(q ReportRequest, now time.Time) (any, error) {
 		return nil, err
 	}
 	return map[string]any{
-		"session": r.session, "entry_id": q.Entry, "round": a.id, "refresh_ms": 1000,
+		"session": r.session, "entry_id": q.Entry, "round": a.id, "refresh_ms": refreshMS,
 		"ttl_ms": ttl.Milliseconds(), "audio_boxes": audio, "trust_boxes": trust, "rotation": r.rotationInfo(a, now),
 	}, nil
 }
@@ -165,6 +167,7 @@ type Event struct {
 	Hash          []byte        `cbor:"hash,omitempty"`
 	Base          string        `cbor:"base,omitempty"`
 	OldReceiveMS  int64         `cbor:"old_receive_ms,omitempty"`
+	RotateInit    *RotateInit   `cbor:"rotate_init,omitempty"`
 }
 type Stream struct {
 	room, entry string
@@ -188,21 +191,24 @@ func (s *Stream) notify() {
 
 // State is a view for one entry. Only the ordered stream can convey cutover.
 type State struct {
-	VoiceProfile  string         `cbor:"voice_profile"`
-	Session       []byte         `cbor:"session"`
-	Revision      uint64         `cbor:"roster_revision"`
-	Members       []store.Place  `cbor:"members"`
-	Waiting       []WaitingEntry `cbor:"waiting"`
-	Candidate     string         `cbor:"candidate,omitempty"`
-	CandidateKind string         `cbor:"candidate_kind,omitempty"`
-	Target        []string       `cbor:"target,omitempty"`
-	Creator       string         `cbor:"creator,omitempty"`
-	Base          string         `cbor:"base,omitempty"`
-	VerifyReady   bool           `cbor:"verify_ready,omitempty"`
-	Active        string         `cbor:"active,omitempty"`
-	Hash          []byte         `cbor:"hash,omitempty"`
+	VoiceProfile     string         `cbor:"voice_profile"`
+	Session          []byte         `cbor:"session"`
+	Revision         uint64         `cbor:"roster_revision"`
+	Members          []store.Place  `cbor:"members"`
+	Waiting          []WaitingEntry `cbor:"waiting"`
+	Candidate        string         `cbor:"candidate,omitempty"`
+	CandidateKind    string         `cbor:"candidate_kind,omitempty"`
+	Target           []string       `cbor:"target,omitempty"`
+	Creator          string         `cbor:"creator,omitempty"`
+	Base             string         `cbor:"base,omitempty"`
+	VerifyReady      bool           `cbor:"verify_ready,omitempty"`
+	RotateChallenges [][]byte       `cbor:"rotate_challenges,omitempty"`
+	Active           string         `cbor:"active,omitempty"`
+	Hash             []byte         `cbor:"hash,omitempty"`
 }
 type active struct {
+	accepts                acceptDigests
+	rotate                 bool
 	audio                  map[string]audioReport
 	trust                  map[[2]string]trustReport
 	id                     string
@@ -592,7 +598,14 @@ func (r *room) poll(s *Stream, now time.Time) (Event, bool) {
 	}
 	ev := s.queue[0]
 	s.queue = slices.Delete(s.queue, 0, 1)
-	if ev.Kind == "switch" && ev.Base != "" {
+	if ev.CandidateKind == "rotate" {
+		if !r.prepareRotation(s, &ev, now) {
+			// A superseded decision cannot be replaced by a later switch
+			// or a snapshot. Terminate this subscription at the barrier.
+			r.drop(s.entry)
+			return Event{}, false
+		}
+	} else if ev.Kind == "switch" && ev.Base != "" {
 		if a := r.current(); a != nil && a.id == ev.Round {
 			ev.OldReceiveMS = max(0, a.grace.Sub(now).Milliseconds())
 		}
@@ -604,7 +617,11 @@ func (r *room) writable(s *Stream) error {
 	if s == nil {
 		return store.ErrConflict
 	}
-	if len(s.queue) >= queueLimit {
+	limit := queueLimit
+	if c := r.next; c != nil && c.committing && c.includes(s.entry) {
+		limit-- // Reserved for the decision while the writer is busy.
+	}
+	if len(s.queue) >= limit {
 		r.drop(s.entry)
 		return ErrBusy
 	}
@@ -679,6 +696,9 @@ func (r *room) state(entry string, now time.Time) State {
 		st.Target = ids(c.members)
 		st.Creator = st.Target[0]
 		st.VerifyReady = c.verifyReady
+		if formal && c.kind == "rotate" && c.verifyReady && c.challenges != nil {
+			st.RotateChallenges = cloneBoxes(c.challenges)
+		}
 	}
 	return st
 }
@@ -731,7 +751,14 @@ func (h *Hub) Handle(ctx context.Context, m store.Member, op string, q ReportReq
 		return nil, nil
 	default:
 		if op == "accept" {
-			if a := r.content(q.Entry, q.Round, time.Now()); a != nil && bytes.Equal(q.Hash, a.hash) && q.validFields(op) {
+			if a := r.content(q.Entry, q.Round, time.Now()); a != nil {
+				digest, err := q.acceptDigest(a.rotate, len(a.entries))
+				if err != nil {
+					return nil, err
+				}
+				if prior, ok := a.accepts[q.Entry]; !ok || prior != digest {
+					return nil, store.ErrConflict
+				}
 				return nil, nil // Retry after a lost reply. Never enqueue another switch.
 			}
 		}
@@ -763,7 +790,7 @@ func (h *Hub) Handle(ctx context.Context, m store.Member, op string, q ReportReq
 			return nil, nil
 		}
 		out, err := c.handle(op, q, r)
-		if err != nil || op != "accept" || c.accepted != len(c.members) {
+		if err != nil || op != "accept" || len(c.accepts) != len(c.members) || c.committing {
 			return out, err
 		}
 		r.refreshRounds(time.Now())
@@ -776,16 +803,50 @@ func (h *Hub) Handle(ctx context.Context, m store.Member, op string, q ReportReq
 				return nil, err
 			}
 		}
-		if err := h.db.AdmitRound(ctx, q.Room, c.members, r.commitDeadline(c)); err != nil {
+		if err := h.admitAndCommit(ctx, q.Room, r, c); err != nil {
 			if errors.Is(err, store.ErrAdmissionChanged) {
-				// A newer SQL roster superseded this candidate during acceptance.
+				// The target or its deadline changed during acceptance.
 				return nil, store.ErrConflict
 			}
 			return nil, err
 		}
-		r.commit(c, time.Now())
 		return out, nil
 	}
+}
+
+// Called and returned with h.mu held. Promotion changes SQL membership and
+// remains serialized with the hub. A rotation only validates the frozen
+// roster, so permit, chat and departures can proceed during the writer wait.
+func (h *Hub) admitAndCommit(ctx context.Context, name string, r *room, c *candidate) error {
+	end := r.commitDeadline(c)
+	if c.kind != "rotate" {
+		if err := h.db.AdmitRound(ctx, name, c.members, end); err != nil {
+			return err
+		}
+		r.commit(c, time.Now())
+		return nil
+	}
+	c.committing = true
+	h.mu.Unlock()
+	err := h.db.AdmitRound(ctx, name, c.members, end)
+	h.mu.Lock()
+	c.committing = false
+	if err != nil {
+		return err
+	}
+	current, err := h.refresh(ctx, name)
+	if err != nil {
+		return err
+	}
+	if current != r || r.next != c || !r.canCommit(c) {
+		return store.ErrAdmissionChanged
+	}
+	now := time.Now()
+	if !now.Before(end) {
+		return store.ErrAdmissionChanged
+	}
+	r.commit(c, now)
+	return nil
 }
 
 func (r *room) commit(c *candidate, now time.Time) {
@@ -805,7 +866,12 @@ func (r *room) commit(c *candidate, now time.Time) {
 			r.rotation = rotationSeries{reason: "members_changed"}
 		}
 	}
-	a := &active{id: c.id, base: c.base, joining: c.joining, hash: c.hash, entries: entries, start: c.start, switched: now}
+	a := &active{id: c.id, base: c.base, joining: c.joining, hash: c.hash, entries: entries, start: c.start, switched: now,
+		rotate: c.kind == "rotate", accepts: c.accepts}
+	var grantUntil time.Time
+	if a.rotate && a.scheduledAfter(r.active) {
+		grantUntil = now.Add(a.permitTTL(now))
+	}
 	if a.base != "" {
 		a.grace = now.Add(time.Second)
 		if end := r.active.start.Add(hardStop); end.Before(a.grace) {
@@ -822,12 +888,15 @@ func (r *room) commit(c *candidate, now time.Time) {
 	// A coalesced view is always delivered after the newest queued decision.
 	// It can describe later waiting activity without changing that decision.
 	members := r.memberView(true)
-	for _, entry := range a.entries {
+	for i, entry := range a.entries {
 		s := r.streams[entry]
 		ev := Event{Kind: "switch", Session: r.session, Revision: r.revision, Round: a.id,
 			CandidateKind: c.kind, Target: a.entries, Members: members, Hash: a.hash}
 		if entry != a.joining {
 			ev.Base = a.base
+		}
+		if a.rotate {
+			ev.RotateInit = c.rotateInit(i, grantUntil)
 		}
 		s.send(ev)
 		s.changed = false

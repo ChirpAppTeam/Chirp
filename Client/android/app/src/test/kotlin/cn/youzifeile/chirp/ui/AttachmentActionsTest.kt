@@ -7,23 +7,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AttachmentActionsTest {
-    private val info = AttachmentInfo(RoomAudience(fixture.sid, hexId(1), hexId(2, 48)),
+    private val incoming = formalRoom(owner = 18).message(hexId(4))
+    private val outgoing = formalRoom().message(hexId(4))
+    private val info = AttachmentInfo(incoming.audience,
         hexId(3, 16), "room_A", hexId(4), "sample", "text/plain", 60, hexId(5, 48), false)
-    private val available = TransferState(info, false, TransferPhase.Available, 100, cached = true, remote = FileState.completed)
+    private val available = TransferState(info, incoming, TransferPhase.Available, 100, cached = true, remote = FileState.completed)
 
     @Test fun previewAndSaveRequireVerifiedCacheOrCompletedRemote() {
         assertTrue(available.canOpen)
         assertTrue(available.copy(remote = FileState.expired).canOpen)
-        assertTrue(available.copy(outgoing = true, remote = FileState.delivered).canOpen)
+        assertTrue(available.copy(scope = outgoing, remote = FileState.delivered).canOpen)
         assertFalse(available.copy(cached = false).canOpen)
         for (state in FileState.entries) {
-            val waiting = TransferState(info, false, TransferPhase.Waiting, remote = state)
+            val waiting = TransferState(info, incoming, TransferPhase.Waiting, remote = state)
             assertEquals(state == FileState.completed, waiting.canOpen)
         }
         for (phase in TransferPhase.entries - TransferPhase.Waiting - TransferPhase.Available) {
             assertFalse(phase.name, available.copy(phase = phase).canOpen)
         }
-        assertFalse(available.copy(outgoing = true, phase = TransferPhase.Sending, remote = FileState.uploading).canOpen)
+        assertFalse(available.copy(scope = outgoing, phase = TransferPhase.Sending, remote = FileState.uploading).canOpen)
     }
 
     @Test fun voicePriorityAffectsWorkInProgressNotTheTranscript() {

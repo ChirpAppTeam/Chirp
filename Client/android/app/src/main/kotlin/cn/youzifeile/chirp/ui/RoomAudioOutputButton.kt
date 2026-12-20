@@ -97,11 +97,11 @@ internal fun CallOutputOptions(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun RowScope.RoomAudioOutputButton(
-    call: CallState, changingPreset: Boolean, observed: AudioDevice? = null, clearFailure: () -> Unit = {},
+    call: CallState, changingPreset: Boolean, observed: AudioDevice? = null, compact: Boolean = false, clearFailure: () -> Unit = {},
     choose: (CallEndpointCompat, CallEndpointCompat?) -> Unit,
 ) {
     var showDevices by rememberSaveable(call.entryID) { mutableStateOf(false) }
-    var requested by rememberSaveable(call.entryID) { mutableStateOf<ParcelUuid?>(null) }
+    var requested by remember(call.entryID) { mutableStateOf<ParcelUuid?>(null) }
     val view = LocalView.current
     val current = call.reportedEndpoint(observed)
     val failed = call.failure?.code == "AUDIO_ROUTE_UNAVAILABLE"
@@ -147,7 +147,7 @@ internal fun RowScope.RoomAudioOutputButton(
     key(call.entryID, current?.identifier, current?.type, alternate?.identifier, alternate?.type) {
         DeckAction(
             icon = (alternate ?: current)?.endpointIcon() ?: observed.outputIcon(),
-            caption = caption,
+            caption = caption, compact = compact,
             action = action,
             enabled = enabled,
             busy = call.routeChanging,

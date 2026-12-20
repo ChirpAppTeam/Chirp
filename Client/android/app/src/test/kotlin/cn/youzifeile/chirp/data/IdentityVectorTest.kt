@@ -8,12 +8,193 @@ class IdentityVectorTest {
     @Test fun backupNamesArePortableAndUseTheSelectedLocalDay() {
         val local = java.time.LocalDate.of(1970, 1, 2)
         val suffix = "_Android_1970-01-02.chirpkey"
+        val passSuffix = "_Android_1970-01-02.txt"
         assertEquals("小林_🍊_A$suffix", recoveryFilename(" .小林/🍊:A ", local))
+        assertEquals("小林_🍊_A$passSuffix", recoveryPasswordFilename(" .小林/🍊:A ", local))
         assertEquals("Chirp$suffix", recoveryFilename(" ...", local))
+        assertEquals("Chirp$passSuffix", recoveryPasswordFilename(" ...", local))
         assertEquals("a___b$suffix", recoveryFilename("a\\\n\u202eb", local))
         assertEquals("🍊".repeat(55) + suffix, recoveryFilename("🍊".repeat(80), local))
         assertEquals("🍊".repeat(54) + "字" + suffix, recoveryFilename("🍊".repeat(54) + "字a\u0308", local))
         assertTrue(recoveryFilename("橘".repeat(80), local).utf8().size <= 255)
+        assertTrue(recoveryPasswordFilename("橘".repeat(80), local).utf8().size <= 255)
+    }
+
+    @Test fun generatedRecoveryPasswordMatchesWindowsAlphabetAndLength() {
+        val seen = mutableSetOf<String>()
+        repeat(32) {
+            val raw = generateRecoveryPassword()
+            assertEquals(GENERATED_PASSWORD_LENGTH, raw.size)
+            assertTrue(isGeneratedPasswordBytes(raw))
+            val text = raw.textUtf8()
+            assertEquals(GENERATED_PASSWORD_LENGTH, text.length)
+            assertTrue(text.all { it in GENERATED_PASSWORD_ALPHABET })
+            seen += text
+            raw.fill(0)
+        }
+        assertEquals(32, seen.size)
+        val valid = "ABCDEFGHJKLMNPQRSTUV"
+        assertTrue(isGeneratedPasswordBytes(valid.utf8()))
+        for (bad in listOf(
+            valid.dropLast(1).utf8(),
+            (valid + "W").utf8(),
+            (valid + "\n").utf8(),
+            byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + valid.utf8(),
+            ("0" + valid.drop(1)).utf8(),
+            ("O" + valid.drop(1)).utf8(),
+            ("1" + valid.drop(1)).utf8(),
+            ("I" + valid.drop(1)).utf8(),
+            ("l" + valid.drop(1)).utf8(),
+            (" " + valid.drop(1)).utf8(),
+            ("测" + valid.drop(3)).utf8(),
+        )) assertFalse(isGeneratedPasswordBytes(bad))
+    }
+
+    @Test fun savedLoginValidatesExactIdentityAndAvatarCache() {
+        val site = Site("https://example.test", hexId(92), hexId(93, 48))
+        val otherSite = Site("https://other.test", hexId(94), hexId(95, 48))
+        val promoted = IdentitySlot(alice.account, alice.id, alice.fingerprint, ApplicationRecord(hexId(10), "Robin"),
+            pending = false, name = "Robin")
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+        val rev = hexId(55, 48)
+        val launch = LaunchChoice(site.key, alice.account, alice.id, alice.fingerprint, enabled = true,
+            avatar = SavedAvatar(rev, png))
+        val index = AccountIndex(listOf(AccountChoice(alice.account, promoted, null)), alice.account, null)
+        val resolved = resolveSavedLogin(site, listOf(site), pinFloor = 1, index = index, launch = launch) { it.contentEquals(png) }
+        assertNotNull(resolved)
+        assertEquals(site, resolved!!.site)
+        assertEquals(promoted, resolved.slot)
+        assertTrue(resolved.autoSignIn)
+        assertEquals(rev, resolved.avatarRevision)
+        assertArrayEquals(png, resolved.avatarPng)
+
+        // Corrupt or invalid cached avatar falls back to placeholder without breaking saved login.
+        val fallback = resolveSavedLogin(site, listOf(site), pinFloor = 1, index = index, launch = launch) { false }
+        assertNotNull(fallback)
+        assertNull(fallback!!.avatarRevision)
+        assertNull(fallback.avatarPng)
+
+        // Stale revision or mismatched site/account/device invalidates cached avatar.
+        assertNull(launch.withProfile(hexId(56, 48), null).avatar)
+        assertEquals(SavedAvatar(rev, png), launch.withProfile(rev, null).avatar)
+        assertNull(launch.withProfile(null, null).avatar)
+        assertNull(launch.validatedAvatar(otherSite, promoted) { true })
+        assertNull(launch.validatedAvatar(site, promoted.copy(device = hexId(99))) { true })
+        assertNull(launch.validatedAvatar(site, promoted.copy(account = bob.account)) { true })
+
+        // Any pending work, missing pin floor, unselected account or mismatched identity hides saved login.
+        assertNull(resolveSavedLogin(site, listOf(site), pinFloor = 0, index = index, launch = launch) { true })
+        assertNull(resolveSavedLogin(site, listOf(otherSite), pinFloor = 1, index = index, launch = launch) { true })
+        assertNull(resolveSavedLogin(site, listOf(site), pinFloor = 1,
+            index = AccountIndex(listOf(AccountChoice(alice.account, promoted, null)), null, null), launch = launch) { true })
+        assertNull(resolveSavedLogin(site, listOf(site), pinFloor = 1,
+            index = AccountIndex(listOf(AccountChoice(alice.account, promoted,
+                IdentitySlot(alice.account, hexId(77), hexId(78, 48), null, pending = true))), alice.account, null),
+            launch = launch) { true })
+        assertNull(resolveSavedLogin(site, listOf(site), pinFloor = 1,
+            index = AccountIndex(listOf(AccountChoice(alice.account, promoted, null)), alice.account, PairingAttempt(alice.account, hexId(77))),
+            launch = launch) { true })
+        assertNull(resolveSavedLogin(site, listOf(site), pinFloor = 1,
+            index = AccountIndex(listOf(AccountChoice(alice.account, promoted, null)), alice.account, null,
+                PairingPickupSummary(alice.account, hexId(77), null)),
+            launch = launch) { true })
+        assertNull(resolveSavedLogin(site, listOf(site), pinFloor = 1,
+            index = AccountIndex(listOf(AccountChoice(alice.account, promoted.copy(application = ApplicationRecord(hexId(10), "Robin", correcting = true)), null)),
+                alice.account, null),
+            launch = launch) { true })
+        assertNull(resolveSavedLogin(site, listOf(site), pinFloor = 1, index = index,
+            launch = launch.copy(fingerprint = bob.fingerprint)) { true })
+    }
+
+    @Test fun launchLoginGateEnforcesWindowClockAndDefaultToggle() {
+        val gate = LaunchLoginGate()
+        assertTrue(gate.isArmed)
+        assertFalse(gate.take(1_000L, ready = false))
+        assertTrue(gate.isArmed)
+        assertTrue(gate.take(5_000L, ready = true))
+        assertFalse(gate.isArmed)
+        assertFalse(gate.take(5_100L, ready = true))
+
+        val expired = LaunchLoginGate()
+        assertFalse(expired.take(1_000L, ready = false))
+        assertFalse(expired.take(11_000L, ready = true))
+        assertFalse(expired.isArmed)
+
+        val clockBlocked = LaunchLoginGate()
+        clockBlocked.onClock(false)
+        assertTrue(clockBlocked.isArmed)
+        clockBlocked.onClock(true)
+        assertFalse(clockBlocked.isArmed)
+        assertFalse(clockBlocked.take(1_000L, ready = true))
+
+        val site = Site("https://example.test", hexId(92), hexId(93, 48))
+        val slot = IdentitySlot(alice.account, alice.id, alice.fingerprint, null, pending = false, name = "Robin")
+        val other = IdentitySlot(bob.account, bob.id, bob.fingerprint, null, pending = false, name = "Bob")
+        assertTrue(LaunchLoginGate.defaultFor(site, slot, null))
+        assertTrue(LaunchLoginGate.defaultFor(site, slot, SavedLogin(site, slot, autoSignIn = true)))
+        assertFalse(LaunchLoginGate.defaultFor(site, slot, SavedLogin(site, slot, autoSignIn = false)))
+        assertTrue(LaunchLoginGate.defaultFor(site, other, SavedLogin(site, slot, autoSignIn = false)))
+    }
+
+    @Test fun checkApplicationSeparatesMissingFromUnknownWithoutDeviceUnlock() = runTest {
+        val app = ApplicationRecord(hexId(12), "Robin")
+        val slot = IdentitySlot(alice.account, alice.id, alice.fingerprint, app, pending = true, name = "Robin")
+        val row = fields("request" to app.id, "name" to "Robin", "kind" to "register",
+            "account" to alice.account.unhex(), "fingerprint" to alice.fingerprint, "state" to "pending")
+        var reply = Reply(200, row)
+        val api = TestGateway { path, wire, _ ->
+            assertEquals("/request", path)
+            assertEquals(app.id, Cbor.decode(wire).obj().id("request"))
+            reply
+        }
+        assertEquals("pending", api.checkApplication(slot).state)
+        reply = Reply(200, row + ("state" to "approved"))
+        assertEquals("approved", api.checkApplication(slot).state)
+        // Correcting registration slot still matches the server's original receipt.
+        assertEquals("approved", api.checkApplication(slot.copy(application = app.copy(correcting = true))).state)
+        reply = Reply(404, "NOT_FOUND")
+        rejects("APPLICATION_NOT_RECEIVED") { api.checkApplication(slot) }
+        reply = Reply(500, "INTERNAL")
+        rejects("INTERNAL") { api.checkApplication(slot) }
+        reply = Reply(200, row + ("fingerprint" to bob.fingerprint))
+        rejects("IDENTITY_CHANGED") { api.checkApplication(slot) }
+        rejects("IDENTITY_CHANGED") { api.checkApplication(slot.copy(pending = false)) }
+    }
+
+    @Test fun pendingPickupRoundTripsZeroesSecretsAndBlocksReminderDismissal() {
+        val file = vector("v6.cbor")
+        val rows = Cbor.decode(file).array(15)
+        val issuer = DeviceBundle(alice.account, alice.root, listOf(rows[2].bytes(), rows[3].bytes()))
+        val claim = ByteArray(32) { (it + 1).toByte() }
+        val boxKey = ByteArray(32) { (it + 3).toByte() }
+        val rawKeys = ByteArray(160) { (it + 7).toByte() }
+        val pickup = PendingPickup(issuer, claim, boxKey, bob.id, DeviceKeys(rawKeys))
+        val encoded = pickup.encode()
+        val decoded = PendingPickup.decode(encoded)
+        assertEquals(alice.account, decoded.account)
+        assertEquals(bob.id, decoded.device)
+        assertEquals(issuer.root, decoded.issuer.root)
+        assertEquals(issuer.chain.size, decoded.issuer.chain.size)
+        assertArrayEquals(encoded, decoded.encode())
+        decoded.close()
+        pickup.close()
+        assertArrayEquals(ByteArray(32), claim)
+        assertArrayEquals(ByteArray(32), boxKey)
+        assertArrayEquals(ByteArray(160), rawKeys)
+        rejects("IDENTITY_CLOSED") { pickup.encode() }
+        rejects("IDENTITY_CLOSED") { decoded.encode() }
+
+        val pairing = PairingAttempt(alice.account, alice.id)
+        val active = IdentitySlot(alice.account, hexId(11), hexId(42, 48), null, pending = false)
+        val replacing = IdentitySlot(alice.account, hexId(44), hexId(45, 48), ApplicationRecord(hexId(46), null), pending = true)
+        val summary = PairingPickupSummary(alice.account, alice.id, replacing)
+        assertEquals(alice.account, summary.account)
+        assertEquals(alice.id, summary.device)
+        assertEquals(replacing, summary.replacing)
+        // A pending registration cannot be overwritten by pairing pickup.
+        rejects { PairingPickupSummary(alice.account, alice.id, replacing.copy(application = ApplicationRecord(hexId(46), "Robin"))) }
+        val index = AccountIndex(listOf(AccountChoice(alice.account, active, null)), alice.account, pairing, summary)
+        rejects("IDENTITY_CHANGED") { index.withoutReminder(pairing, null) }
     }
 
     @Test fun selectionAndInterruptedPairingDoNotFallThroughToAnUnrelatedDevice() {
@@ -80,7 +261,10 @@ class IdentityVectorTest {
         assertEquals(96 + 16, key[6].bytes().size)
         val sas = Cbor.decode(rows[12].bytes()).array(3)
         assertTrue(sas[0].bytes().textUtf8().matches(Regex("[0-9]{4}-[0-9]{4}-[0-9]{4}")))
-        assertFalse(rows[13].bytes(48).contentEquals(rows[14].bytes(48)))
+        assertEquals("40ceaae6bd6787129944297e0ce8365f7ea8fd6b4fd58a73e728c13091e5075cc4c1d647e0de7e516984ecaecd4f16a0",
+            rows[13].bytes(48).hex())
+        assertEquals("584b946414f7299df1233e7c661c10f288f9e4cc5fbb3cf6d7c46dc13e5df50e9cd1b1145868e3f521935ee38d3dc66e",
+            rows[14].bytes(48).hex())
     }
 
     @Test fun onlyExplicitRegistrationFormErrorsCanChangeTheOriginalName() {

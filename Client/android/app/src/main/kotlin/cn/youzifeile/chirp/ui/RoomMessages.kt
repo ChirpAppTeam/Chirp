@@ -31,7 +31,6 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -45,21 +44,20 @@ import kotlinx.coroutines.*
 
 @Composable
 internal fun ChatPanel(
-    state: MainState, call: CallState, model: MainViewModel, back: (() -> Unit)?,
-    documents: RoomDocumentActions = rememberRoomDocuments(model), obscured: Boolean = false, hide: (() -> Unit)? = null,
-    waiting: (@Composable () -> Unit)? = null, details: (() -> Unit)? = null,
-    snackbars: SnackbarHostState? = null,
+    state: MainState, call: CallState, model: MainViewModel, documents: RoomDocumentActions,
+    obscured: Boolean, snackbars: SnackbarHostState?, inspect: (MessageScope, Boolean) -> Unit,
 ) {
     LogScreen(LogEvent.roomChat)
     val controller = model.calls
     val entry = call.entryID ?: return
     val chat = call.chat
+    val draftBytes = remember(chat.draft) { chat.draft.utf8Length(MAX_CHAT_TEXT) }
     val audience = call.audience
-    var attach by remember { mutableStateOf(false) }
+    var attach by remember(entry) { mutableStateOf(false) }
     var recipients by remember(audience) { mutableStateOf(false) }
-    var transfers by remember { mutableStateOf(false) }
-    var preview by remember { mutableStateOf<AttachmentInfo?>(null) }
-    var warning by remember { mutableStateOf<Pair<RoomAudience, String>?>(null) }
+    var transfers by remember(entry) { mutableStateOf(false) }
+    var preview by remember(entry) { mutableStateOf<AttachmentInfo?>(null) }
+    var warning by remember(entry) { mutableStateOf<Pair<RoomAudience, String>?>(null) }
     val exporting = call.exporting
     val focus = LocalFocusManager.current
     var editing by remember(entry) { mutableStateOf(false) }
@@ -71,7 +69,9 @@ internal fun ChatPanel(
     }
     val save = documents.save
     val open: (AttachmentInfo) -> Unit = { preview = it }
-    val count = call.members.count { it.author?.own == false }
+    val targets = call.recipients
+    val count = targets?.size ?: 0
+    var composing by remember(entry) { mutableStateOf(false) }
     var visible by remember { mutableStateOf(false) }
     LifecycleResumeEffect(key1 = call.entryID) {
         visible = true
@@ -80,103 +80,95 @@ internal fun ChatPanel(
     val blocked = !state.canUseChat(call, obscured) || preview != null || transfers ||
         call.selecting != null || call.exportTarget != null
     val covered = blocked || attach || recipients || warning != null
-    val canSend = call.canSendChat && visible && !covered
+    val canSend = call.canSendChat && visible && !covered && !composing
     fun send() {
         if (!canSend || audience == null) return
         if (chat.draftFor == audience) controller.sendDraft(entry, audience, chat.draft)
         else warning = audience to chat.draft
     }
-    Scaffold(topBar = {
-        ScreenBar(stringResource(R.string.room_chat), back, actions = {
-            if (back != null) {
-                if (keyboardVisible && !call.wantsMic) {
-                    Glyph(R.drawable.ic_mic_off, Modifier.padding(12.dp),
-                        label = stringResource(R.string.microphone_off), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else MuteCallButton()
-            }
-            IconButton({ transfers = true }) {
-                BadgedBox(badge = {
-                    if (call.files.items.values.any { it.unpublished || it.phase == TransferPhase.Retryable }) Badge()
-                }) { Glyph(R.drawable.ic_attach, label = stringResource(R.string.transfers)) }
-            }
-            if (keyboardVisible) IconButton({ focus.clearFocus() }) {
-                Glyph(R.drawable.ic_keyboard_down, label = stringResource(R.string.hide_keyboard))
-            } else if (details != null) IconButton(details) {
-                Glyph(R.drawable.ic_notice, label = stringResource(R.string.room_details))
-            }
-            if (hide != null) IconButton(hide) { Glyph(R.drawable.ic_close, label = stringResource(R.string.hide_chat)) }
-        })
-    }, bottomBar = {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
-            // Include feedback in the measured composer. An overlay could hide
-            // the newest bubble while the transcript still marks it as read.
-            if (snackbars != null) SnackbarHost(snackbars, Modifier.align(Alignment.CenterHorizontally))
-            val upload = call.files.upload
-            if (exporting || call.files.senderBusy) Row(Modifier.padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                val status = when {
-                    exporting -> stringResource(R.string.saving)
-                    upload == null -> stringResource(R.string.preparing_file)
-                    upload.phase == TransferPhase.Sending -> "${upload.label()} · ${upload.progress}%"
-                    else -> upload.label()
-                }
-                Text(status, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                if (!exporting && call.files.preparing) {
-                    TextButton(controller::cancelPreparation) { Text(stringResource(R.string.cancel)) }
-                } else if (!exporting && upload != null) {
-                    TextButton({ transfers = true }) { Text(stringResource(R.string.transfers)) }
-                }
-            }
-            if (chat.rejected) Detail(stringResource(R.string.message_too_long), Modifier.padding(horizontal = 16.dp), error = true)
-            else if (chat.draft.isNotBlank() && !validChatText(chat.draft))
-                Detail(stringResource(R.string.invalid_chat_text), Modifier.padding(horizontal = 16.dp), error = true)
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                IconButton({ attach = true }, enabled = call.canSelectFile && visible && !covered) {
-                    Glyph(R.drawable.ic_attach, label = stringResource(R.string.attach))
-                }
-                ChatEditor(entry, chat, Modifier.weight(1f).onFocusChanged { editing = it.isFocused },
-                    { controller.edit(entry, it) }, ::send)
-                Spacer(Modifier.width(6.dp))
-                FilledIconButton(::send, enabled = canSend) { Glyph(R.drawable.ic_send, label = stringResource(R.string.send)) }
-            }
-        }
-    }) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-            waiting?.invoke()
-            ChatAudioStatus(call, controller)
-            Surface({ recipients = true }, Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.secondaryContainer) {
-                Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp).heightIn(min = 28.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Glyph(R.drawable.ic_group_outlined)
-                    Text(when {
-                        call.switchingKeys -> stringResource(R.string.switching_keys)
-                        !call.dataReady -> stringResource(R.string.paused_for_keys)
-                        count == 0 -> stringResource(R.string.chat_solo_visibility)
-                        else -> (listOf(pluralStringResource(R.plurals.send_to_devices, count, count)) +
-                            call.members.mapNotNull { it.author?.friend?.label }).joinToString(" · ")
-                    }, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, maxLines = 2,
-                        overflow = TextOverflow.Ellipsis)
-                    Glyph(R.drawable.ic_chevron, label = stringResource(R.string.recipient_list))
-                }
-            }
-            if (call.maintenance) Detail(stringResource(R.string.pause_new_files), Modifier.padding(horizontal = 18.dp, vertical = 6.dp))
-            if (call.dataReady) TransferPolicyNotice(call.files, Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
-            // Observe taps on the transcript without taking gestures away from selection or scrolling.
-            Box(Modifier.weight(1f)
-                .then(if (editing) Modifier.imeNestedScroll() else Modifier)
-                .pointerInput(editing) {
-                    if (editing) awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
-                        if (waitForUpOrCancellation() != null) focus.clearFocus()
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val compact = maxHeight < 240.dp
+        Scaffold(contentWindowInsets = WindowInsets(0), bottomBar = {
+            Column(Modifier.fillMaxWidth()) {
+                // Include feedback in the measured composer. An overlay could hide
+                // the newest bubble while the transcript still marks it as read.
+                if (snackbars != null) SnackbarHost(snackbars, Modifier.align(Alignment.CenterHorizontally))
+                val upload = call.files.upload
+                if (!compact && (exporting || call.files.senderBusy)) Row(Modifier.padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    val status = when {
+                        exporting -> stringResource(R.string.saving)
+                        upload == null -> stringResource(R.string.preparing_file)
+                        upload.phase == TransferPhase.Sending -> "${upload.label()} · ${upload.progress}%"
+                        else -> upload.label()
+                    }
+                    Text(status, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                    if (!exporting && call.files.preparing) {
+                        TextButton({ controller.cancelPreparation(call.files) }) { Text(stringResource(R.string.cancel)) }
+                    } else if (!exporting && upload != null) {
+                        TextButton({ transfers = true }) { Text(stringResource(R.string.transfers)) }
                     }
                 }
-                .pointerInput(keyboardVisible) {
-                    if (keyboardVisible) observeKeyboardPull { focus.clearFocus() }
-                }) {
-                MessageTranscript(entry, chat, visible && !covered, controller::markRead) { message, continuation ->
-                    MessageBubble(message, continuation, state, call, controller, open, save)
+                if (chat.rejected) Detail(stringResource(R.string.message_too_long), Modifier.padding(horizontal = 16.dp), error = true)
+                else if (chat.draft.isNotBlank() && !validChatText(chat.draft))
+                    Detail(stringResource(R.string.invalid_chat_text), Modifier.padding(horizontal = 16.dp), error = true)
+                else if (!compact && draftBytes > 3500) {
+                    Text(stringResource(R.string.chat_bytes, draftBytes, MAX_CHAT_TEXT),
+                        Modifier.align(Alignment.End).padding(end = 16.dp), style = MaterialTheme.typography.labelSmall)
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = if (compact) 0.dp else 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    IconButton({ attach = true }, enabled = call.canSelectFile && visible && !covered) {
+                        Glyph(R.drawable.ic_attach, label = stringResource(R.string.attach))
+                    }
+                    ChatEditor(entry, chat, Modifier.weight(1f).onFocusChanged { editing = it.isFocused },
+                        { controller.edit(entry, it) }, compact, { composing = it }, ::send)
+                    Spacer(Modifier.width(6.dp))
+                    FilledIconButton(::send, enabled = canSend) { Glyph(R.drawable.ic_send, label = stringResource(R.string.send)) }
+                }
+            }
+        }) { padding ->
+            Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+                if (!compact || !WindowInsets.isImeVisible) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton({ recipients = true }, Modifier.weight(1f)) {
+                            Glyph(R.drawable.ic_group_outlined, Modifier.size(18.dp), label = stringResource(R.string.recipient_list))
+                            Spacer(Modifier.width(6.dp))
+                            Text(when {
+                                call.switchingKeys -> stringResource(R.string.switching_keys)
+                                !call.dataReady || targets == null -> stringResource(R.string.paused_for_keys)
+                                chat.draft.isNotEmpty() && chat.draftFor != audience -> stringResource(R.string.chat_check_scope)
+                                count == 0 -> stringResource(R.string.chat_solo_visibility)
+                                else -> pluralStringResource(R.plurals.send_to_devices, count, count)
+                            }, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, maxLines = 2,
+                                overflow = TextOverflow.Ellipsis)
+                            Glyph(R.drawable.ic_chevron, Modifier.size(16.dp))
+                        }
+                        IconButton({ transfers = true }) {
+                            BadgedBox(badge = {
+                                if (call.files.items.values.any { it.unpublished || it.phase == TransferPhase.Retryable }) Badge()
+                            }) { Glyph(R.drawable.ic_file_document, label = stringResource(R.string.transfers)) }
+                        }
+                    }
+                    if (call.maintenance) Detail(stringResource(R.string.pause_new_files), Modifier.padding(horizontal = 18.dp))
+                    if (call.dataReady) TransferPolicyNotice(call.files, Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
+                }
+                // Observe taps on the transcript without taking gestures away from selection or scrolling.
+                Box(Modifier.weight(1f)
+                    .pointerInput(editing) {
+                        if (editing) awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            if (waitForUpOrCancellation() != null) focus.clearFocus()
+                        }
+                    }
+                    .pointerInput(keyboardVisible) {
+                        if (keyboardVisible) observeKeyboardPull { focus.clearFocus() }
+                    }) {
+                    MessageTranscript(entry, chat, visible && !covered, controller::markRead) { message, continuation ->
+                        MessageBubble(message, continuation, state, call, controller, open, save, !composing && !covered) {
+                            inspect(message.scope, false)
+                        }
+                    }
                 }
             }
         }
@@ -186,9 +178,10 @@ internal fun ChatPanel(
         Decision(stringResource(R.string.review_recipients), stringResource(R.string.send), { warning = null }, {
             warning = null
             controller.sendDraft(entry, to, draft, reviewed = true)
-        }, enabled = visible && !blocked && call.canSendChat && call.audience == to && chat.draft == draft) {
+        }, enabled = visible && !blocked && !composing && call.canSendChat && call.audience == to && chat.draft == draft) {
             Text(stringResource(R.string.roster_changed))
             AudienceList(call)
+            SensitiveSelection { Text(draft) }
         }
     }
     if (attach) ReadOnlyDialog(stringResource(R.string.attach), { attach = false }, R.drawable.ic_attach) {
@@ -197,7 +190,7 @@ internal fun ChatPanel(
         SettingRow(R.drawable.ic_image, stringResource(R.string.pick_photos), onClick = { pick(true) }, enabled = canPick)
         SettingRow(R.drawable.ic_attach, stringResource(R.string.choose_file), onClick = { pick(false) }, enabled = canPick)
     }
-    if (transfers) TransferList(call, controller, { transfers = false }, open, save)
+    if (transfers) TransferList(call, controller, { transfers = false }, open, save, inspect)
     preview?.let { info ->
         val row = call.files.items[info.id]
         if (row?.cached == true && row.info == info) key(call.cacheRevision, info.id) {
@@ -230,62 +223,40 @@ private suspend fun PointerInputScope.observeKeyboardPull(dismiss: () -> Unit) {
 }
 
 @Composable
-private fun ChatAudioStatus(call: CallState, controller: CallController) {
-    val colors = MaterialTheme.colorScheme
-    val label = call.microphoneNotice ?: when {
-        call.held -> if (call.listening) R.string.held_call else R.string.held_paused
-        call.recoveringVoice -> R.string.recovering_voice
-        call.micOn -> R.string.chat_mic_alert
-        call.micRequested -> R.string.mic_starting
-        !call.listening -> R.string.listening_paused
-        else -> return
-    }
-    Surface(Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
-        color = if (call.wantsMic && !call.listening) colors.errorContainer else colors.tertiaryContainer) {
-        Row(Modifier.padding(horizontal = 16.dp).heightIn(min = 40.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Glyph(if (call.wantsMic) R.drawable.ic_mic else R.drawable.ic_speaker_off, Modifier.size(20.dp))
-            Text(stringResource(label), Modifier.weight(1f).padding(vertical = 6.dp), style = MaterialTheme.typography.labelLarge)
-            if (call.held) TextButton(controller::resume, enabled = !call.resumingAudio) {
-                Text(stringResource(if (call.resumingAudio) R.string.resuming_audio else R.string.resume_audio))
-            } else if (!call.listening) TextButton({ controller.listen(true) }, enabled = call.phase != CallPhase.Leaving) {
-                Text(stringResource(R.string.enable_listening))
-            }
-        }
-    }
-}
-
-@Composable
 internal fun AudienceList(call: CallState) {
-    if (call.audience == null) {
+    val recipients = call.recipients
+    if (recipients == null) {
         Text(stringResource(R.string.paused_for_keys))
         return
     }
-    val recipients = call.members.filter { it.author?.own == false }
     if (recipients.isEmpty()) {
         Text(stringResource(if (call.selecting == null) R.string.chat_solo_visibility else R.string.solo_files))
         return
     }
     Text(pluralStringResource(R.plurals.send_to_devices, recipients.size, recipients.size), style = MaterialTheme.typography.titleSmall)
     Text(stringResource(R.string.recipient_help))
-    for (member in recipients) {
-        val friend = member.author?.friend ?: continue
-        HorizontalDivider()
-        Text(friend.label, style = MaterialTheme.typography.titleMedium)
-        IdentityDetails(friend.ref)
-    }
+    RecipientDetails(recipients)
 }
 
 @Composable
-internal fun ChatEditor(entry: String, chat: ChatState, modifier: Modifier, edit: (String) -> Unit, send: () -> Unit) {
+internal fun ChatEditor(
+    entry: String, chat: ChatState, modifier: Modifier, edit: (String) -> Unit,
+    compact: Boolean = false, composition: (Boolean) -> Unit = {}, send: () -> Unit,
+) {
     // Keep IME selection and composing spans through permit changes; never save content to instance state.
     var editor by remember(entry) { mutableStateOf(TextFieldValue(chat.draft, TextRange(chat.draft.length))) }
     val field = if (editor.text == chat.draft) editor else TextFieldValue(chat.draft, TextRange(chat.draft.length))
-    SideEffect { if (editor != field) editor = field }
+    SideEffect {
+        if (editor != field) editor = field
+        composition(field.composition != null)
+    }
     val invalid = chat.draft.isNotBlank() && !validChatText(chat.draft)
     OutlinedTextField(field, { next ->
         if (next.text != field.text) edit(next.text)
-        if (next.text.utf8Length(MAX_CHAT_TEXT) >= 0) editor = next
+        if (next.text.utf8Length(MAX_CHAT_TEXT) >= 0) {
+            editor = next
+            composition(next.composition != null)
+        }
     }, modifier.onPreviewKeyEvent { event ->
         // Return can commit an IME candidate or insert a newline. Sending requires an explicit shortcut.
         val enter = event.key == Key.Enter || event.key == Key.NumPadEnter
@@ -300,6 +271,7 @@ internal fun ChatEditor(entry: String, chat: ChatState, modifier: Modifier, edit
             true
         }
     }, maxLines = when {
+        compact -> 1
         compactWindowHeight() -> 2
         WindowInsets.isImeVisible -> 3
         else -> 5
@@ -319,8 +291,10 @@ internal fun MessageTranscript(
     val messages = chat.messages
     val last = messages.lastOrNull()
     if (last == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            EmptyState(R.drawable.ic_chat, stringResource(R.string.first_message), stringResource(R.string.ephemeral))
+        BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (maxHeight < 200.dp) Text(stringResource(R.string.first_message),
+                style = MaterialTheme.typography.titleSmall)
+            else EmptyState(R.drawable.ic_chat, stringResource(R.string.first_message), stringResource(R.string.ephemeral))
         }
         return
     }
@@ -379,6 +353,8 @@ internal fun MessageTranscript(
                             style = MaterialTheme.typography.labelLarge)
                         HorizontalDivider(Modifier.weight(1f))
                     }
+                    if (index == reversed.lastIndex && chat.trimmed)
+                        Detail(stringResource(R.string.chat_history_limit, MAX_CHAT_ITEMS))
                     bubble(message, continuation)
                 }
             }
@@ -393,39 +369,34 @@ internal fun MessageTranscript(
 @Composable
 private fun MessageBubble(
     message: ChatMessage, continuation: Boolean, state: MainState, call: CallState, controller: CallController,
-    open: (AttachmentInfo) -> Unit, save: (AttachmentInfo) -> Unit,
+    open: (AttachmentInfo) -> Unit, save: (AttachmentInfo) -> Unit, canRestore: Boolean, inspect: () -> Unit,
 ) {
     val own = message.own
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     val stamp = DateFormat.getTimeFormat(context).format(Date(message.time))
-    val friend = message.author.friend
-    var showIdentity by remember(message.id) { mutableStateOf(false) }
-    if (showIdentity && friend != null) {
-        ReadOnlyDialog(friend.label, { showIdentity = false }) {
-            Detail(stringResource(R.string.message_author))
-            IdentityDetails(friend.ref)
-        }
-    }
+    val author = message.author
     val align = if (own) Alignment.End else Alignment.Start
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!own) {
-            if (continuation) Spacer(Modifier.width(32.dp)) else UserAvatar(state, message.author.account, size = 32)
+            if (continuation) Spacer(Modifier.width(32.dp)) else RoomAvatar(state, author, size = 32)
         }
         Column(Modifier.weight(1f), horizontalAlignment = align, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (friend != null) {
-                // The preceding bubble may already be off screen. Keep every peer identity inspectable.
-                Row(Modifier.clip(MaterialTheme.shapes.small)
-                    .clickable(onClickLabel = stringResource(R.string.device_fingerprint)) { showIdentity = true }
-                    .heightIn(min = 48.dp).padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text(friend.label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, color = colors.primary,
+            // Every row remains inspectable, including local echoes and continued messages.
+            Column(Modifier.clip(MaterialTheme.shapes.small)
+                .clickable(onClickLabel = stringResource(R.string.message_details), onClick = inspect)
+                .heightIn(min = 48.dp).padding(horizontal = 4.dp),
+                horizontalAlignment = align, verticalArrangement = Arrangement.Center) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (own) stringResource(R.string.you) else author.shortName(),
+                        Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, color = colors.primary,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(friend.ref.fingerprint.take(12) + if (continuation) "" else "  ·  $stamp",
-                        style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace, color = colors.onSurfaceVariant)
+                    Text(stamp, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    Glyph(R.drawable.ic_fingerprint, Modifier.size(18.dp), label = stringResource(R.string.message_details))
                 }
-            } else if (!continuation) Text(stringResource(R.string.you) + "  ·  $stamp",
-                style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                if (!own) Text(author.platformName() + " · " + author.statusLabel(),
+                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            }
             val info = message.attachment
             val shape = if (own) RoundedCornerShape(20.dp, 6.dp, 20.dp, 20.dp) else RoundedCornerShape(6.dp, 20.dp, 20.dp, 20.dp)
             Surface(Modifier.widthIn(max = 500.dp), shape = shape,
@@ -443,7 +414,7 @@ private fun MessageBubble(
                 Delivery.Failed -> {
                     Detail(stringResource(R.string.send_failed), error = true)
                     if (info == null) {
-                        TextButton({ controller.restore(message.id) }, enabled = call.chat.draft.isEmpty()) {
+                        TextButton({ controller.restore(message.id) }, enabled = canRestore && call.chat.draft.isEmpty()) {
                             Text(stringResource(R.string.restore_message))
                         }
                         if (call.chat.draft.isNotEmpty()) Detail(stringResource(R.string.restore_draft_hint))

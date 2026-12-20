@@ -27,6 +27,24 @@ struct Floor {
     row: Row,
     conflict: bool,
 }
+impl Floor {
+    // Mandatory ready rows use compare directly and reject disagreement.
+    // Authenticated supplements and normal reports share the active rule.
+    fn accept(&mut self, row: Row) -> bool {
+        match row.compare(self.row) {
+            Err(_) => self.conflict = true,
+            Ok(false) => return false,
+            Ok(true) if row.rev > self.row.rev => {
+                *self = Self {
+                    row,
+                    conflict: false,
+                }
+            }
+            Ok(true) => (),
+        }
+        !self.conflict
+    }
+}
 struct Active {
     id: Id,
     peers: Vec<Peer>,
@@ -42,6 +60,7 @@ struct Window {
     recent: [(u64, u64); 8],
     used_echo: u64,
     until: u64,
+    initial: u64,
 }
 impl Window {
     fn reserve(&mut self, now: u64) -> Result<u64> {
@@ -54,27 +73,19 @@ impl Window {
             return;
         }
         self.received = seq;
-        match row.compare(floor.row) {
-            Ok(false) => return,
-            Err(_) => {
-                floor.conflict = true;
-                self.until = 0;
-                return;
-            }
-            Ok(true) if row.rev > floor.row.rev => {
-                // Even a first packet with echo zero invalidates older claims.
-                *floor = Floor {
-                    row,
-                    conflict: false,
-                };
-                self.until = 0;
-            }
-            Ok(true) if floor.conflict => return,
-            Ok(true) => (),
+        let previous = floor.row;
+        let accepted = floor.accept(row);
+        if floor.conflict || floor.row != previous {
+            self.until = 0;
+            self.initial = 0;
+        }
+        if !accepted {
+            return;
         }
         let (saved, t) = self.recent[echo as usize % 8];
         if echo > self.used_echo && echo == saved && t <= now && now < t + 5 * SECOND {
             self.used_echo = echo;
+            self.initial = 0;
             self.until = (t + 5 * SECOND).min(now + 3 * SECOND).min(end);
         }
     }
@@ -186,15 +197,41 @@ impl Ledger {
     pub fn check(&self, id: Id, ready: &Prepared, now: u64) -> Result<()> {
         self.merge(id, ready, now).map(|_| ())
     }
-    pub fn activate(&mut self, id: Id, ready: Prepared, now: u64, end: u64) -> Result<()> {
-        let (current, deadlines) = self.merge(id, &ready, now)?;
+    pub fn activate(
+        &mut self,
+        id: Id,
+        ready: Prepared,
+        now: u64,
+        end: u64,
+        rotation: Option<(&Activation, u64)>,
+    ) -> Result<bool> {
+        // Check *all* mandatory rows against the live floors first. Even a
+        // higher supplement must never hide a conflicting ready.
+        let (mut current, mut deadlines) = self.merge(id, &ready, now)?;
+        let mut initial = vec![0; deadlines.len()];
+        if let Some((decision, until)) = rotation {
+            if decision.rows.len() != deadlines.len() {
+                return Err(STATE);
+            }
+            deadlines.fill(0);
+            for ((i, packet), slot) in current.scope.peers().zip(&decision.rows).zip(&mut initial) {
+                if let Some(p) = packet
+                    && current.rows[i].accept(p.row)
+                {
+                    *slot = until.min(end);
+                }
+            }
+        }
+        let fresh = initial.iter().any(|&t| t > now);
         let peers = ready
             .active
             .into_iter()
             .zip(deadlines)
-            .map(|(keys, until)| Peer {
+            .zip(initial)
+            .map(|((keys, until), initial)| Peer {
                 keys,
                 window: Window {
+                    initial,
                     until: until.min(end),
                     ..Window::default()
                 },
@@ -203,12 +240,13 @@ impl Ledger {
         self.current = Some(current);
         self.active = Some(Active { id, peers });
         self.next = None;
-        Ok(())
+        Ok(fresh)
     }
     pub fn cap(&mut self, end: u64) {
         if let Some(active) = &mut self.active {
             for p in &mut active.peers {
                 p.window.until = p.window.until.min(end);
+                p.window.initial = p.window.initial.min(end);
             }
         }
     }
@@ -252,6 +290,7 @@ impl Ledger {
         let a = self.active.as_mut().ok_or(STATE)?;
         for ((i, peer), packet) in c.scope.peers().zip(&mut a.peers).zip(verified) {
             peer.window.until = peer.window.until.min(end);
+            peer.window.initial = peer.window.initial.min(end);
             if let Some((row, seq, echo)) = packet {
                 peer.window
                     .receive(&mut c.rows[i], row, seq, echo, now, end);
@@ -269,7 +308,8 @@ impl Ledger {
             let (mask, ms, status) = if i == c.scope.me {
                 (row.mask.into(), 0, "local")
             } else {
-                let until = peers.next().ok_or(STATE)?.window.until;
+                let window = &peers.next().ok_or(STATE)?.window;
+                let until = window.until.max(window.initial);
                 let left = until.saturating_sub(now) / 1_000_000;
                 if floor.conflict {
                     (V::Null, 0, "conflict")
@@ -297,6 +337,117 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_evidence_ready_first_even_when_proof_is_expired() {
+        let data: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../../internal/testv6/testdata/room-security-v1/rotation-clock.json"
+        ))
+        .unwrap();
+        let cases = data["evidence"].as_array().unwrap();
+        assert_eq!(cases.len(), 10);
+        let (old, next) = ([5; 32], [6; 32]);
+        let ready = |id| Prepared::for_audio_test([2; 32], vec![[1; 32]], id);
+        for case in cases {
+            let row = |field: &str| Row {
+                rev: case[field][0].as_u64().unwrap(),
+                mask: case[field][1].as_u64().unwrap() as u16,
+            };
+            for until in [0, SECOND] {
+                let mut book = Ledger::default();
+                let mut initial = ready(old);
+                initial.verified.as_mut().unwrap().rows[0] = row("floor");
+                book.prepare(old, initial.scope, 120 * SECOND);
+                book.set(old, 0, 0).unwrap();
+                book.activate(old, initial, 0, 120 * SECOND, None).unwrap();
+                let mut candidate = ready(next);
+                candidate.verified.as_mut().unwrap().rows[0] = row("ready");
+                book.prepare(next, candidate.scope, 120 * SECOND);
+                book.set(next, 0, 0).unwrap();
+                let supplement = case["box"].as_array().map(|p| rotation::Supplement {
+                    row: row("box"),
+                    state: p[2].as_u64().unwrap() as u8,
+                    sequence: p[3].as_u64().unwrap(),
+                });
+                let decision = Activation {
+                    base: old,
+                    host_until: 3 * SECOND,
+                    grant_until: 3 * SECOND,
+                    proof_until: until,
+                    grace_until: 0,
+                    rows: vec![supplement],
+                };
+                let result =
+                    book.activate(next, candidate, 0, 120 * SECOND, Some((&decision, until)));
+                let name = case["name"].as_str().unwrap();
+                let status = case["trust"].as_str().unwrap();
+                if status == "reject" {
+                    assert!(result.is_err() && book.live(old), "{name}");
+                    continue;
+                }
+                let fresh = status == "fresh" && until > 0;
+                assert_eq!(result.unwrap(), fresh, "{name}");
+                let view = decode(&book.view(next, 0).unwrap()).unwrap();
+                let list = &fields::<3>(&view).unwrap()[2];
+                let [rev, mask, left, state] = fields(&fields::<2>(list).unwrap()[0]).unwrap();
+                assert_eq!(
+                    num(rev).unwrap(),
+                    case["revision"].as_u64().unwrap(),
+                    "{name}"
+                );
+                assert_eq!(num(left).unwrap(), if fresh { 1000 } else { 0 }, "{name}");
+                assert_eq!(num(mask).is_ok(), fresh);
+                assert_eq!(
+                    state.as_text().unwrap(),
+                    if status == "fresh" && !fresh {
+                        "pending"
+                    } else {
+                        status
+                    }
+                );
+                let window = &book.active.as_ref().unwrap().peers[0].window;
+                assert_eq!((window.sent, window.received, window.until), (0, 0, 0));
+                if status == "conflict" {
+                    book.send(next, 0).unwrap();
+                    book.receive(vec![Some((row("floor"), 1, 1))], 0, 3 * SECOND)
+                        .unwrap();
+                    assert!(book.current.as_ref().unwrap().rows[0].conflict);
+                    let high = Row { rev: 3, mask: 2 };
+                    book.receive(vec![Some((high, 2, 0))], 0, 3 * SECOND)
+                        .unwrap();
+                    assert!(!book.current.as_ref().unwrap().rows[0].conflict);
+                    assert_eq!(book.active.as_ref().unwrap().peers[0].window.until, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn initial_proof_is_not_an_echo_or_a_fallback() {
+        let mut window = Window {
+            initial: SECOND,
+            ..Window::default()
+        };
+        let row = Row { rev: 1, mask: 1 };
+        let mut floor = Floor {
+            row,
+            conflict: false,
+        };
+        window.reserve(0).unwrap();
+        window.receive(&mut floor, row, 1, 0, SECOND / 2, 3 * SECOND);
+        assert_eq!((window.initial, window.until), (SECOND, 0));
+        window.receive(&mut floor, row, 2, 1, SECOND / 2, 3 * SECOND);
+        assert_eq!((window.initial, window.until), (0, 3 * SECOND));
+        window.receive(
+            &mut floor,
+            Row { rev: 2, mask: 0 },
+            3,
+            0,
+            SECOND / 2,
+            3 * SECOND,
+        );
+        assert_eq!((window.initial, window.until), (0, 0));
+    }
 
     #[test]
     fn permit_matrix_replay_conflict_and_higher_without_echo() {
@@ -373,7 +524,7 @@ mod tests {
         let ready = Prepared::for_audio_test([1; 32], vec![[2; 32]], id);
         book.prepare(id, ready.scope, 120 * SECOND);
         book.set(id, 0, 0).unwrap();
-        book.activate(id, ready, 0, 120 * SECOND).unwrap();
+        book.activate(id, ready, 0, 120 * SECOND, None).unwrap();
         book.active.as_mut().unwrap().peers[0].window.sent = u64::MAX - 1;
         let final_packet = book.send(id, 0).unwrap();
         assert_eq!(
@@ -396,7 +547,7 @@ mod tests {
         book.prepare(id, scope, 120 * SECOND);
         book.set(id, 2, 0).unwrap();
         ready.verified.as_mut().unwrap().rows[0].mask = 2;
-        book.activate(id, ready, 0, 120 * SECOND).unwrap();
+        book.activate(id, ready, 0, 120 * SECOND, None).unwrap();
         let next = [6; 32];
         for recovery in [false, true] {
             if recovery {
@@ -432,7 +583,7 @@ mod tests {
         book.check(next, &ready, 0).unwrap();
         book.current.as_mut().unwrap().rows[1].row = Row { rev: 3, mask: 1 };
         assert!(book.check(next, &ready, 0).is_err());
-        assert!(book.activate(next, ready, 0, 120 * SECOND).is_err());
+        assert!(book.activate(next, ready, 0, 120 * SECOND, None).is_err());
         assert!(!book.live(next));
         book.current.as_mut().unwrap().issued = Row {
             rev: u64::MAX,

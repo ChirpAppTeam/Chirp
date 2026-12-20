@@ -13,7 +13,7 @@ class AttachmentCacheTest {
     @Test fun cleanupStaysInsideTheCacheAndSkipsLinkedFilesWhenCounting() = runBlocking {
         val dir = Files.createTempDirectory("chirp-files-").toFile()
         try {
-            val root = File(dir, "RoomFiles6")
+            val root = File(dir, LocalStorage.ATTACHMENTS)
             val library = File(dir, "library").apply { mkdir() }
             val saved = File(library, "export").apply { writeBytes(ByteArray(40)) }
             Files.createSymbolicLink(root.toPath(), library.toPath())
@@ -35,7 +35,7 @@ class AttachmentCacheTest {
     @Test fun clearingWaitsForWritersAndLeavesANewLeaseAlone() = runBlocking {
         val dir = Files.createTempDirectory("chirp-cache-").toFile()
         try {
-            val old = File(dir, "RoomFiles6/previous/unfinished")
+            val old = File(dir, LocalStorage.ATTACHMENTS + "/previous/unfinished")
             old.parentFile!!.mkdirs()
             old.writeBytes(byteArrayOf(1))
             val cache = AttachmentCache(dir)

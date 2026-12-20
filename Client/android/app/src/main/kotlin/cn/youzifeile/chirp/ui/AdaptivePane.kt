@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
+import androidx.compose.material3.adaptive.HingeInfo
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -17,16 +18,21 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.round
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalMaterial3AdaptiveApi::class)
+@Composable
+internal fun displayHinges() = currentWindowAdaptiveInfoV2().windowPosture.hingeList
+    .filter { it.isSeparating || it.isOccluding }
+
 /** Keeps a single screen on one display region, including when a navigation rail precedes it. */
 @OptIn(ExperimentalMaterial3AdaptiveApi::class)
 @Composable
-internal fun FormPane(content: @Composable () -> Unit) {
-    val hinges = currentWindowAdaptiveInfoV2().windowPosture.hingeList.filter { it.isSeparating || it.isOccluding }
+internal fun FormPane(hinges: List<HingeInfo> = displayHinges(), content: @Composable () -> Unit) {
     var origin by remember { mutableStateOf(IntOffset.Zero) }
     val frame = if (hinges.isEmpty()) Modifier else Modifier.onGloballyPositioned { origin = it.positionInWindow().round() }
     Layout(content = { Box(Modifier.fillMaxSize()) { content() } }, modifier = Modifier.fillMaxSize().then(frame)) { children, bounds ->
@@ -63,10 +69,13 @@ internal fun AdaptivePair(
     showDetail: Boolean,
     fraction: Float = .45f,
     allowSplit: Boolean = true,
+    minSplitHeight: Dp = 360.dp,
+    hinges: List<HingeInfo> = displayHinges(),
+    // The frame owns shared controls. Keep them off the physical seam in book posture.
+    frame: @Composable (Boolean, Dp?, @Composable () -> Unit) -> Unit = { _, _, panes -> panes() },
     leading: @Composable (Boolean) -> Unit,
     detail: @Composable (Boolean) -> Unit,
 ) {
-    val hinges = currentWindowAdaptiveInfoV2().windowPosture.hingeList.filter { it.isSeparating || it.isOccluding }
     var x by remember { mutableFloatStateOf(0f) }
     val density = androidx.compose.ui.platform.LocalDensity.current
     androidx.compose.foundation.layout.BoxWithConstraints(
@@ -76,15 +85,17 @@ internal fun AdaptivePair(
         val first = if (fold == null) maxWidth * fraction else with(density) { (fold.bounds.left - x).toDp() } - 8.dp
         val gap = if (fold == null) 12.dp else with(density) { fold.bounds.width.toDp() } + 16.dp
         val threshold = if (density.fontScale > 1.4f) 420.dp else 320.dp
-        val split = allowSplit && maxHeight >= 360.dp && (hinges.isEmpty() || fold != null) &&
+        val split = allowSplit && maxHeight >= minSplitHeight && (hinges.isEmpty() || fold != null) &&
             (maxWidth >= 800.dp || fold != null) && first >= threshold && maxWidth - first - gap >= threshold
         if (!split) {
-            FormPane { if (showDetail) detail(false) else leading(false) }
+            FormPane(hinges) { frame(false, null) { if (showDetail) detail(false) else leading(false) } }
         } else {
-            androidx.compose.foundation.layout.Row(Modifier.fillMaxSize()) {
-                Box(Modifier.width(first).fillMaxHeight()) { leading(true) }
-                androidx.compose.foundation.layout.Spacer(Modifier.width(gap))
-                Box(Modifier.weight(1f).fillMaxHeight()) { detail(true) }
+            frame(true, first.takeIf { fold != null }) {
+                androidx.compose.foundation.layout.Row(Modifier.fillMaxSize()) {
+                    Box(Modifier.width(first).fillMaxHeight()) { leading(true) }
+                    androidx.compose.foundation.layout.Spacer(Modifier.width(gap))
+                    Box(Modifier.weight(1f).fillMaxHeight()) { detail(true) }
+                }
             }
         }
     }

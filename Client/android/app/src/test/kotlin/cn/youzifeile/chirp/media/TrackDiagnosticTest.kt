@@ -8,7 +8,30 @@ import org.junit.Test
 
 class TrackDiagnosticTest {
     private val broken = TrackDiagnostic("first", true, false, "GOOD", null, null, 0, 1, null, true,
-        trackID = "track", decryptionFailure = VoiceFailure.DecryptionFailed)
+        trackID = "track", decryptionFailed = true)
+
+    @Test fun adjacentDisplayKeepsOnlyTheSameReceiverAndOriginalDeadlines() {
+        val token = Any()
+        val live = broken.copy(receiver = token, measuredAt = 1000, lastDecryptedAt = 995, decryptionFailed = false)
+        val old = ReceptionSample("a", 1000, setOf("first", "replaced"), listOf(
+            live, live.copy(identity = "replaced", receiver = Any()), live.copy(lastDecryptedAt = null),
+            live.copy(muted = true), live.copy(playable = false), live.copy(decryptionFailed = true)))
+        val monitor = CallReception()
+        monitor.record(old, "a", 1000)
+        monitor.carry("a", "b", 1100) { it.receiver === token }
+        val kept = checkNotNull(monitor.current("b", 1100))
+        assertEquals(old.copy(participants = setOf("first"), tracks = listOf(live)), kept)
+        assertEquals(105L, kept.tracks.single().authenticatedAgeMS(1100))
+        assertEquals(kept, monitor.record(old.copy(at = 1200), "b", 1200))
+        assertNull(monitor.current("b", 4000))
+        monitor.record(old, "a", 1000)
+        monitor.carry("a", "b", 1200) { false }
+        assertNull(monitor.current("b", 1200))
+        monitor.record(old, "a", 1000)
+        monitor.carry("a", "b", 1200) { true }
+        monitor.carry("b", "c", 1300) { true }
+        assertNull(monitor.current("c", 1300))
+    }
 
     @Test fun invalidOrOverflowedClockValuesStayUnknown() {
         assertEquals(25.0, trackMilliseconds(0.025)!!, 0.00001)
@@ -47,7 +70,7 @@ class TrackDiagnosticTest {
     }
 
     @Test fun subscriptionAndTransportAreNotProofOfDecryption() {
-        val pending = broken.copy(decryptionFailure = null)
+        val pending = broken.copy(decryptionFailed = false)
         assertEquals(MemberAudioStatus.NoTransport, memberAudioStatus(false, listOf(pending)))
         assertEquals(MemberAudioStatus.NoTrack, memberAudioStatus(true, emptyList()))
         assertEquals(MemberAudioStatus.Waiting, memberAudioStatus(true, listOf(pending)))
@@ -60,7 +83,7 @@ class TrackDiagnosticTest {
     }
 
     @Test fun displayedAuthenticationRequiresAnEncryptedFrameWithinTheMeasurementWindow() {
-        val track = broken.copy(decryptionFailure = null, lastDecryptedAt = 900, measuredAt = 1_000)
+        val track = broken.copy(decryptionFailed = false, lastDecryptedAt = 900, measuredAt = 1_000)
         assertEquals(230L, track.authenticatedAgeMS(1_130))
         assertNull(track.authenticatedAgeMS(999))
         for (invalid in listOf(track.copy(encrypted = false), track.copy(lastDecryptedAt = -1),
@@ -94,7 +117,7 @@ class TrackDiagnosticTest {
 
     @Test fun onlyContinuousUnplayableAudioIsDelayedAndRetryIsPerMember() {
         val monitor = CallReception()
-        val a = broken.copy(playable = false, decryptionFailure = null)
+        val a = broken.copy(playable = false, decryptionFailed = false)
         val b = a.copy(identity = "second", subscribed = false)
         val both = setOf("first", "second")
         fun record(time: Long, first: TrackDiagnostic = a) =

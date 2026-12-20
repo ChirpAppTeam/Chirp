@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.first
 
 internal class RoomBrowser {
     val filter = mutableStateOf("")
+    val category = mutableStateOf(RoomFilter.All)
     val selected = mutableStateOf<String?>(null)
 }
 
@@ -52,10 +53,15 @@ internal fun Rooms(state: MainState, call: CallState, model: MainViewModel, brow
     LogScreen(LogEvent.rooms)
     var filter by browser.filter
     var id by browser.selected
+    var category by browser.category
+    fun select(value: String?) {
+        if (id != value) model.roomSelection(state.sessionId, value)
+        id = value
+    }
     val query = remember(filter) { DirectorySearch(filter) }
     val defaultName = stringResource(R.string.default_room)
     val activeID = call.room?.id
-    val matches = remember(rooms, query, defaultName) { query.rooms(rooms, defaultName) }
+    val matches = remember(rooms, query, defaultName, category) { query.rooms(rooms, defaultName, category) }
     val featured = if (query.text.isBlank()) {
         matches.firstOrNull { it.id == activeID } ?: matches.firstOrNull { it.isDefault } ?: matches.firstOrNull()
     } else null
@@ -63,19 +69,35 @@ internal fun Rooms(state: MainState, call: CallState, model: MainViewModel, brow
         if (featured == null || featured == matches.firstOrNull()) matches else listOf(featured) + matches.filterNot { it.id == featured.id }
     }
     val selected = rooms.firstOrNull { it.id == id }
-    LaunchedEffect(selected, id) { if (selected == null) id = null }
-    val clear = { id = null }
+    LaunchedEffect(selected, id) { if (selected == null) select(null) }
+    val clear = { select(null) }
     BackHandler(id != null, clear)
     AdaptivePair(showDetail = selected != null, leading = { split ->
         Scaffold(topBar = {
             ScreenBar(stringResource(R.string.rooms_tab), subtitle = state.site?.authority, actions = {
-                Text(pluralStringResource(R.plurals.room_count, rooms.size, rooms.size), Modifier.padding(end = 20.dp),
+                Text(pluralStringResource(R.plurals.room_count, matches.size, matches.size),
                     style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(model::refreshRooms, enabled = !state.blocking) { Text(stringResource(R.string.refresh)) }
             })
         }) { padding ->
             LazyColumn(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
                 contentPadding = PaddingValues(16.dp, 6.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (rooms.isNotEmpty()) item("search") { SearchField(filter, stringResource(R.string.search_rooms)) { filter = it } }
+                if (rooms.isNotEmpty()) item("search") {
+                    SearchField(filter, stringResource(R.string.search_rooms)) { filter = it; clear() }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (option in RoomFilter.entries) {
+                            val label = when (option) {
+                                RoomFilter.All -> R.string.rooms_all
+                                RoomFilter.Occupied -> R.string.rooms_occupied
+                                RoomFilter.Available -> R.string.rooms_available
+                                RoomFilter.Open -> R.string.no_password
+                            }
+                            FilterChip(selected = category == option, onClick = {
+                                if (category != option) { category = option; clear() }
+                            }, label = { Text(stringResource(label)) })
+                        }
+                    }
+                }
                 if (state.maintenance.active) item("maintenance") { MaintenanceNotice(state.maintenance) }
                 if (user.admin) item("certificate") { CertificateNotice(user) }
                 if (rooms.isEmpty()) item("empty") {
@@ -87,8 +109,8 @@ internal fun Rooms(state: MainState, call: CallState, model: MainViewModel, brow
                     }
                 } else if (matches.isEmpty()) item("no-match") {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        EmptyState(R.drawable.ic_search, stringResource(R.string.no_rooms), stringResource(R.string.change_search))
-                        TextButton({ filter = "" }) { Text(stringResource(R.string.clear_search)) }
+                        EmptyState(R.drawable.ic_search, stringResource(R.string.no_rooms), stringResource(R.string.room_filter_hint))
+                        TextButton({ filter = ""; category = RoomFilter.All }) { Text(stringResource(R.string.reset_rooms)) }
                     }
                 }
                 items(ordered, key = { "room_${it.id}" }) { room ->
@@ -98,7 +120,7 @@ internal fun Rooms(state: MainState, call: CallState, model: MainViewModel, brow
                     val active = activeID == room.id
                     RoomTile(room, state, query, featured = room == featured,
                         returnLabel = if (active) call.returnLabel else null, selected = split && room == selected) {
-                        if (active) { clear(); returnToCall() } else id = room.id
+                        if (active) { clear(); returnToCall() } else select(room.id)
                     }
                 }
                 if (matches.any { it.members.isNotEmpty() }) item("source") {
@@ -176,38 +198,37 @@ private fun RoomTile(room: LobbyRoom, state: MainState, query: DirectorySearch, 
         border = if (selected || active) BorderStroke(2.dp, palette.primary) else null) {
         Column {
             if (featured) RoomCover(room, status, active = active)
-            if (!featured || room.description.isNotBlank() || room.occupied > 0) {
-                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (!featured) Row(verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Surface(shape = CircleShape, color = if (active || selected) palette.surface else palette.primaryContainer) {
-                            Glyph(if (room.passwordRequired) R.drawable.ic_lock else R.drawable.ic_waveform, Modifier.padding(10.dp),
-                                label = stringResource(if (room.passwordRequired) R.string.password_present else R.string.no_password),
-                                tint = palette.primary)
-                        }
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            val type = if (room.isDefault) stringResource(R.string.default_room_label) else null
-                            Text(room.title(), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(listOfNotNull(type, status).joinToString(" · "), style = MaterialTheme.typography.labelLarge,
-                                color = if (room.canRequestPlace) palette.primary else palette.onSurfaceVariant)
-                        }
-                        Glyph(R.drawable.ic_chevron)
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (!featured) Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Surface(shape = CircleShape, color = if (active || selected) palette.surface else palette.primaryContainer) {
+                        Glyph(if (room.passwordRequired) R.drawable.ic_lock else R.drawable.ic_waveform, Modifier.padding(10.dp),
+                            label = stringResource(if (room.passwordRequired) R.string.password_present else R.string.no_password),
+                            tint = palette.primary)
                     }
-                    if (room.description.isNotBlank()) Text(room.description, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.bodyMedium, color = palette.onSurfaceVariant)
-                    if (query.text.isNotEmpty() && query.identifier(room.id)) Detail(room.id)
-                    if (room.members.isNotEmpty()) {
-                        val people = room.members.filter { query.label(it.name) }.ifEmpty { room.members }
-                        val locale = LocalConfiguration.current.locales[0]
-                        val names = remember(people, locale) { ListFormatter.getInstance(locale).format(people.map { it.name }) }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            AvatarStack(people.map { it.account to it.name }, state.signed?.profiles.orEmpty(),
-                                state.images?.let { it::forDisplay }, color)
-                            Text(names, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        val type = if (room.isDefault) stringResource(R.string.default_room_label) else null
+                        Text(room.title(), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(listOfNotNull(type, status).joinToString(" · "), style = MaterialTheme.typography.labelLarge,
+                            color = if (room.canRequestPlace) palette.primary else palette.onSurfaceVariant)
                     }
-                    if (room.occupied > 0) Detail(stringResource(R.string.people_waiting, room.members.size, room.waiting))
+                    Glyph(R.drawable.ic_chevron)
                 }
+                if (room.description.isNotBlank()) Text(room.description, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyMedium, color = palette.onSurfaceVariant)
+                Detail(stringResource(R.string.room_identifier, room.id))
+                if (room.full && (active || room.hasPlace)) Detail(stringResource(R.string.room_full))
+                if (room.members.isNotEmpty()) {
+                    val people = room.members.filter { query.label(it.name) }.ifEmpty { room.members }
+                    val locale = LocalConfiguration.current.locales[0]
+                    val names = remember(people, locale) { ListFormatter.getInstance(locale).format(people.map { it.name }) }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        AvatarStack(people.map { it.account to it.name }, state.signed?.profiles.orEmpty(),
+                            state.images?.let { it::forDisplay }, color)
+                        Text(names, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (room.occupied > 0) Detail(stringResource(R.string.people_waiting, room.members.size, room.waiting))
             }
         }
     }
@@ -241,10 +262,8 @@ private fun RoomDetail(
     val switching = !own && call.room != null
     val available = room.canEnter(state.maintenance, call)
     val focus = LocalFocusManager.current
-    // Losing the source call while waiting for its leave receipt only disables
-    // submission. It doesn't change the destination or invalidate its password.
     val acceptsPassword = !own && !state.maintenance.active && room.passwordRequired && room.canRequestPlace
-    val password = remember(room.id, room.name, acceptsPassword) { TextFieldState() }
+    val password = remember(state.sessionId, room.id, room.name, acceptsPassword, call.entryID, state.ticket) { TextFieldState() }
     var rejection by remember(password) { mutableStateOf<ClientFailure?>(null) }
     val denial = state.entryDenialFor(room.id, call)
     LaunchedEffect(password, denial, state.ticket) {
@@ -262,7 +281,7 @@ private fun RoomDetail(
     DisposableEffect(password) {
         onDispose { password.edit { replace(0, length, "") } }
     }
-    val destination = room.title()
+    val destination = stringResource(R.string.room_destination, room.title(), room.id)
     // Entering the password scrolls the illustrated cover out of view. Keep the
     // destination distinct from the ongoing call shown just above the keyboard.
     SettingsPage(stringResource(R.string.room_details), close,
@@ -270,6 +289,7 @@ private fun RoomDetail(
         SelectionContainer {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 RoomPreviewCover(room)
+                CopyValue(stringResource(R.string.room_id), room.id, false)
                 Detail(room.description.ifBlank { stringResource(R.string.room_preview_hint) })
             }
         }
@@ -292,7 +312,10 @@ private fun RoomDetail(
                         if (ready) {
                             focus.clearFocus()
                             rejection = null
-                            model.enter(room, password.text.toString())
+                            val value = password.text.toString()
+                            password.edit { replace(0, length, "") }
+                            val source = call.room?.let { current -> call.entryID?.let { Admission(current.id, it) } }
+                            model.enter(state.sessionId, source, room, value)
                         }
                     }
                     FieldsWithActions {
@@ -310,9 +333,10 @@ private fun RoomDetail(
                         else if (room.full && !state.maintenance.active)
                             Note(R.drawable.ic_group_outlined, stringResource(R.string.room_full_help))
                         if (switching && available) Detail(stringResource(R.string.first_preflight))
-                        WideButton(stringResource(if (switching) R.string.switch_room else R.string.join_muted),
-                            if (switching) R.drawable.ic_swap_rooms else R.drawable.ic_mic_off,
-                            ready, modifier = Modifier.semantics { stateDescription = destination }, click = submit)
+                        if (available) Detail(stringResource(R.string.join_microphone))
+                        WideButton(stringResource(R.string.join_room),
+                            if (switching) R.drawable.ic_swap_rooms else R.drawable.ic_waveform,
+                            enabled = ready, modifier = Modifier.semantics { stateDescription = destination }, click = submit)
                     }
                 }
             }
@@ -334,7 +358,6 @@ private fun RoomDetail(
             Note(R.drawable.ic_group_outlined, stringResource(R.string.empty_room_title))
             if (available && room.waiting == 0) Detail(stringResource(R.string.empty_room_hint))
         } else Note(R.drawable.ic_notice, stringResource(R.string.room_directory_info))
-        CopyValue(stringResource(R.string.room_id), room.id, false)
     }
 }
 
@@ -343,13 +366,14 @@ internal fun SwitchPrompt(next: RoomSwitch, state: MainState, call: CallState, m
     val lobby = state.signed?.lobby
     val source = next.source.takeIf { it.room == call.room?.id && it.entry == call.entryID && call.canSwitchRooms }
     val reason = if (lobby == null) "GROUP_STATE_CHANGED" else next.invalidReason(source, lobby)
-    Decision(stringResource(R.string.switch_confirm), stringResource(R.string.leave_then_join), model::cancelSwitch, { model.confirmSwitch(next) },
+    Decision(stringResource(R.string.switch_confirm), stringResource(R.string.join_room), { model.cancelSwitch(next) }, { model.confirmSwitch(next) },
         enabled = reason == null && state.idle, danger = true, icon = R.drawable.ic_waveform) {
-        Text(next.target.title(), style = MaterialTheme.typography.titleLarge)
-        CopyValue(stringResource(R.string.room_id), next.target.id, false)
+        val original = lobby?.rooms?.singleOrNull { it.id == next.source.room } ?: call.room
+        Text(stringResource(R.string.switch_source, original?.title() ?: next.source.room, next.source.room))
+        Text(stringResource(R.string.switch_target, next.target.title(), next.target.id), style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.leave_effect))
         Text(stringResource(R.string.switch_effects))
+        Text(stringResource(R.string.join_microphone))
         if (reason != null) ErrorNote(reason)
-        if (call.chat.draft.isNotEmpty() || call.chat.messages.isNotEmpty() || call.files.senderBusy || call.files.items.isNotEmpty())
-            Notice(stringResource(R.string.save_first))
     }
 }

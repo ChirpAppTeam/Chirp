@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -11,6 +12,40 @@ import (
 	"testing"
 	"time"
 )
+
+type heldProjection struct{ started, release chan struct{} }
+
+func (p heldProjection) MarshalJSON() ([]byte, error) {
+	close(p.started)
+	<-p.release
+	return []byte("1"), nil
+}
+
+func TestControlProjectionDoesNotExcludeAudio(t *testing.T) {
+	var dst bytes.Buffer
+	w := writer{dst: &dst, stop: func() { t.Error("writer failed") }}
+	p := heldProjection{make(chan struct{}), make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.event("room", p)
+	}()
+	<-p.started
+	w.event("audio", obj{"deadline": ticks()})
+	w.event("audio", obj{"deadline": ticks() + 160})
+	close(p.release)
+	<-done
+	d := json.NewDecoder(&dst)
+	for _, want := range []string{"audio", "room"} {
+		var message obj
+		if err := d.Decode(&message); err != nil || message["event"] != want {
+			t.Fatal("unexpected delivery during control projection", message, err)
+		}
+	}
+	if d.More() {
+		t.Fatal("expired frame or duplicate message")
+	}
+}
 
 func TestInterruptScope(t *testing.T) {
 	for _, test := range []struct {

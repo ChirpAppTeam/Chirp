@@ -109,21 +109,23 @@ Test-MicStep open 'live=True starts=1 frames=0 opens=2*ui=静音'
 Test-MicStep pulse 'live=True starts=1 frames=1 opens=2'
 Test-MicStep ready 'live=True starts=1 frames=1 opens=2'
 Test-MicStep add 'live=True starts=1 frames=1 opens=2'
-Test-MicStep rotate 'intent=True input=True permit=False live=False'
-Test-MicStep pulse 'frames=1 opens=2'
-Test-MicStep ready 'live=True starts=1'
+Test-MicStep rotate 'intent=True input=True permit=True live=True starts=1 frames=1 opens=2'
+Test-MicStep pulse 'live=True starts=1 frames=2 opens=2'
+Test-MicStep rotateNoGrant 'intent=True input=True permit=False live=False'
 Test-MicStep pulse 'frames=2 opens=2'
+Test-MicStep ready 'live=True starts=1'
+Test-MicStep pulse 'frames=3 opens=2'
 Test-MicStep save
 Test-MicStep retire 'intent=True input=False permit=False live=False*ui=取消开麦'
-Test-MicStep late 'starts=1 frames=2'
+Test-MicStep late 'starts=1 frames=3'
 Test-MicStep delay 'input=False permit=False live=False'
 Test-MicStep media 'input=False permit=False live=False'
-Test-MicStep rebuild 'live=True starts=2 frames=2 opens=2'
-Test-MicStep late 'live=True starts=2 frames=2 opens=2'
-Test-MicStep pulse 'live=True starts=2 frames=3 opens=2'
+Test-MicStep rebuild 'live=True starts=2 frames=3 opens=2'
+Test-MicStep late 'live=True starts=2 frames=3 opens=2'
+Test-MicStep pulse 'live=True starts=2 frames=4 opens=2'
 Test-MicStep retire
 Invoke-Control MicButton
-Test-MicStep rebuild 'intent=False input=False permit=False live=False starts=2 frames=3 opens=2'
+Test-MicStep rebuild 'intent=False input=False permit=False live=False starts=2 frames=4 opens=2'
 Write-Output 'PASS double click, exactly one unmute, PCM to Opus, addition, receive grace, rebuild, delayed callbacks and mute during retirement'
 
 Open-TestMic
@@ -196,7 +198,7 @@ Test-MicStep reply 'held=mute-*input=False'
 Test-MicStep forced 'intent=False'
 Test-MicStep reply
 Test-MicMuted
-foreach ($action in 'failure','forced','sleep','tray','race','device') {
+foreach ($action in 'failure','forced','sleep','tray','race','device','staleControls') {
     Test-MicStep ready
     Open-TestMic
     Test-MicStep $action 'intent=False'
@@ -205,6 +207,7 @@ foreach ($action in 'failure','forced','sleep','tray','race','device') {
     Test-MicMuted
     Invoke-Scenario dismiss
 }
+Write-Output 'PASS stale renewal, local deafen before snapshot, listening recovery, revoked access and late callback'
 Test-MicStep ready
 Open-TestMic
 Test-MicStep retire 'intent=True input=False permit=False live=False'
@@ -251,7 +254,7 @@ Test-MicMuted
 Test-MicStep ready
 Invoke-Control MicButton
 Test-MicStep read 'held=mute-'
-Test-MicStep rotate 'intent=False'
+Test-MicStep rotateNoGrant 'intent=False'
 Test-MicStep reply 'input=False permit=False live=False'
 Test-MicStep ready
 Invoke-Control MicButton

@@ -291,7 +291,7 @@ func TestControlPipe(t *testing.T) {
 func TestLocalDiagnostics(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
-	logs := openClientLog(dir, dir, func() time.Time { return now })
+	logs := openClientLog(dir, func() time.Time { return now })
 	defer logs.shutdown()
 	e := &application{log: logs}
 	if _, err := logs.export(t.Context(), dir); !errors.Is(err, failure("LOG_EMPTY")) {

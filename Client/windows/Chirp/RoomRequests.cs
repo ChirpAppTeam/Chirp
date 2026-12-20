@@ -105,13 +105,32 @@ public sealed partial class MainPage
         return new(bar, icon, title);
     }
 
+    private JsonNode? displayedSecurity;
+    private long nextEvidence;
     private void RefreshSecurity()
     {
-        securityView = RoomSecurity.Read(call, AudioService.Now);
-        roomHistory.Observe(sessionNumber, call, securityView);
-        var limited = call.Bool("formal") && securityView.Level == "limited";
+        var view = displayedSecurity = CurrentCall;
+        var now = AudioService.Now;
+        securityView = RoomSecurity.Read(view, now);
+        roomHistory.Observe(sessionNumber, view, securityView);
+        nextEvidence = long.MaxValue;
+        void Check(long until)
+        {
+            if (until > now) nextEvidence = Math.Min(nextEvidence, until);
+        }
+        Check(view.Num("deadline"));
+        Check(view.Num("roundDeadline"));
+        Check(view.Num("authorizationDeadline"));
+        Check((view?["security"]).Num("deadline"));
+        foreach (var p in view.Rows("peers"))
+        {
+            Check(p.Num("verificationDeadline"));
+            Check(p.Num("audioDeadline"));
+        }
+        var limited = view.Bool("formal") && securityView.Level == "limited";
         // The return shortcut scopes the standard button palette to yellow.
-        ReturnCall.Style = Design(limited ? "DefaultButtonStyle" : "AccentButtonStyle");
+        var style = Design(limited ? "DefaultButtonStyle" : "AccentButtonStyle");
+        if (ReturnCall.Style != style) ReturnCall.Style = style;
         verificationProgressChanged?.Invoke();
     }
 
@@ -132,6 +151,8 @@ public sealed partial class MainPage
             "limited" => "Amber", "unsafe" => "Rose", "verified" => "Mint",
             "pending" when roomHistory.Changed => "Amber", _ => ""
         };
+        if (ui.Icon.Glyph == SecurityGlyph && ui.Title.Tag as string == tone) return;
+        ui.Title.Tag = tone;
         ui.Bar.Style = Design(tone == "" ? "ChirpInset" : $"Chirp{tone}Tile");
         ui.Title.Style = Design(tone == "" ? "ChirpHeading" : $"Chirp{tone}Text");
         ui.Icon.Style = Design(tone == "" ? "ChirpQuietIcon" : $"Chirp{tone}Icon");

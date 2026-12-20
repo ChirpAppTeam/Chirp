@@ -2,174 +2,240 @@ package cn.youzifeile.chirp.media
 
 import kotlinx.coroutines.*
 
-internal enum class PresenceSound { Joined, Left, Verification }
+internal enum class RoomSound {
+    Joined, Left, Warning, Restored, Invitation;
+    val ordinary get() = this == Joined || this == Left
+}
+
+private enum class Recording { CN, EN }
+
+internal data class RoomClip(val sound: RoomSound, val chinese: Boolean) {
+    val path: String get() {
+        val code = if (chinese) Recording.CN else Recording.EN
+        val name = when (sound) {
+            RoomSound.Joined -> "Join"
+            RoomSound.Left -> "Left"
+            RoomSound.Warning -> "Warning"
+            RoomSound.Restored -> "SecurityRestored"
+            RoomSound.Invitation -> return "sounds/verification_needed.m4a"
+        }
+        return "sounds/$code/$name$code.mp3"
+    }
+}
+
 internal class RoomPresenceTracker {
     private var peers: Set<String>? = null
     private var baseline = false
-    fun confirm(identities: Set<String>, local: String): List<PresenceSound> {
+    fun confirm(identities: Set<String>, local: String): List<RoomSound> {
         if (local !in identities) return emptyList()
         val next = identities - local
         val previous = peers
         peers = next
-        if (previous == null) return listOf(PresenceSound.Joined)
+        if (previous == null) return listOf(RoomSound.Joined)
         if (baseline) { baseline = false; return emptyList() }
-        return buildList { if ((previous - next).isNotEmpty()) add(PresenceSound.Left); if ((next - previous).isNotEmpty()) add(PresenceSound.Joined) }
+        return buildList {
+            if ((previous - next).isNotEmpty()) add(RoomSound.Left)
+            if ((next - previous).isNotEmpty()) add(RoomSound.Joined)
+        }
     }
     fun resynchronize() { baseline = peers != null }
 }
 
-internal interface CuePlayer {
-    val verificationFinished: Boolean get() = false
-    suspend fun play(sound: PresenceSound, valid: () -> Boolean)
-    fun releaseVerification()
+internal fun interface CuePlayer {
+    /** Report the first non-silent write separately from the end of playback. */
+    suspend fun play(clip: RoomClip, deadline: Long, started: suspend (Long) -> Unit): CueResult
 }
 
-/** A single serial player per admission. The five second repeat starts at the end of the cue. */
+/** One Main-confined owner per admission. Snapshots can postpone or suppress an
+ * ordinary join. Only the ordered AN09 stream may enqueue a grade announcement. */
 internal class RoomCues(
     private val scope: CoroutineScope,
     private val now: () -> Long,
     private val player: CuePlayer,
+    val warning: WarningGate,
+    private val chinese: () -> Boolean,
+    private val outputFailure: () -> CueResult?,
 ) {
-    private data class Pending(val sound: PresenceSound, val deadline: Long)
+    private class Pending(
+        val clip: RoomClip, val deadline: Long, val event: SecurityChange? = null, val invitation: String? = null,
+    ) {
+        val sound get() = clip.sound
+        var started = false
+    }
     private val queue = ArrayDeque<Pending>()
-    private val presence = RoomPresenceTracker()
-    private var announced = emptySet<String>()
-    private var once = emptyMap<String, Long>()
-    private var repeating = emptyMap<String, Long>()
+    private var presence = RoomPresenceTracker()
+    private val invitations = mutableSetOf<String>()
     private var worker: Job? = null
-    private var pause: Job? = null
-    private var playing: PresenceSound? = null
+    private var playing: Pending? = null
+    private var playback: Job? = null
     private var audible = true
+    private var membership = true
+    private var active: SecurityScope? = null
+    private var stable: SecurityLevel? = null
+    private var lastEvent = 0L
+    private var replacing = false
+    private var heldJoin: Pending? = null
 
-    fun update(local: String, roster: Set<String>?, started: Boolean, listening: Boolean,
-               reservations: Set<String>, requests: List<WaitingRequest>, muted: Set<String>) {
-        if (!audible && listening) presence.resynchronize()
-        audible = listening
-        val changes = roster?.let { presence.confirm(it, local) }.orEmpty()
-        announced = announced.intersect(reservations)
-        // Count requests received while silent. On resume, only unfinished local work may repeat.
-        if (audible && !started) return
-        val current = requests.filter { it.id != local && it.status == WaitingStatus.verification &&
-            it.id in reservations && it.expires > now() }
-        val first = current.map { it.id }.toSet() - announced
-        announced = announced + first
-        if (!audible) {
+    fun membership(enabled: Boolean) {
+        membership = enabled
+        if (!enabled) {
+            heldJoin = null
+            cancel(CueResult.Muted) { it.sound.ordinary }
+        }
+    }
+
+    fun update(view: RoomSecurity, roster: Set<String>?, listening: Boolean) {
+        val enabled = listening && view.level != SecurityLevel.Unsafe
+        if (!audible && enabled) presence.resynchronize()
+        audible = enabled
+        if (view.level == SecurityLevel.Unsafe) { silence(); return }
+        if (!listening) silence(CueResult.Muted)
+        val next = view.scope ?: return // A routine cutover must not interrupt a warning.
+        val old = active
+        if (old != null && !old.sameCall(next)) {
             silence()
+            presence = RoomPresenceTracker()
+            invitations.clear()
+            stable = null
+            lastEvent = 0
+        } else if (old != null && next.rosterRevision < old.rosterRevision) return
+        if (old != next) {
+            heldJoin = null
+            replacing = false
+            cancel(CueResult.Unavailable) { !it.started && it.event != null }
+        }
+        active = next
+        when (view.level) {
+            SecurityLevel.Solo -> {
+                stable = null
+                heldJoin = null
+                cancel(CueResult.Unavailable) { it.event != null }
+            }
+            SecurityLevel.Limited, SecurityLevel.Verified -> {
+                if (stable == SecurityLevel.Verified && view.level == SecurityLevel.Limited) replacing = true
+                stable = view.level
+            }
+            else -> Unit
+        }
+        if (roster == null) return
+        val changes = presence.confirm(roster, next.entry)
+        if (!audible || !membership) return
+        for (sound in changes) {
+            val item = Pending(clip(sound) ?: continue, now() + 3_000)
+            if (sound == RoomSound.Joined) heldJoin = item else ordinary(item)
+        }
+        val join = heldJoin ?: return
+        if (replacing || now() >= join.deadline || failure() != null) heldJoin = null
+        else if (view.level != SecurityLevel.Pending || stable != SecurityLevel.Verified) {
+            heldJoin = null
+            ordinary(join)
+        }
+    }
+
+    fun changed(event: SecurityChange) {
+        if (event.scope != active || event.eventId <= lastEvent) return
+        val sound = when (event.from to event.to) {
+            SecurityLevel.Verified to SecurityLevel.Limited -> RoomSound.Warning
+            SecurityLevel.Limited to SecurityLevel.Verified -> RoomSound.Restored
+            else -> return
+        }
+        lastEvent = event.eventId
+        if (sound == RoomSound.Warning) {
+            heldJoin = null
+            replacing = true
+            cancel(CueResult.Unavailable) {
+                it.sound.ordinary || it.sound == RoomSound.Restored || it === playing && it.sound == RoomSound.Invitation
+            }
+        }
+        val clip = clip(sound)
+        val unavailable = failure()
+        if (unavailable != null || clip == null) {
+            if (sound == RoomSound.Warning) warning.acknowledge(event, unavailable ?: CueResult.Failed)
+            if (unavailable != null) silence(unavailable)
             return
         }
-        // MediaPlayer can finish before its completion callback reaches the
-        // main looper. Do not fold a new one-shot request into an ended cue.
-        if (playing == PresenceSound.Verification && player.verificationFinished) {
-            cancelCurrent()
-            finishVerification()
-        }
-        val active = current.filter { it.id !in muted }
-        val next = active.filter { request -> request.pairs.any { it.needsVerification } }.associate { it.id to it.expires }
-        once = active.filter { it.id !in next && (it.id in first || it.id in once) }.associate { it.id to it.expires }
-        if (next.isEmpty() || next.keys.any { it !in repeating }) cancelPause()
-        repeating = next
-        if (once.isEmpty() && repeating.isEmpty()) {
-            if (playing == PresenceSound.Verification) cancelCurrent()
-            player.releaseVerification()
-        }
-        for (sound in changes) enqueue(sound)
-        schedule()
+        val item = Pending(clip, Long.MAX_VALUE, event)
+        val index = queue.indexOfFirst { it.event == null }
+        if (index < 0) queue.addLast(item) else queue.add(index, item)
+        runQueue()
     }
 
-    private fun enqueue(sound: PresenceSound) {
-        val instant = now()
-        queue.removeAll { it.deadline < instant }
-        if (queue.lastOrNull()?.sound == sound) queue.removeLast()
-        if (queue.size == 4) queue.removeFirst()
-        queue.addLast(Pending(sound, instant + 3_000))
-    }
-
-    private fun next(): Pending? {
-        val instant = now()
-        while (queue.isNotEmpty()) {
-            val item = queue.removeFirst()
-            if (item.deadline >= instant) return item
+    fun invitations(current: Set<String>) {
+        cancel(CueResult.Unavailable) { it.invitation != null && it.invitation !in current }
+        for (id in current) {
+            if (invitations.add(id) && failure() == null) {
+                queue.addLast(Pending(RoomClip(RoomSound.Invitation, false), Long.MAX_VALUE, invitation = id))
+            }
         }
-        once = once.filterValues { it > instant }
-        repeating = repeating.filterValues { it > instant }
-        if (once.isEmpty() && repeating.isEmpty()) player.releaseVerification()
-        if (once.isEmpty() && (repeating.isEmpty() || pause != null)) return null
-        cancelPause()
-        return Pending(PresenceSound.Verification, Long.MAX_VALUE)
+        runQueue()
     }
 
-    private fun schedule() {
-        if (worker != null || (queue.isEmpty() && once.isEmpty() && (repeating.isEmpty() || pause != null))) return
+    private fun clip(sound: RoomSound) = try { RoomClip(sound, chinese()) } catch (_: Exception) { null }
+
+    private fun failure() = if (!audible) CueResult.Muted else
+        try { outputFailure() } catch (_: Exception) { CueResult.Failed }
+
+    private fun ordinary(item: Pending) {
+        if (failure() != null) return
+        queue.removeAll { it.deadline <= now() }
+        if (queue.lastOrNull()?.sound == item.sound) queue.removeLast()
+        if (queue.count { it.sound.ordinary } >= 4) queue.removeAt(queue.indexOfFirst { it.sound.ordinary })
+        queue.addLast(item)
+        runQueue()
+    }
+
+    private fun runQueue() {
+        if (worker != null || queue.isEmpty()) return
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            try {
-                while (isActive) {
-                    val item = next() ?: break
-                    playing = item.sound
-                    val verification = item.sound == PresenceSound.Verification
-                    try {
-                        withTimeoutOrNull(3_000) {
-                            player.play(item.sound) {
-                                val instant = now()
-                                isActive && if (verification) once.values.any { it > instant } || repeating.values.any { it > instant }
-                                    else item.deadline >= instant
+            while (isActive && queue.isNotEmpty()) {
+                val item = queue.removeFirst()
+                if (item.deadline <= now()) continue
+                playing = item
+                // Serialize cancellation and AudioTrack release before opening the next output.
+                val child = launch(start = CoroutineStart.LAZY) {
+                    val result = try {
+                        failure() ?: player.play(item.clip, item.deadline) { at ->
+                            ensureActive()
+                            if (!item.started) {
+                                item.started = true
+                                item.ack(CueResult.Started, at)
                             }
                         }
-                    } catch (e: Exception) {
-                        // Cue failure must not terminate the worker or turn a repeat into a busy loop.
+                    } catch (_: Exception) {
                         ensureActive()
+                        CueResult.Failed
                     }
-                    ensureActive()
-                    playing = null
-                    if (verification) finishVerification()
+                    if (!item.started) item.ack(if (result == CueResult.Started) CueResult.Failed else result)
+                    if (result == CueResult.Muted || result == CueResult.Unavailable) silence(result)
                 }
-            } finally {
-                if (worker === coroutineContext[Job]) {
-                    playing = null
-                    worker = null
-                }
+                playback = child
+                child.start()
+                child.join()
+                playing = null
+                playback = null
             }
+            worker = null
         }
         worker = job
         job.start()
     }
 
-    private fun finishVerification() {
-        once = emptyMap()
-        if (repeating.isEmpty()) {
-            player.releaseVerification()
-            return
+    private fun Pending.ack(result: CueResult, at: Long = now()) {
+        if (sound == RoomSound.Warning && event != null) warning.acknowledge(event, result, at)
+    }
+
+    private fun cancel(reason: CueResult, discard: (Pending) -> Boolean) {
+        queue.removeAll { item ->
+            discard(item).also { if (it) item.ack(reason) }
         }
-        cancelPause()
-        pause = scope.launch {
-            delay(5_000)
-            pause = null
-            schedule()
+        playing?.takeIf(discard)?.let {
+            if (!it.started) it.ack(reason)
+            playback?.cancel()
         }
     }
 
-    fun outputChanged() {
-        if (playing == PresenceSound.Verification) finishVerification()
-        cancelCurrent()
-        queue.clear()
-        player.releaseVerification()
-        schedule()
-    }
-    private fun cancelPause() {
-        pause?.cancel()
-        pause = null
-    }
-    private fun cancelCurrent() {
-        val previous = worker
-        worker = null
-        playing = null
-        previous?.cancel()
-    }
-    fun silence() {
-        cancelCurrent()
-        cancelPause()
-        queue.clear()
-        once = emptyMap()
-        repeating = emptyMap()
-        player.releaseVerification()
+    fun silence(reason: CueResult = CueResult.Unavailable) {
+        heldJoin = null
+        cancel(reason) { true }
     }
 }

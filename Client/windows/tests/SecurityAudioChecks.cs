@@ -1,3 +1,4 @@
+using static CaptureHandoffChecks;
 using System.Runtime.InteropServices;
 using Chirp;
 using NAudio.Wave;
@@ -70,7 +71,7 @@ internal static class SecurityAudioChecks
         service.BeginEntry("a");
         var bytes = new byte[960];
         int acknowledgements = 0;
-        long revision = 0;
+        long revision = 0, generation = 0;
         foreach (bool english in new[] { false, true, false, true })
         {
             foreach (bool? joined in new bool?[] { true, false, null })
@@ -99,20 +100,30 @@ internal static class SecurityAudioChecks
             {
                 if (i == 480)
                 {
-                    var until = AudioService.Now + 25000;
-                    Check(service.Renew("a", "old", until, ++revision), "old lease");
+                    var until = now + 25000;
+                    Check(service.Renew(Snapshot("a", "old", until, ++revision, ++generation)), "old lease");
                     short[] remote = [500, 500];
-                    mixer.Add("peer", remote, until);
-                    Check(service.Renew("a", "new", until, ++revision, "old") && remote.All(s => s == 0),
-                        "old audio retained on switch");
+                    mixer.Add("peer", remote, until, "old");
+                    Check(service.Renew(Snapshot("a", "new", until, ++revision, ++generation, "old", now + 1000, true))
+                        && remote.All(s => s == 500) && service.PeerSpeaking("peer"), "continuous switch discarded active audio");
+                    Check(service.Renew(Snapshot("a", "new", 0, ++revision, generation)) && remote.All(s => s == 0),
+                        "grant gap retained audio");
+                    Check(service.Renew(Snapshot("a", "new", until, ++revision, generation)), "same group");
+                    short[] replaced = [550];
+                    mixer.Add("peer", replaced, until, "new");
+                    Check(service.Renew(Snapshot("a", "new", until, ++revision, generation, track: 2))
+                        && replaced[0] == 0, "replaced track retained audio");
+                    short[] revoked = [750];
+                    mixer.Add("peer", revoked, until, "new");
+                    Check(service.Renew(Snapshot("a", "new", 0, ++revision, generation, track: 2))
+                        && revoked[0] == 0, "revocation retained audio");
                     service.StopCue();
                     service.RevokeCapture();
                     service.KeepAlerts(5);
                 }
                 if (i == 96000)
                 {
-                    Check(service.Renew("a", "new", 0, ++revision) &&
-                        service.Renew("a", "new", AudioService.Now + 25000, ++revision), "regrant");
+                    Check(service.Renew(Snapshot("a", "new", now + 25000, ++revision, generation, track: 2)), "regrant");
                 }
                 mixer.Read(bytes);
                 var n = Math.Min(480, expected.Length - i);

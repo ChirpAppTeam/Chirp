@@ -16,6 +16,8 @@ internal sealed class CallMicrophone(int login, string room, string entry, bool 
     internal bool Waiting => phase == Phase.Waiting;
     internal bool Opening => phase is Phase.Requesting or Phase.Acknowledged;
     internal bool On => phase == Phase.On;
+    internal long Epoch { get; private set; }
+    internal bool Started { get; set; }
     internal bool Matches(int owner, JsonNode? call) =>
         login == owner && call.Str("room") == room && call.Str("entry") == entry;
     internal bool Bound(int owner, JsonNode? call) => Matches(owner, call) && session != "" &&
@@ -37,8 +39,10 @@ internal sealed class CallMicrophone(int login, string room, string entry, bool 
         return true;
     }
 
-    internal void Request(string group)
+    internal void Request(string group, long epoch)
     {
+        Epoch = epoch;
+        Started = false;
         requestedGroup = group;
         unmuted = false;
         phase = Phase.Requesting;
@@ -51,6 +55,7 @@ internal sealed class CallMicrophone(int login, string room, string entry, bool 
 
     internal void Mute()
     {
+        Epoch = -1;
         phase = Phase.Muted;
         unmuted = false;
     }

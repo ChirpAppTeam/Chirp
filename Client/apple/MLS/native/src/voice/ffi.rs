@@ -125,6 +125,46 @@ pub unsafe extern "C" fn chirp_voice_valid(p: *const Binding, r: Receipt) -> i32
 }
 
 /// # Safety
+/// Hold a strong binding reference. Both non-null outputs must be aligned,
+/// writable, exclusive and disjoint. Pass the original Rx receipt by value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chirp_voice_valid_source(
+    p: *const Binding,
+    receipt: Receipt,
+    source_round: *mut Id,
+    remaining_ms: *mut u64,
+) -> i32 {
+    unsafe {
+        if !source_round.is_null() {
+            source_round.write([0; 32]);
+        }
+        if !remaining_ms.is_null() {
+            remaining_ms.write(0);
+        }
+    }
+    if source_round.is_null() || remaining_ms.is_null() {
+        return Failure::Buffer as i32;
+    }
+    let Some(b) = (unsafe { p.as_ref() }) else {
+        return Failure::Denied as i32;
+    };
+    match catch_unwind(AssertUnwindSafe(|| b.valid_source(receipt))) {
+        Ok(Ok((round, left))) => {
+            unsafe {
+                source_round.write(round);
+                remaining_ms.write(left);
+            }
+            0
+        }
+        Ok(Err(e)) => e as i32,
+        Err(_) => {
+            b.session.close();
+            Failure::Internal as i32
+        }
+    }
+}
+
+/// # Safety
 /// p is null or held live by the caller for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chirp_voice_take_switch_drops(p: *const Session, enable: u8) -> u64 {

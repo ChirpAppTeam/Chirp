@@ -65,7 +65,7 @@ func newUpload(t *testing.T, size int64) *uploadFixture {
 	u.file = filepath.Join(dir, id, "ciphertext")
 	waitOK(t, u.s.attachments.root.Mkdir(id, 0700))
 	recipient := store.AdmissionIdentity(u.peer.m, u.peer.entry)
-	_, disconnect, err := u.s.attachments.connect(ctx, recipient)
+	disconnect, err := u.s.attachments.connect(ctx, recipient)
 	waitOK(t, err)
 	t.Cleanup(disconnect)
 	_, err = db.CreateAttachment(ctx, u.owner.m, room, u.owner.entry, id, size, fmt.Sprintf("%x", sha512.Sum384(u.data)),

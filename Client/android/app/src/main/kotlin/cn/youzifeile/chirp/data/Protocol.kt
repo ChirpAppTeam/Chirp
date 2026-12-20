@@ -10,11 +10,11 @@ import java.security.SecureRandom
 import java.util.Base64
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-internal const val VOICE_PROFILE = "chirp-voice-tree-v1"
+internal const val APPLICATION_PROFILE = "chirp-room-security-v1"
+internal const val VOICE_PROFILE = "chirp-voice-tree-v2"
 internal val roomIDPattern = Regex("[A-Za-z0-9_-]{1,64}")
 internal val entryIDPattern = Regex("[0-9a-f]{64}")
 internal val digestPattern = Regex("[0-9a-f]{96}")
-internal val clientErrorCode = Regex("[A-Z0-9_]{1,80}")
 private val entropy = SecureRandom()
 internal fun randomBytes(size: Int = 32) = ByteArray(size).also(entropy::nextBytes)
 internal fun sha384(b: ByteArray): ByteArray = MessageDigest.getInstance("SHA-384").digest(b)
@@ -79,10 +79,8 @@ internal fun validName(value: String) = value.utf8Length(320) > 0 && value.codeP
             (it == 0x345 || Character.getType(it) !in Character.NON_SPACING_MARK.toInt()..Character.COMBINING_SPACING_MARK.toInt())
     }
 
-internal data class ClientFailure(val code: String)
-internal open class ChirpException(val code: String, val status: Int = 0) : IOException(code) {
-    val diagnosticCode get() = code
-}
+internal data class ClientFailure(val code: String, val leftRoom: String? = null)
+internal open class ChirpException(val code: String, val status: Int = 0) : IOException(code)
 internal fun Exception.clientFailure(fallback: String = "CLIENT_UNEXPECTED"): ClientFailure = ClientFailure(when (this) {
     is ChirpException -> code
     is javax.net.ssl.SSLException -> "NATIVE_REJECTED"
@@ -138,16 +136,24 @@ internal data class Site(val origin: String, val sid: String, val pin: String) {
             }, "INVALID_CODE")
         }
         pinAuthority = "[${u.host}]:${u.port}"
-        key = sha384(Cbor.encode(listOf(origin, sid.unhex(), pin.unhex(48)))).hex()
+        // Local account index, pairing, launch and history keys. Never sent on the wire.
+        key = sha384(Cbor.encode(listOf(APPLICATION_PROFILE, origin, sid.unhex(), pin.unhex(48)))).hex()
     }
-    fun code(purpose: String, vararg values: Pair<String, String>): String =
+    private fun code(purpose: String, vararg values: Pair<String, String>): String =
         "chirp://$purpose?" + (listOf("sid" to invitationID, "origin" to origin) + values)
             .joinToString("&") { (key, v) -> key + "=" + URLEncoder.encode(v, "UTF-8") }
 
-    fun readCode(raw: String, purpose: String, vararg keys: String): Map<String, String> {
-        val items = parseCode(raw, purpose, setOf("sid", "origin", *keys))
-        verify(items["sid"] == sid.unhex().url64() && items["origin"] == origin, "WRONG_SITE")
-        return items
+    fun connectionCode() = code("connect", "v" to "6", "root" to rootFingerprint)
+
+    fun pairingCode(session: ByteArray, hash: ByteArray): String {
+        verify(session.size == 32 && hash.size == 48)
+        return code("pair", "session" to session.url64(), "hash" to hash.url64())
+    }
+
+    fun readPairingCode(raw: String): SasJoin.Pairing {
+        val items = parseCode(raw, "pair", setOf("sid", "origin", "session", "hash"))
+        verify(items["sid"] == invitationID && items["origin"] == origin, "WRONG_SITE")
+        return SasJoin.Pairing(items.getValue("session").from64(32), items.getValue("hash").from64(48))
     }
     companion object {
         fun parse(raw: String): Site {

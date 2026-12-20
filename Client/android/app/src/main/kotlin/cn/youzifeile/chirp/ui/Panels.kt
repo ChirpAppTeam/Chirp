@@ -56,7 +56,6 @@ internal fun String.groupedID() = chunked(8).joinToString(" ")
 internal fun localTime(epochSeconds: Long) = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
     .format(Date(epochSeconds * 1000))
 internal fun SignedIn.name(id: String) = profiles[id]?.name?.takeIf { it.isNotBlank() } ?: id.shortID()
-internal fun SignedIn.label(ref: DeviceRef) = friends.known(ref)?.label ?: name(ref.account)
 
 @Composable
 internal fun LobbyRoom.title() = if (usesDefaultTitle) stringResource(R.string.default_room) else name
@@ -118,7 +117,7 @@ internal fun SettingsPage(
 }
 
 @Composable
-internal fun ItemHeading(title: String, caption: String? = null) {
+internal fun ItemHeading(title: String, caption: String?) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
         if (!caption.isNullOrEmpty()) Detail(caption)
@@ -260,16 +259,16 @@ internal fun IdentityDetails(ref: DeviceRef) {
 }
 
 @Composable
-internal fun UserAvatar(state: MainState, id: String, size: Int = 42, speaking: Boolean = false) {
+internal fun UserAvatar(state: MainState, id: String, size: Int = 42) {
     val profile = state.signed?.profiles?.get(id)
-    Avatar(id, profile?.name ?: id.take(1), profile, state.images?.let { it::forDisplay }, size.dp, speaking)
+    Avatar(id, profile?.name ?: id.take(1), profile, state.images?.let { it::forDisplay }, size.dp)
 }
 
 internal val FormActionHeight = 54.dp
 
 @Composable
-internal fun WideButton(label: String, icon: Int, enabled: Boolean = true, danger: Boolean = false,
-                        modifier: Modifier = Modifier, click: () -> Unit) {
+internal fun WideButton(label: String, icon: Int, modifier: Modifier = Modifier,
+                        enabled: Boolean = true, danger: Boolean = false, click: () -> Unit) {
     Button(click, modifier.fillMaxWidth().heightIn(min = FormActionHeight), enabled = enabled,
         colors = if (danger) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error,
             contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors()) {
@@ -414,7 +413,7 @@ internal fun clockDuration(seconds: Long) = "%d:%02d".format(java.util.Locale.RO
 internal fun remainingTime(end: Long) = clockDuration(secondsUntil(end))
 
 @Composable
-internal fun SettingsToggle(title: String, checked: Boolean, enabled: Boolean = true, change: (Boolean) -> Unit) {
+internal fun SettingsToggle(title: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()

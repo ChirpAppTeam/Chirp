@@ -12,11 +12,33 @@ import cn.youzifeile.chirp.media.AudioPreset
 import cn.youzifeile.chirp.media.MIC_TEST_DURATION_MS
 import cn.youzifeile.chirp.media.MicrophoneTestPhase
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
+
+class MembershipSoundsTest {
+    @get:Rule val compose = createAndroidComposeRule<FeaturePreviewActivity>()
+
+    @Test fun onlyMembershipChangesAndPersistsAcrossRecreation() {
+        val app = compose.activity.application as ChirpApplication
+        val saved = runBlocking { app.settings.membershipSounds.first() }
+        val audio = runBlocking { app.settings.audioSettings() }
+        try {
+            compose.waitUntil(3000) { app.calls.membershipSounds.value == saved }
+            compose.onNodeWithText(compose.activity.getString(R.string.membership_sounds)).performScrollTo().performClick()
+            compose.waitUntil(3000) { app.calls.membershipSounds.value != saved }
+            compose.activityRule.scenario.recreate()
+            compose.waitForIdle()
+            assertEquals(!saved, runBlocking { app.settings.membershipSounds.first() })
+            assertEquals(audio, runBlocking { app.settings.audioSettings() })
+        } finally {
+            runBlocking { app.settings.saveMembershipSounds(saved) }
+        }
+    }
+}
 
 class AudioSettingsTest {
     @get:Rule(order = 0) val microphone: GrantPermissionRule = GrantPermissionRule.grant(Manifest.permission.RECORD_AUDIO)
@@ -138,5 +160,62 @@ class AudioSettingsTest {
         assertFalse(audio.state.value.reading.processing)
         assertFalse(audio.state.value.cleanupFailed)
         assertNull(audio.state.value.error)
+    }
+
+    @Test fun inAppVolumesZeroGuidanceResetAndWindowsDifferenceRemainReachableAndPersist() {
+        val app = compose.activity.application as ChirpApplication
+        val original = runBlocking { app.settings.audioVolumes() }
+        try {
+            compose.onNodeWithText(compose.activity.getString(R.string.audio_section_devices)).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(compose.activity.getString(R.string.audio_section_playback)).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(compose.activity.getString(R.string.audio_section_processing)).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(compose.activity.getString(R.string.audio_chain_note)).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(compose.activity.getString(R.string.audio_gain_ceiling_note)).performScrollTo().assertIsDisplayed()
+
+            compose.runOnUiThread {
+                app.calls.setInputVolume(0)
+                app.calls.setPlaybackVolume(0)
+            }
+            compose.onNodeWithText(compose.activity.getString(R.string.audio_mic_volume_zero)).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(compose.activity.getString(R.string.audio_test_playback_muted)).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(compose.activity.getString(R.string.audio_playback_volume_zero)).performScrollTo().assertIsDisplayed()
+
+            compose.runOnUiThread {
+                app.calls.setInputVolume(150)
+                app.calls.setPlaybackVolume(160)
+            }
+            compose.onNodeWithText(compose.activity.getString(R.string.audio_mic_volume_boost)).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(compose.activity.getString(R.string.audio_playback_volume_boost)).performScrollTo().assertIsDisplayed()
+
+            val saved = runBlocking {
+                withTimeout(3000) {
+                    var pair = app.settings.audioVolumes()
+                    while (pair != (150 to 160)) {
+                        delay(25)
+                        pair = app.settings.audioVolumes()
+                    }
+                    pair
+                }
+            }
+            assertEquals(150 to 160, saved)
+
+            val resetMic = compose.activity.getString(R.string.audio_reset_volume_desc,
+                compose.activity.getString(R.string.audio_mic_volume))
+            compose.onNodeWithContentDescription(resetMic).performScrollTo().assertIsEnabled().performClick()
+            compose.waitUntil(3000) { app.calls.audio.state.value.inputVolume == 100 }
+            compose.activityRule.scenario.recreate()
+            compose.waitForIdle()
+            assertEquals(100, app.calls.audio.state.value.inputVolume)
+            assertEquals(160, app.calls.audio.state.value.playbackVolume)
+        } finally {
+            runBlocking {
+                app.settings.saveInputVolume(original.first)
+                app.settings.savePlaybackVolume(original.second)
+            }
+            compose.runOnUiThread {
+                app.calls.setInputVolume(original.first)
+                app.calls.setPlaybackVolume(original.second)
+            }
+        }
     }
 }

@@ -51,6 +51,8 @@ internal static class RoomBehaviorChecks
         call["ready"] = false;
         call["mediaReady"] = false;
         call["previousGroup"] = "A";
+        call["playbackDeadline"] = 0L;
+        call["previousPlaybackDeadline"] = 9500L;
         call["group"] = "B";
         audio.Observe(9100, false, false, false);
         Check(CanOpen(9100) && !CanOpen(9500) && !new AudioReadiness().CanPrepareMic(call, 9100, false),
@@ -68,6 +70,12 @@ internal static class RoomBehaviorChecks
                  {"a":"b","b":"c","state":"incomplete"}]}}
             """)!;
         var security = room["security"]!;
+        room["authorizationDeadline"] = 2000L;
+        room["roundDeadline"] = 2000L;
+        security["deadline"] = 550L;
+        room["peers"]![0]!["verificationDeadline"] = 550L;
+        room["peers"]![2]!["verificationDeadline"] = 900L;
+        security["pairs"]![1]!["incompleteDeadline"] = 900L;
         foreach (bool replyFirst in new[] { true, false })
         {
             var mic = new CallMicrophone(1, "lobby", "b", true);
@@ -75,7 +83,7 @@ internal static class RoomBehaviorChecks
             view["muted"] = true;
             Check(mic.Observe(1, view) && mic.Waiting && !mic.On && !mic.Matches(2, view),
                 "the join choice must not count as capture or survive another login");
-            mic.Request("first");
+            mic.Request("first", 1);
             view["muted"] = false;
             if (replyFirst) mic.Acknowledge();
             else Check(mic.Observe(1, view), "rejected the current snapshot");
@@ -90,12 +98,12 @@ internal static class RoomBehaviorChecks
             view["muted"] = true;
             Check(!mic.Observe(1, view), "ignored forced mute during restoration");
             mic.Mute();
-            mic.Request("new");
+            mic.Request("new", 2);
             mic.Mute();
             mic.Acknowledge();
             view["muted"] = false;
             Check(mic.Observe(1, view) && !mic.Wanted, "late success reopened a cancelled mic");
-            mic.Request("new");
+            mic.Request("new", 3);
             view["group"] = "later";
             Check(!mic.Observe(1, view), "unmute request crossed a switch");
             mic.Mute();
@@ -127,6 +135,27 @@ internal static class RoomBehaviorChecks
         security["done"] = 3L;
         security["level"] = "verified";
         Check(View() is { Level: "verified", AllMine: true, Done: 3, Total: 3 }, "1/1 missing");
+        var firstPeer = room["peers"]![0]!;
+        firstPeer["audioDeadline"] = 450L;
+        firstPeer["mic"] = true;
+        firstPeer["listening"] = false;
+        Check(RoomSecurity.Controls(room, firstPeer, 449) == (true, false) &&
+            RoomSecurity.Controls(room, firstPeer, 450) == (null, null) && RoomSecurity.Read(room, 450).Done == 3,
+            "control evidence extended or confused with verification");
+        Check(RoomSecurity.Read(room, 550) is { Level: "pending", Done: 1, Total: 3 } &&
+            RoomSecurity.Read(room, 900) is { Level: "pending", Done: 0, Total: 3 }, "per-member evidence expiry");
+        var limited = room.DeepClone();
+        limited["security"]!["pairs"]![1]!["state"] = "incomplete";
+        limited["security"]!["done"] = 2L;
+        limited["security"]!["level"] = "limited";
+        Check(RoomSecurity.Read(limited, 550) is { Level: "limited", Done: 1 } &&
+            RoomSecurity.Read(limited, 900) is { Level: "pending", Done: 0 }, "remote negative evidence expiry");
+        limited["security"]!["myPending"] = new JsonArray("c");
+        limited["security"]!["pairs"]![2]!["state"] = "incomplete";
+        limited["security"]!["done"] = 1L;
+        Check(RoomSecurity.Read(limited, 900) is { Level: "limited", Done: 0 } && RoomSecurity.Read(limited, 900)
+            .With("c")?.Status == PairStatus.CheckDevice, "expired remote suppressed a local downgrade");
+        Console.WriteLine("PASS per-peer switch and pair deadlines, local and remote downgrade, no delayed green");
         Check(RoomSecurity.Read(room, 1000) is { Level: "pending", AllMine: false }, "expired permit retained green");
         foreach (var defect in new[] { "missing", "duplicate", "outsider", "wrongEntry", "self", "waiting", "falseGreen", "noPending", "wrongPending", "wrongCount", "noGroup", "unsafe" })
         {
@@ -159,10 +188,19 @@ internal static class RoomBehaviorChecks
         }
         Check(!Changed(), "change on first admission");
         room["group"] = "rotation";
+        Check(!Changed() && View() is { Level: "verified", Done: 3, Total: 3 } &&
+            RoomSecurity.Controls(room, firstPeer, 200) == (true, false), "continuous switch lost valid evidence");
+        // Exercise missing evidence independently of the group change.
         security["level"] = "pending";
         pairs[2]!["state"] = "pending";
         security["done"] = 2L;
-        Check(!Changed() && !Changed() && View().Level == "pending", "same roster rotation");
+        room["ready"] = false;
+        room["mediaReady"] = false;
+        Check(!Changed() && View() is { Level: "pending", Done: 2, Total: 3 },
+            "receive-only switch suppressed the current report projection");
+        room["ready"] = true;
+        room["mediaReady"] = true;
+        Check(!Changed() && !Changed() && View().Level == "pending", "missing report after permit recovery");
         security["rosterRevision"] = 4L;
         Check(Changed() && Changed() && history.AwaitingGrade, "changed roster lost during pending snapshots");
         room["group"] = "";

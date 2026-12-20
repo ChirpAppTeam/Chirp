@@ -282,6 +282,10 @@ impl Client {
     }
 }
 impl Room {
+    #[cfg(test)]
+    pub(crate) fn test_call(&mut self, op: u32, args: &[&[u8]]) -> Result<Vec<u8>> {
+        self.call(&crate::tests::site(), op, args)
+    }
     fn candidate(&mut self, id: &[u8]) -> Result<&mut Self> {
         self.require(fixed(id)?)?;
         Ok(self)
@@ -295,9 +299,14 @@ impl Room {
         f: impl FnOnce(&mut Room) -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
         let room = self.candidate(id)?;
+        let switching = room.switching();
         let result = f(room);
         if result.is_err() {
-            room.clear_candidate();
+            if switching {
+                room.retire();
+            } else {
+                room.clear_candidate();
+            }
         }
         result
     }
@@ -333,20 +342,22 @@ impl Room {
                 };
                 r.verify_ready(h, tags, boxes).map(|_| vec![])
             }),
-            (53, [round, rest @ ..]) => self.preparing(round, |r| {
-                let switching = r.switching();
-                let result = (|| {
-                    let [h, tags, grace] = rest else {
-                        return Err(INVALID);
-                    };
-                    r.activate(h, tags, u(grace)?).map(|_| vec![])
-                })();
-                // Once SWITCH_BEGIN records a decision, failure cannot
-                // grant the host a fallback to an obsolete round.
-                if result.is_err() && switching {
-                    r.retire();
+            (74, [round, rest @ ..]) => self.preparing(round, |r| {
+                if !rest.is_empty() {
+                    return Err(INVALID);
                 }
-                result
+                r.rotate_challenge()
+            }),
+            (75, [round, rest @ ..]) => self.preparing(round, |r| {
+                let [challenges, state] = rest else {
+                    return Err(INVALID);
+                };
+                r.rotate_report(challenges, fixed::<1>(state)?[0])
+            }),
+            (53 | 76, [round, rest @ ..]) => self.preparing(round, |r| match (op, rest) {
+                (53, [h, tags, grace]) => r.activate(h, tags, u(grace)?).map(|_| vec![]),
+                (76, [h, tags, grace, init]) => r.rotate_activate(h, tags, u(grace)?, init),
+                _ => Err(INVALID),
             }),
             (54, [round]) => {
                 self.candidate(round)?.clear_candidate();
@@ -380,7 +391,7 @@ pub struct ChirpMLSContext(Mutex<Client>);
 impl ChirpMLSContext {
     fn call(&self, op: u32, args: &[&[u8]]) -> Result<Vec<u8>> {
         let mut client = self.0.lock().map_err(|_| STATE)?;
-        if !matches!(op, 41..=44 | 46..=63 | 68 | 71 | 72) {
+        if !matches!(op, 41..=44 | 46..=63 | 68 | 71 | 72 | 74..=76) {
             return client.call(op, args);
         }
         // Never hold the client lock while waiting for the room or doing
@@ -756,6 +767,83 @@ fn pending_room_work_does_not_serialize_permits_chat_or_frames() {
     assert!(ctx.call(60, &[&next, &digest, &[], &empty]).is_err());
     assert!(ctx.call(57, &[b"still active"]).is_ok());
     assert!(tx.permitted());
+    let next = [5; 32];
+    let target = array(["rotate".into(), b(old), 2.into()]);
+    ctx.call(63, &[&next, &roster, &target]).unwrap();
+    let digest = build(&next, &ctx.call(50, &[&next, &me]).unwrap());
+    ctx.call(70, &[&next, &[0; 2]]).unwrap();
+    ctx.call(71, &[&next]).unwrap();
+    let pending = |op, args: &[&[u8]]| {
+        std::thread::scope(|scope| {
+            let guard = room.lock().unwrap();
+            let owners = Arc::strong_count(&room);
+            let operation = scope.spawn(|| ctx.call(op, args));
+            let until = Instant::now() + Duration::from_secs(3);
+            while Arc::strong_count(&room) == owners {
+                assert!(Instant::now() < until && !operation.is_finished());
+                std::thread::yield_now();
+            }
+            let (done, wait) = std::sync::mpsc::channel();
+            let ctx = &ctx;
+            scope.spawn(move || {
+                ctx.call(66, &[]).unwrap();
+                ctx.call(67, &[&60000u64.to_be_bytes()]).unwrap();
+                let v = decode(&ctx.call(64, &[&old, &[4]]).unwrap()).unwrap();
+                let ticket = bytes(&fields::<3>(&v).unwrap()[0]).unwrap();
+                ctx.call(
+                    65,
+                    &[
+                        &old,
+                        ticket,
+                        &3000u64.to_be_bytes(),
+                        &1000u64.to_be_bytes(),
+                        &array([]),
+                        &array([]),
+                    ],
+                )
+                .unwrap();
+                done.send(()).unwrap();
+            });
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            tx.process_for_round(&[248], &mut [0; 31], Some(&old))
+                .unwrap();
+            drop(guard);
+            operation.join().unwrap().unwrap()
+        })
+    };
+    let q = pending(74, &[&next]);
+    assert_eq!(q.len(), 32);
+    ctx.call(60, &[&next, &digest, &[], &empty]).unwrap();
+    ctx.call(72, &[&next]).unwrap();
+    assert!(ctx.call(68, &[&next]).is_err());
+    assert_eq!(pending(75, &[&next, &array([b(&q)]), &[4]]), empty);
+    ctx.call(68, &[&next]).unwrap();
+    let init = array([
+        b(me),
+        b(q),
+        V::Array(vec![]),
+        V::Array(vec![3000.into(), 1000.into()]),
+        200.into(),
+        100.into(),
+        10.into(),
+        3000.into(),
+        1.into(),
+    ]);
+    let args: &[&[u8]] = &[&next, &digest, &[], &0u64.to_be_bytes(), &init];
+    assert_eq!(
+        pending(76, args),
+        array([2900.into(), 0.into(), V::Array(vec![])])
+    );
+    assert!(ctx.call(76, args).is_err());
+    assert!(ctx.call(53, &args[..4]).is_err());
+    assert!(
+        tx.process_for_round(&[248], &mut [0; 31], Some(&old))
+            .is_err()
+    );
+    assert!(
+        tx.process_for_round(&[248], &mut [0; 31], Some(&next))
+            .is_ok()
+    );
     let (_, receipt) = tx.process(&[248, 1], &mut [0; 32]).unwrap();
     ctx.call(44, &[&[9; 32]]).unwrap();
     assert!(tx.valid(receipt));

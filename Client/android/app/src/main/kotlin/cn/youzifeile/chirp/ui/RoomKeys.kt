@@ -62,9 +62,7 @@ internal fun CallInformation(room: LobbyRoom, call: CallState, state: MainState,
 }
 
 @Composable
-internal fun KeyStatusPanel(call: CallState) {
-    val schedule = call.keys
-    val sample = schedule?.sample
+private fun rotationTime(sample: Rotation?): Long {
     var now by remember(sample) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(sample) {
         if (sample == null) return@LaunchedEffect
@@ -73,15 +71,34 @@ internal fun KeyStatusPanel(call: CallState) {
             now = SystemClock.elapsedRealtime()
         }
     }
+    return now
+}
+
+private val CallState.visibleSchedule get() = keys?.takeIf {
+    if (it.previous) switchingKeys else dataReady && !recoveringVoice &&
+        (!held || it.mode == ScheduleMode.Confirmed)
+}
+
+@Composable
+internal fun RotationRing(call: CallState) {
+    val schedule = call.visibleSchedule ?: return
+    val now = rotationTime(schedule.sample)
+    val fraction = schedule.ringFraction(now, call.members.size) ?: return
+    CircularProgressIndicator({ fraction }, Modifier.size(30.dp).clearAndSetSemantics {},
+        strokeWidth = 2.dp, trackColor = MaterialTheme.colorScheme.outlineVariant)
+}
+
+@Composable
+internal fun KeyStatusPanel(call: CallState) {
+    val schedule = call.visibleSchedule
+    val sample = schedule?.sample
+    val now = rotationTime(sample)
     if (schedule == null || sample == null || sample.remainingSeconds(now, call.members.size) == null) {
         val detail = when {
-            !call.chatVisible && call.waiting.any { it.id == call.entryID && it.status == WaitingStatus.verification } ->
-                R.string.keys_verification
             !call.chatVisible && call.phase in setOf(CallPhase.Joining, CallPhase.Securing) -> R.string.keys_establishing
             else -> R.string.keys_unavailable
         }
         val status = when (detail) {
-            R.string.keys_verification -> R.string.keys_waiting_members
             R.string.keys_establishing -> R.string.keys_connecting
             else -> R.string.keys_not_current
         }
@@ -93,14 +110,21 @@ internal fun KeyStatusPanel(call: CallState) {
         val seconds = schedule.countdown(now)
         KeyBanner(stringResource(if (schedule.previous) R.string.keys_previous else R.string.keys_current),
             pluralStringResource(R.plurals.round_members, sample.members, sample.number, sample.members)) {
-            Text(when {
-                seconds == null -> stringResource(R.string.switching_keys)
-                seconds == 0L -> stringResource(R.string.keys_waiting)
-                else -> stringResource(R.string.keys_estimate, seconds)
-            }, style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                schedule.ringFraction(now, call.members.size)?.let { fraction ->
+                    CircularProgressIndicator({ fraction }, Modifier.size(36.dp).clearAndSetSemantics {},
+                        strokeWidth = 4.dp, trackColor = MaterialTheme.colorScheme.outlineVariant)
+                }
+                Text(when {
+                    seconds == null -> stringResource(R.string.switching_keys)
+                    seconds == 0L -> stringResource(R.string.keys_waiting)
+                    else -> stringResource(R.string.keys_estimate, seconds)
+                }, style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"))
+            }
             Detail(pluralStringResource(R.plurals.keys_interval, (sample.interval / 1000).toInt(), sample.interval / 1000))
         }
-        if (sample.candidate != null || schedule.mode != ScheduleMode.Confirmed) ReportProgress(schedule)
+        if (sample.kind == RoundKind.add) Detail(stringResource(R.string.someone_joining))
+        else if (sample.candidate != null || schedule.mode != ScheduleMode.Confirmed) ReportProgress(schedule)
         val reason = stringResource(when (sample.reason) {
             "members_changed" -> R.string.member_change
             "scheduled_rotation" -> R.string.scheduled_rotation
@@ -142,7 +166,7 @@ private fun ReportProgress(schedule: KeySchedule) {
     val sample = schedule.sample
     val progress = schedule.progress
     Text(stringResource(when (progress) {
-        KeyProgress.Preparing -> if (sample.kind == RoundKind.add) R.string.preparing_member else R.string.keys_preparing
+        KeyProgress.Preparing -> R.string.keys_preparing
         KeyProgress.Ready -> R.string.keys_ready
         KeyProgress.Confirming -> R.string.keys_confirming
         KeyProgress.Waiting -> R.string.keys_confirmed

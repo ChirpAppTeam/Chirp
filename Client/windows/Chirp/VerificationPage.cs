@@ -60,7 +60,8 @@ public sealed partial class MainPage
         $"{Entry}|{RoomSecurity.Active(call)}|{securityView.Level}|{securityView.Total}|{exchange != null}|{exchange?.Resume != null}|" +
         string.Join('|', incoming.Select(i => i.Str("id"))) + "|" +
         string.Join('|', call.Rows("peers").Select(p => $"{p.Str("id")}:{p.Str("verification")}:{p.Str("trust")}:{p.Str("name")}:{IdentityDirectory.PrivateLabel(p)}")) +
-        "|" + call?["security"]?.ToJsonString();
+        "|" + string.Join('|', securityView.Mine.Concat(securityView.Others).Select(p =>
+            $"{p.First.Str("id")}/{p.Second.Str("id")}/{p.Status}"));
 
     private bool Resumable(JsonNode peer) => exchange is { Resume: not null, Binding: { } row } flow &&
         !flow.Invalid && flow.Until > AudioService.Now && row.Str("peerEntry") == peer.Str("id") &&

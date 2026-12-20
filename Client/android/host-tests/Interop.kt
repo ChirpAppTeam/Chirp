@@ -17,9 +17,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 
-private object FrameProbe {
-    external fun apply(handle: Long, tx: Boolean, bytes: ByteArray): ByteArray?
+internal object HostFrameProbe {
     external fun reference(handle: Long, tx: Boolean, acquire: Boolean): Boolean
+    external fun duringReceipt(handle: Long, bytes: ByteArray, task: Runnable): ByteArray?
 }
 
 private fun detachedCallbacks(left: NativeVoice, right: NativeVoice, entry: String, round: String, opus: ByteArray) {
@@ -32,15 +32,15 @@ private fun detachedCallbacks(left: NativeVoice, right: NativeVoice, entry: Stri
             val packet = checkNotNull(FrameProbe.apply(tx, true, opus))
             val last = checkNotNull(FrameProbe.apply(tx, true, opus))
             check(FrameProbe.apply(rx, false, packet).contentEquals(opus))
-            check(FrameProbe.reference(tx, true, true) && FrameProbe.reference(rx, false, true))
+            check(HostFrameProbe.reference(tx, true, true) && HostFrameProbe.reference(rx, false, true))
             try {
                 sender.close()
                 receiver.close()
                 check(FrameProbe.apply(tx, true, opus) == null && FrameProbe.apply(rx, false, last) == null)
                 check(sender.sample() == null && receiver.sample() == null)
             } finally {
-                check(FrameProbe.reference(tx, true, false))
-                check(FrameProbe.reference(rx, false, false))
+                check(HostFrameProbe.reference(tx, true, false))
+                check(HostFrameProbe.reference(rx, false, false))
             }
         }
     }
@@ -49,15 +49,63 @@ private fun detachedCallbacks(left: NativeVoice, right: NativeVoice, entry: Stri
     println("PASS retained WebRTC references refuse late Tx and Rx after detach")
 }
 
-private class Memory : Records {
+internal class Memory : Records {
+    @Volatile var fault: PinFault? = null
     private val data = mutableMapOf<String, ByteArray>()
     override suspend fun get(key: String) = data[key]?.copyOf()
     override suspend fun set(key: String, value: ByteArray?) {
+        if (key.startsWith("trust/")) fault?.let {
+            fault = null
+            it.blockWrite()
+        }
         if (value == null) data.remove(key) else data[key] = value.copyOf()
     }
 }
 
 private fun elapsed() = System.nanoTime() / 1_000_000
+
+private suspend fun warningFrames(
+    left: NativeVoice, right: NativeVoice, a: GroupSession, b: GroupSession, tx: Long, rx: Long,
+) {
+    val silence = "f8fffe".hexToByteArray()
+    val dropped = "f80102".hexToByteArray()
+    fun send() = FrameProbe.apply(tx, true, silence)
+    fun receive(packet: ByteArray) = FrameProbe.apply(rx, false, packet).contentEquals(silence)
+    // Even a close/reopen completed entirely inside one callback invalidates its receipt.
+    check(HostFrameProbe.duringReceipt(tx, dropped) {
+        right.intent(false, true)
+        right.intent(true, true)
+    } == null)
+    var until = 0L
+    check(HostFrameProbe.duringReceipt(tx, dropped) {
+        until = elapsed() + 300
+        right.intent(true, true, until)
+    } == null && until != 0L)
+    check(send() == null)
+    left.intent(true, true)
+    var back = 0L
+    var listen = 0L
+    left.bind(a.place.entry, checkNotNull(a.active)) { back = it }.use {
+        right.bind(a.place.entry, null) { listen = it }.use {
+            val wire = checkNotNull(FrameProbe.apply(back, true, silence))
+            check(FrameProbe.apply(listen, false, wire).contentEquals(silence))
+        }
+    }
+    // No Java timeout task. A fresh JNI callback must observe the absolute deadline.
+    check(a.permitted && b.permitted && send() == null)
+    delay((until - elapsed()).coerceAtLeast(0))
+    val fresh = checkNotNull(send())
+    val after = elapsed() - (until - 300)
+    check(after >= 300 && receive(fresh))
+    right.intent(true, true, elapsed() + 300)
+    right.intent(false, true)
+    right.intent(false, true, 0)
+    check(send() == null)
+    right.intent(true, false)
+    left.intent(false, true)
+    check(receive(checkNotNull(send())))
+    println("PASS JNI in-flight receipt, Rx during pause, manual mute, timeout first frame +$after ms")
+}
 
 private suspend fun until(ok: () -> Boolean) = withTimeout(15_000) {
     while (!ok()) delay(20)
@@ -65,9 +113,29 @@ private suspend fun until(ok: () -> Boolean) = withTimeout(15_000) {
 
 /** JVM-only interop test. Trust exactly the ephemeral HTTPS certificate of the child process. */
 fun main(args: Array<String>) = runBlocking {
-    checkIdentityVector(vector("v6.cbor"))
-    println("PASS Go certificate, revocation and backup vectors through JNI")
-    val process = ProcessBuilder(args.single()).redirectError(ProcessBuilder.Redirect.INHERIT).start()
+    if (args.singleOrNull() == "--reports-only") {
+        checkIdentityVector(vector("v6.cbor"))
+        println("PASS JNI Go identity vectors including both room intents")
+        checkReportAbi()
+        return@runBlocking
+    }
+    val profileOnly = args.size == 2 && args[1] == "--profile-only"
+    val directoryOnly = args.size == 2 && args[1] == "--directory-only"
+    val trustOnly = args.size == 2 && args[1] == "--trust-only"
+    val windows = args.drop(2).takeIf { args.getOrNull(1) == "--windows-peer" && it.isNotEmpty() }
+    require(args.size == 1 || profileOnly || directoryOnly || trustOnly || windows != null)
+    if (!profileOnly) {
+        checkIdentityVector(vector("v6.cbor"))
+        println("PASS Go certificate, revocation and backup vectors through JNI")
+    }
+    if (!profileOnly && !trustOnly && !directoryOnly && windows == null) checkReportAbi()
+    if (directoryOnly) runGateway(args.first(), profileOnly = false, directoryOnly = true, singleAccount = true)
+    runGateway(args.first(), profileOnly, directoryOnly, trustOnly = trustOnly, windows = windows)
+}
+
+private suspend fun runGateway(binary: String, profileOnly: Boolean, directoryOnly: Boolean,
+                               singleAccount: Boolean = false, trustOnly: Boolean = false, windows: List<String>? = null) {
+    val process = ProcessBuilder(binary).redirectError(ProcessBuilder.Redirect.INHERIT).start()
     val input = process.inputStream.bufferedReader()
     val output = process.outputStream.bufferedWriter()
     try {
@@ -82,49 +150,91 @@ fun main(args: Array<String>) = runBlocking {
             .trustManagers.single() as X509TrustManager
         val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
         var denied = false
+        var profiles = 0
         val http = ChirpHttp(OkHttpClient.Builder().sslSocketFactory(tls.socketFactory, trust)) { operation ->
             { error, status ->
+                if (operation == "/session/profile" && status == 200 && error == null) profiles++
                 if (operation == "/me" && status == 403 && error is ChirpException) denied = true
             }
         }
         try {
-            withTimeout(210_000) {
+            withTimeout(if (System.getenv("CHIRP_TEST_ROTATION") == "1") 280_000 else 210_000) {
                 http.connect(site, 0).use { api ->
-                    check(api.isOpen && api.onlineExpiry > nowSeconds())
-                    check(runCatching { api.post("/me") }.exceptionOrNull().let { it is ChirpException && it.status == 403 })
+                    check(profiles == 1 && api.isOpen && api.onlineExpiry > nowSeconds())
+                    check(runCatching { api.post("/me") }.exceptionOrNull().let {
+                        it is ChirpException && it.status == 403 && it.code == "DENIED"
+                    })
                     check(denied)
-                    println("PASS discovery, TLS exporter, HTTP/2 and unauthenticated denial")
-                    val password = randomBytes(32)
+                    println("PASS discovery, TLS exporter, HTTP/2 profile and unauthenticated denial")
+                    if (profileOnly) {
+                        http.connect(site, api.generation).use { second ->
+                            check(profiles == 2 && second.isOpen && api.isOpen)
+                            check(second.request("/me", Cbor.encode(fields())) == Reply(403, "DENIED"))
+                        }
+                        println("PASS independent profile on a second tunnel before registration")
+                        return@withTimeout
+                    }
+                    val password = generateRecoveryPassword()
+                    check(isGeneratedPasswordBytes(password))
                     val enrollment = Enrollment.register(api.core, "Nimbus", password)
                     val file = checkNotNull(enrollment.backup)
                     enrollment.readBack(api.core, file.copyOf(), password)
                     check(enrollment.checked)
                     val device = enrollment.device
+                    val pendingSlot = IdentitySlot(device.account, device.id, device.ref.fingerprint,
+                        device.application, pending = true, name = "Nimbus")
+                    rejects("APPLICATION_NOT_RECEIVED") { api.checkApplication(pendingSlot) }
                     val receipt = api.application(device, submit = true)
                     check(receipt.state == "pending" && api.application(device, submit = true) == receipt)
+                    check(api.checkApplication(pendingSlot) == receipt)
                     output.write(receipt.id + " " + receipt.fingerprint + "\n")
                     output.flush()
                     check(input.readLine() == "approved")
+                    check(api.checkApplication(pendingSlot).state == "approved")
                     val login = api.login(device, clockCheck = {})
                     check(login.admin && login.name == "Nimbus")
                     device.application = null
-                    println("PASS v2 backup, idempotent application, activation and login")
-                    val pins = Pins(Memory())
+                    println("PASS v2 20-char backup, checkApplication, idempotent application, activation and login")
+                    if (directoryOnly) {
+                        try { directoryInterop(http, api, device, singleAccount) }
+                        finally {
+                            login.continuity.fill(0)
+                            enrollment.close()
+                            password.fill(0)
+                        }
+                        return@withTimeout
+                    }
+                    val history = Memory()
+                    val pins = Pins(history)
                     pins.remember(site, api.generation)
-                    val authority = Authority(api, pins, ::elapsed)
-                    val known = authority.refresh(device.ref)
-                    check(known.match(device.ref) != null)
-                    val sync = FriendSync(api, device, pins)
-                    sync.refresh { check(it.entries.isEmpty()) }
+                    val switching = SwitchGate(api)
+                    val first = ActiveAccount(if (trustOnly || windows != null) api else switching, device, login, pins, ::elapsed) { _, _ -> }
+                    check(first.load().ref == device.ref)
+                    check(first.snapshot().friends.entries.isEmpty())
                     check(api.lobby(device.account).rooms.any { it.id == "friends" })
                     val admin = Administration(api, ::elapsed)
                     admin.confirm(admin.prepare(AdminAction.Registration(true)))
                     check(admin.read().open)
-                    println("PASS signed status, fresh friend list, lobby and admin intent")
-                    adminChanges(api, device, login, pins)
+                    println("PASS signed status, fresh trust store, lobby and admin intent")
+                    if (windows != null) {
+                        try {
+                            windowsSas(windows, der, first, admin, ::elapsed,
+                                rotation = System.getenv("CHIRP_TEST_ROTATION") == "1")
+                        }
+                        finally {
+                            admin.close()
+                            first.retire(retainDevice = false)
+                            enrollment.close()
+                            password.fill(0)
+                        }
+                        return@withTimeout
+                    }
+                    if (!trustOnly) adminChanges(api, device, login, pins)
                     http.connect(site, 1).use { second ->
-                        val bob = Enrollment.register(second.core, "Admin", password)
-                        bob.readBack(second.core, checkNotNull(bob.backup), password)
+                        // Recovery must remain compatible with arbitrary protocol-valid passphrases (spaces & Unicode).
+                        val legacyPassword = "  Legacy 恢复口令 with spaces & 2026!  ".utf8()
+                        val bob = Enrollment.register(second.core, "Admin", legacyPassword)
+                        bob.readBack(second.core, checkNotNull(bob.backup), legacyPassword)
                         val other = bob.device
                         val form = checkNotNull(other.application)
                         val rejected = runCatching { second.application(other, submit = true) }.exceptionOrNull()
@@ -139,73 +249,99 @@ fun main(args: Array<String>) = runBlocking {
                         other.application = null
                         val bPins = Pins(Memory())
                         bPins.remember(site, second.generation)
-                        val bAuthority = Authority(second, bPins, ::elapsed)
-                        val bSync = FriendSync(second, other, bPins)
+                        val peer = ActiveAccount(second, other, otherLogin, bPins, ::elapsed) { _, _ -> }
                         val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
-                        val firstTrust = authority.refresh(device.ref)
-                        val secondTrust = bAuthority.refresh(other.ref)
-                        val a = GroupSession(api, api.reserve(api.preflight("friends", "")), device,
-                            RoomTrust(site, firstTrust, FriendList(), ::elapsed), ::elapsed, this, dispatcher)
+                        first.refreshTrust()
+                        peer.load()
+                        if (trustOnly) {
+                            try {
+                                trustInterop(http, first, peer, bPins, checkNotNull(bob.backup), legacyPassword)
+                            } finally {
+                                first.retire(retainDevice = false)
+                                peer.retire(retainDevice = false)
+                                bob.close()
+                                enrollment.close()
+                                password.fill(0)
+                                legacyPassword.fill(0)
+                                admin.close()
+                            }
+                            return@withTimeout
+                        }
+                        val leftProbe = RotationProbe(switching)
+                        val a = GroupSession(leftProbe, api.reserve(api.preflight("friends", "")), device,
+                            first.trust(), ::elapsed, this, dispatcher)
+                        first.roomDevices = a::protectedDevices
+                        first.trustChanged = a::updateTrust
                         val received = mutableListOf<String>()
                         a.failed = { it.printStackTrace() }
                         a.received = { peer, file, data -> check(!file && peer.device == other.id); received.add(data.textUtf8()) }
                         a.localAudio = { RoomAudioStatus(false, true) }
                         a.start()
                         until { a.permitted }
+                        check(a.security.level == SecurityLevel.Solo && a.security.total == 0)
                         a.signalRejected(400)
                         a.signalExchange(early = true, leaving = false)
                         val solo = checkNotNull(a.audience)
                         val soloRound = a.active
-                        val b = GroupSession(second, second.reserve(second.preflight("friends", "")), other,
-                            RoomTrust(site, secondTrust, FriendList(), ::elapsed), ::elapsed, this, dispatcher)
+                        val gate = AdmissionGate(second)
+                        val rightProbe = RotationProbe(gate)
+                        val b = GroupSession(rightProbe, second.reserve(second.preflight("friends", "")), other,
+                            peer.trust(), ::elapsed, this, dispatcher)
                         b.failed = { it.printStackTrace() }
                         b.localAudio = { RoomAudioStatus(true, true) }
+                        peer.roomDevices = b::protectedDevices
+                        peer.trustChanged = b::updateTrust
                         b.start()
-                        until { a.targets.isNotEmpty() && b.targets.isNotEmpty() }
+                        until { a.requests.isNotEmpty() && b.requests.isNotEmpty() }
                         check(a.permitted && a.active == soloRound && a.audience == solo && !b.permitted && b.audience == null)
+                        check(a.security.level == SecurityLevel.Solo && b.security == RoomSecurity.Connecting)
+                        check(a.verification(b.place.entry) == null && b.verification(a.place.entry) == null)
                         b.signalRejected(403)
+                        check(first.snapshot().friends.entries.isEmpty() && peer.snapshot().friends.entries.isEmpty())
+                        gate.proceed()
+                        until { a.awaitingSwitch && switching.delayed.isCompleted && b.permitted }
+                        check(!a.permitted && a.active == soloRound && a.audience == solo)
+                        check(a.security == RoomSecurity.Pending)
+                        check(runCatching { a.send(solo, "suspended".utf8()) }.isFailure)
+                        check(switching.attempts == 2)
+                        switching.release.complete(Unit)
+                        until { switching.replayed.isCompleted }
+                        switching.checkFailure()
+                        check(a.active != soloRound && !a.permitted && a.lease == null)
+                        check(a.security.level == SecurityLevel.Limited && a.security.mine.single().status == PairStatus.CheckDevice)
+                        println("PASS ordered security before first permit, no candidate projection")
+                        switching.grant.complete(Unit)
+                        println("PASS failed sync blocks publication and a switched round cannot borrow a permit")
+                        println("PASS lost accept, busy retry, empty state, ROUND_REPLACED suspends until ordered switch, duplicate ignored")
                         println("PASS signal rejects malformed offer and waiting peer")
-                        val at = a.targets.single()
-                        val bt = b.targets.single()
-                        check(at.target == PeerTarget.parse(site, other.ref.code(site)) && bt.peer == device.ref)
-                        println("PASS singleton permit and waiting-room isolation")
-                        val invite = DevicePairing.friend(api, device, at.target, authority, ::elapsed)
-                        val invitation = second.lobby(other.account).invitations.single()
-                        val accepted = DevicePairing.friend(second, other, PeerTarget.from(invitation), bAuthority, ::elapsed)
-                        val aCode = async { invite.compare() }
-                        val code = accepted.compare()
-                        check(aCode.await() == code)
-                        val aResult = async { invite.confirm(code, { a.requireSave(at, invite.session) }, { error("unexpected") }, {}) }
-                        val bResult = accepted.confirm(code, { b.requireSave(bt, accepted.session) }, { error("unexpected") }, {})
-                        check((aResult.await() as SasResult.Trusted).peer == other.ref)
-                        check((bResult as SasResult.Trusted).peer == device.ref)
-                        invite.close()
-                        accepted.close()
-                        var aFriends = FriendList()
-                        var bFriends = FriendList()
-                        sync.update(edit = { it.adding(Friend(other.ref, "Cumulus")) }) { aFriends = it }
-                        bSync.update(edit = { it.adding(Friend(device.ref, "Nimbus")) }) { bFriends = it }
-                        sync.refresh { check(it == aFriends && it.known(other.ref) != null) }
-                        bSync.refresh { check(it == bFriends && it.known(device.ref) != null) }
-                        friendUpdateFailure(api, device, login, pins, aFriends.entries.single())
-                        a.updateTrust(RoomTrust(site, firstTrust, aFriends, ::elapsed))
-                        b.updateTrust(RoomTrust(site, secondTrust, bFriends, ::elapsed))
-                        a.saved(at, invite.session)
-                        delay(100)
-                        check(!b.permitted && a.audience == solo)
-                        b.saved(bt, accepted.session)
-                        println("PASS two-party SAS and encrypted friend sync")
                         until { a.permitted && b.permitted && a.activeMembers.size == 2 && b.active == a.active }
+                        val at = checkNotNull(a.verification(b.place.entry))
+                        val bt = checkNotNull(b.verification(a.place.entry))
+                        check(at.peer == other.ref && bt.peer == device.ref)
+                        println("PASS singleton permit and waiting-room isolation")
+                        check(first.snapshot().friends.entries.isEmpty() && peer.snapshot().friends.entries.isEmpty())
+                        check(first.trust().pinned(a.activeMembers.single { it.device == other.id })?.ref == other.ref)
+                        check(peer.trust().pinned(b.activeMembers.single { it.device == device.id })?.ref == device.ref)
+                        checkVoice(a, b)
+                        checkVoice(b, a)
+                        println("PASS two unverified members, persisted pins and bidirectional encrypted voice without SAS")
                         val shared = checkNotNull(a.audience)
                         check(shared == b.audience && shared != solo && soloRound != a.active)
                         check(runCatching { a.send(solo, "stale".utf8()) }.isFailure)
+                        val reply = mutableListOf<String>()
+                        b.received = { sender, file, data -> check(!file && sender.device == device.id); reply.add(data.textUtf8()) }
+                        a.send(shared, "hello".utf8())
+                        until { reply.singleOrNull() == "hello" }
                         b.send(shared, "你好，Chirp".utf8())
                         until { received.isNotEmpty() }
                         check(received.single() == "你好，Chirp")
                         until { a.memberAudio[b.place.entry]?.microphone == true && b.memberAudio[a.place.entry]?.listening == true }
                         println("PASS ordered add, audience guard, encrypted chat and audio reports")
                         files(a, b, shared, admin)
-                        transferQueue(a, b, shared)
+                        transferQueue(b, a, shared)
+                        check(first.snapshot().friends.entries.isEmpty() && peer.snapshot().friends.entries.isEmpty())
+                        println("PASS two strangers exchange text and files in both directions")
+                        exerciseInvitations(first, a, peer, b, ::elapsed)
                         NativeVoice(a.core).use { left ->
                             NativeVoice(b.core).use { right ->
                                 var tx = 0L
@@ -240,24 +376,70 @@ fun main(args: Array<String>) = runBlocking {
                                         check(listener.timing(0) == null)
                                         check(open(checkNotNull(seal())).contentEquals(opus) && listener.timing(5) == null)
                                         println("PASS voice ABI, capture round, receipt, mute, replay and TOC integrity")
+                                        warningFrames(left, right, a, b, tx, rx)
                                         if (System.getenv("CHIRP_TEST_ROTATION") == "1") {
-                                            val base = a.active
+                                            val base = checkNotNull(a.active)
+                                            val x = RotationTrial(a, RotationTrial.Fault.LateOK, ::elapsed)
+                                            val y = RotationTrial(b, RotationTrial.Fault.LateReplacement, ::elapsed)
+                                            leftProbe.trial = x
+                                            rightProbe.trial = y
+                                            a.changed = x::observe
+                                            // A confirmed synthetic source is being handed off.
+                                            // No PCM, new encoder or user gesture is assumed.
+                                            val capture = MicrophoneRequest()
+                                            capture.update(true, base, true)
+                                            check(capture.confirm(checkNotNull(capture.current)))
+                                            right.intent(true, true)
+                                            var handoffReports = 0
+                                            b.localAudio = {
+                                                if (capture.handingOff) handoffReports++
+                                                RoomAudioStatus.confirmed(true, off = false, on = true,
+                                                    capturing = capture.confirmed, handingOff = capture.handingOff)
+                                            }
+                                            b.changed = {
+                                                y.observe()
+                                                if (b.active != base && capture.current?.round == base) {
+                                                    right.intent(false, true)
+                                                    capture.update(true, b.active, b.permitted, b.continuousFrom)
+                                                    check(capture.handingOff && !capture.confirmed)
+                                                }
+                                            }
+                                            a.afterRotationInstall = { x.installs++ }
+                                            b.afterRotationInstall = {
+                                                // A real JNI encrypt callback between 76 and the
+                                                // first security projection. Still bound to base.
+                                                check(b.active == base && seal() == null)
+                                                y.installs++
+                                            }
                                             var refresh = elapsed() + 18_000
                                             withTimeout(73_000) {
                                                 while (a.active == base || !a.permitted || !b.permitted || b.active != a.active) {
                                                     delay(500)
                                                     if (elapsed() >= refresh) {
                                                         refresh = elapsed() + 18_000
-                                                        a.updateTrust(RoomTrust(site, authority.refresh(device.ref), aFriends, ::elapsed))
-                                                        b.updateTrust(RoomTrust(site, bAuthority.refresh(other.ref), bFriends, ::elapsed))
+                                                        first.refreshTrust()
+                                                        peer.refreshTrust()
+                                                        a.updateTrust(first.trust())
+                                                        b.updateTrust(peer.trust())
                                                     }
                                                 }
                                             }
+                                            until { handoffReports > 0 }
                                             check(a.audience == shared && seal() == null)
                                             right.bind(b.place.entry, checkNotNull(a.active)) { tx = it }.use {
+                                                check(seal() == null && handoffReports > 0)
+                                                check(capture.confirm(checkNotNull(capture.current)))
+                                                right.intent(true, true)
                                                 check(open(checkNotNull(seal())).contentEquals(opus))
                                             }
-                                            println("PASS scheduled rotation and stale capture refusal")
+                                            until { x.starts.size >= 5 && y.starts.size >= 5 && y.lateReply }
+                                            x.verifyContinuous(SecurityLevel.Limited, mapOf(b.place.entry to RoomAudioStatus(true, true)))
+                                            y.verifyContinuous(SecurityLevel.Limited, mapOf(a.place.entry to RoomAudioStatus(false, true)))
+                                            leftProbe.trial = null
+                                            rightProbe.trial = null
+                                            a.changed = {}
+                                            b.changed = {}
+                                            println("PASS scheduled pair, late accept and old 200/409, frozen retry, pre-release stale capture refused")
                                         }
                                         b.signalExchange(early = false, leaving = true)
                                         if (System.getenv("CHIRP_TEST_ROTATION") != "1") check(seal() == null)
@@ -270,11 +452,22 @@ fun main(args: Array<String>) = runBlocking {
                         check(a.withdraw() == ReleasedPlace.admission)
                         check(api.leaveRoom(a.place) == ReleasedPlace.absent)
                         println("PASS withdrawal, rebuild and idempotent release")
-                        multiParty(http, admin, password, ::elapsed, api, device, login, pins,
-                            second, other, otherLogin, bPins)
+                        first.retire(retainDevice = true)
+                        peer.retire(retainDevice = true)
+                        val thirdRef = multiParty(http, admin, password, ::elapsed, api, device, login, pins,
+                            second, other, otherLogin, bPins, history)
+                        // MultiParty owns its own monitored accounts for a full rotation.
+                        // Reload signed directories instead of reviving the idle pair's expired grants.
+                        val owner = ActiveAccount(api, device, login, pins, ::elapsed) { _, _ -> }
+                        val partner = ActiveAccount(second, other, otherLogin, bPins, ::elapsed) { _, _ -> }
+                        owner.load()
+                        partner.load()
+                        val bAuthority = partner.authority
+                        check(partner.snapshot().friends.known(device.ref) != null)
+                        roomFailures(owner)
                         http.connect(site, 1).use { third ->
                             cancelledPairing(third, second, other, bAuthority)
-                            val request = DevicePairing.request(third, ::elapsed)
+                            val request = DevicePairing.request(third, ::elapsed) { check(it.root == other.ref.root) }
                             val grant = DevicePairing.authorize(second, other, checkNotNull(request.qr), bAuthority, ::elapsed)
                             val pending = async { request.compare() }
                             val sas = grant.compare()
@@ -290,11 +483,16 @@ fun main(args: Array<String>) = runBlocking {
                             grant.close()
                             val row = second.devices(other.account).single { it.id == paired.id }
                             second.revoke(other, row, bAuthority)
-                            check(bAuthority.refresh(other.ref).match(paired.ref) == null)
+                            partner.refreshTrust()
+                            check(partner.authorization.match(paired.ref) == null)
                             paired.close()
                             println("PASS device pairing, child pickup, signed revocation and denial")
                         }
-                        recovery(http, site, admin, other, otherLogin, checkNotNull(bob.backup), password)
+                        owner.retire(retainDevice = true)
+                        partner.retire(retainDevice = true)
+                        recovery(http, site, admin, other, otherLogin, checkNotNull(bob.backup), legacyPassword,
+                            mapOf(device.ref to "Nimbus", thirdRef to "private note"))
+                        legacyPassword.fill(0)
                         bob.close()
                     }
                     enrollment.close()
@@ -314,7 +512,7 @@ fun main(args: Array<String>) = runBlocking {
 private suspend fun cancelledPairing(joiner: Gateway, account: Gateway, owner: LocalDevice, authority: Authority) = coroutineScope {
     val original = account.devices(owner.account).map { it.id }.toSet()
     for (denyIssuer in listOf(false, true)) {
-        DevicePairing.request(joiner, ::elapsed).use { request ->
+        DevicePairing.request(joiner, ::elapsed) { check(it.root == owner.ref.root) }.use { request ->
             rejects("VERIFICATION_ENDED") { request.confirm("", {}, { error("early unlock") }, {}) }
             DevicePairing.authorize(account, owner, checkNotNull(request.qr), authority, ::elapsed).use { issuer ->
                 val other = async { request.compare() }
@@ -456,7 +654,7 @@ private suspend fun adminChanges(api: Gateway, device: LocalDevice, login: Login
 }
 
 private suspend fun recovery(http: ChirpHttp, site: Site, admin: Administration, original: LocalDevice,
-                             login: Login, file: ByteArray, password: ByteArray) {
+                             login: Login, file: ByteArray, password: ByteArray, expected: Map<DeviceRef, String>) {
     suspend fun refused(api: Gateway, mode: LoginMode, code: String) {
         val error = runCatching { api.login(original, mode, {}) }.exceptionOrNull()
         check(error is ChirpException && error.code == code) { "Expected $code, got $error" }
@@ -488,7 +686,9 @@ private suspend fun recovery(http: ChirpHttp, site: Site, admin: Administration,
                 }, ::elapsed) { _, _ -> }
                 try {
                     session.load()
-                    check(session.snapshot().friends.entries.single().label == "Nimbus")
+                    // The third device was removed only on the original login. Recovery reads the synced rename.
+                    val friends = session.snapshot().friends.entries
+                    check(friends.size == expected.size && friends.associate { it.ref to it.label } == expected)
                     check(session.snapshot().allowed[original.id] == original.ref)
                     http.connect(site, 1).use { stale ->
                         refused(stale, LoginMode.Resume(renewed.continuity), "DENIED")
@@ -505,8 +705,8 @@ private suspend fun recovery(http: ChirpHttp, site: Site, admin: Administration,
     }
 }
 
-/** Simulate an interrupted edit *after* the current, genuine friend list has been accepted. */
-private suspend fun friendUpdateFailure(
+/** Simulate an interrupted edit *after* the current, authenticated trust store has been accepted. */
+internal suspend fun friendUpdateFailure(
     actual: Gateway, local: LocalDevice, login: Login, pins: Pins, friend: Friend,
 ) = coroutineScope {
     var conflicts = true
@@ -523,12 +723,12 @@ private suspend fun friendUpdateFailure(
     val monitor = session.monitor(this) { stopped = it.clientFailure().code }
     try {
         check(session.snapshot().trusted(friend))
-        rejects("CONFLICT") { session.edit(friend, null) }
+        rejects("TRUST_CHANGED") { session.edit(friend, "conflict") }
         check(stopped == null && session.snapshot().trusted(friend))
         conflicts = false
-        rejects { session.edit(friend, null) }
-        check(stopped == "FRIEND_SYNC_INVALID")
-        rejects("FRIEND_SYNC_INVALID") { session.trust() }
+        rejects("TRUST_SYNC_INVALID") { session.edit(friend, "invalid") }
+        check(stopped == "TRUST_SYNC_INVALID")
+        rejects("TRUST_SYNC_INVALID") { session.trust() }
         println("PASS CAS conflicts, invalid friend update and immediate trust retirement")
     } finally {
         monitor.cancelAndJoin()

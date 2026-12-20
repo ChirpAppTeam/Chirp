@@ -310,7 +310,7 @@ func TestSwitchWireSample(t *testing.T) {
 		next := r.next
 		next.id = hex.EncodeToString(bytes.Repeat([]byte{44}, 32))
 		next.hash = bytes.Repeat([]byte{45}, 48)
-		next.readyCount, next.accepted = 4, 3
+		next.readyCount, next.accepts = 4, acceptDigests{a.Entry: {}, b.Entry: {}, c.Entry: {}}
 		r.refreshRounds(now)
 		request := func(entry, round string, n int) ReportRequest {
 			boxes := make([][]byte, n)
@@ -340,7 +340,7 @@ func TestSwitchWireSample(t *testing.T) {
 			"permit_request": old, "permit_before": permit(old),
 			"accept_request": Request{Room: "friends", Entry: d.Entry, Round: next.id, Hash: next.hash},
 		}
-		next.accepted++
+		next.accepts[d.Entry] = [48]byte{}
 		r.commit(next, now)
 		time.Sleep(280 * time.Millisecond)
 		sample["member_switch"], _ = r.poll(r.streams[a.Entry], time.Now())

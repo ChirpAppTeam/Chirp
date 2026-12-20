@@ -15,20 +15,19 @@ import (
 const maxControlFrame = 16 << 20 // also enforced by ControlFrames in the desktop host
 
 type writer struct {
-	mu   sync.Mutex
-	dst  io.Writer
-	stop context.CancelFunc
+	control sync.Mutex
+	mu      sync.Mutex
+	dst     io.Writer
+	stop    context.CancelFunc
 }
 
 func (w *writer) send(payload obj, realtime bool) {
-	if realtime {
-		if !w.mu.TryLock() {
-			return
-		}
-	} else {
-		w.mu.Lock()
+	// Serialize control messages in order, but don't exclude audio while
+	// projecting a large directory or room into JSON.
+	if !realtime {
+		w.control.Lock()
+		defer w.control.Unlock()
 	}
-	defer w.mu.Unlock()
 	line, e := json.Marshal(payload)
 	if e != nil || len(line) > maxControlFrame {
 		clear(line)
@@ -36,8 +35,19 @@ func (w *writer) send(payload obj, realtime bool) {
 		return
 	}
 	line = append(line, '\n')
+	defer clear(line)
+	// Downlink only. One synchronous write per existing RTP reader, no
+	// worker, backlog or retry. Never hold the room gate over a pipe write.
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if realtime {
+		data, _ := payload["data"].(obj)
+		deadline, _ := data["deadline"].(int64)
+		if ticks() >= deadline {
+			return
+		}
+	}
 	n, e := w.dst.Write(line)
-	clear(line)
 	if e != nil || n != len(line) {
 		w.stop()
 	}

@@ -1,0 +1,229 @@
+{
+  "profile": "chirp-voice-tree-v2",
+  "scope": "Synthetic test inputs only. Each case starts from fresh state. Times are monotonic milliseconds. Unrelated permits, bindings and deadlines remain valid. No product path may bypass verification. Join inputs are unsorted synthetic directory records. Sort by binary entry before encoding. J binds only the candidate intent; pqKK uses the raw 32-byte room session (solo has no handshake). Audio cases encode the field value alone and check shape only. Bootstrap is before the first grant. The 37-byte example is copied from control.boxes[0] in voice-frame-ratchet-vectors.json. Live use still requires the correct context and authentication.",
+  "join_contexts": [
+    {
+      "id": "solo",
+      "sid_hex": "0405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223",
+      "origin": "https://voice.example:8443",
+      "room_id": "Lab_7-A",
+      "session_hex": "434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162",
+      "candidate_id_hex": "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1",
+      "members": [
+        {
+          "entry_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+          "device_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+          "verified_cert_hash_hex": "6465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293"
+        }
+      ],
+      "creator_entry_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "expected_join_cbor_hex": "877363686972702d766f6963652d747265652d763258200405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223781a68747470733a2f2f766f6963652e6578616d706c653a38343433674c61625f372d415820434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162582082838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1818358200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f205820a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf58306465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293",
+      "expected_j_hex": "d98b2da425506bf911b1072c9b59d0bbdea95bc6d3b6a9f4136f7b5ac27c39fb3398e050da1c535203c52a215a95b888",
+      "expected_roster_cbor_hex": "8158306465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293"
+    },
+    {
+      "id": "opposite_device_order",
+      "sid_hex": "0405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223",
+      "origin": "https://voice.example:8443",
+      "room_id": "Lab_7-A",
+      "session_hex": "434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162",
+      "candidate_id_hex": "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1",
+      "members": [
+        {
+          "entry_hex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+          "device_id_hex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+          "verified_cert_hash_hex": "bebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebeced"
+        },
+        {
+          "entry_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+          "device_id_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+          "verified_cert_hash_hex": "6465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293"
+        }
+      ],
+      "creator_entry_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "expected_join_cbor_hex": "877363686972702d766f6963652d747265652d763258200405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223781a68747470733a2f2f766f6963652e6578616d706c653a38343433674c61625f372d415820434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162582082838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1828358200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f205820a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf58306465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192938358202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f405820505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f5830bebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebeced",
+      "expected_j_hex": "8b068cf3c6a30d945447ff4a5e17fb6804a46adaf47c17b3f73baf3642862b09ac4d64a949d838e51f99ff7686fdd0de",
+      "expected_roster_cbor_hex": "8258306465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192935830bebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebeced"
+    }
+  ],
+  "audio_boxes": [
+    {
+      "id": "solo",
+      "kind": "request",
+      "peer_count": 0,
+      "field_value_cbor_hex": "80",
+      "accept_shape": true
+    },
+    {
+      "id": "bootstrap",
+      "kind": "request",
+      "peer_count": 2,
+      "field_value_cbor_hex": "82f6f6",
+      "accept_shape": true
+    },
+    {
+      "id": "one_missing",
+      "kind": "response",
+      "peer_count": 2,
+      "field_value_cbor_hex": "82f65825000000000000000151fe6593e492dbd33659f27f6b61c343bb97d3f3645c7e6940db37b053",
+      "accept_shape": true
+    },
+    {
+      "id": "full",
+      "kind": "request",
+      "peer_count": 1,
+      "field_value_cbor_hex": "815825000000000000000151fe6593e492dbd33659f27f6b61c343bb97d3f3645c7e6940db37b053",
+      "accept_shape": true
+    },
+    {
+      "id": "partial",
+      "kind": "request",
+      "peer_count": 2,
+      "field_value_cbor_hex": "82f65825000000000000000151fe6593e492dbd33659f27f6b61c343bb97d3f3645c7e6940db37b053",
+      "accept_shape": false
+    },
+    {
+      "id": "empty_bytes",
+      "kind": "response",
+      "peer_count": 1,
+      "field_value_cbor_hex": "8140",
+      "accept_shape": false
+    },
+    {
+      "id": "missing_position",
+      "kind": "response",
+      "peer_count": 2,
+      "field_value_cbor_hex": "815825000000000000000151fe6593e492dbd33659f27f6b61c343bb97d3f3645c7e6940db37b053",
+      "accept_shape": false
+    },
+    {
+      "id": "old_length",
+      "kind": "response",
+      "peer_count": 1,
+      "field_value_cbor_hex": "815821000000000000000000000000000000000000000000000000000000000000000000",
+      "accept_shape": false
+    },
+    {
+      "id": "null_array",
+      "kind": "response",
+      "peer_count": 0,
+      "field_value_cbor_hex": "f6",
+      "accept_shape": false
+    }
+  ],
+  "receive_model": {
+    "rules": "Start next=0 with an empty cache. media and progress are already authenticated and admissible except for replay, range and expiry. reject_auth never authenticates. tick runs expiry only. Cache triples are [first_inclusive, end_exclusive, expires_ms], sorted by index, merged only for equal expiry. No future key may cover an index below next. The deliver result consumes exactly one index.",
+    "columns": [
+      "at_ms",
+      "event",
+      "value",
+      "expected_result",
+      "expected_next",
+      "expected_cache"
+    ],
+    "traces": [
+      {
+        "id": "media_boundary",
+        "steps": [
+          [0,"media",103,"deliver",104,[[71,103,500]]],
+          [5,"media",70,"drop",104,[[71,103,500]]],
+          [10,"reject_auth",71,"drop",104,[[71,103,500]]],
+          [12,"media",71,"deliver",104,[[72,103,500]]],
+          [13,"media",71,"drop",104,[[72,103,500]]],
+          [16,"reject_auth",3000,"drop",104,[[72,103,500]]],
+          [499,"media",102,"deliver",104,[[72,102,500]]],
+          [500,"media",101,"drop",104,[]],
+          [501,"media",104,"deliver",105,[]]
+        ]
+      },
+      {
+        "id": "progress_boundary",
+        "steps": [
+          [0,"progress",104,"advance",104,[[72,104,500]]],
+          [1,"media",71,"drop",104,[[72,104,500]]],
+          [5,"media",103,"deliver",104,[[72,103,500]]],
+          [50,"media",106,"deliver",107,[[74,103,500],[104,106,550]]],
+          [70,"progress",105,"unchanged",107,[[74,103,500],[104,106,550]]],
+          [120,"progress",108,"advance",108,[[76,103,500],[104,106,550],[107,108,620]]],
+          [500,"tick",null,"expire",108,[[104,106,550],[107,108,620]]],
+          [550,"tick",null,"expire",108,[[107,108,620]]],
+          [620,"tick",null,"expire",108,[]]
+        ]
+      },
+      {
+        "id": "jump_exhaustion",
+        "steps": [
+          [0,"media",0,"deliver",1,[]],
+          [1,"media",3000,"deliver",3001,[[2968,3000,501]]],
+          [2,"media",65535,"deliver",65536,[[65503,65535,502]]],
+          [3,"progress",65536,"unchanged",65536,[[65503,65535,502]]],
+          [4,"media",65534,"deliver",65536,[[65503,65534,502]]],
+          [5,"media",0,"drop",65536,[[65503,65534,502]]],
+          [502,"tick",null,"expire",65536,[]]
+        ]
+      },
+      {
+        "id": "terminal_progress",
+        "steps": [
+          [0,"progress",65536,"advance",65536,[[65504,65536,500]]],
+          [1,"media",65535,"deliver",65536,[[65504,65535,500]]],
+          [2,"media",65535,"drop",65536,[[65504,65535,500]]]
+        ]
+      }
+    ]
+  },
+  "freshness_model": {
+    "rules": "Expire cached leaves and UI before each event. The round and media permits remain valid through independent renewals. local_send records the first send time of a local status sequence. report is [remote_status_seq, echo, sent_next, state, permit_until_ms] and has already passed authentication and direction checks. Accept strictly newer sequences with nondecreasing progress, echo them and immediately prune the Rx tree. Only UI depends on a nonzero, nonregressing echo in the last eight sends aged less than 5000 ms. Show a known state until min(send + 5000, now + 3000, permit_until_ms). Rejected reports cannot refresh UI. A null UI leaves media usable.",
+    "columns": [
+      "at_ms",
+      "event",
+      "value",
+      "expected_echo_to_send",
+      "expected_rx_next",
+      "expected_ui_state_and_deadline_ms_or_null"
+    ],
+    "traces": [
+      {
+        "id": "monotone_progress_independent_of_echo",
+        "steps": [
+          [0,"report",[1,0,10,4,3000],1,10,null],
+          [100,"local_send",1,1,10,null],
+          [200,"report",[2,1,15,3,3200],2,15,[3,3200]],
+          [300,"report",[2,1,99,2,3300],2,15,[3,3200]],
+          [400,"report",[3,1,14,2,3400],2,15,[3,3200]],
+          [500,"report",[3,1,15,2,3500],3,15,[2,3500]],
+          [600,"report",[4,0,40,1,3600],4,40,null],
+          [700,"report",[5,2,41,1,3700],5,41,null],
+          [30000,"tick",null,5,41,null],
+          [30001,"report",[6,1,3000,4,33001],6,3000,null],
+          [30002,"local_send",2,6,3000,null],
+          [30003,"report",[7,2,3001,4,33002],7,3001,[4,33002]]
+        ]
+      },
+      {
+        "id": "ui_send_time_and_permit_limits",
+        "steps": [
+          [1000,"local_send",1,0,0,null],
+          [1100,"report",[1,1,30,1,2500],1,30,[1,2500]],
+          [2500,"tick",null,1,30,null],
+          [4000,"report",[2,1,31,2,7000],2,31,[2,6000]],
+          [5999,"report",[3,1,32,3,8999],3,32,[3,6000]],
+          [6000,"tick",null,3,32,null],
+          [6000,"report",[4,1,33,4,9000],4,33,null],
+          [12000,"report",[5,1,65536,4,15000],5,65536,null]
+        ]
+      },
+      {
+        "id": "unknown_state_and_older_echo",
+        "steps": [
+          [100,"local_send",1,0,0,null],
+          [200,"local_send",2,0,0,null],
+          [300,"report",[1,2,1,4,3300],1,1,[4,3300]],
+          [400,"report",[2,1,2,4,3400],2,2,null],
+          [500,"report",[3,2,3,1,3500],3,3,[1,3500]],
+          [600,"report",[4,2,4,0,3600],4,4,null]
+        ]
+      }
+    ]
+  }
+}

@@ -11,8 +11,14 @@ import (
 
 const (
 	candidateBoxSize = 26
+	rotateBoxSize    = 35
 	activeBoxSize    = 42
+	refreshMS        = 1000
 )
+
+func (a *active) permitTTL(now time.Time) time.Duration {
+	return min(3*time.Second, a.start.Add(hardStop).Sub(now))
+}
 
 // ReportRequest is the mandatory wire shape for ready and permit. Keeping
 // the array outside Request prevents omitempty from dropping a solo [].
@@ -27,7 +33,7 @@ type Readies struct {
 	TrustBoxes [][]byte `cbor:"trust_boxes"`
 }
 
-func validTrustBoxes(boxes [][]byte, count, size int) bool {
+func validReportBoxes(boxes [][]byte, count, size int) bool {
 	if boxes == nil || len(boxes) != count {
 		return false
 	}
@@ -37,6 +43,14 @@ func validTrustBoxes(boxes [][]byte, count, size int) bool {
 		}
 	}
 	return true
+}
+
+func cloneBoxes(boxes [][]byte) [][]byte {
+	out := make([][]byte, len(boxes))
+	for i, box := range boxes {
+		out[i] = bytes.Clone(box)
+	}
+	return out
 }
 
 // Only the sequence is visible. Keep the high water mark and a digest

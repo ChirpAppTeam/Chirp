@@ -80,7 +80,7 @@ func TestAttachmentStorageRejectsDirectoryContainingDatabase(t *testing.T) {
 			if _, err := os.Stat(path); err != nil {
 				t.Fatal("storage validation removed the database", err)
 			}
-			if err := db.Ping(ctx); err != nil {
+			if _, err := db.Room(ctx, store.DefaultRoomID); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -131,6 +131,26 @@ func TestVerifyReadsExactCiphertextAcrossChunkBoundaries(t *testing.T) {
 	cancel()
 	if err := files.verify(ctx, a); !errors.Is(err, context.Canceled) {
 		t.Fatal("cancelled verification continued", err)
+	}
+}
+
+func TestAttachmentFeedKeepsReplacementOnline(t *testing.T) {
+	f := &AttachmentStorage{feed: newAttachmentFeed()}
+	first, err := f.connect(t.Context(), "entry")
+	waitOK(t, err)
+	second, err := f.connect(t.Context(), "entry")
+	waitOK(t, err)
+	first()
+	if !f.feed.online("entry") || len(f.feed.disconnected) != 0 {
+		t.Fatal("stale disconnect affected the replacement")
+	}
+	second()
+	if len(f.feed.streams) != 0 || !f.feed.online("entry") {
+		t.Fatal("last disconnect did not start the delivery grace period")
+	}
+	f.feed.disconnected["entry"] = time.Now().Add(-attachmentDisconnectGrace)
+	if f.feed.online("entry") {
+		t.Fatal("delivery outlived the grace period")
 	}
 }
 

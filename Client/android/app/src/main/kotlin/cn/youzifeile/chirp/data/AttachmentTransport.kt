@@ -104,9 +104,9 @@ internal fun Response.attachmentRange(start: Int, size: Int, total: Int): ByteAr
 }
 
 /** Control stays on the logged-in tunnel. Each outer request consumes a distinct method- and range-bound ticket. */
-internal class AttachmentTransport(
-    private val api: Gateway, private val place: Admission, val bandwidth: AttachmentBandwidth = AttachmentBandwidth(),
-) {
+internal class AttachmentTransport(private val api: Gateway, private val place: Admission) {
+    val bandwidth = AttachmentBandwidth()
+
     private data class Ticket(val transfer: String, val token: String, val expires: Long) {
         companion object {
             fun parse(row: Fields) = Ticket(row.id("transfer_id"), row.text("token"), row.long("expires_at")).also {

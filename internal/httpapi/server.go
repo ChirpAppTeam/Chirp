@@ -218,7 +218,7 @@ func (t *Tunnel) authenticate(ctx context.Context, login, path string, wire []by
 		}
 		login = connectionID()
 		if a.Confirmed {
-			if err := db.Finish(ctx, login, p, a.MAC, true); err != nil {
+			if err := db.FinishActivation(ctx, login, p, a.MAC); err != nil {
 				return nil, err
 			}
 		} else {
@@ -386,7 +386,7 @@ func (t *Tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		limit = 256
 	case "/room/group/chat":
 		limit = (16 << 10) + 1024
-	case "/room/group/report", "/room/group/ready", "/room/group/readies", "/room/group/permit":
+	case "/room/group/report", "/room/group/ready", "/room/group/readies", "/room/group/accept", "/room/group/permit":
 		limit = 4 << 10
 	case "/room/group/pair":
 		limit = (4 << 10) + 1024
@@ -595,6 +595,9 @@ func (t *Tunnel) handle(ctx context.Context, login, path, confirm string, wire [
 			}
 		default:
 			return nil, store.ErrNotFound
+		}
+		if (op == "readies" || op == "accept") && (!store.ValidRoomID(q.Room) || !store.ValidEntryID(q.Entry) || !store.ValidEntryID(q.Round)) {
+			return nil, store.ErrInvalid
 		}
 		return s.groups.Handle(ctx, m, op, q)
 	}

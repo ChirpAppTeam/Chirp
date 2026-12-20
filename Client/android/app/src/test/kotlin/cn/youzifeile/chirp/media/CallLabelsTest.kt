@@ -7,6 +7,23 @@ import org.junit.Test
 class CallLabelsTest {
     private val call = CallState(phase = CallPhase.Connected, entryID = "local", chatVisible = true)
 
+    @Test fun limitedReturnAndLocalEncryptionUseDifferentEvidenceAndNeverChangeNotifications() {
+        val ready = call.copy(admitted = true, permitUntil = 501, security = RoomSecurity(SecurityLevel.Limited),
+            audience = formalRoom().audience)
+        assertTrue(ready.highlightReturn)
+        assertFalse(ready.copy(admitted = false).highlightReturn)
+        assertTrue(ready.encryptedHere(500))
+        assertFalse(ready.encryptedHere(501))
+        for (bad in listOf(ready.copy(audience = null), ready.copy(permitUntil = null), ready.interrupted(),
+            ready.copy(phase = CallPhase.Securing), ready.copy(security = RoomSecurity.Unsafe),
+            ready.copy(connectingMedia = true), ready.copy(recoveringVoice = true))) assertFalse(bad.encryptedHere(500))
+        for (level in SecurityLevel.entries) {
+            val sample = ready.copy(security = RoomSecurity(level))
+            assertEquals(level == SecurityLevel.Limited, sample.highlightReturn)
+            assertEquals(call.notification(), sample.notification())
+        }
+    }
+
     @Test fun notificationCannotOfferAnUnmuteAndDistinguishesAPendingRequestFromLiveCapture() {
         val paused = call.copy(listening = false)
         val pending = paused.copy(micRequested = true, micChanging = true)

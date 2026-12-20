@@ -195,5 +195,31 @@ class BrandMarkTest {
             val tag = "gull-$dark-$dynamic"
             verifyColor(tag, compose.onNodeWithTag(tag).captureToImage().asAndroidBitmap())
         }
+        val activity = compose.activity
+        val lightCanvas = ComposeColor(activity.getColor(R.color.chirp_canvas_light))
+        val darkCanvas = ComposeColor(activity.getColor(R.color.chirp_canvas_dark))
+        val lightBrand = ComposeColor(activity.getColor(R.color.chirp_accent_light))
+        val darkBrand = ComposeColor(activity.getColor(R.color.chirp_accent_dark))
+        for (dark in listOf(false, true)) for (contrast in listOf(0f, 0.5f, 1f)) {
+            val scheme = chirpColors(
+                dark = dark,
+                canvas = if (dark) darkCanvas else lightCanvas,
+                brand = if (dark) darkBrand else lightBrand,
+                contrast = contrast,
+                dynamic = null,
+            )
+            val tag = "contrast-$dark-$contrast"
+            with(scheme) {
+                checkInk(tag, "primary action", onPrimary, primary)
+                checkInk(tag, "link", primary, surface)
+                checkInk(tag, "label", onSurfaceVariant, surface)
+                checkInk(tag, "row", onSurface, surfaceContainerLow)
+                checkInk(tag, "authorization warning", tertiary, surfaceContainerLow)
+                checkInk(tag, "header", onPrimaryContainer, primaryContainer)
+                checkInk(tag, "warning", onTertiaryContainer, tertiaryContainer)
+                checkInk(tag, "error", onErrorContainer, errorContainer)
+                checkInk(tag, "leave", onError, error)
+            }
+        }
     }
 }

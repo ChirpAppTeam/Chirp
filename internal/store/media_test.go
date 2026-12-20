@@ -21,7 +21,7 @@ func TestMediaCleanupRetriesIndependently(t *testing.T) {
 		failure := errors.New("temporary failure")
 		queue := s.MediaCleanup(func(call context.Context, room, alias string) error {
 			// One connection suffices. The pending-row cursor must be closed.
-			requireOK(t, s.Ping(call))
+			requireOK(t, s.db.PingContext(call))
 			calls = append(calls, room+alias)
 			if room == "A" {
 				return failure

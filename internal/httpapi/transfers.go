@@ -104,7 +104,7 @@ func (s *Server) transfer(ctx context.Context, m store.Member, op string, wire [
 		}
 		return map[string]any{"file": report, "chunk_sha384": digests}, nil
 	case "received":
-		a, _, err = s.store.ReceiveAttachment(ctx, m, q.Room, q.Entry, q.ID, q.Digest)
+		a, err = s.store.ReceiveAttachment(ctx, m, q.Room, q.Entry, q.ID, q.Digest)
 	case "complete", "pause", "cancel":
 		if !owner {
 			return nil, store.ErrDenied

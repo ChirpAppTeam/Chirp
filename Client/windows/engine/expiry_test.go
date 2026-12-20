@@ -39,10 +39,21 @@ func TestScheduledRotation(t *testing.T) {
 		x.sealVoice(id, opus, func(p []byte) { packet = bytes.Clone(p) })
 		return packet
 	}
+	originalGeneration := y.viewData()["deliveryGeneration"].(uint64)
+	var cutover string
+	var oldUntil int64
 	recv := func(id string, p []byte) bool {
-		return y.openVoice(x.entry, webrtc.MimeTypeOpus, p, func() bool { return true }, func(round string, plain []byte, end int64) {
+		at := ticks()
+		return y.openVoice(x.entry, webrtc.MimeTypeOpus, p, func() bool { return true }, func(d voiceDelivery, plain []byte) {
+			round, end := d.source, d.until
 			if round != id || !bytes.Equal(plain, opus) || end <= ticks() {
 				t.Fatal("voice delivery")
+			}
+			if end > at+161 || d.revision == 0 {
+				t.Fatal("unbounded voice delivery")
+			}
+			if cutover != "" && (d.group != cutover || d.generation != originalGeneration+1 || id == original && end > oldUntil) {
+				t.Fatal("lost source, delivery generation or predecessor cutoff")
 			}
 		})
 	}
@@ -82,13 +93,15 @@ func TestScheduledRotation(t *testing.T) {
 		if g, _ := view["group"].(string); g != "" && g != original {
 			next = g
 			y.gate.Lock()
-			grace := y.grace - ticks()
+			cutover, oldUntil = next, y.grace
+			grace := oldUntil - ticks()
 			y.gate.Unlock()
 			if !prepared {
 				t.Fatal("missing scheduled prebuild")
 			}
-			if grace > 100 && !recv(next, late) {
-				t.Fatalf("authenticated predecessor lost with %dms of grace", grace)
+			if grace <= 100 || grace > 1000 || view["continuous"] != true || view["ready"] != true ||
+				view["security"].(obj)["level"] != "verified" || view["deadline"].(int64) <= oldUntil {
+				t.Fatalf("missing first grant, verified rows or grace (%dms)", grace)
 			}
 		}
 	}
@@ -103,6 +116,14 @@ func TestScheduledRotation(t *testing.T) {
 	if send(original) != nil || !recv(next, send(next)) {
 		t.Fatal("bad sender transition")
 	}
+	// Deliver after a new packet but within both grace and the independent
+	// 500 ms skipped-key window. Grace cannot revive an erased key.
+	if !recv(original, late) {
+		t.Fatal("missing late predecessor")
+	}
+	if recv(original, late) || !recv(next, send(next)) {
+		t.Fatal("replay or lost new sender")
+	}
 	if err := x.sendMessage(t.Context(), original, chatText, []byte("stale")); !errors.Is(err, noPermit) {
 		t.Fatal("stale chat", err)
 	}
@@ -115,7 +136,7 @@ func TestScheduledRotation(t *testing.T) {
 	if remaining > 0 {
 		time.Sleep(time.Duration(remaining+25) * time.Millisecond)
 	}
-	if recv(next, expired) || !recv(next, send(next)) {
+	if recv(original, expired) || !recv(next, send(next)) {
 		t.Fatal("old receive grant retained after grace")
 	}
 }

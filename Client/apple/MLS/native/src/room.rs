@@ -87,6 +87,7 @@ struct Staged {
     round: Round,
     media: MediaRound,
     trust: reports::Prepared,
+    rotation: Option<reports::Rotation>,
     checked: bool,
     switch_start: Option<u64>,
 }
@@ -641,6 +642,13 @@ impl Room {
         let auth = export("chirp-v6-chat-auth", &confirmation)?;
         let audio = export("chirp-v6-audio-status-v2", &confirmation)?;
         let salt = export(reports::EXPORT, &confirmation)?;
+        let rotation = match candidate.target.kind {
+            reports::Kind::Rotate(base) => Some(reports::Rotation::new(
+                base,
+                export(reports::ROTATE_EXPORT, &confirmation)?,
+            )),
+            _ => None,
+        };
         let mut trust = reports::Prepared::new(candidate.context.scope, p.challenge);
         let mut senders = BTreeMap::new();
         for e in candidate.roster.keys() {
@@ -728,6 +736,7 @@ impl Room {
             round,
             media,
             trust,
+            rotation,
             checked: false,
             switch_start: None,
         });
@@ -769,6 +778,46 @@ impl Room {
             .as_ref()
             .is_some_and(|s| s.switch_start.is_some())
     }
+    pub fn rotate_challenge(&mut self) -> Result<Vec<u8>> {
+        let now = self.media.authorized_time()?;
+        let staged = self
+            .staged
+            .as_mut()
+            .filter(|s| s.trust.sent_ready())
+            .ok_or(STATE)?;
+        let rotation = staged.rotation.as_mut().ok_or(STATE)?;
+        Ok(rotation.challenge(now)?.to_vec())
+    }
+    pub fn rotate_report(&mut self, challenges: &[u8], state: u8) -> Result<Vec<u8>> {
+        let result = self.freeze_report(challenges, state);
+        if result.is_err() {
+            self.clear_candidate();
+        }
+        result
+    }
+    fn freeze_report(&mut self, challenges: &[u8], state: u8) -> Result<Vec<u8>> {
+        let candidate = self.candidate.as_ref().ok_or(STATE)?;
+        let staged = self.staged.as_mut().filter(|s| s.checked).ok_or(STATE)?;
+        let mut rotation = staged.rotation.take().ok_or(STATE)?;
+        let sample =
+            self.media
+                .rotation_sample(rotation.base, candidate.id, &staged.trust, state)?;
+        let confirmation = staged.round.confirmation;
+        let peers = self
+            .peers()?
+            .map(|peer| Ok((*peer, self.pair(peer)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let wire = rotation.report(
+            &candidate.context,
+            &confirmation,
+            self.entry,
+            &peers,
+            challenges,
+            sample,
+        )?;
+        self.staged.as_mut().ok_or(STATE)?.rotation = Some(rotation);
+        Ok(wire)
+    }
     // Anchor before the host measures remaining receive grace. Queueing for
     // another control call cannot move this deadline into the future.
     pub fn begin_switch(&mut self) -> Result<()> {
@@ -776,13 +825,31 @@ impl Room {
         let t = self.time()?;
         self.staged
             .as_mut()
-            .filter(|s| s.checked)
+            .filter(|s| s.checked && s.rotation.as_ref().is_none_or(|r| r.frozen()))
             .ok_or(STATE)?
             .switch_start
             .get_or_insert(t);
         Ok(())
     }
     pub fn activate(&mut self, confirmation: &[u8], tags: &[u8], grace_ms: u64) -> Result<()> {
+        self.install(confirmation, tags, grace_ms, None).map(|_| ())
+    }
+    pub fn rotate_activate(
+        &mut self,
+        confirmation: &[u8],
+        tags: &[u8],
+        grace_ms: u64,
+        init: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.install(confirmation, tags, grace_ms, Some(init))
+    }
+    fn install(
+        &mut self,
+        confirmation: &[u8],
+        tags: &[u8],
+        grace_ms: u64,
+        init: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
         self.sweep()?;
         let start = self
             .staged
@@ -790,21 +857,43 @@ impl Room {
             .and_then(|s| s.switch_start)
             .ok_or(STATE)?;
         self.ready_tags(confirmation, tags)?;
-        let revision = self.candidate.as_ref().ok_or(STATE)?.target.revision;
+        let candidate = self.candidate.as_ref().ok_or(STATE)?;
+        let revision = candidate.target.revision;
+        let decision = match candidate.target.kind {
+            reports::Kind::Rotate(base) => {
+                let wire = init.ok_or(STATE)?;
+                let rotation = self
+                    .staged
+                    .as_mut()
+                    .and_then(|s| s.rotation.take())
+                    .ok_or(STATE)?;
+                if base != rotation.base {
+                    return Err(STATE);
+                }
+                Some(rotation.decide(self.entry, start, grace_ms, wire)?)
+            }
+            _ if init.is_none() => None,
+            _ => return Err(STATE),
+        };
         let mut active = self.chat.lock()?;
         let base = active.as_ref().map(|r| r.id);
-        let until = match (base, grace_ms) {
-            (_, 0) => 0,
-            (Some(_), 1..=1000) => start + grace_ms * 1_000_000,
+        candidate
+            .target
+            .validate(&candidate.roster, self.history.as_ref(), base)?;
+        let until = match (&decision, base, grace_ms) {
+            (Some(init), _, _) => init.grace_until,
+            (None, _, 0) => 0,
+            (None, Some(_), 1..=1000) => start + grace_ms * 1_000_000,
             _ => return Err(INVALID),
         };
         let staged = self.staged.take().ok_or(STATE)?;
         self.candidate = None;
-        self.media
-            .activate_verified(staged.media, base, until, staged.trust)?;
+        let output =
+            self.media
+                .activate_verified(staged.media, base, until, staged.trust, decision)?;
         self.history = Some((revision, staged.round.roster.clone()));
         *active = Some(staged.round);
-        Ok(())
+        Ok(output)
     }
 }
 
@@ -1445,6 +1534,68 @@ mod tests {
             })
             .collect()
     }
+    // Drive the same 74/75 exchange for every test that rotates, including
+    // a base which has never acquired a voice permit.
+    fn freeze(rooms: &mut [Room], states: &[u8], grant: V) -> Vec<Vec<u8>> {
+        assert_eq!(rooms.len(), states.len());
+        let qs: Vec<_> = rooms
+            .iter_mut()
+            .map(|r| {
+                let q = r.rotate_challenge().unwrap();
+                assert_eq!(q.len(), 32);
+                assert_eq!(q, r.rotate_challenge().unwrap());
+                b(q)
+            })
+            .collect();
+        let challenges = array(qs.clone());
+        let rows: Vec<_> = rooms
+            .iter_mut()
+            .zip(states)
+            .map(|(r, &state)| {
+                let wire = r.rotate_report(&challenges, state).unwrap();
+                assert_eq!(wire, r.rotate_report(&challenges, (state + 1) % 5).unwrap());
+                decode(&wire).unwrap()
+            })
+            .collect();
+        rooms
+            .iter()
+            .zip(qs)
+            .zip(transpose(&rows))
+            .map(|((r, q), boxes)| {
+                array([
+                    b(r.entry),
+                    q,
+                    decode(&boxes).unwrap(),
+                    grant.clone(),
+                    0.into(),
+                    0.into(),
+                    0.into(),
+                    3000.into(),
+                    1.into(),
+                ])
+            })
+            .collect()
+    }
+    fn commit_group(rooms: &mut [Room], digest: &[u8], ready: &[Vec<u8>]) {
+        let rotating = matches!(
+            rooms[0].candidate.as_ref().unwrap().target.kind,
+            Kind::Rotate(_)
+        );
+        let init = rotating.then(|| freeze(rooms, &vec![0; rooms.len()], V::Null));
+        for (i, room) in rooms.iter_mut().enumerate() {
+            let tags = incoming(ready, i);
+            room.begin_switch().unwrap();
+            if let Some(rows) = &init {
+                let out = room.rotate_activate(digest, &tags, 0, &rows[i]).unwrap();
+                assert_eq!(
+                    out,
+                    array([0.into(), 0.into(), V::Array(vec![V::Null; rows.len() - 1])])
+                );
+            } else {
+                room.activate(digest, &tags, 0).unwrap();
+            }
+        }
+    }
     fn establish(rooms: &mut [Room], creator: usize) {
         let (digest, ready, consent, boxes) = stage(rooms, creator);
         for (i, room) in rooms.iter_mut().enumerate() {
@@ -1461,9 +1612,8 @@ mod tests {
             assert!(room.activate(&digest, &row, 0).is_err());
             room.verify_ready(&digest, &row, &boxes[i]).unwrap();
             room.trust_check().unwrap();
-            room.begin_switch().unwrap();
-            room.activate(&digest, &row, 0).unwrap();
         }
+        commit_group(rooms, &digest, &ready);
     }
     #[test]
     fn cold_groups_rotate_repeatedly_without_new_pqkk_handshakes() {
@@ -1517,9 +1667,8 @@ mod tests {
             let tags = incoming(&ready, i);
             room.verify_ready(&digest, &tags, &boxes[i]).unwrap();
             room.trust_check().unwrap();
-            room.begin_switch().unwrap();
-            room.activate(&digest, &tags, 0).unwrap();
         }
+        commit_group(&mut r, &digest, &ready);
         establish(&mut r, 0);
     }
     #[test]
@@ -1616,13 +1765,20 @@ mod tests {
             room.verify_ready(&digest, &incoming(&ready, i), &boxes[i])
                 .unwrap();
             room.trust_check().unwrap();
+        }
+        let init = freeze(&mut r, &[0, 0], V::Null);
+        for room in &mut r {
             room.begin_switch().unwrap();
         }
-        r[0].activate(&digest, &incoming(&ready, 0), 0).unwrap();
+        r[0].rotate_activate(&digest, &incoming(&ready, 0), 0, &init[0])
+            .unwrap();
         assert!(r[0].seal(0, b"on time").is_ok());
         TIME.set(hard);
         assert!(r[0].seal(0, b"late").is_err());
-        assert!(r[1].activate(&digest, &incoming(&ready, 1), 0).is_err());
+        assert!(
+            r[1].rotate_activate(&digest, &incoming(&ready, 1), 0, &init[1])
+                .is_err()
+        );
         for room in &mut r {
             assert!(room.active().is_none() && room.staged.is_none() && room.candidate.is_none());
             assert!(room.start_fixture(id, roster.clone()).is_err());

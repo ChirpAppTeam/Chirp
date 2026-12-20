@@ -113,7 +113,7 @@ func (f *library) poll() {
 		needed := !f.clearing && len(f.items) > 0
 		f.mu.Unlock()
 		if needed {
-			_, _ = f.catalog(ctx, "")
+			_ = f.refreshCatalog(ctx, "")
 		}
 	}
 }

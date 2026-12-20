@@ -22,7 +22,7 @@ func (s *Store) prunePairings(ctx context.Context, now time.Time) error {
 			return true
 		}
 		digest := key.([48]byte)
-		_, err = s.write(ctx, "UPDATE devices SET claim=NULL,pair_box=NULL WHERE claim=?", digest[:])
+		err = s.write(ctx, "UPDATE devices SET claim=NULL,pair_box=NULL WHERE claim=?", digest[:])
 		if err != nil {
 			return false
 		}

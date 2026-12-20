@@ -3,6 +3,10 @@
     <color name="chirp_canvas_dark">#0F1B22</color>
     <color name="chirp_accent_light">#165F7A</color>
     <color name="chirp_accent_dark">#94D2ED</color>
-    <color name="chirp_welcome_sky">#D9EFF7</color>
+    <color name="chirp_welcome_sky_light">#D9EFF7</color>
+    <color name="chirp_welcome_sky_dark">#15394B</color>
+    <color name="chirp_icon_ink_light">#23323A</color>
+    <color name="chirp_icon_ink_dark">#FCFCF7</color>
+    <color name="chirp_welcome_sky">@color/chirp_welcome_sky_light</color>
     <color name="chirp_welcome_surface">@color/chirp_canvas_light</color>
 </resources>

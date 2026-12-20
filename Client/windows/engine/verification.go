@@ -337,15 +337,15 @@ func (x *verification) exchange(ctx context.Context) error {
 	return x.awaitRoom(ctx)
 }
 func (x *verification) compareView() obj {
-	name := ""
-	if x.purpose == "issuer" {
-		return obj{"id": hx(x.id), "code": x.code, "purpose": x.purpose, "account": hx(x.login.own.Account),
-			"fingerprint": hx(digest(x.candidate)), "name": x.login.profile(hx(x.login.own.Account)).DisplayName}
+	view := x.event("compare", obj{"code": x.code, "deadline": x.until})
+	switch x.purpose {
+	case "issuer":
+		view["fingerprint"] = hx(digest(x.candidate))
+	case "candidate":
+		view["account"], view["device"], view["fingerprint"] = hx(x.other.Account), hx(x.other.ID), hx(x.other.Hash)
+		view["replace"], view["replacePending"] = x.replacing, x.replacingPending
 	}
-	if x.login != nil {
-		name = x.login.profile(hx(x.other.Account)).DisplayName
-	}
-	return obj{"id": hx(x.id), "purpose": x.purpose, "code": x.code, "name": name, "account": hx(x.other.Account), "device": hx(x.other.ID), "fingerprint": hx(x.other.Hash), "replace": x.replacing, "replacePending": x.replacingPending}
+	return view
 }
 func (x *verification) confirm(ctx context.Context, code, label, replace string) (obj, error) {
 	if x.code == "" || code != x.code || replace != x.replacing || ticks() >= x.until {
@@ -397,10 +397,7 @@ func (x *verification) confirm(ctx context.Context, code, label, replace string)
 		if len(proof) != 48 || !bytes.Equal(proof, x.other.Hash) {
 			return nil, x.badTag(changed)
 		}
-		if e = x.saveVerified(ctx, label); e != nil {
-			return nil, e
-		}
-		return obj{"saved": true}, nil
+		return nil, x.saveVerified(ctx, label)
 	case "candidate":
 		if len(proof) != 80 || !bytes.Equal(proof[:48], x.other.Hash) {
 			return nil, changed
@@ -423,12 +420,7 @@ func (x *verification) confirm(ctx context.Context, code, label, replace string)
 		}); e != nil {
 			return nil, e
 		}
-		d, e := x.t.collect(ctx, x.vault)
-		if e != nil {
-			return nil, e
-		}
-		defer d.wipe()
-		return d.summary(), nil
+		return nil, x.t.collect(ctx, x.vault)
 	case "issuer":
 		return x.issueChild(ctx, proof)
 	}
@@ -491,5 +483,5 @@ func (x *verification) issueChild(ctx context.Context, proof []byte) (obj, error
 	if len(claim) != 32 || x.send(ctx, "claim", claim) != nil {
 		return nil, failure("PAIR_REVIEW_REQUIRED")
 	}
-	return obj{"issued": true, "fingerprint": fp, "id": hx(dev)}, nil
+	return obj{"fingerprint": fp, "id": hx(dev)}, nil
 }

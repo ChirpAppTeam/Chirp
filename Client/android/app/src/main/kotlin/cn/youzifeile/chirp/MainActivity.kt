@@ -1,24 +1,25 @@
 package cn.youzifeile.chirp
 
 import android.app.ActivityManager.TaskDescription
-import android.app.LocaleManager
 import android.content.Context
 import android.content.Intent
-import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import cn.youzifeile.chirp.ui.ChirpApp
+import cn.youzifeile.chirp.ui.AppLanguage
 import cn.youzifeile.chirp.ui.ChirpTheme
 import cn.youzifeile.chirp.ui.MainViewModel
 import cn.youzifeile.chirp.ui.authenticateLogin
+import cn.youzifeile.chirp.ui.isDark
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -27,6 +28,7 @@ class MainActivity : ComponentActivity() {
     internal lateinit var model: MainViewModel
         private set
     private lateinit var taskPreview: TaskPreview
+    private var appliedDark: Boolean? = null
     private val app get() = application as ChirpApplication
 
     override fun onStart() {
@@ -38,10 +40,12 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (model.state.value.checkingOnWake) taskPreview.checkingOnWake(true)
         model.enterForeground { cipher -> authenticateLogin(this, cipher) }
+        model.calls.foreground(true)
         taskPreview.setActive(true)
     }
 
     override fun onPause() {
+        model.calls.foreground(false)
         taskPreview.setActive(false)
         model.leaveForeground()
         super.onPause()
@@ -49,6 +53,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
         super.onTopResumedActivityChanged(isTopResumedActivity)
+        model.calls.foreground(isTopResumedActivity && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
         taskPreview.setActive(isTopResumedActivity)
     }
 
@@ -58,6 +63,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        model.calls.foreground(false, stopped = true)
         if (!isChangingConfigurations) {
             model.enterBackground()
             taskPreview.checkingOnWake(model.state.value.checkingOnWake)
@@ -93,11 +99,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun attachBaseContext(newBase: Context) {
-        val locales = newBase.getSystemService(LocaleManager::class.java).applicationLocales
-        val base = if (!locales.isEmpty && locales[0] != newBase.resources.configuration.locales[0]) {
-            newBase.createConfigurationContext(Configuration().apply { setLocales(locales) })
-        } else newBase
-        super.attachBaseContext(base)
+        super.attachBaseContext(AppLanguage.displayContext(newBase))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -127,8 +129,24 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by model.state.collectAsStateWithLifecycle()
             val call by model.calls.state.collectAsStateWithLifecycle()
-            ChirpTheme(dynamicColor = state.dynamicColor) { ChirpApp(this@MainActivity, state, call, model) }
+            val dark = state.themeMode.isDark()
+            ChirpTheme(darkTheme = dark, dynamicColor = state.dynamicColor) {
+                ChirpApp(this@MainActivity, state, call, model)
+            }
             SideEffect {
+                if (appliedDark != dark) {
+                    appliedDark = dark
+                    WindowCompat.getInsetsController(window, window.decorView).apply {
+                        isAppearanceLightStatusBars = !dark
+                        isAppearanceLightNavigationBars = !dark
+                    }
+                    setTaskDescription(TaskDescription.Builder()
+                        .setLabel(getString(R.string.app_name))
+                        .setIcon(R.drawable.chirp_locked_mark)
+                        .setBackgroundColor(getColor(if (dark) R.color.chirp_welcome_sky_dark else R.color.chirp_welcome_sky_light))
+                        .build())
+                    taskPreview.setDark(dark)
+                }
                 // Reveal only after this frame has committed the validated identity or a signed-out screen.
                 taskPreview.checkingOnWake(state.checkingOnWake || model.state.value.checkingOnWake)
             }

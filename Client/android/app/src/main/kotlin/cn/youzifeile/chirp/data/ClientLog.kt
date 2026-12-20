@@ -28,10 +28,12 @@ internal class ClientLog(
     companion object {
         val current: ClientLog? get() = EventRecorder.current as? ClientLog
 
-        fun install(context: Context): ClientLog {
+        fun install(context: Context) = create(context).also { EventRecorder.current = it; it.start() }
+
+        fun create(context: Context): ClientLog {
             val errors = context.resources.getStringArray(R.array.client_error_messages).map { it.substringBefore('=') }.toSet()
-            return ClientLog(ChirpLogStore(File(context.noBackupFilesDir, "ClientLogs")),
-                context.getSharedPreferences("client-log", Context.MODE_PRIVATE), errors).also { EventRecorder.current = it; it.start() }
+            return ClientLog(ChirpLogStore(File(context.noBackupFilesDir, LocalStorage.LOG_DIRECTORY)),
+                context.getSharedPreferences(LocalStorage.LOG_PREFS, Context.MODE_PRIVATE), errors)
         }
     }
 

@@ -46,6 +46,8 @@ internal data class AudioState(
     val preset: AudioPreset = AudioPreset.RNNoise,
     val activation: Boolean = false,
     val threshold: Float = -45f,
+    val inputVolume: Int = DEFAULT_AUDIO_VOLUME,
+    val playbackVolume: Int = DEFAULT_AUDIO_VOLUME,
     val reading: CaptureReading = CaptureReading(),
     val inputs: List<AudioDevice> = emptyList(),
     val input: Int = 0,
@@ -64,6 +66,13 @@ internal data class AudioState(
 ) {
     val actualOutput: AudioDevice?
         get() = outputs.singleOrNull { it.id == output && output != 0 }
+
+    fun acceptsInput(id: Int, previous: Int?): Boolean {
+        if (id <= 0 || previous != null && previous != id || input != 0 && input != id) return false
+        val source = inputs.singleOrNull { it.id == id } ?: return false
+        // A Bluetooth call must not silently fall back to the handset mic.
+        return !actualOutput.isBluetooth() || source.isBluetooth()
+    }
 
     fun observedDevices(inputs: List<AudioDevice>, outputs: List<AudioDevice>, actualOutput: Int): AudioState {
         val lostInput = input != 0 && inputs.none { it.id == input }
@@ -91,7 +100,7 @@ internal data class AudioState(
 internal fun AudioPreset.options() = LocalAudioTrackOptions(noiseSuppression = webRtcNoise,
     echoCancellation = true, autoGainControl = true, typingNoiseDetection = false)
 
-private fun LocalParticipant.processing(): PresetObservation? {
+internal fun LocalParticipant.processing(): PresetObservation? {
     val state = chirpAudioProcessing()?.takeIf { it.hasAudioProcessingModule } ?: return null
     val noise = when (state.noiseSuppression.effective) {
         AudioProcessingImplementation.SOFTWARE -> true
@@ -103,12 +112,15 @@ private fun LocalParticipant.processing(): PresetObservation? {
 }
 
 private fun AudioDeviceInfo.display() = AudioDevice(id, productName.toString(), type)
+internal fun AudioDevice?.isBluetooth() = this != null &&
+    (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || type == AudioDeviceInfo.TYPE_BLE_HEADSET)
 
 internal class AudioControl(
     private val context: Context,
     private val busy: () -> Boolean,
     private val changingAudio: () -> Boolean = { false },
     private val presetBlocked: () -> Boolean = changingAudio,
+    private val inputChanged: () -> Unit = {},
     private val unrecoverable: (String) -> Unit = {},
 ) {
     val settings = CaptureSettings()
@@ -147,6 +159,17 @@ internal class AudioControl(
     }
 
     fun reportError(code: String) = mutable.update { it.copy(error = code) }
+
+    fun setInputVolume(value: Int) {
+        val level = audioVolumePercent(value)
+        settings.updateInputGain(level)
+        mutable.update { it.copy(inputVolume = level) }
+    }
+
+    fun setPlaybackVolume(value: Int) {
+        val level = audioVolumePercent(value)
+        mutable.update { it.copy(playbackVolume = level) }
+    }
 
     fun retryPreset() {
         if (!state.value.unconfirmed || state.value.changingPreset) return
@@ -328,9 +351,13 @@ internal class AudioControl(
     // The system can already be playing audio while Telecom is still missing its
     // first endpoint callback. Observe the route, but never select one by AudioManager
     // ID during a call. Only this call's own Telecom endpoints are actionable.
-    suspend fun observeCallOutput() {
+    suspend fun observeCallOutput(changed: () -> Unit) {
+        var previous: Int? = null
         fun updateOutput(device: AudioDeviceInfo?) {
+            val moved = previous != null && previous != device?.id
+            previous = device?.id
             mutable.update { it.copy(output = device?.id ?: 0) }
+            if (moved) changed()
         }
         val call = currentCoroutineContext()
         val listener = AudioManager.OnCommunicationDeviceChangedListener { if (call.isActive) updateOutput(it) }
@@ -375,6 +402,8 @@ internal class AudioControl(
     private fun inputInfo(id: Int): AudioDeviceInfo? = manager.getDevices(AudioManager.GET_DEVICES_INPUTS).find { it.id == id }
     fun chooseInput(id: Int) {
         if (state.value.test != MicrophoneTestPhase.Idle || state.value.changingPreset || changingAudio()) return
+        if (id == state.value.input) return
+        inputChanged()
         val info = inputInfo(id)
         if (id != 0 && info == null) { LogEvent.selectInput.record(LogOutcome.failed, "AUDIO_ROUTE_UNAVAILABLE"); mutable.update { it.copy(error = "AUDIO_ROUTE_UNAVAILABLE") }; return }
         try { LogEvent.selectInput.measure(started = true) { inputTarget?.invoke(info) } }
@@ -408,6 +437,7 @@ internal class AudioControl(
         val outputs = manager.availableCommunicationDevices.map { it.display() }
         val previous = state.value
         val output = manager.communicationDevice?.id ?: 0
+        if (previous.inputs.map { it.id to it.type }.toSet() != inputs.map { it.id to it.type }.toSet()) inputChanged()
         mutable.update { it.observedDevices(inputs, outputs, output) }
         if (previous.input != state.value.input)
             runCatching { inputTarget?.invoke(null) }.onFailure { reportError("AUDIO_ROUTE_UNAVAILABLE") }
@@ -537,6 +567,7 @@ internal class AudioControl(
         previous?.cancel()
         playback = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
             var output: AudioTrack? = null
+            var scaled: ShortArray? = null
             try {
                 previous?.join()
                 pending?.join()
@@ -547,17 +578,21 @@ internal class AudioControl(
                     return@launch
                 }
                 val (rate, pcm) = sample
+                val initialPlayback = state.value.playbackVolume
+                val rendered = scalePcm16(pcm, initialPlayback)
+                scaled = rendered
                 verify(!busy(), "AUDIO_TEST_BUSY")
                 val player = AudioTrack.Builder().setAudioAttributes(voiceAttributes()).setAudioFormat(AudioFormat.Builder()
                     .setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                    .setBufferSizeInBytes(pcm.size * 2).setTransferMode(AudioTrack.MODE_STATIC).build()
+                    .setBufferSizeInBytes(rendered.size * 2).setTransferMode(AudioTrack.MODE_STATIC).build()
                 output = player
-                verify(player.write(pcm, 0, pcm.size) == pcm.size, "MICROPHONE_NO_SAMPLE")
+                verify(player.write(rendered, 0, rendered.size) == rendered.size, "MICROPHONE_NO_SAMPLE")
                 player.play()
                 mutable.update { it.copy(test = MicrophoneTestPhase.Playing, progress = 0f) }
                 withTimeout(5000) {
-                    while (player.playbackHeadPosition < pcm.size) {
-                        mutable.update { it.copy(progress = player.playbackHeadPosition.toFloat() / pcm.size) }; delay(50)
+                    while (player.playbackHeadPosition < rendered.size) {
+                        if (state.value.playbackVolume == 0) player.setVolume(0f)
+                        mutable.update { it.copy(progress = player.playbackHeadPosition.toFloat() / rendered.size) }; delay(50)
                     }
                 }
             } catch (_: TimeoutCancellationException) { mutable.update { it.copy(error = "MICROPHONE_NO_SAMPLE") } }
@@ -566,6 +601,7 @@ internal class AudioControl(
             finally {
                 try { output?.stop() } catch (_: IllegalStateException) { }
                 try { output?.release() } finally {
+                    scaled?.fill(0)
                     sample?.second?.fill(0)
                     mutable.update { it.copy(test = MicrophoneTestPhase.Idle, progress = 0f) }
                 }

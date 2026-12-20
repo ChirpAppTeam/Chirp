@@ -44,10 +44,11 @@ internal fun AdminConfirmation(ticket: Administration.Intent, state: MainState, 
         })
         is AdminAction.Room -> action.operation.title()
         is AdminAction.Member -> action.operation.title()
-        is AdminAction.Kick -> stringResource(R.string.kick)
+        is AdminAction.Kick -> stringResource(if (action.waiting == null) R.string.kick else R.string.remove_waiting)
     }
     val destructive = when (action) {
-        is AdminAction.Member, is AdminAction.Kick -> true
+        is AdminAction.Member -> action.operation != MemberOp.Reset
+        is AdminAction.Kick -> true
         is AdminAction.Room -> action.operation in setOf(RoomOp.Clear, RoomOp.Delete)
         is AdminAction.Decision -> !action.approve
         is AdminAction.Registration -> !action.open
@@ -67,7 +68,7 @@ internal fun AdminConfirmation(ticket: Administration.Intent, state: MainState, 
         is AdminAction.Kick -> R.drawable.ic_group
     }
     val remaining = secondsUntil(ticket.deadline)
-    val stale = !state.currentTarget(action, call)
+    val stale = !state.currentTarget(action, call, android.os.SystemClock.elapsedRealtime())
     val own = state.signed?.ref
     var checked by remember(ticket, stale) { mutableStateOf(false) }
     val verifyRequest = action is AdminAction.Decision && action.approve

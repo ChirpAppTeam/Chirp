@@ -2,6 +2,7 @@ package cn.youzifeile.chirp.ui
 
 import android.app.LocaleManager
 import android.content.Context
+import android.content.res.Configuration
 import android.os.LocaleList
 import androidx.activity.ComponentActivity
 import androidx.core.content.edit
@@ -13,11 +14,19 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.res.stringResource
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.LogEvent
+import cn.youzifeile.chirp.data.LocalStorage
 import java.util.Locale
 
 internal object AppLanguage {
+    fun displayContext(base: Context): Context {
+        val locales = base.getSystemService(LocaleManager::class.java).applicationLocales
+        return if (!locales.isEmpty && locales[0] != base.resources.configuration.locales[0]) {
+            base.createConfigurationContext(Configuration().apply { setLocales(locales) })
+        } else base
+    }
+
     fun initialize(context: Context) {
-        val prefs = context.getSharedPreferences("language-initialization", Context.MODE_PRIVATE)
+        val prefs = context.getSharedPreferences(LocalStorage.LANGUAGE, Context.MODE_PRIVATE)
         if (prefs.contains("initialized")) return
         val info = context.packageManager.getPackageInfo(context.packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
         prefs.edit { putBoolean("initialized", true) }

@@ -76,7 +76,7 @@ func TestWindowsFileExport(t *testing.T) {
 func TestWindowsTrustNamespace(t *testing.T) {
 	windowsDir := filepath.Join(t.TempDir(), "Windows")
 	old, dir := filepath.Join(windowsDir, "V6"), filepath.Join(windowsDir, "RoomSecurityV1")
-	if profilePaths(old, old) || profilePaths(dir, old) || !profilePaths(dir, dir) {
+	if profilePath(old) || profilePath(filepath.Join(t.TempDir(), "RoomSecurityV1")) || !profilePath(dir) {
 		t.Fatal("unguarded storage arguments")
 	}
 	check(t, os.MkdirAll(old, 0700))

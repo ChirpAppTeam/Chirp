@@ -29,7 +29,7 @@ private enum class Home(val label: Int, val outline: Int, val filled: Int) {
     Admin(R.string.admin_tab, R.drawable.ic_tune, R.drawable.ic_tune),
 }
 
-internal enum class Page { Home, Register, Recover, Pair, LocalSettings, Profile, Audio, Logs, Storage, Devices, Call, Chat }
+internal enum class Page { Home, Register, Recover, Pair, LocalSettings, Profile, Audio, Logs, Storage, Licenses, Devices, Call, Chat }
 
 // Secondary surfaces only ever turn the microphone off, even after the entry or mute state changes.
 internal val LocalMuteCall = compositionLocalOf<(() -> Unit)?> { null }
@@ -48,12 +48,8 @@ internal fun MuteCallButton() {
 @Composable
 internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallState, model: MainViewModel) {
     val entry = call.entryID
-    val needsVerification = call.verificationCount > 0
-    LaunchedEffect(entry, needsVerification) {
-        if (entry != null && needsVerification && activity.hasWindowFocus()) activity.window.decorView.chirpHaptic()
-    }
     val mute: (() -> Unit)? = remember(model, entry, call.wantsMic) {
-        if (entry != null && call.wantsMic) ({ model.calls.microphone(entry, false) }) else null
+        if (entry != null && call.wantsMic) ({ model.calls.mute(entry) }) else null
     }
     CompositionLocalProvider(LocalMuteCall provides mute) { ChirpContent(activity, state, call, model) }
 }
@@ -71,8 +67,21 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
         administration = tab
         selected = Home.Admin
     }
-    val browser = remember(continuing) { RoomBrowser() }
+    val browser = remember(state.sessionId) { RoomBrowser() }
     val host = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val muted = stringResource(R.string.microphone_denied_muted)
+    call.permission?.let { ticket ->
+        key(ticket) {
+            CallPermission(activity, ticket, { controller.mayAsk(ticket) }) { result ->
+                if (controller.state.value.permission === ticket) {
+                    controller.permissionResult(ticket, result)
+                    if (result == MicrophoneAccess.Denied || ticket.automatic && result == MicrophoneAccess.Settings)
+                        scope.launch { host.showSnackbar(muted) }
+                }
+            }
+        }
+    }
     val message = state.notice?.let { successLabel(it) }
     LaunchedEffect(message) {
         if (message != null) {
@@ -87,7 +96,8 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                 var page by rememberSaveable { mutableStateOf(Page.Home) }
                 var previous by rememberSaveable { mutableStateOf(Page.Home) }
                 var previousAudio by rememberSaveable { mutableStateOf(Page.Home) }
-                var audioEntry by rememberSaveable { mutableStateOf<String?>(null) }
+                // Keep call admission identifiers process-local; never write them to savedInstanceState.
+                var audioEntry by remember(state.sessionId) { mutableStateOf(model.audioPageEntry) }
                 val releasing = call.phase == CallPhase.Leaving
                 val expiredAudio = page == Page.Audio && (audioEntry != call.entryID || releasing)
                 val changingPreset = if (page == Page.Audio && !expiredAudio) {
@@ -100,20 +110,27 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                     if (next == Page.Audio) {
                         previousAudio = page
                         audioEntry = call.entryID
+                        model.audioPageEntry = call.entryID
                     }
-                    if (next == Page.Logs || next == Page.Storage) previous = page
+                    if (next == Page.Logs || next == Page.Storage || next == Page.Licenses) previous = page
                     page = next
                 }
                 fun back() {
                     if (changingPreset) return
                     page = when (page) {
                         Page.Chat -> if (call.chatVisible) Page.Call else { selected = Home.Rooms; Page.Home }
-                        Page.Logs, Page.Storage -> previous
-                        Page.Audio -> previousAudio
+                        Page.Logs, Page.Storage, Page.Licenses -> previous
+                        Page.Audio -> {
+                            audioEntry = null
+                            model.audioPageEntry = null
+                            previousAudio
+                        }
                         Page.Call, Page.Home -> { selected = Home.Rooms; Page.Home }
                         else -> Page.Home
                     }
                 }
+                val selectedRoom = browser.selected.value.takeIf { page == Page.Home && section == Home.Rooms }
+                LaunchedEffect(state.sessionId, selectedRoom) { model.roomSelection(state.sessionId, selectedRoom) }
                 BackHandler(page != Page.Home || section != Home.Rooms, ::back)
                 LaunchedEffect(state.openedEntry, call.entryID, call.phase, changingPreset, expiredAudio) {
                     // A tap on the ongoing-call notification can arrive while
@@ -144,8 +161,8 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                 LaunchedEffect(page, state.siteReady, state.accountsUnavailable, state.setup == null) {
                     if (onboarding && (!state.siteReady || state.accountsUnavailable && state.setup == null)) page = Page.Home
                 }
-                LaunchedEffect(state.receipt, state.notice) {
-                    if (signed == null && (state.receipt != null || state.notice == Success.Paired)) page = Page.Home
+                LaunchedEffect(state.receiptNotice, state.notice) {
+                    if (signed == null && (state.receiptNotice != null || state.notice == Success.Paired)) page = Page.Home
                 }
                 // A link can arrive while diagnostics are being exported or a settings
                 // dialog is open. Offer a way back without dropping that work or connecting.
@@ -167,7 +184,8 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                         offerReview = false
                     }
                 }
-                val comparison = state.comparison
+                // Friend comparisons and invitations live exclusively on Call and Chat.
+                val comparison = state.comparison?.takeUnless { it.kind == ComparisonKind.Friend }
                 var minimized by remember(comparison?.id) { mutableStateOf(false) }
                 val main = page == Page.Home && signed != null
                 val showCall = call.room != null && signed != null && page !in setOf(Page.Call, Page.Chat)
@@ -186,12 +204,12 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                                 val strip = comparison?.takeIf { minimized }
                                 Column(if (showCall || strip != null) Modifier.imePadding() else Modifier) {
                                     if (strip != null) {
-                                        VerificationStrip(strip, call, bottom = !showCall && !navigation &&
+                                        VerificationStrip(strip, bottom = !showCall && !navigation &&
                                             page !in setOf(Page.Call, Page.Chat),
                                             cancel = { model.cancelComparison(strip.id) }) { minimized = false }
                                     }
                                     if (showCall) {
-                                        ReturnToCall(call, bottom = !navigation, invitations = signed.lobby.invitations,
+                                        ReturnToCall(call, bottom = !navigation,
                                             navigationEnabled = !changingPreset, open = ::navigate)
                                     }
                                     if (navigation) HomeNavigation(section, signed, rail = false) { selected = it }
@@ -202,7 +220,7 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                                 when (page) {
                                     Page.Home -> if (signed == null) Welcome(activity, state, model, ::navigate) else when (section) {
                                         Home.Rooms -> Rooms(state, call, model, browser, { manage(AdminPage.Rooms) }) { navigate(Page.Call) }
-                                        Home.Friends -> Friends(activity, state, model, call) { minimized = false }
+                                        Home.Friends -> Friends(state, model) { selected = Home.Rooms }
                                         Home.Account -> Account(activity, state, model, ::navigate, inCall = call.room != null,
                                             closingAudio = if (releasing) call.status() else null) {
                                             manage(AdminPage.Requests)
@@ -218,15 +236,16 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                                     Page.Devices -> Devices(activity, state, model, ::back)
                                     Page.Logs -> LogSettings(activity, back = ::back)
                                     Page.Storage -> StorageSettings(model, ::back)
+                                    Page.Licenses -> LicensesScreen(::back)
                                     Page.Audio -> if (!expiredAudio) AudioSettings(activity, call, model, ::back)
                                     Page.Call, Page.Chat -> if (call.room != null && signed != null) key(call.entryID) {
                                         RoomScreen(activity, state, call, model, page == Page.Chat, ::navigate, ::back,
-                                            comparing = comparison != null && !minimized, resumeVerification = { minimized = false },
+                                            comparing = comparison != null && !minimized,
                                             snackbars = host)
                                     }
                                 }
                                 // Keep messages above the measured home, call and verification bars.
-                                // The two in-room scaffolds own their composer and call controls.
+                                // In the room the shared frame measures feedback above the composer.
                                 if (page != Page.Call && page != Page.Chat) {
                                     SnackbarHost(host, Modifier.align(Alignment.BottomCenter).safeDrawingPadding().imePadding())
                                 }
@@ -257,31 +276,11 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                 if (state.switching != null) SwitchPrompt(state.switching, state, call, model)
                 if (state.intent != null) AdminConfirmation(state.intent, state, call, model)
                 if (comparison != null && !minimized) key(comparison.id) {
-                    CompareDevices(state, model, if (signed != null) ({ minimized = true }) else null, call)
-                }
-                state.conflict?.let { conflict ->
-                    val invitation = conflict.continuation
-                    Decision(stringResource(R.string.verification_invitation),
-                        stringResource(if (invitation != null) R.string.accept_invitation else R.string.invite_again),
-                        model::dismissInvitation, {
-                            if (invitation != null) model.accept(invitation, conflict.request.room)
-                            else model.openFriend(conflict.request.target, conflict.request.room)
-                        }, enabled = state.idle, icon = R.drawable.ic_person_add, dismissLabel = stringResource(R.string.back)) {
-                        Text(stringResource(when {
-                            invitation != null -> R.string.matching_invitation
-                            conflict.matches.isEmpty() -> R.string.no_matching_invitation
-                            else -> R.string.multiple_invitations
-                        }))
-                        CopyValue(stringResource(R.string.account_id), conflict.request.target.account)
-                        if (invitation != null) {
-                            CopyValue(stringResource(R.string.device_fingerprint), invitation.fingerprint)
-                            CopyValue(stringResource(R.string.invitation_id), invitation.id)
-                        }
-                    }
+                    CompareDevices(state, model, if (signed != null) ({ minimized = true }) else null)
                 }
                 // A failed switch in the room opens the picker with a retry message.
                 // Only one surface should ask the user to deal with the route.
-                val retryInPicker = page == Page.Call && signed != null && call.room != null &&
+                val retryInPicker = page in setOf(Page.Call, Page.Chat) && signed != null && call.room != null &&
                     call.entryID != null && call.chatVisible && call.phase != CallPhase.Leaving
                 val inlineError = page == Page.Home && section == Home.Rooms &&
                     state.entryDenialFor(browser.selected.value, call) != null
@@ -330,6 +329,7 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
         Operation.Saving -> R.string.saving
         Operation.Submitting -> R.string.submitting
         Operation.Checking -> R.string.checking_original
+        Operation.RefreshingRooms -> R.string.refreshing_rooms
         Operation.Joining -> R.string.requesting_place
         Operation.CheckingRoom -> R.string.check_destination
         Operation.Switching -> R.string.switching_rooms
@@ -341,7 +341,7 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
     })
     val cancellable = !cancelling && (action.joining || action == Operation.Unlocking || action == Operation.Connecting)
     ChirpDialog(
-        onDismissRequest = { if (cancellable) cancel() },
+        onDismissRequest = { if (cancellable && !action.joining) cancel() },
         title = { Text(label, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) },
         text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
         confirmButton = { if (cancellable) TextButton(cancel) { Text(stringResource(R.string.cancel)) } },
@@ -350,7 +350,7 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
             Operation.Unlocking, Operation.Recovering, Operation.Confirming -> R.drawable.ic_fingerprint
             Operation.Backup, Operation.Reading -> R.drawable.ic_key
             Operation.ClearingFiles -> R.drawable.ic_attach
-            Operation.Checking -> R.drawable.ic_search
+            Operation.RefreshingRooms, Operation.Checking -> R.drawable.ic_search
             Operation.Submitting -> R.drawable.ic_send
             Operation.SigningOut -> R.drawable.ic_logout
             Operation.Clearing -> R.drawable.ic_account
@@ -361,12 +361,9 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
 }
 
 @Composable
-private fun HomeIcon(item: Home, selected: Boolean, invitations: Int, renewal: Boolean) {
+private fun HomeIcon(item: Home, selected: Boolean, renewal: Boolean) {
     BadgedBox(badge = {
-        when {
-            item == Home.Friends && invitations > 0 -> Badge(Modifier.clearAndSetSemantics {}) { Text(invitations.toString()) }
-            item == Home.Admin && renewal -> Badge()
-        }
+        if (item == Home.Admin && renewal) Badge()
     }) {
         Glyph(if (selected) item.filled else item.outline)
     }
@@ -376,15 +373,12 @@ private fun HomeIcon(item: Home, selected: Boolean, invitations: Int, renewal: B
 private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose: (Home) -> Unit) {
     val items = Home.entries.filter { it != Home.Admin || user.admin }
     val renewal = certificateReminder(user) != null
-    val invitations = user.lobby.invitations.size
     val palette = MaterialTheme.colorScheme
     val container = palette.surfaceContainerLow
     // A labeled Material destination can clear the icon's semantics. Announce the
     // status on the selectable item so it is also read when a keyboard focuses it.
-    val requests = stringResource(R.string.invitation_count, invitations)
     val certificate = stringResource(R.string.cert_renew)
     fun badgeState(item: Home) = Modifier.semantics {
-        if (item == Home.Friends && invitations > 0) stateDescription = requests
         if (item == Home.Admin && renewal) stateDescription = certificate
     }
     if (!rail) {
@@ -392,7 +386,7 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
             indicatorColor = palette.primary, selectedIconColor = palette.onPrimary, selectedTextColor = palette.primary)
         NavigationBar(tonalElevation = 0.dp, containerColor = container) {
             for (item in items) NavigationBarItem(section == item, { choose(item) },
-                { HomeIcon(item, section == item, invitations, renewal) }, modifier = badgeState(item),
+                { HomeIcon(item, section == item, renewal) }, modifier = badgeState(item),
                 label = { Text(stringResource(item.label)) }, colors = colors)
         }
         return
@@ -407,21 +401,18 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
                 Spacer(Modifier.height(36.dp))
             }
             for (item in items) NavigationRailItem(section == item, { choose(item) },
-                { HomeIcon(item, section == item, invitations, renewal) }, modifier = badgeState(item),
+                { HomeIcon(item, section == item, renewal) }, modifier = badgeState(item),
                 label = { Text(stringResource(item.label)) }, colors = colors)
         }
     }
 }
 
 @Composable
-internal fun ReturnToCall(call: CallState, bottom: Boolean, invitations: List<Invitation> = emptyList(),
-                          navigationEnabled: Boolean = true, open: (Page) -> Unit) {
+internal fun ReturnToCall(call: CallState, bottom: Boolean, navigationEnabled: Boolean = true, open: (Page) -> Unit) {
     val room = call.room ?: return
     val attention = call.wantsMic && (!call.listening || !call.live)
-    val pending = waitingStatus(call, invitations)
     val status = call.microphoneNotice?.let { stringResource(it) } ?: when {
         call.held -> stringResource(R.string.held_call)
-        pending != null -> pending
         call.admitted && !call.chatVisible && call.phase != CallPhase.Leaving -> stringResource(R.string.connecting_media)
         !call.chatVisible -> stringResource(call.returnLabel)
         !call.live -> call.status()
@@ -431,7 +422,9 @@ internal fun ReturnToCall(call: CallState, bottom: Boolean, invitations: List<In
         else -> stringResource(R.string.microphone_off)
     }
     val colors = MaterialTheme.colorScheme
-    Surface(color = if (attention) colors.errorContainer else colors.primaryContainer, modifier = Modifier.fillMaxWidth()) {
+    Surface(color = if (call.highlightReturn) roomCaution().first else colors.primaryContainer,
+        contentColor = if (call.highlightReturn) roomCaution().second else colors.onPrimaryContainer,
+        modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.then(if (bottom) Modifier.navigationBarsPadding() else Modifier)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
             .padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -445,8 +438,14 @@ internal fun ReturnToCall(call: CallState, bottom: Boolean, invitations: List<In
                     else -> R.drawable.ic_mic_off
                 })
                 Column(Modifier.weight(1f)) {
-                    Text(room.title(), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                    Text(status, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (call.admitted && call.phase != CallPhase.Leaving)
+                            Text(stringResource(R.string.back_to_room), style = MaterialTheme.typography.labelLarge)
+                        Text(room.title(), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleSmall)
+                    }
+                    Text(status, maxLines = if (attention) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall)
                 }
             }
             if (call.chatVisible && call.chat.unread > 0) {
@@ -466,7 +465,8 @@ internal fun ReturnToCall(call: CallState, bottom: Boolean, invitations: List<In
 private fun successLabel(result: Success) = stringResource(when (result) {
     Success.Issued -> R.string.device_issued
     Success.Paired -> R.string.device_saved
-    Success.FriendSaved -> R.string.saved_friend
+    Success.VerifiedLocally -> R.string.verified_locally
+    Success.Forgotten -> R.string.forgotten_devices
     Success.Updated -> R.string.updated
     Success.Revoked -> R.string.revoked_done
     Success.Cleared -> R.string.local_cleared
