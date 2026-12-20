@@ -62,6 +62,10 @@ const (
 	trustReady     = 71
 	trustCheck     = 72
 	trustView      = 73
+
+	rotateChallenge = 74
+	rotateReport    = 75
+	rotateActivate  = 76
 )
 const (
 	frameOK        = 0

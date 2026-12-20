@@ -30,7 +30,7 @@ internal class CallDiagnostics {
         val leaseValid: Boolean, val tracks: List<TrackState>)
 
     fun lifecycle(stage: CallStage, state: CallState, preset: AudioPreset, failure: String? = null,
-        phase: DiagnosticPhase = state.diagnosticPhase(), expected: Long = ClientLog.current?.generation ?: 0) {
+        expected: Long = ClientLog.current?.generation ?: 0) {
         val log = ClientLog.current ?: return
         if (expected == 0L || expected != log.generation) return
         val now = SystemClock.elapsedRealtime()
@@ -39,9 +39,8 @@ internal class CallDiagnostics {
             started = now
             sequence = 0
         }
-        val details = LogDetails.Lifecycle(stage, phase, ++sequence, now - started,
-            if (phase == DiagnosticPhase.authorizing) 0 else transport,
-            if (phase == DiagnosticPhase.authorizing) 0 else keyRevision, state.audio(preset))
+        val details = LogDetails.Lifecycle(stage, state.diagnosticPhase(), ++sequence, now - started,
+            transport, keyRevision, state.audio(preset))
         log.record(LogEvent.lifecycle, error = failure, details = details, expected = expected)
     }
 
@@ -64,8 +63,7 @@ internal class CallDiagnostics {
         val anonymous = tracks.mapIndexed { index, t ->
             val s = snapshot.tracks[index]
             DiagnosticTrack(t.muted, t.subscribed, t.subscriptionFailed, s.encryption, s.quality,
-                t.received, t.lost, t.jitterMS, t.roundTripMS,
-                t.lastDecryptionEventAt?.takeIf { it in 0..t.measuredAt }?.let { t.measuredAt - it })
+                t.received, t.lost, t.jitterMS, t.roundTripMS, t.lastDecryptionMS)
         }
         log.record(LogEvent.trackSample, details = LogDetails.Sample(snapshot.phase, snapshot.audio, state.held, lease, anonymous),
             expected = expected)
@@ -81,8 +79,7 @@ internal class CallDiagnostics {
 
 private fun TrackDiagnostic.encryption() = when {
     !encrypted -> TrackEncryption.failed
-    decryptionFailure == VoiceFailure.MissingKey -> TrackEncryption.missingKey
-    decryptionFailure == VoiceFailure.DecryptionFailed -> TrackEncryption.decryptionFailed
+    decryptionFailed -> TrackEncryption.decryptionFailed
     lastDecryptionMS != null -> TrackEncryption.verified
     else -> TrackEncryption.waiting
 }
@@ -99,7 +96,6 @@ internal fun CallState.diagnosticPhase() = when (phase) {
     CallPhase.Idle -> DiagnosticPhase.idle
     CallPhase.Joining -> DiagnosticPhase.connecting
     CallPhase.Securing -> when {
-        targets.isNotEmpty() -> DiagnosticPhase.verifying
         chatVisible -> DiagnosticPhase.recovering
         connectingMedia -> DiagnosticPhase.connecting
         else -> DiagnosticPhase.securing

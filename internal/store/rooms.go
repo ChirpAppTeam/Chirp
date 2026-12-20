@@ -178,7 +178,6 @@ func (s *Store) StreamAdmission(ctx context.Context, m Member, roomID, entryID s
 }
 
 type RoomMember struct {
-	RoomID      string `cbor:"-"`
 	Account     []byte `cbor:"account"`
 	EntryID     string `cbor:"entry_id"`
 	DisplayName string `cbor:"display_name"`
@@ -230,27 +229,8 @@ func (s *Store) LobbyRooms(ctx context.Context, login string) ([]LobbyRoom, erro
 		room := &rooms[len(rooms)-1]
 		room.HasPlace = room.HasPlace || mine
 		if m.EntryID != "" {
-			m.RoomID = r.RoomID
 			room.Members = append(room.Members, m)
 		}
 	}
 	return rooms, rows.Err()
-}
-
-func (s *Store) ActiveRoomMembers(ctx context.Context) ([]RoomMember, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT a.room_id,unhex(m.id),a.entry_id,m.display_name`+liveAdmissions+`
- ORDER BY a.room_id,a.rowid`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	members := []RoomMember{}
-	for rows.Next() {
-		var m RoomMember
-		if err := rows.Scan(&m.RoomID, &m.Account, &m.EntryID, &m.DisplayName); err != nil {
-			return nil, err
-		}
-		members = append(members, m)
-	}
-	return members, rows.Err()
 }

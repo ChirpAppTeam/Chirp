@@ -24,6 +24,132 @@ import (
 	"modernc.org/sqlite"
 )
 
+// Pause a single event at the network boundary. The hub must still accept
+// an entire rotation on the same tunnel before this write can finish.
+type pausedEventWriter struct {
+	*httptest.ResponseRecorder
+	ctx    context.Context
+	writes chan []byte
+	resume chan struct{}
+}
+
+func (w *pausedEventWriter) Write(data []byte) (int, error) {
+	select {
+	case <-w.ctx.Done():
+		return 0, w.ctx.Err()
+	case w.writes <- bytes.Clone(data):
+	}
+	select {
+	case <-w.ctx.Done():
+		return 0, w.ctx.Err()
+	case <-w.resume:
+		return len(data), nil
+	}
+}
+
+func TestRotationRoomEvents(t *testing.T) {
+	for _, mode := range []string{"delayed", "sub_ms", "certificate", "generation", "login", "session", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := roomClients(t, time.Minute, time.Minute, 1)[0]
+				a.reserve(false)
+				tunnel := a.tunnel
+				s := tunnel.server
+				s.attachments = &AttachmentStorage{db: s.store, feed: newAttachmentFeed()}
+				if mode == "certificate" {
+					s.keys.Certificate.Leaf.NotAfter = time.Now().Add(group.Rotate + time.Second)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				w := &pausedEventWriter{httptest.NewRecorder(), ctx, make(chan []byte), make(chan struct{})}
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/room/events", bytes.NewReader(cutoverWire(t, roomAccess{Room: "friends", Entry: a.entry})))
+				req.Header.Set("Content-Type", "application/cbor")
+				done := make(chan struct{})
+				go func() { defer close(done); tunnel.ServeHTTP(w, req) }()
+				defer func() { cancel(); <-done }()
+				next := func(kind string) group.Event {
+					t.Helper()
+					select {
+					case wire := <-w.writes:
+						var ev group.Event
+						waitOK(t, httprequest.Decode(wire, &ev))
+						if ev.Kind != kind {
+							t.Fatalf("got %s, want %s", ev.Kind, kind)
+						}
+						return ev
+					case <-done:
+						t.Fatal("early stream termination")
+					case <-time.After(time.Second):
+						t.Fatal("missing event")
+					}
+					return group.Event{}
+				}
+				first := next("state").State
+				a.offer(first.Candidate)
+				a.finishSolo(*first)
+				w.resume <- struct{}{}
+				next("switch")
+				w.resume <- struct{}{}
+				next("state")
+				w.resume <- struct{}{}
+				synctest.Wait()
+				time.Sleep(group.Rotate)
+				st, reads, finals := readyRotation(t, a)
+				next("state")
+				a.op("readies", reads[0], 200)
+				a.op("accept", finals[0], 200)
+				if a.state().Active != st.Candidate {
+					t.Fatal("not committed while stream paused")
+				}
+				time.Sleep(time.Second)
+				switch mode {
+				case "sub_ms":
+					time.Sleep(2*time.Second - time.Microsecond)
+				case "generation":
+					// Change only the generation, isolating it from login loss.
+					db, err := sql.Open("sqlite", s.store.Path())
+					waitOK(t, err)
+					defer db.Close()
+					_, err = db.Exec("UPDATE instance SET generation=generation+1")
+					waitOK(t, err)
+				case "login", "session":
+					// Simulate the interval before cancellation propagates.
+					tunnel.mu.Lock()
+					if mode == "login" {
+						tunnel.login = "replacement"
+					} else {
+						tunnel.session = t.Context()
+					}
+					tunnel.mu.Unlock()
+				case "cancel":
+					tunnel.endSession()
+				}
+				w.resume <- struct{}{}
+				if mode == "delayed" || mode == "sub_ms" {
+					ev := next("switch")
+					if ev.Round != st.Candidate || ev.OldReceiveMS != 0 || ev.RotateInit == nil || ev.RotateInit.Entry != a.entry {
+						t.Fatal("wrong cutover")
+					}
+					g := ev.RotateInit.Grant
+					if mode == "delayed" && (g == nil || g.TTLMS != 2000 || g.Rotation.ServerMS != time.Now().UnixMilli()) || mode == "sub_ms" && g != nil {
+						t.Fatal("stale grant after network delay")
+					}
+					return
+				}
+				select {
+				case <-w.writes:
+					t.Fatal("wrote another event after loss of eligibility")
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("stream not closed")
+				}
+				if places, err := s.store.Places(t.Context(), "friends"); err != nil || len(places) != 0 {
+					t.Fatal("lost stream kept admission", err)
+				}
+			})
+		})
+	}
+}
+
 // Register before opening any connections. Only the fixture's AFTER INSERT
 // trigger calls this function, inside the real AdmitRound write transaction.
 func init() {

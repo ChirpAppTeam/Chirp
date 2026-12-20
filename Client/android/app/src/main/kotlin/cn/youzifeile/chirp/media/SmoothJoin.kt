@@ -11,8 +11,17 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal data class Admission(val room: String, val entry: String) {
     init { verify(roomIDPattern.matches(room) && entryIDPattern.matches(entry)) }
     val fields get() = fields("room" to room, "entry_id" to entry)
+    val eventFields get() = fields + ("platform" to "android")
 }
-internal class Preflight(val api: Gateway, val room: String, val fields: Fields)
+/** Only the login which performed this check may consume it, at most once. */
+internal class Preflight(private val api: Gateway, val room: String, options: Fields, val previous: Admission?) {
+    private var fields: Fields? = options
+    fun take(owner: Gateway): Fields {
+        verify(api === owner, "GROUP_STATE_CHANGED")
+        return fields?.also { discard() } ?: invalid("GROUP_STATE_CHANGED")
+    }
+    fun discard() { fields = null }
+}
 
 /** Snapshot both jobs before the task releases its account. A replacement task may already
  * have started its own call by the time the original reservation returns. */
@@ -43,7 +52,7 @@ internal fun LobbyRoom.destinationIn(lobby: Lobby): LobbyRoom {
     return target
 }
 
-internal class RoomSwitch(val source: Admission, val target: LobbyRoom, val password: String) {
+internal class RoomSwitch(val source: Admission, val target: LobbyRoom) {
     fun validate(current: Admission?, lobby: Lobby) {
         verify(current == source && source.room != target.id, "GROUP_STATE_CHANGED")
         target.destinationIn(lobby)
@@ -56,6 +65,101 @@ internal class RoomSwitch(val source: Admission, val target: LobbyRoom, val pass
         e.code
     }
 }
+
+/** Owned by one login and one selection. Only the non-secret preview goes into UI state. */
+internal class RoomAttempt(
+    private val api: Gateway, val target: LobbyRoom, source: Admission?, password: String,
+    private val elapsed: () -> Long, private val lobby: () -> Lobby, private val current: () -> Admission?,
+) {
+    val preview = source?.let { RoomSwitch(it, target) }
+    val microphone = CallMicrophone(api, target.id)
+    val expires = elapsed() + 60_000L
+    private val secret = password.toCharArray()
+    private var closed = false
+    private enum class Stage { New, Checking, Checked, Joining }
+    private var stage = Stage.New
+    var releasing = false
+        private set
+    var released = false
+        private set
+
+    fun close() {
+        closed = true
+        secret.fill('\u0000')
+    }
+
+    fun invalidReason(snapshot: Lobby): String? = try {
+        verify(elapsed() < expires, "CONFIRMATION_EXPIRED")
+        verify(!closed && api.isOpen, "GROUP_STATE_CHANGED")
+        if (preview != null && !releasing) preview.validate(current(), snapshot)
+        else target.reservationIn(snapshot)
+        null
+    } catch (e: ChirpException) { e.code }
+
+    private fun validate(): Lobby {
+        val snapshot = lobby()
+        invalidReason(snapshot)?.let { invalid(it) }
+        if (preview == null || released) verify(current() == null, "GROUP_STATE_CHANGED")
+        return snapshot
+    }
+
+    private suspend fun preflight(): Preflight {
+        validate()
+        verify(target.canRequestPlace, "ROOM_FULL")
+        verify(target.passwordRequired == secret.isNotEmpty(), "GROUP_STATE_CHANGED")
+        val result = api.preflight(target.id, secret.concatToString(), preview?.source)
+        try {
+            validate()
+            return result
+        } catch (e: Throwable) {
+            result.discard()
+            throw e
+        }
+    }
+
+    suspend fun inspect(): RoomSwitch {
+        verify(stage == Stage.New && preview != null, "GROUP_STATE_CHANGED")
+        stage = Stage.Checking
+        try {
+            preflight().discard()
+            stage = Stage.Checked
+            return checkNotNull(preview)
+        } catch (e: Throwable) {
+            close()
+            throw e
+        }
+    }
+
+    // First entry checks once. A switch must have a completed preview and a
+    // second successful check before handing the source to the release path.
+    suspend fun enter(
+        confirmation: RoomSwitch?, release: suspend (Admission) -> Boolean,
+        join: suspend (Preflight, () -> LobbyRoom) -> Admission?,
+    ): Admission? {
+        verify(confirmation === preview && stage == (if (preview == null) Stage.New else Stage.Checked), "GROUP_STATE_CHANGED")
+        stage = Stage.Joining
+        try {
+            val check = preflight()
+            try {
+                currentCoroutineContext().ensureActive()
+                if (preview != null) {
+                    releasing = true
+                    // Once local teardown begins, cancellation cannot skip the receipt.
+                    if (!withContext(NonCancellable) { release(preview.source) }) return null
+                    released = true
+                    currentCoroutineContext().ensureActive()
+                }
+                validate()
+                return join(check) { target.reservationIn(validate()) }
+            } finally {
+                check.discard()
+            }
+        } finally {
+            close()
+        }
+    }
+}
+
 // A successful preflight doesn't lock the password. Either request can be denied.
 private inline fun <T> roomEntry(options: Fields, send: () -> T): T = try {
     send()
@@ -65,25 +169,26 @@ private inline fun <T> roomEntry(options: Fields, send: () -> T): T = try {
     throw e
 }
 
-internal suspend fun Gateway.preflight(room: String, password: String): Preflight {
+internal suspend fun Gateway.preflight(room: String, password: String, previous: Admission? = null): Preflight {
     verify(roomIDPattern.matches(room))
     val options = fields("room" to room, "voice_profile" to VOICE_PROFILE).toMutableMap()
     if (password.isNotEmpty()) options["password"] = password
-    roomEntry(options) { post("/room/preflight", options) }
+    verify(roomEntry(options) { post("/room/preflight", options) }.obj().isEmpty())
     currentCoroutineContext().ensureActive()
-    return Preflight(this, room, options)
+    return Preflight(this, room, options, previous)
 }
 internal suspend fun Gateway.reserve(request: Preflight): Admission {
-    verify(request.api === this, "GROUP_STATE_CHANGED")
+    val options = request.take(this)
     val caller = currentCoroutineContext()
     caller.ensureActive()
     // Keep the receipt even if the user backs out while the POST is in flight.
     val place = withContext(NonCancellable) {
-        val id = roomEntry(request.fields) { post("/room/reserve", request.fields) }
+        val id = roomEntry(options) { post("/room/reserve", options) }
         Admission(request.room, id.str())
     }
     try {
         caller.ensureActive()
+        verify(place.entry != request.previous?.entry, "GROUP_STATE_CHANGED")
         return place
     } catch (e: Throwable) {
         releaseReservation(place)
@@ -99,24 +204,22 @@ internal suspend fun Gateway.releaseReservation(place: Admission) {
     }
 }
 
-internal enum class WaitingStatus { checking, verification, queued, preparing }
+internal enum class WaitingStatus { checking, queued, preparing }
 internal data class WaitingPair(val member: RoomMember, val memberResult: TrustResult?, val waitingResult: TrustResult?) {
-    val needsVerification get() = memberResult == TrustResult.missing || waitingResult == TrustResult.missing
-    val complete get() = memberResult == TrustResult.trusted && waitingResult == TrustResult.trusted
+    val complete get() = memberResult == TrustResult.eligible && waitingResult == TrustResult.eligible
 }
 internal data class WaitingRequest(
     val applicant: RoomMember, val status: WaitingStatus, val pairs: List<WaitingPair>, val expires: Long, val expiring: Boolean,
 ) {
     val id get() = applicant.entry
+    fun peers(local: String) = if (id == local) pairs.map { it.member } else listOf(applicant)
     fun validate(visible: List<RoomMember>, total: Int, preparing: Boolean) {
         verify(pairs.map { it.member }.sameDevices(visible) && (status == WaitingStatus.preparing) == preparing)
-        val missing = pairs.any { it.needsVerification }
         val all = total > 0 && pairs.all { it.complete }
         verify(when (status) {
             WaitingStatus.preparing -> total == 0 || all
-            WaitingStatus.verification -> missing || visible.size < total
             WaitingStatus.queued -> all
-            WaitingStatus.checking -> !missing && (!all || visible.size < total)
+            WaitingStatus.checking -> !all || visible.size < total
         })
     }
     companion object {
@@ -124,7 +227,7 @@ internal data class WaitingRequest(
             verify(row.keys == setOf("entry_id", "account", "device", "admitted", "status", "pairs", "expires_in_ms", "expiring"))
             val status = WaitingStatus.entries.firstOrNull { it.name == row.text("status") } ?: invalid()
             val ms = row.long("expires_in_ms")
-            verify(ms <= Long.MAX_VALUE / 1_000_000 && now <= Long.MAX_VALUE - ms)
+            verify(ms in 0..Long.MAX_VALUE / 1_000_000 && now <= Long.MAX_VALUE - ms)
             val pairs = row.items("pairs").map {
                 val pair = it.obj()
                 verify(pair.keys.all { k -> k in setOf("peer", "member_result", "waiting_result") })
@@ -143,29 +246,37 @@ internal class GroupSnapshot private constructor(
     val session: String, val revision: Long, val members: List<RoomMember>, val requests: List<WaitingRequest>,
     val reservations: List<RoomMember>, val active: String?, val hash: String?, val kind: RoundKind? = null,
     val candidate: String? = null, val target: List<RoomMember> = emptyList(), val verifyReady: Boolean = false,
-    val switchGrace: Long? = null,
+    val switchGrace: Long? = null, val challenges: List<ByteArray>? = null,
 ) {
     fun recipient(entry: String): RoomMember {
         members.find { it.entry == entry }?.let { me ->
             verify(kind != RoundKind.add || active != null)
-            for (r in requests) r.validate(listOf(me), members.size, r.applicant in target)
+            for (r in requests) r.validate(listOf(me), members.size, target.any { it.same(r.applicant) })
             return me
         }
         val r = requests.singleOrNull() ?: invalid()
-        verify(r.id == entry && active == null && members.none { it.alias != null } && (target.isEmpty() || r.applicant in target))
+        verify(r.id == entry && active == null && members.none { it.alias != null || it.platform.isNotEmpty() } &&
+            (target.isEmpty() || target.any { it.same(r.applicant) }))
         r.validate(members, members.size, target.isNotEmpty())
         return r.applicant
     }
+    // A platform hint carries no authority, but replay must match the entire ordered decision.
+    fun switchDigest(event: Fields) = sha384(Cbor.encode(event)).hex()
+
     fun switched(event: Fields): GroupSnapshot {
         verify(event.keys.all { it in setOf("kind", "session", "roster_revision", "round", "candidate_kind", "target",
-            "members", "hash", "base", "old_receive_ms") })
+            "members", "hash", "base", "old_receive_ms", "rotate_init") })
+        verify(("rotate_init" in event) == (kind == RoundKind.rotate))
+        if (kind == RoundKind.rotate) verify(challenges != null && event["rotate_init"] != null)
         verify(kind != null && verifyReady && event.text("kind") == "switch" && event.text("candidate_kind") == kind.name &&
             event.id("round") == candidate && event.bin("session", 32).hex() == session && event.optionalText("base") == active &&
             event.items("target") == target.map { it.entry })
         val grace = event.optionalLong("old_receive_ms")
         verify(grace == null || active != null && grace in 1..1000)
         val formal = formal(event)
-        verify(formal.sameDevices(target))
+        verify(formal.sameDevices(target) && target.indices.all { i ->
+            target[i].alias == null || formal[i].alias == target[i].alias
+        })
         val next = event.long("roster_revision")
         val promoted = kind == RoundKind.add || kind == RoundKind.first
         verify(if (promoted) revision < Long.MAX_VALUE && next == revision + 1 else next == revision)
@@ -178,7 +289,7 @@ internal class GroupSnapshot private constructor(
         private fun formal(value: Fields): List<RoomMember> {
             val members = value.items("members").map { item ->
                 val row = item.obj()
-                verify(row.keys.all { it in setOf("entry_id", "account", "device", "admitted", "alias") })
+                verify(row.keys.all { it in setOf("entry_id", "account", "device", "admitted", "alias", "platform") })
                 RoomMember.parse(row, true)
             }
             val aliases = members.mapNotNull { it.alias }
@@ -188,7 +299,7 @@ internal class GroupSnapshot private constructor(
         fun parse(row: Fields, now: Long): GroupSnapshot {
             verify(row.text("voice_profile") == VOICE_PROFILE && row.keys.all {
                 it in setOf("voice_profile", "session", "roster_revision", "members", "waiting", "active", "hash",
-                    "candidate", "candidate_kind", "target", "creator", "base", "verify_ready")
+                    "candidate", "candidate_kind", "target", "creator", "base", "verify_ready", "rotate_challenges")
             })
             val session = row.bin("session", 32).hex()
             val revision = row.long("roster_revision")
@@ -204,7 +315,7 @@ internal class GroupSnapshot private constructor(
             val hash = if ("hash" in row) row.bin("hash", 48).hex() else null
             verify(if (active == null) hash == null else hash != null && members.isNotEmpty())
             if ("candidate" !in row) {
-                verify(row.keys.none { it in setOf("candidate_kind", "creator", "target", "base", "verify_ready") })
+                verify(row.keys.none { it in setOf("candidate_kind", "creator", "target", "base", "verify_ready", "rotate_challenges") })
                 return GroupSnapshot(session, revision, members, requests, reservations, active, hash)
             }
             val id = row.id("candidate")
@@ -214,20 +325,25 @@ internal class GroupSnapshot private constructor(
             val base = row.optionalText("base")
             val target = when (kind) {
                 RoundKind.first -> {
-                    verify(members.isEmpty() && reservations.size == 1 && base == null)
+                    verify(revision == 1L && members.isEmpty() && reservations.size == 1 && base == null)
                     reservations
                 }
                 RoundKind.rebuild -> { verify(active == null && base == null); members }
                 RoundKind.rotate -> { verify(active != null && base == active); members }
                 RoundKind.add -> {
-                    verify(members.isNotEmpty() && base == active)
+                    verify(members.isNotEmpty() && revision < Long.MAX_VALUE && base == active)
                     val adding = requests.singleOrNull { it.status == WaitingStatus.preparing } ?: invalid()
                     (members + adding.applicant).sortedBy { it.entry }
                 }
             }
             verify(id != active && target.isNotEmpty() && row.id("creator") == target.first().entry &&
                 row.items("target") == target.map { it.entry })
-            return GroupSnapshot(session, revision, members, requests, reservations, active, hash, kind, id, target, ready)
+            val challenges = if ("rotate_challenges" in row) {
+                verify(kind == RoundKind.rotate && ready)
+                rotationChallenges(row["rotate_challenges"], target.size)
+            } else null
+            return GroupSnapshot(session, revision, members, requests, reservations, active, hash, kind, id, target, ready,
+                challenges = challenges)
         }
     }
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
@@ -14,6 +15,7 @@ import (
 )
 
 type replacement struct {
+	sent   atomic.Bool
 	peers  map[string]peer
 	kind   string
 	round  string
@@ -81,83 +83,6 @@ func (r *admission) unbind() {
 	}
 	r.rx = nil
 }
-func (r *admission) activateRound(c *candidate, e group.Event, received int64) error {
-	if r.deniedAt != 0 || !r.trustsRoster(e.Members, c.peers) {
-		return denied
-	}
-	if _, err := r.timeLeft(); err != nil {
-		return err
-	}
-	core := r.l.t.core
-	if err := r.setCandidateTrustLocked(c); err != nil {
-		return err
-	}
-	if err := core.run(switchBegin, c.round); err != nil {
-		return err
-	}
-	// Old receive is possible only for an already-bound peer. Do not
-	// carry an earlier round's grace into another cutover.
-	now := ticks()
-	r.grace = 0
-	if r.live != nil && len(r.rx) > 0 {
-		r.grace = min(received+e.OldReceiveMS, r.grant, r.live.deadline, now+r.l.auth.Load().remaining())
-	}
-	grace := max(0, r.grace-now)
-	if err := core.run(activate, c.round, c.hash, c.tags, scalar(uint64(grace))); err != nil {
-		return err
-	}
-	if r.voice == nil {
-		r.voice = core.voice()
-		if r.voice == nil {
-			return nativeError
-		}
-		r.diagnostics.nativeEpoch = r.l.t.log.epoch()
-		abiDrops(r.voice, r.diagnostics.nativeEpoch != 0)
-	}
-	if r.tx == nil {
-		r.tx = abiBind(r.voice, key(r.entry), true)
-		if r.tx == nil {
-			return nativeError
-		}
-	}
-	if r.rx == nil {
-		r.rx = map[string]handle{}
-	}
-	for _, m := range e.Members {
-		if m.Entry == r.entry || r.rx[m.Entry] != nil {
-			continue
-		}
-		b := abiBind(r.voice, key(m.Entry), false)
-		if b == nil {
-			return nativeError
-		}
-		r.rx[m.Entry] = b
-	}
-	// Retain an estimate solely for presentation during a same-roster
-	// cutover. No permit, countdown or report can carry to the new round.
-	if c.kind == "rotate" && r.live != nil && sameRoster(r.live.members, e.Members) && r.rotation != nil {
-		r.rotation.historical = true
-	} else {
-		r.rotation = nil
-	}
-	r.prior = e.Base
-	r.txExhausted = false
-	r.live = &activeRound{peers: c.peers, name: c.name, deadline: c.end, session: e.Session, hash: e.Hash,
-		members: e.Members, audience: rosterHash(e.Members), rosterRevision: e.Revision, scopeHash: c.scopeHash}
-	r.replacing = nil
-	r.suspended = false
-	r.grant = 0
-	r.rearmExpiry()
-	r.audio = nil
-	r.revision++
-	if err := r.applyIntent(); err != nil {
-		return err
-	}
-	if c.revision != e.Revision {
-		r.security.warning, r.security.waitUntil = 0, 0
-	}
-	return r.sampleSecurity()
-}
 func (r *admission) allowed() bool {
 	return !r.suspended && ticks() < r.grant && r.authorizedRound()
 }
@@ -171,18 +96,32 @@ func (r *admission) canPrepareMic() bool {
 	return r.allowed() || !r.suspended && r.prior != "" && r.grant == 0 && r.playbackDeadline() > ticks()
 }
 
-// While a verified switch is in flight, receive can outlive the old
-// sender. Only the native binding knows which packet belongs to which
-// round and whether the individual direction is still authorized.
+// Only use the union for deciding whether the transport should keep
+// reading. The actual packet must be checked against its own source.
+func (r *admission) receiveDeadlines() (current, previous int64) {
+	if !r.authorizedRound() {
+		return 0, 0
+	}
+	now := ticks()
+	cap := min(r.live.deadline, now+r.l.auth.Load().remaining())
+	if r.grant > 0 {
+		cap = min(cap, r.grant)
+	}
+	if cap <= now {
+		return 0, 0
+	}
+	if !r.suspended || r.receiveOnly {
+		current = min(r.grant, cap)
+	}
+	if r.grace > now && !r.suspended {
+		previous = min(r.grace, cap)
+	}
+	return
+}
+
 func (r *admission) playbackDeadline() int64 {
-	until := r.grace
-	if !r.suspended {
-		until = max(until, r.grant)
-	}
-	if until <= ticks() || !r.authorizedRound() {
-		return 0
-	}
-	return min(until, r.live.deadline, ticks()+r.l.auth.Load().remaining())
+	current, previous := r.receiveDeadlines()
+	return max(current, previous)
 }
 
 func (r *admission) authorizedRound() bool {
@@ -192,6 +131,10 @@ func (r *admission) authorizedRound() bool {
 	return r.trustsRoster(r.live.members, r.live.peers)
 }
 func (r *admission) intent(groupID, op string, enable bool) error {
+	if op == "forceMute" || enable && (op == "mute" || op == "interrupt") {
+		r.muting.Add(1)
+		defer r.muting.Add(-1)
+	}
 	r.gate.Lock()
 	defer r.gate.Unlock()
 	if r.ctx.Err() != nil {
@@ -234,12 +177,23 @@ func (r *admission) intent(groupID, op string, enable bool) error {
 	return r.applyIntent()
 }
 
-// Caller holds gate. A switch, suspension or retirement disables the
-// sender without discarding the choice. Never restore from a permit request's
-// old audio report: a mute can arrive while that request is in flight.
+// Sample the actual controls under gate, through the irreversible 64/75
+// call. A preference alone cannot establish either transmission or receipt.
+func (r *admission) localAudio() byte {
+	if r.interrupted || !r.allowed() || r.media != nil && !r.media.available() {
+		return 0
+	}
+	return 1 + flag(r.mic) + 2*flag(r.listen)
+}
+
+func (r *admission) shouldSend() bool {
+	return r.wantMic && !r.forcedMute && !r.interrupted && !r.txExhausted && r.allowed() &&
+		(r.media == nil || r.media.available())
+}
+
+// Caller holds gate. Never restore from a permit request's old audio report.
 func (r *admission) applyIntent() error {
-	canSend := r.wantMic && !r.interrupted && !r.txExhausted && r.allowed()
-	r.mic = canSend && (r.media == nil || r.media.available())
+	r.mic = r.shouldSend()
 	if r.voice != nil && abiIntent(r.voice, r.mic, r.listen && !r.interrupted) != frameOK {
 		r.stop(nativeError)
 		return nativeError
@@ -249,55 +203,176 @@ func (r *admission) applyIntent() error {
 	}
 	return nil
 }
-func (r *admission) wakePermit() {
+
+// One worker per live round, one ticket at a time. All scheduling state is
+// protected by gate. A cancelled worker never owns a later round's wakeup.
+type permitLoop struct {
+	cancel            context.CancelFunc
+	wakeup            chan struct{}
+	next              time.Duration
+	quick             int
+	sequence          uint64
+	inFlight, waiting bool
+}
+
+func (p *permitLoop) wake() {
+	if p == nil || p.quick != 0 {
+		return
+	}
 	select {
-	case r.renew <- struct{}{}:
+	case p.wakeup <- struct{}{}:
 	default:
 	}
 }
-func (r *admission) permits() {
-	timer := time.NewTimer(time.Second)
+
+func (r *admission) wakePermit() {
+	r.gate.Lock()
+	r.renewals.wake()
+	r.gate.Unlock()
+}
+
+func (r *admission) cancelRenewals() {
+	if p := r.renewals; p != nil {
+		r.renewals = nil
+		p.cancel()
+	}
+}
+
+func (r *admission) startRenewals() {
+	ctx, cancel := context.WithCancel(r.ctx)
+	p := &permitLoop{cancel: cancel, wakeup: make(chan struct{}, 1)}
+	if r.live.continuous && len(r.live.members) > 1 {
+		p.quick = 4
+	}
+	r.renewals = p
+	r.wg.Go(func() { r.permits(ctx, p) })
+}
+
+// Avoid letting a routine refresh race the imminent accept. Join one
+// outstanding request, or advance one refresh if it falls within a 300 ms
+// exchange or the grant has less than that plus one refresh left.
+func (r *admission) beforeAccept(c *candidate) bool {
+	p := r.renewals
+	if p == nil || r.suspended {
+		return false
+	}
+	now := continuousTime()
+	if c.early != 0 {
+		if p.waiting && now < c.early {
+			return true
+		}
+		if r.grant > 0 && r.grant <= now.Milliseconds()+1000 {
+			// Leave the regular retry and expiry timers in charge.
+			p.waiting = true
+			return true
+		}
+		p.waiting = false
+		r.preflight = nil
+		return false
+	}
+	if !p.inFlight && p.next > now+300*time.Millisecond && r.grant > now.Milliseconds()+1300 {
+		return false
+	}
+	// A stalled in-flight request must not use up a healthy old lease
+	// before the confirmation can even be sent.
+	p.waiting = true
+	c.early = now + 300*time.Millisecond
+	r.preflight = time.After(300 * time.Millisecond)
+	if !p.inFlight {
+		p.wake()
+	}
+	return true
+}
+
+func (p *permitLoop) schedule(start, done time.Duration, err error, evidence int64) {
+	if p.quick > 1 && err == nil {
+		p.quick--
+		p.next = max(done, start+time.Duration(4-p.quick)*100*time.Millisecond)
+		return
+	}
+	// When two peers exchange arrival order, two consecutive replies
+	// can repeat the same echo. The next 1 s tick can then coincide with
+	// the 3 s proof deadline. Move that regular request forward once,
+	// leaving one RTT. Never change the proof or add a fifth fast request.
+	p.next = max(done+150*time.Millisecond, start+time.Second)
+	if p.quick == 0 && err == nil && evidence > 0 {
+		at := time.Duration(evidence)*time.Millisecond - 300*time.Millisecond
+		if at > done {
+			p.next = min(p.next, max(done+150*time.Millisecond, at))
+		}
+	}
+	p.quick = 0
+}
+
+func (r *admission) nextEvidenceExpiry() int64 {
+	end := r.security.expires
+	for _, a := range r.audio {
+		if a.code != 0 && (end == 0 || a.until < end) {
+			end = a.until
+		}
+	}
+	return end
+}
+
+func (r *admission) permits(ctx context.Context, loop *permitLoop) {
+	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
 		select {
-		case <-r.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-timer.C:
-		case <-r.renew:
+		case <-loop.wakeup:
 		}
-		start := ticks()
-		if err := r.renewPermit(); err != nil {
-			if !transient(err) {
-				r.stop(err)
-				return
+		r.gate.Lock()
+		if r.renewals != loop || ctx.Err() != nil {
+			r.gate.Unlock()
+			return
+		}
+		if delay := loop.next - continuousTime(); loop.quick > 0 && delay > 0 {
+			timer.Reset(delay)
+			r.gate.Unlock()
+			continue
+		}
+		loop.sequence++
+		loop.inFlight = true
+		start := continuousTime()
+		err := r.renewPermit(ctx, loop, loop.sequence, start.Milliseconds())
+		loop.inFlight = false
+		if r.renewals != loop || ctx.Err() != nil {
+			r.gate.Unlock()
+			return
+		}
+		if err != nil && !transient(err) {
+			r.stop(err)
+			r.gate.Unlock()
+			return
+		}
+		loop.schedule(start, continuousTime(), err, r.nextEvidenceExpiry())
+		timer.Reset(loop.next - continuousTime())
+		if loop.waiting {
+			loop.waiting = false
+			select {
+			case r.resume <- struct{}{}:
+			default:
 			}
 		}
-		timer.Reset(time.Duration(max(150, 1000-(ticks()-start))) * time.Millisecond)
+		r.gate.Unlock()
 		r.requestView()
 	}
 }
-func (r *admission) renewPermit() error {
-	r.gate.Lock()
+
+// Enter and return with gate held. Only the HTTP exchange runs unlocked.
+func (r *admission) renewPermit(ctx context.Context, loop *permitLoop, sequence uint64, start int64) error {
 	a := r.live
-	if a == nil || r.suspended || r.ctx.Err() != nil {
-		r.gate.Unlock()
-		return nil
-	}
 	if _, err := r.timeLeft(); err != nil {
-		r.gate.Unlock()
 		return err
 	}
 	if _, err := r.syncLocalMask(); err != nil {
-		r.gate.Unlock()
 		return err
 	}
-	state := byte(0)
-	if !r.interrupted {
-		state = 1 + flag(r.mic) + 2*flag(r.listen)
-	}
-	start := ticks()
+	state := r.localAudio()
 	data, e := r.l.t.core.call(permitBegin, key(a.name), []byte{state})
-	r.gate.Unlock()
 	if e != nil {
 		return e
 	}
@@ -314,19 +389,21 @@ func (r *admission) renewPermit() error {
 		}
 	}
 	q := group.ReportRequest{Request: group.Request{Room: r.room, Entry: r.entry, Round: a.name, Session: a.session, AudioBoxes: &boxes}, TrustBoxes: trust}
-	ctx, cancel := context.WithTimeout(r.ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var p permit
-	r.gate.Lock()
-	current := a == r.live && !r.suspended && r.authorizedRound()
 	r.gate.Unlock()
-	if !current {
-		return nil
-	}
 	e = r.l.t.post(ctx, "/room/group/permit", q, &p)
 	r.gate.Lock()
-	defer r.gate.Unlock()
-	if r.ctx.Err() != nil || a != r.live || r.suspended {
+	return r.finishPermit(loop, sequence, a, start, token, p, e)
+}
+
+func (r *admission) obsolete(loop *permitLoop, sequence uint64, a *activeRound) bool {
+	return r.ctx.Err() != nil || a != r.live || r.suspended || loop != r.renewals || !loop.inFlight || loop.sequence != sequence
+}
+
+func (r *admission) finishPermit(loop *permitLoop, sequence uint64, a *activeRound, start int64, token []byte, p permit, e error) error {
+	if r.obsolete(loop, sequence, a) {
 		return nil
 	}
 	if _, err := r.timeLeft(); err != nil {
@@ -337,7 +414,7 @@ func (r *admission) renewPermit() error {
 			var se *serviceError
 			var next group.RoundReplaced
 			expected := r.replacing
-			if expected == nil || !r.authorizedRound() || !r.trustsRoster(expected.roster, expected.peers) || !errors.As(e, &se) || unpack(se.wire, &next) != nil || next.Code != "ROUND_REPLACED" ||
+			if expected == nil || !expected.sent.Load() || !r.authorizedRound() || !r.trustsRoster(expected.roster, expected.peers) || !errors.As(e, &se) || unpack(se.wire, &next) != nil || next.Code != "ROUND_REPLACED" ||
 				!bytes.Equal(next.Session, a.session) || next.Entry != r.entry || next.Round != a.name || next.Replacement != expected.round || !bytes.Equal(next.Hash, expected.hash) {
 				return invalid
 			}
@@ -360,7 +437,7 @@ func (r *admission) renewPermit() error {
 		return err
 	}
 	if !bytes.Equal(p.Session, a.session) || p.Entry != r.entry || p.Round != a.name || p.TTL < 1 || p.TTL > 3000 || p.Refresh != 1000 ||
-		!validTrustBoxes(p.TrustBoxes, len(boxes), true) || p.Boxes == nil || len(p.Boxes) != len(boxes) || !p.Rotation.valid(a.name, len(a.members)) {
+		!validTrustBoxes(p.TrustBoxes, len(a.members)-1, true) || p.Boxes == nil || len(p.Boxes) != len(a.members)-1 || !p.Rotation.valid(a.name, len(a.members)) {
 		return invalid
 	}
 	for _, box := range p.Boxes {
@@ -383,7 +460,7 @@ func (r *admission) renewPermit() error {
 	var reports [][]int64
 	var flag bool
 	var reserved []any
-	if fields(result, &reports, &flag, &reserved) != nil || flag || len(reserved) != 0 || len(reports) != len(boxes) {
+	if fields(result, &reports, &flag, &reserved) != nil || flag || len(reserved) != 0 || len(reports) != len(a.members)-1 {
 		return invalid
 	}
 	audio := map[string]audioStatus{}
@@ -404,15 +481,14 @@ func (r *admission) renewPermit() error {
 	if !r.authorizedRound() || ticks() >= until {
 		return stale
 	}
+	r.grant = until
+	r.audio = audio
 	if err := r.sampleSecurity(); err != nil {
 		return err
 	}
-	r.grant = until
-	r.rearmExpiry()
-	r.audio = audio
 	r.rotation = &rotationSample{rotation: p.Rotation, requested: start, expires: until}
 	r.revision++
-	if r.wantMic && !r.mic {
+	if r.mic != r.shouldSend() {
 		return r.applyIntent()
 	}
 	return nil

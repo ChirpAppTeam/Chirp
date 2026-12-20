@@ -5,23 +5,25 @@ package cn.youzifeile.chirp.ui
 import android.os.SystemClock
 import android.icu.text.ListFormatter
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import androidx.compose.material3.adaptive.HingeInfo
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.youzifeile.chirp.R
@@ -36,8 +38,9 @@ internal fun CallState.status() = stringResource(phaseLabel)
 internal fun RoomScreen(
     activity: ComponentActivity, state: MainState, call: CallState, model: MainViewModel, chat: Boolean,
     navigate: (Page) -> Unit, back: () -> Unit, comparing: Boolean = false,
-    resumeVerification: () -> Unit = {},
     snackbars: SnackbarHostState? = null,
+    editComparison: (Comparison, String, Boolean) -> Unit = model::editComparison,
+    hinges: List<HingeInfo> = displayHinges(),
 ) {
     val activeRoom = call.room ?: return
     val room = state.signed?.lobby?.rooms?.firstOrNull { it.id == activeRoom.id } ?: activeRoom
@@ -46,106 +49,166 @@ internal fun RoomScreen(
         LeavingRoom(room, call, back)
         return
     }
-    var member by remember { mutableStateOf<String?>(null) }
-    var detail by remember { mutableStateOf(false) }
-    var leave by remember { mutableStateOf(false) }
-    val onClose = {
-        if (call.chat.messages.isNotEmpty() || call.chat.draft.isNotEmpty() ||
-            call.files.items.isNotEmpty() || call.files.senderBusy) leave = true else model.leave()
-    }
     val entry = call.entryID ?: return
+    var member by remember(entry) { mutableStateOf<RoomAuthor?>(null) }
+    var history by remember(entry) { mutableStateOf<Pair<MessageScope, Boolean>?>(null) }
+    var detail by remember(entry) { mutableStateOf(false) }
+    var leave by remember(entry) { mutableStateOf(false) }
+    val onClose = {
+        if (call.admitted || call.chatVisible) leave = true
+        else model.leave(entry, confirmed = false)
+    }
     var showWaiting by remember(entry) { mutableStateOf(false) }
+    var showSecurity by remember(entry) { mutableStateOf(false) }
     val ownRequest = call.waiting.singleOrNull { it.id == entry }
-    val memberWaiting = call.waiting.isNotEmpty() && ownRequest == null
-    LaunchedEffect(memberWaiting) { if (!memberWaiting) showWaiting = false }
-    val waiting: (@Composable () -> Unit)? = if (memberWaiting) ({
-        WaitingSummary(state, call, showWaiting) { showWaiting = true }
-    }) else null
+    val choices = state.roomChoices(call).takeUnless { call.security.level == SecurityLevel.Unsafe }.orEmpty()
+    val review = state.roomReview?.takeIf { it in choices }
+    val verification = state.comparison?.takeIf {
+        val binding = it.room?.target
+        call.admitted && binding != null && binding.login === state.signed?.verificationLogin && binding.site == state.site &&
+            binding.room == room.id && binding.localEntry == entry &&
+            (call.audience == null || binding.session == call.audience.session)
+    }
+    val incoming = choices.firstOrNull { it.invitation != null && it.invitation.id !in state.reviewedInvitations }
+    val rows = call.security.verificationRows(call.members.map { it.author }, choices, verification?.room)
+    val focus = LocalFocusManager.current
+    val verify: (VerificationChoice) -> Unit = { choice ->
+        focus.clearFocus()
+        member = null
+        history = null
+        showSecurity = false
+        if (verification?.room?.target == choice.target) editComparison(verification, verification.note, false)
+        else model.reviewVerification(choice)
+    }
+    val checking = verification?.minimized == false || review != null
+    fun hideCheck() {
+        focus.clearFocus()
+        if (review != null) model.reviewVerification(null)
+        if (verification != null && !verification.minimized) editComparison(verification, verification.note, true)
+    }
+    BackHandler(checking, ::hideCheck)
+    val memberWaiting = call.admitted && call.waiting.isNotEmpty() && ownRequest == null
+    val manageWaiting = memberWaiting && state.signed?.admin == true
+    LaunchedEffect(manageWaiting) { if (!manageWaiting) showWaiting = false }
     var collapsed by rememberSaveable(entry) { mutableStateOf(false) }
-    val target = call.members.firstOrNull { it.person.entry == member }
+    val selected = member
+    val target = call.members.singleOrNull {
+        selected != null && it.person.entry == selected.entry && it.person.account == selected.account &&
+            it.person.device == selected.device && (!it.author.confirmed || it.author.sameDevice(selected))
+    }
     LaunchedEffect(target == null) { if (target == null) member = null }
-    val documents = rememberRoomDocuments(model)
-    val requestMic = key(entry, call.microphoneRevision) {
-        val scope = rememberCoroutineScope()
-        val denied = stringResource(R.string.microphone_denied_muted)
-        rememberPermission(activity, ChirpPermission.Microphone, onRetryableDenial = {
-            scope.launch { snackbars?.showSnackbar(denied) }
-        }) {
-            model.calls.microphone(entry, true, call.microphoneRevision)
-        }
+    val documents = rememberRoomDocuments(model, call)
+    val mic = {
+        if (call.wantsMic) model.calls.mute(entry)
+        else model.calls.openMicrophone(entry, call.microphoneRevision)
     }
-    val mic = { if (call.wantsMic) model.calls.microphone(entry, false) else requestMic() }
-    val obscured = comparing || detail || target != null || leave || showWaiting
-    AdaptivePair(showDetail = chat && call.chatVisible, fraction = .48f, allowSplit = !collapsed || chat, leading = { split ->
-        Scaffold(snackbarHost = {
-            if (snackbars != null && (!split || !chat || !call.chatVisible)) SnackbarHost(snackbars)
-        }, topBar = {
-            Column {
-                ScreenBar(room.title(), if (chat && split) ({ navigate(Page.Home) }) else back, actions = {
-                    IconButton({ navigate(Page.Audio) }) { Glyph(R.drawable.ic_tune, label = stringResource(R.string.audio_settings)) }
-                    IconButton({ detail = true }) { Glyph(R.drawable.ic_notice, label = stringResource(R.string.room_details)) }
-                })
-                waiting?.invoke()
-            }
-        }, bottomBar = {
-            CallDeck(call, model.calls, mic, if (split) null else ({ collapsed = false; navigate(Page.Chat) }), onClose)
-        }) { inner ->
-            LazyColumn(Modifier.fillMaxSize().padding(inner).consumeWindowInsets(inner),
-                contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (ownRequest == null || call.held) item("status") { CallHeader(call, model.calls, { detail = true }) }
-                if (state.maintenance.active) item("maintenance") { MaintenanceNotice(state.maintenance) }
-                if (call.systemMuted) item("systemMuted") { Notice(stringResource(R.string.system_muted), icon = R.drawable.ic_mic_off) }
-                if (call.audioStartDelayed && !call.held) item("audioStart") {
-                    val delayed = call.delayedAudio
-                    val names = call.members.mapNotNull { member ->
-                        member.author?.friend?.label?.takeIf { member.person.entry in delayed }
+    val obscured = comparing || detail || target != null || history != null || leave || showWaiting || showSecurity || checking
+    val inChat = chat && call.chatVisible
+    Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+        AdaptivePair(showDetail = inChat && !checking, fraction = .48f, minSplitHeight = 0.dp, hinges = hinges,
+            allowSplit = call.chatVisible && !checking && (!collapsed || chat),
+            frame = { split, foldWidth, panes ->
+                BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val compact = maxHeight < 450.dp || WindowInsets.isImeVisible
+                    val bar = if (foldWidth == null) Modifier.fillMaxWidth() else Modifier.width(foldWidth)
+                    Column(Modifier.fillMaxSize()) {
+                        Column(bar) {
+                            RoomHeader(room, call, compact, back = {
+                                when {
+                                    checking -> hideCheck()
+                                    split -> navigate(Page.Home)
+                                    else -> back()
+                                }
+                            }, audio = { hideCheck(); navigate(Page.Audio) }, details = { detail = true }) {
+                                if (verification != null && !verification.minimized && WindowInsets.isImeVisible) {
+                                    TextButton(::hideCheck) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Text(stringResource(R.string.minimize_verification))
+                                            ComparisonClock(verification)
+                                        }
+                                    }
+                                } else if (verification?.minimized == true) {
+                                    TextButton({ verify(checkNotNull(verification.room)) }) {
+                                        Text(stringResource(R.string.sas_resume), maxLines = 2)
+                                    }
+                                } else if (incoming != null && state.comparison == null && review == null) {
+                                    InvitationNotice(incoming, !state.blocking) { verify(incoming) }
+                                }
+                            }
+                            if (call.admitted) SecurityBar(call.security) { showSecurity = true }
+                        }
+                        Box(Modifier.weight(1f)) { panes() }
+                        if (snackbars != null && (!call.chatVisible || !split && !inChat || checking)) SnackbarHost(snackbars)
+                        Box(bar) {
+                            CallDeck(call, model.calls, mic, compact, inChat && !split && !checking, split, onClose) {
+                                hideCheck()
+                                collapsed = split
+                                navigate(if (split || inChat && !checking) Page.Call else Page.Chat)
+                            }
+                        }
                     }
-                    val locale = LocalConfiguration.current.locales[0]
-                    val note = if (names.isEmpty()) stringResource(R.string.voice_start_help)
-                    else stringResource(R.string.voice_start_members, ListFormatter.getInstance(locale).format(names))
-                    Banner(stringResource(R.string.voice_start_delayed), note, R.drawable.ic_headphones, warning = true) {
-                        if (names.isNotEmpty()) Button({ model.calls.retryReception() }) { Text(stringResource(R.string.retry_voice)) }
-                        TextButton({ model.calls.listen(false) }) { Text(stringResource(R.string.continue_without_listening)) }
+                }
+            }, leading = {
+                if (verification != null && !verification.minimized) key(verification.id) {
+                    RoomComparison(verification, choices.any { it.target == verification.room?.target }, model, editComparison)
+                } else if (review != null) {
+                    ReviewVerification(review, state, model)
+                } else LazyColumn(Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp, 10.dp, 16.dp, 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (memberWaiting) item("waiting") {
+                        WaitingSummary(if (manageWaiting) ({ showWaiting = true }) else null)
+                    }
+                    if (call.held || call.showWarning && ownRequest == null)
+                        item("status") { CallHelp(call) }
+                    if (state.maintenance.active) item("maintenance") { MaintenanceNotice(state.maintenance) }
+                    if (call.systemMuted) item("systemMuted") { Notice(stringResource(R.string.system_muted), icon = R.drawable.ic_mic_off) }
+                    if (call.audioStartDelayed && !call.held) item("audioStart") {
+                        val delayed = call.delayedAudio
+                        val affected = call.members.filter { it.person.entry in delayed }.map { it.author }
+                        val names = affected.map { it.deviceName() }
+                        val locale = LocalConfiguration.current.locales[0]
+                        val note = if (names.isEmpty()) stringResource(R.string.voice_start_help)
+                        else stringResource(R.string.voice_start_members, ListFormatter.getInstance(locale).format(names))
+                        Banner(stringResource(R.string.voice_start_delayed), note, R.drawable.ic_headphones, warning = true) {
+                            if (names.isNotEmpty()) Button({ model.calls.retryReception(entry, affected) }) { Text(stringResource(R.string.retry_voice)) }
+                            TextButton({ if (model.calls.admission?.entry == entry) model.calls.listen(false) }) { Text(stringResource(R.string.continue_without_listening)) }
+                        }
+                    }
+                    if (ownRequest != null) item("own-request") {
+                        WaitingCard(ownRequest, call)
+                    }
+                    if (ownRequest == null && call.members.isNotEmpty()) item("members") {
+                        SectionHeading(stringResource(R.string.room_members), trailing = call.members.size.toString())
+                    }
+                    if (ownRequest == null) items(call.members, key = { "p-${it.person.entry}" }) { person ->
+                        VoiceRow(person, call, state) { member = person.author }
+                    }
+                    if (ownRequest == null && call.members.size == 1 && call.live) item("solo") {
+                        Detail(stringResource(R.string.solo_note), Modifier.padding(horizontal = 12.dp))
                     }
                 }
-                if (ownRequest != null) item("own-request") {
-                    WaitingCard(ownRequest, state, call, model, resumeVerification)
+            }, detail = {
+                ChatPanel(state, call, model, documents, obscured, snackbars) { scope, unpublished ->
+                    history = scope to unpublished
                 }
-                if (ownRequest == null && call.members.isNotEmpty()) item("members") {
-                    SectionHeading(stringResource(R.string.room_members), trailing = call.members.size.toString())
-                }
-                if (ownRequest == null) items(call.members, key = { "p-${it.person.entry}" }) { person ->
-                    VoiceRow(person, call, state) { member = person.person.entry }
-                }
-                if (ownRequest == null && call.members.size == 1 && call.live) item("solo") {
-                    Detail(stringResource(R.string.solo_note), Modifier.padding(horizontal = 12.dp))
-                }
-            }
-        }
-    }, detail = { split ->
-        if (call.chatVisible) ChatPanel(state, call, model, if (split) null else back, documents,
-            snackbars = snackbars?.takeIf { !split || chat },
-            details = if (split) null else ({ detail = true }),
-            obscured = obscured,
-            waiting = if (split) null else waiting, hide = if (!split) null else ({
-                collapsed = true
-                if (chat) navigate(Page.Call)
-            }))
-        else Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.Center) {
-            EmptyState(R.drawable.ic_lock, stringResource(R.string.room_chat), stringResource(R.string.chat_when_ready))
-        }
-    })
-    if (memberWaiting && showWaiting) {
-        WaitingSheet(state, call, model, resumeVerification) { showWaiting = false }
+            })
     }
+    if (manageWaiting && showWaiting) WaitingSheet(state, call, model) { showWaiting = false }
+    if (showSecurity && call.admitted) SecuritySheet(call, state, rows, verify, onClose) { showSecurity = false }
     if (detail) CallInformation(room, call, state) { detail = false }
-    if (target != null) MemberPanel(state, call, target, model) { member = null }
+    val snapshot = history
+    val author = snapshot?.first?.author ?: target?.author
+    if (author != null) MemberPanel(state, call, author, snapshot?.first, snapshot?.second == true, model, rows, verify) {
+        member = null
+        history = null
+    }
     if (call.selectedFiles.isNotEmpty()) call.selecting?.let { selection ->
         key(selection.id) { FileSelection(activity, call, model.calls, selection, state.canUseChat(call, obscured)) }
     }
     if (leave) Decision(stringResource(R.string.leave_room), stringResource(R.string.leave_now), { leave = false }, {
         leave = false
-        model.leave()
+        model.leave(entry, confirmed = true)
     }, danger = true, icon = R.drawable.ic_call_end) { Text(stringResource(R.string.leave_effect)) }
 }
 
@@ -176,72 +239,59 @@ private fun LeavingRoom(room: LobbyRoom, call: CallState, back: () -> Unit) {
 }
 
 @Composable
-private fun CallHeader(call: CallState, control: CallController, open: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    if (call.held) {
-        Banner(stringResource(R.string.held_call),
-            stringResource(if (call.listening) R.string.resume_explain else R.string.resume_keeps_paused),
-            R.drawable.ic_headphones, warning = true) {
-            Button(control::resume, enabled = !call.resumingAudio) {
-                Text(stringResource(if (call.resumingAudio) R.string.resuming_audio else R.string.resume_audio))
-            }
+private fun RoomHeader(
+    room: LobbyRoom, call: CallState, compact: Boolean, back: () -> Unit, audio: () -> Unit, details: () -> Unit,
+    notice: @Composable () -> Unit,
+) {
+    val focus = LocalFocusManager.current
+    Row(Modifier.fillMaxWidth().padding(vertical = if (compact) 0.dp else 6.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        IconButton(back) { Glyph(R.drawable.ic_back, label = stringResource(R.string.back)) }
+        Column(Modifier.weight(1f)) {
+            Text(room.title(), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(call.status(), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        return
-    }
-    val audio by control.audio.state.collectAsStateWithLifecycle()
-    Surface(open, Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge,
-        color = if (call.showWarning) colors.secondaryContainer else colors.primaryContainer) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Glyph(when {
-                    call.switchingKeys -> R.drawable.ic_key
-                    call.live -> R.drawable.ic_lock
-                    else -> R.drawable.ic_waveform
-                })
-                Text(call.status(), Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
-                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Glyph(R.drawable.ic_chevron, label = stringResource(R.string.key_details))
-            }
-            if (call.showWarning) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(stringResource(when {
-                    call.recoveringVoice -> R.string.paused_for_keys
-                    call.chatVisible -> R.string.paused_for_keys
-                    call.connectingMedia -> R.string.voice_connecting_hint
-                    else -> R.string.securing_help
-                }), style = MaterialTheme.typography.bodyMedium)
-                if (call.wantsMic) Text(stringResource(R.string.mic_return_notice), style = MaterialTheme.typography.labelLarge)
-            } else {
-                Text(when {
-                    call.switchingKeys && call.micRequested -> stringResource(R.string.mic_waiting_for_key)
-                    call.micOn && audio.activation -> if (audio.reading.open) stringResource(R.string.audio_activation_open) else stringResource(R.string.audio_activation_wait)
-                    call.micOn -> stringResource(R.string.microphone_on)
-                    call.micRequested -> stringResource(R.string.mic_starting)
-                    else -> stringResource(R.string.microphone_off)
-                } + "  ·  " + when {
-                    !call.listening -> stringResource(R.string.listening_paused)
-                    else -> call.outputName(audio.actualOutput) ?: stringResource(R.string.listening_on)
-                }, style = MaterialTheme.typography.bodyMedium, maxLines = 2,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                call.keys?.let { keys ->
-                    Text(if (keys.previous) stringResource(R.string.keys_previous_number, keys.sample.number)
-                        else pluralStringResource(R.plurals.round_members, keys.sample.members, keys.sample.number, keys.sample.members),
-                        style = MaterialTheme.typography.labelLarge)
-                }
+        Box(Modifier.widthIn(max = 112.dp)) { notice() }
+        if (WindowInsets.isImeVisible) IconButton({ focus.clearFocus() }) {
+            Glyph(R.drawable.ic_keyboard_down, label = stringResource(R.string.hide_keyboard))
+        } else {
+            IconButton(audio) { Glyph(R.drawable.ic_tune, label = stringResource(R.string.audio_settings)) }
+            IconButton(details) {
+                RotationRing(call)
+                Glyph(R.drawable.ic_key, Modifier.size(20.dp), label = stringResource(R.string.room_details))
             }
         }
     }
 }
 
 @Composable
-private fun CallDeck(call: CallState, control: CallController, mic: () -> Unit, chat: (() -> Unit)?, leave: () -> Unit) {
+private fun CallHelp(call: CallState) {
+    if (call.held) {
+        Detail(stringResource(if (call.listening) R.string.resume_explain else R.string.resume_keeps_paused))
+        return
+    }
+    LinearProgressIndicator(Modifier.fillMaxWidth())
+    Detail(stringResource(when {
+        call.chatVisible -> R.string.paused_for_keys
+        call.connectingMedia -> R.string.voice_connecting_hint
+        else -> R.string.securing_help
+    }))
+}
+
+@Composable
+private fun CallDeck(
+    call: CallState, control: CallController, mic: () -> Unit, compact: Boolean, inChat: Boolean, split: Boolean,
+    leave: () -> Unit, toggleChat: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     Surface(color = colors.surfaceContainerLow, tonalElevation = 1.dp,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
-        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal +
-            WindowInsetsSides.Bottom)).padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (!call.chatVisible && !call.wantsMic) {
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = if (compact) 2.dp else 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            if (!call.chatVisible && (!call.admitted || !call.wantsMic && !call.held)) {
                 Button(leave, Modifier.fillMaxWidth().heightIn(min = 52.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = colors.errorContainer, contentColor = colors.onErrorContainer)) {
                     Glyph(R.drawable.ic_call_end)
@@ -251,38 +301,69 @@ private fun CallDeck(call: CallState, control: CallController, mic: () -> Unit, 
                 return@Column
             }
             val wanted = call.wantsMic
+            val pending = wanted && !call.micOn
             val audio by control.audio.state.collectAsStateWithLifecycle()
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val risk = call.microphoneNotice
+            if (risk != null) Text(stringResource(risk),
+                Modifier.padding(start = 6.dp, end = 6.dp, top = if (compact) 6.dp else 2.dp, bottom = 2.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.labelMedium,
+                color = colors.error)
+            val small = compact || LocalDensity.current.fontScale > 1.15f
+            Row(Modifier.widthIn(max = 560.dp).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 // Replacing the button also cancels an in-flight gesture if the system mutes first.
                 key(wanted) {
                     DeckAction(
                         if (wanted) R.drawable.ic_mic_off else R.drawable.ic_mic,
-                        if (wanted) R.string.call_close_mic else R.string.call_open_mic,
-                        if (wanted) R.string.mute else R.string.unmute,
+                        if (pending) R.string.cancel_microphone else if (wanted) R.string.call_close_mic else R.string.call_open_mic,
+                        if (pending) R.string.cancel_microphone else if (wanted) R.string.mute else R.string.unmute,
                         enabled = call.canToggleMic && (wanted || !audio.changingPreset),
                         fill = if (wanted) colors.primary else colors.primaryContainer,
-                        busy = call.micChanging, onClick = mic,
+                        busy = call.micChanging, compact = small, onClick = mic,
+                        state = stringResource(when {
+                            call.systemMuted -> R.string.system_muted
+                            call.micOn && audio.activation -> if (audio.reading.open) R.string.audio_activation_open else R.string.audio_activation_wait
+                            call.micOn -> R.string.microphone_on
+                            wanted -> R.string.mic_starting
+                            else -> R.string.microphone_off
+                        }),
                     )
                 }
-                RoomAudioOutputButton(call, audio.changingPreset, observed = audio.actualOutput, clearFailure = {
+                RoomAudioOutputButton(call, audio.changingPreset, observed = audio.actualOutput, compact = small, clearFailure = {
                     val latest = control.state.value
                     if (latest.entryID == call.entryID && latest.failure?.code == "AUDIO_ROUTE_UNAVAILABLE") control.clearError()
                 }) { target, quickFrom ->
                     if (control.admission?.entry == call.entryID) control.route(target, quickFrom)
                 }
-                if (chat != null) DeckAction(R.drawable.ic_chat, R.string.call_chat, R.string.room_chat,
-                    enabled = call.chatVisible, badge = call.chat.unread, onClick = chat)
+                val listen = call.listening
+                val action = when {
+                    call.held -> R.string.resume_audio
+                    listen -> R.string.pause_listening
+                    else -> R.string.enable_listening
+                }
+                key(listen, call.held) {
+                    DeckAction(if (listen && !call.held) R.drawable.ic_headphones else R.drawable.ic_speaker_off,
+                        if (listen && !call.held) R.string.call_pause else R.string.call_listen, action,
+                        enabled = call.canChooseListening && !call.resumingAudio, compact = small,
+                        state = stringResource(if (listen && !call.held) R.string.listening_on else R.string.listening_paused)) {
+                        if (control.admission?.entry == call.entryID) {
+                            if (call.held) control.resume() else control.listen(!listen)
+                        }
+                    }
+                }
+                DeckAction(if (inChat) R.drawable.ic_group else R.drawable.ic_chat,
+                    if (inChat) R.string.call_people else if (split) R.string.call_hide else R.string.call_chat,
+                    if (inChat) R.string.room_members else if (split) R.string.hide_chat else R.string.room_chat,
+                    enabled = call.chatVisible, compact = small, badge = if (inChat || split) 0 else call.chat.unread, onClick = toggleChat)
                 DeckAction(R.drawable.ic_call_end, R.string.leave_now, R.string.leave_action,
-                    enabled = true, fill = colors.error, onClick = leave)
+                    enabled = true, compact = small, fill = colors.error, onClick = leave)
             }
-            if (!call.listening) call.microphoneNotice?.let { Detail(stringResource(it)) }
         }
     }
 }
 
 @Composable
 internal fun RowScope.DeckAction(
-    icon: Int, caption: Int, action: Int, enabled: Boolean, badge: Int = 0,
+    icon: Int, caption: Int, action: Int, enabled: Boolean, badge: Int = 0, compact: Boolean = false,
     fill: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.secondaryContainer,
     state: String? = null, busy: Boolean = false, longClickLabel: String? = null,
     onLongClick: (() -> Unit)? = null, onClick: () -> Unit,
@@ -290,7 +371,7 @@ internal fun RowScope.DeckAction(
     val colors = MaterialTheme.colorScheme
     val description = stringResource(action)
     val shape = MaterialTheme.shapes.large
-    Surface(Modifier.weight(1f).heightIn(min = 64.dp).clip(shape)
+    Surface(Modifier.weight(1f).heightIn(min = if (compact) 48.dp else 64.dp).clip(shape)
         .combinedClickable(enabled = enabled, role = Role.Button, onLongClickLabel = longClickLabel,
             onLongClick = onLongClick, onClick = onClick)
         .semantics {
@@ -300,8 +381,8 @@ internal fun RowScope.DeckAction(
         shape = shape,
         color = if (enabled || busy) fill else colors.surfaceContainer,
         contentColor = if (enabled || busy) contentColorFor(fill) else colors.onSurface.copy(alpha = .38f)) {
-        Column(Modifier.padding(horizontal = 3.dp, vertical = 9.dp), horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)) {
+        Column(Modifier.padding(horizontal = 2.dp, vertical = if (compact) 4.dp else 8.dp), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(if (compact) 0.dp else 3.dp, Alignment.CenterVertically)) {
             BadgedBox(badge = {
                 if (badge > 0) Badge { Text(if (badge > 99) "99+" else badge.toString()) }
             }) {
@@ -316,7 +397,11 @@ internal fun RowScope.DeckAction(
                     }
                 } else Glyph(icon)
             }
-            Text(stringResource(caption), Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.labelMedium)
+            val cancelling = action == R.string.cancel_microphone
+            if (!compact || cancelling || action == R.string.mute || action == R.string.unmute) {
+                Text(stringResource(caption), Modifier.clearAndSetSemantics {},
+                    maxLines = if (cancelling) 2 else 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+            }
         }
     }
 }
@@ -325,48 +410,53 @@ internal fun RowScope.DeckAction(
 private fun VoiceRow(member: MemberView, call: CallState, state: MainState, open: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val person = member.person
-    val mine = person.entry == call.entryID
-    val name = state.signed?.name(person.account) ?: person.account.shortID()
+    val author = member.author
+    val mine = author.own
     val feedback = if (mine) call.reportedAudio(call.micOn) else member.audio
-    val speaking = call.live && (if (mine) feedback?.microphone == true else call.listening) && person.entry in call.speaking
-    val friend = member.author?.friend
-    val title = when {
-        mine -> stringResource(R.string.you_name, name)
-        friend != null -> friend.label
-        call.targets.any { it.peerEntry == person.entry } -> stringResource(R.string.pending_verification)
-        else -> stringResource(R.string.confirming_room_identity)
-    }
+    val speaking = author.confirmed && call.live && (if (mine) feedback?.microphone == true else call.listening) &&
+        person.entry in call.speaking
+    val title = author.title()
     val level = call.volumes[person.entry] ?: 1f
     Surface(open, Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large,
         color = if (speaking) colors.secondaryContainer else colors.surfaceContainerLow) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (mine || friend != null) UserAvatar(state, person.account, 52, speaking)
+            if (author.confirmed) RoomAvatar(state, author, 52, speaking)
             else Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 Glyph(R.drawable.ic_fingerprint, tint = colors.onSurfaceVariant)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title, style = MaterialTheme.typography.titleMedium)
-                if (!mine) Text(if (friend != null) stringResource(R.string.fingerprint_prefix, friend.ref.fingerprint.take(12))
-                    else stringResource(R.string.account_prefix, person.account.take(12)),
-                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (author.confirmed) {
+                    Text(if (mine) author.platformName() else author.platformName() + " · " + author.statusLabel(),
+                        style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                    if (call.members.any { it.author.entry != author.entry && it.author.shortName() == author.shortName() }) {
+                        author.fingerprint?.let {
+                            Text(stringResource(R.string.fingerprint_prefix, it.take(12)),
+                                style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                        }
+                    }
+                }
                 val ear = when (feedback?.listening) {
                     true -> stringResource(R.string.listening_on)
                     false -> stringResource(R.string.listening_paused)
                     null -> stringResource(R.string.audio_unknown)
                 }
                 val volume = when {
-                    mine || friend == null -> null
+                    !author.remote || level == 1f -> null
                     level == 0f -> stringResource(R.string.member_muted)
                     else -> stringResource(R.string.member_volume, (level * 100f + .5f).toInt())
                 }
-                Detail(listOfNotNull(ear, volume).joinToString(" · "))
+                Text(listOfNotNull(ear, volume).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant)
                 if (person.entry in call.delayedAudio) Detail(stringResource(R.string.voice_delayed), error = true)
             }
             if (feedback != null || speaking) Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 if (feedback != null) Glyph(if (feedback.microphone) R.drawable.ic_mic else R.drawable.ic_mic_off,
                     label = if (feedback.microphone) stringResource(R.string.microphone_on) else stringResource(R.string.microphone_off),
                     tint = if (speaking) colors.primary else colors.onSurfaceVariant)
+                if (feedback != null) Glyph(if (feedback.listening) R.drawable.ic_headphones else R.drawable.ic_speaker_off,
+                    Modifier.size(20.dp), tint = colors.onSurfaceVariant)
                 if (speaking) {
                     val speakingLabel = stringResource(R.string.voice_activity)
                     SpeechSignal(colors.primary, Modifier.size(24.dp).semantics { contentDescription = speakingLabel })
@@ -378,46 +468,42 @@ private fun VoiceRow(member: MemberView, call: CallState, state: MainState, open
 }
 
 @Composable
-private fun MemberPanel(state: MainState, call: CallState, target: MemberView, model: MainViewModel, close: () -> Unit) {
+private fun MemberPanel(
+    state: MainState, call: CallState, author: RoomAuthor, scope: MessageScope?, unpublished: Boolean,
+    model: MainViewModel, rows: List<VerificationRow>, verify: (VerificationChoice) -> Unit, close: () -> Unit,
+) {
     val s = state.signed ?: return
-    val p = target.person
-    val name = s.name(p.account)
-    val own = p.entry == call.entryID
-    var more by remember { mutableStateOf(false) }
-    ReadOnlyDialog(target.author?.friend?.label ?: if (own) name else stringResource(R.string.confirming_room_identity),
-        close, R.drawable.ic_tune) {
-        if (!own && target.author?.friend != null) Text(name, style = MaterialTheme.typography.titleMedium)
-        if (!own && target.author == null) Detail(stringResource(R.string.identity_pending_note))
-        if (!own) {
-            val level = call.volumes[p.entry] ?: 1f
-            if (target.author != null) {
-                val locale = LocalConfiguration.current.locales[0]
-                val percent = remember(locale) { java.text.NumberFormat.getPercentInstance(locale) }.format(level)
-                SectionHeading(stringResource(R.string.listen_volume), trailing = percent)
-                val slider = rememberSliderState(value = level, steps = 39, trackRange = 0f..2f)
-                slider.value = level
-                Slider(slider, { model.calls.setVolume(p.entry, it) }, colors = audioSliderColors(),
-                    modifier = Modifier.semantics {
-                        contentDescription = name
-                        // The midpoint of a 0–200% gain control is normal playback.
-                        stateDescription = percent
-                    })
-                Detail(stringResource(if (call.listening) R.string.volume_local_only else R.string.volume_when_listening))
-                Actions {
-                    val toggled = call.toggledVolume(p.entry)
-                    if (level != 1f && toggled != 1f) {
-                        TextButton({ model.calls.setVolume(p.entry, 1f) }) { Text(stringResource(R.string.reset_volume)) }
-                    }
-                    FilledTonalButton({ model.calls.setVolume(p.entry, toggled) }) {
-                        Text(if (level == 0f) stringResource(R.string.unmute_member, (toggled * 100f + .5f).toInt())
-                            else stringResource(R.string.mute_member))
-                    }
-                }
+    val owner = if (scope == null) call.entryID else scope.recipients.singleOrNull { it.own }?.entry
+    val live = call.admitted && call.currentRemote(owner, author) &&
+        (scope == null || (scope.audience.sid == call.audience?.sid && scope.audience.session == call.audience.session))
+    val row = rows.singleOrNull { it.author.sameDevice(author) }
+    val title = if (scope == null) R.string.member_details else R.string.message_details
+    ReadOnlyDialog(stringResource(title), close) {
+        if (scope != null) SectionHeading(stringResource(if (unpublished) R.string.not_shared else R.string.message_author))
+        if (author.confirmed) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                RoomAvatar(state, author, 44)
+                Column(Modifier.weight(1f)) { author.Summary() }
             }
-            val sample = call.reception?.takeIf { target.author != null && call.listening && !call.held &&
+        } else Detail(stringResource(R.string.identity_pending_note))
+        if (scope != null) {
+            author.IdentityDisclosure()
+            SettingsDisclosure(R.drawable.ic_group,
+                stringResource(if (unpublished) R.string.planned_recipients else R.string.message_recipients,
+                    scope.recipients.size), null) {
+                if (!unpublished) Detail(stringResource(R.string.message_scope_help))
+                RecipientDetails(scope.recipients)
+            }
+        }
+        if (live) {
+            if (scope != null) SectionHeading(stringResource(R.string.current_playback))
+            row?.status?.let { Detail(it.label()) }
+            if (row != null) VerificationAction(row, state, verify)
+            MemberPlayback(call, author, model.calls)
+            val sample = call.reception?.takeIf { call.listening && !call.held &&
                 (call.live || call.audioStartDelayed) && it.fresh(SystemClock.elapsedRealtime()) }
-            val tracks = sample?.tracks.orEmpty().filter { it.identity == p.entry }.sortedBy { it.trackID }
-            val status = memberAudioStatus(sample?.participants?.contains(p.entry) == true, tracks)
+            val tracks = sample?.tracks.orEmpty().filter { it.identity == author.entry }.sortedBy { it.trackID }
+            val status = memberAudioStatus(sample?.participants?.contains(author.entry) == true, tracks)
             HorizontalDivider()
             SectionHeading(stringResource(R.string.local_voice))
             Detail(when {
@@ -426,29 +512,53 @@ private fun MemberPanel(state: MainState, call: CallState, target: MemberView, m
                 sample == null -> stringResource(R.string.no_sample)
                 else -> status.label()
             })
-            if (p.entry in call.delayedAudio) FilledTonalButton({ model.calls.retryReception(p.entry) }) {
-                Text(stringResource(R.string.retry_voice))
-            }
             if (tracks.isNotEmpty()) {
-                TextButton({ more = !more }) { Text(if (more) stringResource(R.string.collapse) else stringResource(R.string.call_diagnostics)) }
-                if (more) tracks.forEachIndexed { index, track ->
-                    TrackDetails(track, if (tracks.size > 1) index + 1 else null)
+                SettingsDisclosure(R.drawable.ic_waveform, stringResource(R.string.call_diagnostics), null) {
+                    tracks.forEachIndexed { index, track ->
+                        TrackDetails(track, if (tracks.size > 1) index + 1 else null)
+                    }
+                    Detail(stringResource(R.string.listening_limits))
                 }
             }
-            Detail(stringResource(R.string.listening_limits))
         }
-        CopyValue(stringResource(R.string.account_id), p.account)
-        CopyValue(stringResource(R.string.device_id), p.device)
-        val ref = target.author?.friend?.ref ?: s.allowed[p.device]?.takeIf { own && it.account == p.account }
-        if (ref != null) CopyValue(stringResource(R.string.device_fingerprint), ref.fingerprint)
-        CopyValue(stringResource(R.string.entry_id), p.entry)
+        if (scope == null) author.IdentityDisclosure()
         val place = s.lobby.rooms.singleOrNull { it.id == call.room?.id }
-        val person = place?.members?.singleOrNull { it.entry == p.entry && it.account == p.account }
-        if (s.admin && !own && place != null && person != null) TextButton({
-            model.prepareAdmin(AdminAction.Kick(place.id, p.entry, person))
+        val person = place?.members?.singleOrNull { it.entry == author.entry && it.account == author.account }
+        if (s.admin && live && scope == null && place != null && person != null) TextButton({
+            model.prepareAdmin(AdminAction.Kick(place.id, author.entry, person))
             close()
         }, enabled = !state.blocking) { Text(stringResource(R.string.kick), color = MaterialTheme.colorScheme.error) }
     }
+}
+
+@Composable
+internal fun MemberPlayback(call: CallState, author: RoomAuthor, controller: CallController) {
+    val level = call.volumes[author.entry] ?: 1f
+    val locale = LocalConfiguration.current.locales[0]
+    val percent = remember(locale) { java.text.NumberFormat.getPercentInstance(locale) }.format(level)
+    SectionHeading(stringResource(R.string.listen_volume), trailing = percent)
+    val slider = rememberSliderState(value = level, steps = 39, trackRange = 0f..2f)
+    slider.value = level
+    Slider(slider, { controller.setVolume(call.entryID, author, it) }, colors = audioSliderColors(),
+        modifier = Modifier.semantics {
+            contentDescription = author.deviceName()
+            // The midpoint of a 0–200% gain control is normal playback.
+            stateDescription = percent
+        })
+    Detail(stringResource(if (call.listening) R.string.volume_local_only else R.string.volume_when_listening))
+    Actions {
+        val toggled = call.toggledVolume(author.entry)
+        if (level != 1f && toggled != 1f) {
+            TextButton({ controller.setVolume(call.entryID, author, 1f) }) { Text(stringResource(R.string.reset_volume)) }
+        }
+        FilledTonalButton({ controller.setVolume(call.entryID, author, toggled) }) {
+            Text(if (level == 0f) stringResource(R.string.unmute_member, (toggled * 100f + .5f).toInt())
+                else stringResource(R.string.mute_member))
+        }
+    }
+    if (author.entry in call.delayedAudio) FilledTonalButton({
+        controller.retryReception(call.entryID, listOf(author))
+    }) { Text(stringResource(R.string.retry_voice)) }
 }
 
 @Composable
@@ -488,7 +598,7 @@ private fun TrackDetails(value: TrackDiagnostic, index: Int?) {
     val playback = when {
         value.muted -> stringResource(R.string.microphone_off)
         !value.subscribed || value.subscriptionFailed -> null
-        value.decryptionFailure != null -> stringResource(R.string.track_decrypt_failed)
+        value.decryptionFailed -> stringResource(R.string.track_decrypt_failed)
         value.playable -> stringResource(R.string.track_playable)
         else -> stringResource(R.string.track_not_playable)
     }

@@ -13,12 +13,14 @@ internal enum class TransferPhase { Waiting, Reserving, Sending, Downloading, Ve
     Available, Cancelling, Cancelled, Expired, Failed }
 
 internal data class TransferState(
-    val info: AttachmentInfo, val outgoing: Boolean, val phase: TransferPhase, val progress: Int = 0,
+    val info: AttachmentInfo, val scope: MessageScope, val phase: TransferPhase, val progress: Int = 0,
     val cached: Boolean = false, val remote: FileState? = null, val expires: Long? = null,
     val delivery: DeliveryCount? = null, val pendingReceipt: Boolean = false, val unpublished: Boolean = false,
     val error: String? = null, val saved: Boolean = false,
     val retryAtMillis: Long? = null, val waitingForUpload: Boolean = false,
 ) {
+    init { verify(scope.matches(info), "ATTACHMENT_INVALID") }
+    val outgoing get() = scope.author.own
     // A completed sender may need a download if Android reclaimed its local ciphertext.
     val isUpload get() = outgoing && remote?.uploaded != true && remote?.ended != true
 }
@@ -34,7 +36,9 @@ internal data class FilePanel(
     fun canFit(sizes: List<Long>) = sizes.size in 1..16 && sizes.size + items.size <= MAX_CHAT_ITEMS &&
         sizes.all { it <= FILE_LIMIT } && sizes.sumOf { sealedFileSize(it.coerceAtLeast(0)) } <= CACHE_LIMIT - reserved
 }
-internal data class AttachmentSelection(val version: UUID, val audience: RoomAudience, val id: String = UUID.randomUUID().toString())
+internal data class AttachmentSelection(
+    val version: UUID, val audience: RoomAudience, val entry: String, val id: String = UUID.randomUUID().toString(),
+)
 
 internal fun interface AttachmentSource {
     suspend fun seal(id: String, audience: RoomAudience, place: Admission, lease: AttachmentLease): AttachmentInfo
@@ -74,9 +78,10 @@ internal class RoomAttachments(
             }
         }, parent, chat, policy, publish, failure, dispatcher)
 
-    private class Item(var state: TransferState) {
+    private inner class Item(var state: TransferState) {
         val info get() = state.info
-        val reports = FileReports(state.info, state.outgoing)
+        val generation = rosterVersion
+        val reports = FileReports(state.info, state.scope.recipients.size.takeIf { state.outgoing })
         val report get() = reports.latest
         var attempted = false
         var sealed = false
@@ -99,6 +104,9 @@ internal class RoomAttachments(
     private val refresh = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var directoryRevision = -1L
     private var version = UUID.randomUUID()
+    private var lastAudience: RoomAudience? = null
+    private var rosterVersion = 0L
+    private var choice: AttachmentSelection? = null
     private var sending: Job? = null
     private var closed = false
     private var watching = false
@@ -117,12 +125,25 @@ internal class RoomAttachments(
     fun selection(): AttachmentSelection {
         verify(!maintenance, "MAINTENANCE")
         verify(!closed && !group.stopped && group.api.isOpen, "CHAT_NOT_READY")
-        return AttachmentSelection(version, group.audience ?: invalid("CHAT_NOT_READY"))
+        val audience = group.audience ?: invalid("CHAT_NOT_READY")
+        observe(audience)
+        return AttachmentSelection(version, audience, place.entry).also { choice = it }
+    }
+    private fun observe(audience: RoomAudience?) {
+        if (audience == null) return
+        if (lastAudience != null && lastAudience != audience) {
+            version = UUID.randomUUID()
+            rosterVersion++
+            choice = null
+        }
+        lastAudience = audience
     }
     fun update(inMaintenance: Boolean) {
         if (closed) return
+        observe(group.audience)
         if (!maintenance && inMaintenance) {
             version = UUID.randomUUID()
+            choice = null
             val batch = sending
             val current = if (batch == null) null else items.values.firstOrNull { it.job === batch }
             // A submitted reservation may already exist. Only stop work without an attempt.
@@ -296,6 +317,11 @@ internal class RoomAttachments(
     fun receive(desc: AttachmentDescriptor): Boolean {
         if (closed) return false
         verify(desc.info.sender != place.entry && desc.info.room == place.room && desc.info.id !in items, "ATTACHMENT_INVALID")
+        verify(group.audience == desc.info.audience && !group.stopped && group.api.isOpen, "ATTACHMENT_INVALID")
+        return chat.receiveAttachment(desc.info) { scope -> register(desc, scope) }
+    }
+
+    private fun register(desc: AttachmentDescriptor, scope: MessageScope): Boolean {
         if (cache.unavailable) {
             failure("CLIENT_ATTACHMENT_MISSED_CACHE")
             return false
@@ -312,7 +338,7 @@ internal class RoomAttachments(
             }
             return false
         }
-        items[desc.info.id] = Item(TransferState(desc.info, false, TransferPhase.Waiting))
+        items[desc.info.id] = Item(TransferState(desc.info, scope, TransferPhase.Waiting))
         refresh.trySend(Unit)
         refreshPanel()
         return true
@@ -328,7 +354,9 @@ internal class RoomAttachments(
     }
     private fun requireSelection(selection: AttachmentSelection) {
         verify(!maintenance, "MAINTENANCE")
-        verify(!closed && selection.version == version && group.audience == selection.audience, "RECIPIENTS_CHANGED")
+        observe(group.audience)
+        verify(!closed && selection.entry == place.entry && selection.version == version &&
+            group.audience == selection.audience, "RECIPIENTS_CHANGED")
     }
 
     private suspend fun prepare(source: AttachmentSource, selected: AttachmentSelection): AttachmentInfo {
@@ -353,24 +381,28 @@ internal class RoomAttachments(
         verify(group.permitted && group.hasPeers, "CHAT_NOT_READY")
         requireSelection(selected)
         verify(sending == null && sources.size in 1..16, "ATTACHMENT_BUSY")
+        verify(choice == selected, "RECIPIENTS_CHANGED")
+        choice = null
         launchSender {
             for (source in sources) {
                 requireSelection(selected)
                 verify(items.size < MAX_CHAT_ITEMS, "ATTACHMENT_CACHE_FULL")
                 verify(items.values.count { it.state.isUpload && !it.state.phase.finished } < 16, "ATTACHMENT_BUSY")
                 authorized()
+                requireSelection(selected)
                 val info = LogEvent.prepareAttachment.measure { prepare(source, selected) }
-                try {
+                val planned = try {
                     requireSelection(selected)
                     // Incoming descriptors may have filled the last slot while sealing.
                     verify(items.size < MAX_CHAT_ITEMS, "ATTACHMENT_CACHE_FULL")
                     verify(info.id !in items, "ATTACHMENT_INVALID")
+                    chat.outgoing(info.audience).also { verify(it.matches(info), "ATTACHMENT_INVALID") }
                 } catch (e: Exception) {
                     lease.discard(info.id)
                     scope.launch(Dispatchers.IO) { File(lease.directory, info.id).delete() }
                     throw e
                 }
-                val item = Item(TransferState(info, true, TransferPhase.Reserving, cached = true, unpublished = true))
+                val item = Item(TransferState(info, planned, TransferPhase.Reserving, cached = true, unpublished = true))
                 items[info.id] = item
                 publishFile(item)
             }
@@ -393,13 +425,10 @@ internal class RoomAttachments(
 
     private suspend fun reserve(item: Item): RemoteFile {
         val info = item.info
-        verify(group.audience == info.audience && group.permitted, "RECIPIENTS_CHANGED")
-        if (item.attempted) {
-            try { return transport.state(info) }
-            catch (e: ChirpException) { if (e.status != 404) throw e }
-            authorized()
-            verify(group.audience == info.audience, "RECIPIENTS_CHANGED")
-        }
+        verify(group.audience == info.audience && item.generation == rosterVersion && group.permitted, "RECIPIENTS_CHANGED")
+        // After an uncertain reservation, even a manual retry is only a lookup.
+        // A missing reservation requires a fresh selection, ID and key.
+        if (item.attempted) return transport.state(info)
         verify(!maintenance, "MAINTENANCE")
         val round = group.active ?: invalid("CHAT_NOT_READY")
         currentCoroutineContext().ensureActive()
@@ -408,7 +437,7 @@ internal class RoomAttachments(
         catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             if (!e.retryTransfer) throw e
-            try { transport.state(info) } catch (_: Exception) { throw e }
+            transport.state(info)
         }
     }
     private suspend fun publishFile(item: Item) {
@@ -431,11 +460,12 @@ internal class RoomAttachments(
                 currentCoroutineContext().ensureActive()
                 // The preceding chat receipt or a paused call can outlive this reservation.
                 (item.report ?: remote).requireActive()
-                verify(!item.sealed && group.audience == info.audience && group.permitted, "RECIPIENTS_CHANGED")
+                verify(!item.sealed && item.generation == rosterVersion && group.audience == info.audience &&
+                    group.permitted, "RECIPIENTS_CHANGED")
                 lease.descriptor(info).use { it.packet() }.using { packet ->
-                    chat.submitAttachment(info) {
+                    chat.submitAttachment(info) { snapshot ->
                         item.sealed = true
-                        item.state = item.state.copy(unpublished = false)
+                        item.state = item.state.copy(scope = snapshot, unpublished = false)
                         refreshPanel()
                         LogEvent.sendAttachment.measure { group.announce(info.audience, packet) }
                         item.confirmed = true
@@ -454,9 +484,15 @@ internal class RoomAttachments(
             if (item.state.phase.finished || !item.state.isUpload) return
             val problem = e.clientFailure("ATTACHMENT_TRANSFER_FAILED").code
             when {
-                !item.attempted || !item.sealed && e is ChirpException && (e.status == 404 || e.code == "MAINTENANCE") -> {
+                // A reservation for a superseded round can be denied while older published files remain valid.
+                !item.attempted || !item.sealed && e is ChirpException &&
+                    (e.status in setOf(401, 403, 404) || e.code == "MAINTENANCE") -> {
                     discard(item, TransferPhase.Failed, cancelJob = false)
                     items.remove(info.id)
+                }
+                !item.sealed && e.retryTransfer -> {
+                    // No descriptor was submitted. A timeout does not authorize an upload or another reserve.
+                    item.update(TransferPhase.Retryable, problem)
                 }
                 item.sealed && !item.confirmed || !e.retryTransfer -> {
                     item.update(TransferPhase.Failed, problem)
@@ -568,9 +604,10 @@ internal class RoomAttachments(
     suspend fun ensureDownloaded(info: AttachmentInfo): Boolean = withContext(dispatcher) {
         val item = items[info.id] ?: return@withContext false
         val audience = group.audience ?: return@withContext false
+        val generation = rosterVersion
         // A manual download may queue across a permit gap. Only a live
         // download with the same audience may complete the pending UI action.
-        fun current() = !closed && !group.stopped && group.api.isOpen && group.audience == audience &&
+        fun current() = !closed && !group.stopped && group.api.isOpen && generation == rosterVersion && group.audience == audience &&
             items[info.id] === item && item.info == info && lease.contains(info.id)
         if (item.opening || !current()) return@withContext false
         item.opening = true
@@ -748,6 +785,7 @@ internal class RoomAttachments(
         val cancel = if (cancelTransfers) items.values.filter {
             it.attempted && it.state.isUpload && !it.state.phase.finished
         }.map { it.info to listOfNotNull(it.job, it.cancelling) } else emptyList()
+        choice = null
         owner.cancel()
         cache.clean(lease, owner)
         items.clear()

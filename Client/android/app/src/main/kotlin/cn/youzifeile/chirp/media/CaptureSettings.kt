@@ -2,11 +2,15 @@ package cn.youzifeile.chirp.media
 
 import cn.youzifeile.chirp.data.ChirpException
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal enum class AudioPreset(val rnnoise: Boolean, val webRtcNoise: Boolean) {
     RNNoise(true, false), WebRTC(false, true), EchoOnly(false, false)
@@ -20,16 +24,65 @@ internal fun activationThreshold(value: Float): Float =
 internal fun voiceLevelFraction(db: Float): Float =
     if (db.isFinite()) ((db + 80f) / 80f).coerceIn(0f, 1f) else 0f
 
+internal const val DEFAULT_AUDIO_VOLUME = 100
+internal const val MAX_AUDIO_VOLUME = 200
+
+internal fun audioVolumePercent(value: Int): Int = value.coerceIn(0, MAX_AUDIO_VOLUME)
+
+/** Room alerts never boost above 100% and never modify Android system volume. */
+internal fun cueVolumeGain(playbackVolume: Int): Float =
+    min(audioVolumePercent(playbackVolume), DEFAULT_AUDIO_VOLUME) / 100f
+
+internal fun callVolumeGain(playbackVolume: Int, memberVolume: Float): Float {
+    val master = audioVolumePercent(playbackVolume) / 100f
+    val peer = if (memberVolume.isFinite()) memberVolume.coerceIn(0f, 2f) else 1f
+    return master * peer
+}
+
+internal fun scaleCaptureBuffer(buffer: ByteBuffer, frames: Int, volumePercent: Int): Boolean {
+    if (frames !in 1..buffer.limit() / Float.SIZE_BYTES) return false
+    val percent = audioVolumePercent(volumePercent)
+    if (percent == DEFAULT_AUDIO_VOLUME) return true
+    val gain = percent / 100f
+    for (i in 0 until frames) {
+        val value = buffer.getFloat(i * 4)
+        if (!value.isFinite()) return false
+        buffer.putFloat(i * 4, (value * gain).coerceIn(-32768f, 32767f))
+    }
+    return true
+}
+
+internal fun scalePcm16(source: ShortArray, volumePercent: Int): ShortArray {
+    val percent = audioVolumePercent(volumePercent)
+    if (percent == DEFAULT_AUDIO_VOLUME) return source.copyOf()
+    if (percent == 0) return ShortArray(source.size)
+    val gain = percent / 100f
+    return ShortArray(source.size) { index ->
+        (source[index].toFloat() * gain).roundToInt()
+            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+    }
+}
+
 /** Publish a single immutable configuration so the capture thread never mixes two UI changes. */
 internal class CaptureSettings {
-    data class Selection(val preset: AudioPreset, val activation: Boolean, val threshold: Float)
-    @Volatile var selected = Selection(AudioPreset.RNNoise, false, -45f)
+    data class Selection(
+        val preset: AudioPreset,
+        val activation: Boolean,
+        val threshold: Float,
+        val inputGain: Int = DEFAULT_AUDIO_VOLUME,
+    )
+    @Volatile var selected = Selection(AudioPreset.RNNoise, false, -45f, DEFAULT_AUDIO_VOLUME)
         private set
     val preset get() = selected.preset
     val activation get() = selected.activation
     val threshold get() = selected.threshold
-    fun update(preset: AudioPreset, activation: Boolean, threshold: Float) {
-        selected = Selection(preset, activation, activationThreshold(threshold))
+    val inputGain get() = selected.inputGain
+    fun update(preset: AudioPreset, activation: Boolean, threshold: Float, inputGain: Int = selected.inputGain) {
+        selected = Selection(preset, activation, activationThreshold(threshold), audioVolumePercent(inputGain))
+    }
+    fun updateInputGain(inputGain: Int) {
+        val current = selected
+        selected = current.copy(inputGain = audioVolumePercent(inputGain))
     }
 }
 
@@ -57,6 +110,101 @@ internal suspend fun applyLivePreset(
     }
 }
 
+/** One cursor per (AudioRecord, reader). Positions count interleaved frames, not bytes.
+ * Only the read thread advances it. A head timestamp says nothing about a queued buffer's start. */
+internal class CaptureCursor {
+    var consumed = 0L
+        private set
+    var head = 0L
+        private set
+    var stamp = 0L
+        private set
+    val reachedHead get() = head > 0 && consumed >= head
+
+    fun read(frames: Int): Long {
+        require(frames > 0 && consumed <= Long.MAX_VALUE - frames)
+        val first = consumed
+        consumed += frames
+        return first
+    }
+
+    fun fence(cut: Long, time: Long, now: Long, position: Long): Boolean {
+        if (time !in cut..now || time < stamp || position <= 0 || position < head) return false
+        head = position
+        stamp = time
+        return true
+    }
+
+    // The verified decision is the earliest eligible sample. The device
+    // must have continued reading on this cursor under uninterrupted grants.
+    // No previous callback or partially consumed block can be resubmitted.
+    fun acceptsRotation(decision: Long, installed: Long, timestamp: Long, now: Long, first: Long, drained: Long): Boolean =
+        stamp in decision..installed && head in 1..drained && first >= drained &&
+            now - installed in 0 until 500_000_000L &&
+            accepts(decision, timestamp, now, first) && timestamp >= installed
+
+    private var nextTime = 0L
+    // The ADM supplies the latest hardware head for a whole batch of reads.
+    // Derive the timestamp of this buffer from the actual frame position.
+    // Never use this interpolation to grant capture or to validate a boundary.
+    fun bufferTime(rate: Int, frames: Int, timestamp: Long): Long {
+        if (rate !in 8000..192000 || frames <= 0 || stamp <= 0 || timestamp <= 0) return timestamp
+        val delta = consumed - frames - head
+        if (delta !in -rate.toLong()..rate * 120L) return timestamp
+        val estimate = stamp + delta * 1_000_000_000L / rate
+        val time = if (nextTime - estimate in -10_000_000L..10_000_000L) nextTime else estimate
+        if (time !in (timestamp - 150_000_000L)..timestamp) {
+            nextTime = 0L
+            return timestamp
+        }
+        nextTime = time + frames * 1_000_000_000L / rate
+        return time
+    }
+
+    fun accepts(cut: Long, timestamp: Long, now: Long, first: Long) =
+        stamp >= cut && first < consumed && captureAfterHandoff(cut, timestamp, now, first, head)
+}
+
+/** One deadline for the install, not a fresh delay on every recording callback.
+ * Completion only permits the reader to inspect the new gate. */
+internal class CaptureCommit(private val installed: Long) {
+    private val finished = CountDownLatch(1)
+    fun finish() = finished.countDown()
+
+    fun await(now: Long): Boolean {
+        if (finished.count == 0L) return true
+        val age = now - installed
+        if (age !in 0 until 12_000_000L) return false
+        return try {
+            finished.await(12_000_000L - age, TimeUnit.NANOSECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+}
+
+/** One owner and one stop per post-read callback. No callback waits for the UI.
+ * Revocation and timeout retire an unclaimed stop before the next read. */
+internal class ReadPause<T> {
+    private var pending = true
+    private val result = CompletableDeferred<T>()
+    @Synchronized fun afterRead(stop: () -> T) {
+        if (!pending) return
+        pending = false
+        try { result.complete(stop()) }
+        catch (e: Exception) { result.completeExceptionally(e) }
+    }
+
+    suspend fun await(timeout: Long) = withTimeoutOrNull(timeout) { result.await() }
+    @Synchronized fun retire() {
+        if (pending) {
+            pending = false
+            result.cancel()
+        }
+    }
+}
+
 /**
  * An unmute can suspend while WebRTC publishes its track and while the capture
  * fence drains. Only the same uninterrupted request for the same round may
@@ -69,23 +217,35 @@ internal class MicrophoneRequest {
     private var granted = false
     var confirmed = false
         private set
+    // This carries the actual switch only. It never satisfies the capture or Tx gate.
+    var handingOff = false
+        private set
 
-    fun update(enabled: Boolean, round: String?, permitted: Boolean) {
+    fun update(enabled: Boolean, round: String?, permitted: Boolean, continuousFrom: String? = null) {
         granted = permitted
-        if (!enabled || round == null) {
+        if (!enabled || !permitted || round == null) {
             current = null
             confirmed = false
+            handingOff = false
         } else if (current?.round != round) {
+            handingOff = confirmed && continuousFrom != null && continuousFrom == current?.round
             current = Attempt(round)
             confirmed = false
-        } else if (!permitted) confirmed = false
+        }
     }
 
     fun preparing() { confirmed = false }
 
+    fun rebuilding(attempt: Attempt): Boolean {
+        if (current !== attempt || !handingOff) return false
+        handingOff = false
+        return true
+    }
+
     fun confirm(attempt: Attempt): Boolean {
         if (!granted || current !== attempt) return false
         confirmed = true
+        handingOff = false
         return true
     }
 
@@ -93,6 +253,7 @@ internal class MicrophoneRequest {
         if (current !== attempt) return false
         current = null
         confirmed = false
+        handingOff = false
         return true
     }
 }
@@ -116,12 +277,20 @@ internal class CaptureMeter {
         val index = (preset?.ordinal ?: -1) + 1
         value = (now shl 16) or (index.toLong() shl 12) or (if (open) 2048L else 0L) or 1024L or level.toLong()
     }
-    fun read(now: Long): CaptureReading {
+    fun speechAt(now: Long, activation: Boolean): Long? {
         val stamp = value
-        if (stamp == 0L || now - (stamp shr 16) !in 0L until 500L) return CaptureReading()
+        val input = read(now, stamp)
+        return (stamp shr 16).takeIf { input.processing && (if (activation) input.open else input.db >= -45f) }
+    }
+    fun read(now: Long) = read(now, value)
+    private fun read(now: Long, stamp: Long): CaptureReading {
+        if (stamp == 0L || !fresh(stamp shr 16, now)) return CaptureReading()
         val index = ((stamp shr 12) and 15L).toInt() - 1
         return CaptureReading((stamp and 1023L) / 10f - 96f, stamp and 2048L != 0L, processing = true,
             preset = AudioPreset.entries.getOrNull(index))
+    }
+    companion object {
+        fun fresh(sample: Long, now: Long) = now - sample in 0L until 500L
     }
 }
 
@@ -159,7 +328,7 @@ internal class VoiceGate {
 }
 
 /** Bounded three-second mono PCM ring. Never writes a recording to disk. */
-internal class MicrophoneSample(val rate: Int) {
+internal class MicrophoneSample(rate: Int) {
     private val samples = ShortArray(if (rate in 8_000..192_000) rate * 3 else 0)
     private var position = 0
     private var count = 0

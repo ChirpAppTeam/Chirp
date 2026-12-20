@@ -22,7 +22,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** One authenticated room admission. There is no SDK URL, JWT or reconnect credential on the wire. */
 interface ChirpTransport {
     suspend fun signal(offer: ByteArray?, outgoing: ReceiveChannel<ByteArray>, receive: (ByteArray) -> Unit)
-    fun installSender(sender: RtpSender, identity: String)
+    /** False leaves an obsolete publication disabled until its owner unpublishes it. */
+    fun installSender(sender: RtpSender, identity: String): Boolean
     fun disconnected()
 }
 

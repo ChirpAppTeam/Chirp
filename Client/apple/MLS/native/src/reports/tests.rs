@@ -33,7 +33,7 @@ impl Prepared {
 
 use serde_json::Value as Json;
 
-fn unhex(v: &Json) -> Vec<u8> {
+pub(super) fn unhex(v: &Json) -> Vec<u8> {
     v.as_str()
         .unwrap()
         .as_bytes()

@@ -91,11 +91,11 @@ internal fun EditProfile(activity: ComponentActivity, state: MainState, model: M
                 OutlinedButton({
                     try { file.launch(arrayOf("image/jpeg", "image/png", "image/heic", "image/heif")) }
                     catch (_: Exception) { model.report("DOCUMENT_UNAVAILABLE") }
-                }, enabled = idle) { Text(stringResource(R.string.choose_photo_file)) }
+                }, Modifier.heightIn(min = 48.dp), enabled = idle) { Text(stringResource(R.string.choose_photo_file)) }
                 FilledTonalButton({
                     try { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
                     catch (_: Exception) { model.report("DOCUMENT_UNAVAILABLE") }
-                }, enabled = idle) {
+                }, Modifier.heightIn(min = 48.dp), enabled = idle) {
                     Glyph(R.drawable.ic_image)
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.pick_photo))
@@ -105,11 +105,11 @@ internal fun EditProfile(activity: ComponentActivity, state: MainState, model: M
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Detail(stringResource(if (draft.removing) R.string.remove_photo_detail else R.string.new_avatar),
                         Modifier.weight(1f))
-                    TextButton({ edit(draft.stage()) }, enabled = idle) { Text(stringResource(R.string.undo)) }
+                    TextButton({ edit(draft.stage()) }, Modifier.heightIn(min = 48.dp), enabled = idle) { Text(stringResource(R.string.undo)) }
                 }
             }
             if (user.me.avatarRevision != null && !draft.removing) {
-                TextButton({ edit(draft.stage(remove = true)) }, enabled = idle,
+                TextButton({ edit(draft.stage(remove = true)) }, Modifier.heightIn(min = 48.dp), enabled = idle,
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
                     Text(stringResource(R.string.remove_photo))
                 }

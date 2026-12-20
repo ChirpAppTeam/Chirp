@@ -17,7 +17,7 @@ func requireRandomNickname(t *testing.T, name string) {
 	}
 }
 
-func registerPeer(t *testing.T, s *Store, first accountFixture, name string) Member {
+func registerPeer(t *testing.T, s *Store, first accountFixture, name, login string) Member {
 	t.Helper()
 	ctx := t.Context()
 	f := newAccount(t, first.site)
@@ -25,10 +25,9 @@ func registerPeer(t *testing.T, s *Store, first accountFixture, name string) Mem
 	requireOK(t, err)
 	requireOK(t, s.Decide(ctx, f.site, "original", r.ID, r.Fingerprint, true))
 	p, mac := f.proof(t, s, true)
-	requireOK(t, s.Finish(ctx, "activation", p, mac, true))
-	p, mac = f.proof(t, s, false)
-	requireOK(t, s.Finish(ctx, "peer", p, mac, false))
-	m, err := s.Current(ctx, "peer")
+	requireOK(t, s.FinishActivation(ctx, "activation", p, mac))
+	f.signIn(t, s, login)
+	m, err := s.Current(ctx, login)
 	requireOK(t, err)
 	return m
 }
@@ -40,7 +39,7 @@ func TestNicknameAllocationAndReset(t *testing.T) {
 	first := registered(t, s)
 	admin, err := s.Current(ctx, "original")
 	requireOK(t, err)
-	peer := registerPeer(t, s, first, "robin")
+	peer := registerPeer(t, s, first, "robin", "peer")
 	requireRandomNickname(t, peer.DisplayName)
 
 	p, err := s.UpdateOwnDisplayName(ctx, admin, "  Élo  茶  ")
@@ -158,7 +157,7 @@ func TestResetCanReleaseBannedNicknameWithoutRestoringAccess(t *testing.T) {
 	ctx := t.Context()
 	s := openTestStore(t)
 	first := registered(t, s)
-	peer := registerPeer(t, s, first, "River")
+	peer := registerPeer(t, s, first, "River", "peer")
 	admin, err := s.Current(ctx, "original")
 	requireOK(t, err)
 	requireOK(t, s.Ban(ctx, admin.LoginID, peer.ID, nil))
@@ -184,7 +183,7 @@ func TestConcurrentNicknameAcrossPools(t *testing.T) {
 	ctx := t.Context()
 	s := openTestStore(t)
 	first := registered(t, s)
-	peer := registerPeer(t, s, first, "River")
+	peer := registerPeer(t, s, first, "River", "peer")
 	admin, err := s.Current(ctx, "original")
 	requireOK(t, err)
 	other, err := Open(ctx, s.Path())

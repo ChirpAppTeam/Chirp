@@ -35,16 +35,19 @@ func TestInitializeIsAtomicAndAcceptsDifferentCheckoutLineEndings(t *testing.T) 
 		t.Fatal("partial schema committed", err)
 	}
 
-	if err := Initialize(ctx, db, strings.ReplaceAll(schema, "\n", "\r\n"), nil); err != nil {
-		t.Fatal(err)
+	var name string
+	check := func(ctx context.Context, tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, "SELECT name FROM settings WHERE id=1").Scan(&name)
+	}
+	if err := Initialize(ctx, db, strings.ReplaceAll(schema, "\n", "\r\n"), check); err != nil || name != "first" {
+		t.Fatal("initial settings not visible in transaction", err)
 	}
 	if _, err := db.ExecContext(ctx, "UPDATE settings SET name='saved'; ANALYZE"); err != nil {
 		t.Fatal(err)
 	}
-	if err := Initialize(ctx, db, schema, nil); err != nil {
-		t.Fatal("rejected current layout", err)
+	if err := Initialize(ctx, db, schema, check); err != nil || name != "saved" {
+		t.Fatal("reopen did not validate saved settings", err)
 	}
-	var name string
 	if err := db.QueryRowContext(ctx, "SELECT name FROM settings WHERE id=1").Scan(&name); err != nil || name != "saved" {
 		t.Fatal("reopen changed settings", err)
 	}

@@ -16,7 +16,7 @@ import (
 type eventSink func(string, any)
 type timedEvent struct {
 	event    group.Event
-	received int64
+	received time.Duration
 }
 type snapshot struct {
 	*group.State
@@ -31,6 +31,7 @@ type activeRound struct {
 	deadline                int64
 	session, hash, audience []byte
 	members                 []store.Place
+	continuous              bool
 }
 type roomMedia interface {
 	start(context.Context, *admission) error
@@ -40,6 +41,7 @@ type roomMedia interface {
 	resetReception()
 	close()
 	diagnostic(string, string) obj
+	trackID(string, string) uint64
 	available() bool
 }
 type contentHandler interface {
@@ -48,35 +50,37 @@ type contentHandler interface {
 	close()
 }
 type admission struct {
-	withdrawals          sync.Map // entry IDs withdrawn outside the ordered stream
-	l                    *login
-	room, entry          string
-	notify               eventSink
-	ctx                  context.Context
-	stop                 context.CancelCauseFunc
-	streamCancel         context.CancelFunc
-	wg                   sync.WaitGroup
-	released             sync.Once
-	leaveError           error
-	events               chan timedEvent
-	renew, expiry, dirty chan struct{}
-	view                 atomic.Pointer[snapshot]
-	media                roomMedia
-	files                contentHandler
-	mediaStarted         bool
+	withdrawals                    sync.Map // entry IDs withdrawn outside the ordered stream
+	l                              *login
+	room, entry                    string
+	notify                         eventSink
+	ctx                            context.Context
+	stop                           context.CancelCauseFunc
+	streamCancel                   context.CancelFunc
+	wg                             sync.WaitGroup
+	released                       sync.Once
+	leaveError                     error
+	events                         chan timedEvent
+	resume, expiry, dirty, waiting chan struct{}
+	confirmation                   <-chan confirmationResult
+	retry                          <-chan time.Time
+	view                           atomic.Pointer[snapshot]
+	media                          roomMedia
+	files                          contentHandler
+	mediaStarted                   bool
 	// Owned exclusively by the event loop.
-	current *group.State
-	next    *candidate
-	entered bool
-	retired string
-	links   map[string][]byte
+	preflight <-chan time.Time
+	current   *group.State
+	next      *candidate
+	entered   bool
+	retired   string
+	links     map[string][]byte
 	// The login owns an immutable device. Encode it once, never on the
 	// audio path for every frame received from every participant.
 	ownProof           sync.Once
 	ownBundle, ownHash []byte
-	reports            map[string]*report
-	lastRefresh        int64
-	decisions          map[string]struct{}
+	decisions          map[string]string
+	muting             atomic.Int32 // stop new sends even while a control waits for gate
 	// Admission, media and native handoff are guarded together. Never hold
 	// gate over HTTP. An old permit response can only affect its own round.
 	gate                                  sync.Mutex
@@ -84,6 +88,10 @@ type admission struct {
 	verifying                             *roomVerification
 	security                              securityState
 	replacing                             *replacement
+	renewals                              *permitLoop
+	delivery                              uint64
+	previousPeers                         map[string]receiveBinding
+	receiveOnly                           bool
 	suspended                             bool
 	grant, grace                          int64
 	prior                                 string
@@ -94,7 +102,9 @@ type admission struct {
 	diagnostics                           voiceDiagnostics
 	rx                                    map[string]handle
 	deniedAt                              int64
-	render                                sync.Mutex
+	render                                sync.RWMutex
+	publishedRevision                     uint64 // protected by render, after the room write
+	publishedTracks                       map[string]uint64
 	wantMic, forcedMute                   bool // admission choice, independent of the current sender
 	mic, listen, interrupted, txExhausted bool
 	sender                                sync.Mutex
@@ -123,8 +133,8 @@ func (l *login) preflight(ctx context.Context, room, password string, reserve bo
 func (l *login) admission(room, entry string, media roomMedia, notify eventSink) *admission {
 	ctx, stop := context.WithCancelCause(l.ctx)
 	return &admission{l: l, room: room, entry: entry, notify: notify, ctx: ctx, stop: stop,
-		events: make(chan timedEvent, 32), renew: make(chan struct{}, 1), expiry: make(chan struct{}, 1), dirty: make(chan struct{}, 1), media: media,
-		links: map[string][]byte{}, reports: map[string]*report{}, listen: true}
+		events: make(chan timedEvent, 32), resume: make(chan struct{}, 1), expiry: make(chan struct{}, 1), dirty: make(chan struct{}, 1), media: media,
+		links: map[string][]byte{}, waiting: make(chan struct{}, 1), listen: true}
 }
 func (r *admission) address() obj { return obj{"room": r.room, "entry_id": r.entry} }
 func (r *admission) start() {
@@ -138,7 +148,7 @@ func (r *admission) start() {
 			select {
 			case <-r.ctx.Done():
 				return nil
-			case r.events <- timedEvent{e, ticks()}:
+			case r.events <- timedEvent{e, continuousTime()}:
 				return nil
 			default:
 				return failure("ROOM_STREAM_OVERFLOW")
@@ -148,9 +158,9 @@ func (r *admission) start() {
 	})
 	r.wg.Go(r.logVoice)
 	r.wg.Go(r.heartbeat)
+	r.wg.Go(r.waitingReports)
 	r.wg.Go(r.watchExpiry)
 	r.wg.Go(r.publishUpdates)
-	r.wg.Go(r.permits)
 	r.wg.Go(r.loop)
 }
 func (r *admission) heartbeat() {
@@ -241,11 +251,28 @@ func (r *admission) loop() {
 			return
 		case ev := <-r.events:
 			err = r.receive(ev)
+			if err == nil && ev.event.Kind == "switch" {
+				continue // activation publishes once, a replay changes nothing
+			}
+		case reply := <-r.confirmation:
+			r.cancelConfirmation()
+			if !r.awaitingRemoval() {
+				if err = r.confirmed(reply); err != nil {
+					err = r.failedCandidate(err)
+				}
+			}
+		case <-r.retry:
+			r.retry = nil
+		case <-r.resume:
+			// A pre-accept renewal finished. Recheck the live candidate.
+			r.preflight = nil
+		case <-r.preflight:
+			r.preflight = nil
 		case <-ticker.C:
 			if r.current == nil {
 				continue
 			}
-			err = r.reportWaiting()
+			r.requestWaiting()
 		case <-r.l.trustChanged:
 			if !r.entered {
 				continue
@@ -259,11 +286,14 @@ func (r *admission) loop() {
 			r.stop(err)
 			return
 		}
-		r.publish()
+		r.requestView()
 	}
 }
 func (r *admission) receive(item timedEvent) error {
 	e := item.event
+	if e.RotateInit != nil && (e.Kind != "switch" || e.CandidateKind != "rotate") {
+		return invalid
+	}
 	if e.Kind != "state" && r.awaitingRemoval() {
 		// Ignore old in-flight media, chat and candidate work. A state
 		// must retire the old roster before anything can resume.
@@ -271,7 +301,7 @@ func (r *admission) receive(item timedEvent) error {
 	}
 	switch e.Kind {
 	case "state":
-		return r.apply(e.State, item.received)
+		return r.apply(e.State, item.received.Milliseconds())
 	case "pair":
 		if r.current == nil || !bytes.Equal(e.Session, r.current.Session) || key(e.Round) == nil {
 			return invalid
@@ -285,16 +315,19 @@ func (r *admission) receive(item timedEvent) error {
 		return nil
 	case "switch":
 		fingerprint := string(digest(pack(e)))
-		if _, seen := r.decisions[fingerprint]; seen {
+		if prior, seen := r.decisions[e.Round]; seen {
+			if prior != fingerprint {
+				return changed
+			}
 			return nil
 		}
 		if err := r.switchTo(e, item.received); err != nil {
 			return err
 		}
 		if r.decisions == nil {
-			r.decisions = make(map[string]struct{})
+			r.decisions = make(map[string]string)
 		}
-		r.decisions[fingerprint] = struct{}{}
+		r.decisions[e.Round] = fingerprint
 		return nil
 	case "chat":
 		return r.openMessage(e)
@@ -366,7 +399,7 @@ func (r *admission) updateTrust() error {
 			return err
 		}
 		if updated {
-			r.wakePermit()
+			r.renewals.wake()
 		}
 	}
 	r.gate.Unlock()
@@ -375,7 +408,8 @@ func (r *admission) updateTrust() error {
 			return e
 		}
 	}
-	return r.reportWaiting()
+	r.requestWaiting()
+	return nil
 }
 func (r *admission) clearActive() error {
 	r.gate.Lock()
@@ -383,6 +417,8 @@ func (r *admission) clearActive() error {
 	if r.live == nil {
 		return nil
 	}
+	r.cancelRenewals()
+	r.previousPeers = nil
 	r.retired = r.live.name
 	r.security.rows = nil
 	r.security.expires = 0
@@ -430,6 +466,7 @@ func (r *admission) apply(s *group.State, received int64) error {
 				return e
 			}
 		}
+		r.cancelConfirmation()
 		r.current = nil
 		old = nil
 		r.entered = false
@@ -461,7 +498,7 @@ func (r *admission) apply(s *group.State, received int64) error {
 		// An empty snapshot cannot resolve an ambiguous accept. Keep the
 		// checked materials for the ordered switch. Actual membership loss,
 		// a new candidate or an ended stream are handled independently.
-		if c := r.next; c != nil && c.uncertain && s.Candidate == "" &&
+		if c := r.next; c != nil && (c.uncertain || c.sent()) && s.Candidate == "" &&
 			s.Active == old.Active && s.Revision == old.Revision {
 			return nil
 		}
@@ -497,9 +534,6 @@ func (r *admission) apply(s *group.State, received int64) error {
 			}
 		}
 	}
-	if old == nil || old.Revision != s.Revision {
-		r.reports = map[string]*report{}
-	}
 	if s.Active != "" {
 		r.gate.Lock()
 		match := r.live != nil && r.live.name == s.Active && bytes.Equal(s.Hash, r.live.hash) && sameRoster(r.live.members, s.Members)
@@ -522,7 +556,6 @@ func (r *admission) apply(s *group.State, received int64) error {
 	r.view.Store(orderedSnapshot(s, received, r.view.Load(), r.entry))
 	r.recheckVerification()
 	r.gate.Unlock()
-	r.pruneReports(s, formal)
 	if e = r.checkFormal(s); e != nil {
 		return e
 	}
@@ -545,10 +578,16 @@ func (r *admission) apply(s *group.State, received int64) error {
 				}
 			}
 		}
+		if c := r.next; c.kind == "rotate" && !c.aborted {
+			if err := c.observeChallenges(s.RotateChallenges, r.entry); err != nil {
+				return r.failedCandidate(err)
+			}
+		}
 	}
-	return r.reportWaiting()
+	r.requestWaiting()
+	return nil
 }
-func (r *admission) switchTo(e group.Event, received int64) error {
+func (r *admission) switchTo(e group.Event, received time.Duration) error {
 	c := r.next
 	if !validSwitch(r.current, c, e) || !c.pinned || !r.trustsCandidate(c) {
 		return changed
@@ -570,23 +609,23 @@ func (r *admission) switchTo(e group.Event, received int64) error {
 	for entry, p := range c.peers {
 		r.links[entry] = p.bundle
 	}
+	r.cancelConfirmation()
 	r.next = nil
 	s := &group.State{VoiceProfile: group.VoiceProfile, Session: e.Session, Revision: e.Revision, Members: e.Members, Active: e.Round, Hash: e.Hash, Waiting: []group.WaitingEntry{}}
+	waitingAt := received.Milliseconds()
 	if e.Revision == r.current.Revision {
 		s.Waiting = r.current.Waiting
 		// A pure key switch is not a new waiting-time observation.
-		received = r.view.Load().received
-	} else {
-		r.reports = map[string]*report{}
+		waitingAt = r.view.Load().received
 	}
 	r.current = s
-	r.view.Store(newSnapshot(s, received, r.view.Load()))
+	r.view.Store(newSnapshot(s, waitingAt, r.view.Load()))
 	r.recheckVerification()
 	// The grade, reliable notification and voice barrier now belong to
 	// this exact roster. Permit renewal must never wait for the UI.
 	r.requestView()
+	r.startRenewals()
 	r.gate.Unlock()
-	r.wakePermit()
 	// The lobby stream can deliver an invitation before this process sees
 	// the switch. Project it again only after verifying the new roster.
 	if lobby := r.l.lobby.Load(); lobby != nil && len(lobby.Invitations) != 0 {

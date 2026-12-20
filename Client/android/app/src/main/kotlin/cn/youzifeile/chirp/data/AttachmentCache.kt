@@ -24,7 +24,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Only sealed data goes here. A new process cannot recover the keys. */
 internal class AttachmentCache(cacheDir: File) {
-    private val root = File(cacheDir, "RoomFiles6")
+    private val root = File(cacheDir, LocalStorage.ATTACHMENTS)
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var ready = false
     private val startup = io.launch { ready = removeTree(root) }

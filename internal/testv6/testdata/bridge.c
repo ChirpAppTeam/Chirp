@@ -18,6 +18,9 @@ _Static_assert(CHIRP_ACTIVATE == 53 && CHIRP_VERIFY_READY == 60 && CHIRP_ROUND_S
                CHIRP_PERMIT_BEGIN == 64 && CHIRP_PERMIT_FINISH == 65, "round ABI");
 _Static_assert(CHIRP_TRUST_SET == 70 && CHIRP_TRUST_READY == 71 &&
                CHIRP_TRUST_CHECK == 72 && CHIRP_TRUST_VIEW == 73, "report ABI");
+_Static_assert(CHIRP_SWITCH_BEGIN == 68 && CHIRP_SUSPEND == 69 &&
+               CHIRP_ROTATE_CHALLENGE == 74 && CHIRP_ROTATE_REPORT == 75 &&
+               CHIRP_ROTATE_ACTIVATE == 76 && CHIRP_FRAME_ABI == 2, "rotation ABI");
 
 static uint32_t read32(void) {
     uint8_t b[4];
@@ -45,6 +48,7 @@ int main(void) {
     free((void*)sid.ptr); free((void*)origin.ptr);
     if(!ctx) return 2;
     uint8_t active_round[32] = {0};
+    int active=0;
     for(;;) {
         uint32_t op=read32();
         if(!op) break;
@@ -55,20 +59,28 @@ int main(void) {
         ChirpBuffer out={0};
         // Test only. Exercise real frame bindings, including reacquisition
         // on every packet. No test interface can read a key or supply an IV.
-        uint8_t media[4126];
+        uint8_t media[4126+40];
         int32_t status;
         if ((op==101 || op==102) && n==2 && args[0].len==32) {
             ChirpVoiceSession *s=chirp_voice_acquire(ctx);
             ChirpVoiceBinding *b=chirp_voice_bind(s,args[0].ptr,op==101);
             size_t used=0;
             ChirpFrameReceipt receipt={0};
-            int32_t result=b ? chirp_voice_intent(s,1,1) : CHIRP_FRAME_DENIED;
+            size_t prefix=op==102 ? 40 : 0;
+            int32_t result=b && (op==102 || active) ? chirp_voice_intent(s,1,1) : CHIRP_FRAME_DENIED;
             if(result==CHIRP_FRAME_OK)
-                result=chirp_voice_frame(b,op==101 ? active_round : NULL,args[1].ptr,args[1].len,media,sizeof media,&used,&receipt);
+                result=chirp_voice_frame(b,op==101 ? active_round : NULL,args[1].ptr,args[1].len,
+                                         media+prefix,4126,&used,&receipt);
+            if(result==CHIRP_FRAME_OK && op==102) {
+                uint64_t left=0;
+                result=chirp_voice_valid_source(b,receipt,media,&left);
+                if(result==CHIRP_FRAME_OK && !left) return 2;
+                for(int i=0;i<8;i++) media[39-i]=(uint8_t)(left>>(8*i));
+            }
             // An internal failure must never satisfy a negative packet test.
             status=result==CHIRP_FRAME_INTERNAL ? -2 : -1;
             if(result==CHIRP_FRAME_OK && chirp_voice_valid(b,receipt)){
-                status=0;out.ptr=media;out.len=used;
+                status=0;out.ptr=media;out.len=prefix+used;
             }
             chirp_voice_unbind(b);chirp_voice_binding_release(b);chirp_voice_release(s);
         }
@@ -82,10 +94,26 @@ int main(void) {
         }
 #endif
         else status=chirp_mls_call(ctx,op,args,n,&out);
-        if(status==0 && op==CHIRP_ACTIVATE && n==4 && args[0].len==sizeof active_round)
-            memcpy(active_round,args[0].ptr,sizeof active_round);
-        if(status==0 && (op==CHIRP_ROOM_LEAVE || op==CHIRP_RETIRE))
+        // Forward malformed calls too. A success with the wrong arity is
+        // a broken ABI, not an ordinary negative test result.
+        if(status==0 && ((op==CHIRP_ROTATE_CHALLENGE && (n!=1 || out.len!=32)) ||
+                         (op==CHIRP_ROTATE_REPORT && n!=3) ||
+                         (op==CHIRP_SWITCH_BEGIN && n!=1) ||
+                         (op==CHIRP_SUSPEND && n!=2))) return 2;
+        if(op==CHIRP_ACTIVATE || op==CHIRP_ROTATE_ACTIVATE) {
+            active=0;
             memset(active_round,0,sizeof active_round);
+            if(status==0) {
+                if(n!=(op==CHIRP_ACTIVATE ? 4u : 5u) || args[0].len!=sizeof active_round) return 2;
+                memcpy(active_round,args[0].ptr,sizeof active_round);
+                active=1;
+            }
+        }
+        if(status==-2 || (status==0 && (op==CHIRP_ROOM_LEAVE || op==CHIRP_RETIRE ||
+                                        op==CHIRP_SUSPEND || op==CHIRP_ROOM_ENTER))) {
+            active=0;
+            memset(active_round,0,sizeof active_round);
+        }
         for(uint32_t i=0;i<n;i++){
             volatile uint8_t *p=(volatile uint8_t*)args[i].ptr;
             for(size_t j=0;j<args[i].len;j++) p[j]=0;

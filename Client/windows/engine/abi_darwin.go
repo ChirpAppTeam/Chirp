@@ -65,6 +65,13 @@ func abiPermitted(b handle) bool { return C.chirp_voice_permitted((*C.ChirpVoice
 func abiValid(b handle, token receipt) bool {
 	return C.chirp_voice_valid((*C.ChirpVoiceBinding)(b), C.ChirpFrameReceipt{generation: C.uint64_t(token.generation), until: C.uint64_t(token.until)}) == 1
 }
+func abiValidSource(b handle, token receipt) ([32]byte, uint64, int32) {
+	var round [32]byte
+	var ms C.uint64_t
+	r := C.ChirpFrameReceipt{generation: C.uint64_t(token.generation), until: C.uint64_t(token.until)}
+	rc := C.chirp_voice_valid_source((*C.ChirpVoiceBinding)(b), r, ptr(round[:]), &ms)
+	return round, uint64(ms), int32(rc)
+}
 func abiFrame(b handle, round, input, output []byte) (int, receipt, int32) {
 	var n C.size_t
 	var r C.ChirpFrameReceipt
@@ -80,4 +87,4 @@ func abiDrops(v handle, on bool) uint64 {
 
 var started = time.Now()
 
-func ticks() int64 { return time.Since(started).Milliseconds() }
+func continuousTime() time.Duration { return time.Since(started) }

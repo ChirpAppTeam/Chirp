@@ -80,10 +80,10 @@ internal fun FullScreenDialogBars() {
 internal fun ChirpDialog(
     onDismissRequest: () -> Unit,
     title: @Composable () -> Unit,
-    text: (@Composable () -> Unit)? = null,
+    text: @Composable () -> Unit,
     confirmButton: @Composable () -> Unit,
     dismissButton: (@Composable () -> Unit)? = null,
-    @DrawableRes icon: Int = R.drawable.ic_notice,
+    @DrawableRes icon: Int,
     destructive: Boolean = false,
     status: (@Composable () -> Unit)? = null,
 ) {
@@ -130,10 +130,8 @@ internal fun ChirpDialog(
                         ProvideTextStyle(style, title)
                     }
                     status?.invoke()
-                    if (text != null) {
-                        Column(Modifier.weight(1f, fill = false).fillMaxWidth().dialogScroll()) {
-                            ProvideTextStyle(MaterialTheme.typography.bodyMedium) { text() }
-                        }
+                    Column(Modifier.weight(1f, fill = false).fillMaxWidth().dialogScroll()) {
+                        ProvideTextStyle(MaterialTheme.typography.bodyMedium, text)
                     }
                 }
             }
@@ -229,7 +227,7 @@ internal fun PasswordField(
     @StringRes label: Int,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    isError: Boolean = false,
+    isError: Boolean,
     onDone: (() -> Unit)? = null,
     imeAction: ImeAction = if (onDone == null) ImeAction.Default else ImeAction.Done,
     supportingText: (@Composable () -> Unit)? = null,

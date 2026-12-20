@@ -1,13 +1,39 @@
 package cn.youzifeile.chirp.data
 
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.text.BreakIterator
 import java.time.LocalDate
 import java.util.Locale
 
+internal const val GENERATED_PASSWORD_LENGTH = 20
+// Matches Windows RegistrationBackup.cs: unambiguous ASCII letters and digits (55 symbols).
+internal const val GENERATED_PASSWORD_ALPHABET =
+    "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+
+private val recoveryPasswordRandom = SecureRandom()
+
+internal fun generateRecoveryPassword(): ByteArray {
+    val alphabet = GENERATED_PASSWORD_ALPHABET
+    val out = ByteArray(GENERATED_PASSWORD_LENGTH)
+    for (i in out.indices) {
+        out[i] = alphabet[recoveryPasswordRandom.nextInt(alphabet.length)].code.toByte()
+    }
+    return out
+}
+
+internal fun isGeneratedPasswordBytes(bytes: ByteArray): Boolean {
+    if (bytes.size != GENERATED_PASSWORD_LENGTH) return false
+    for (b in bytes) {
+        val code = b.toInt() and 0xFF
+        if (code !in 0x20..0x7E || code.toChar() !in GENERATED_PASSWORD_ALPHABET) return false
+    }
+    return true
+}
+
 /** Keep the suggested document name portable, including on FAT-backed providers.
  * Limit the nickname by UTF-8 bytes without splitting a displayed character. */
-internal fun recoveryFilename(nickname: String, date: LocalDate = LocalDate.now()): String {
+private fun recoveryFileStem(nickname: String, date: LocalDate): String {
     val cleaned = buildString {
         for (c in nickname) append(if (c in "/\\:*?\"<>|" || c.isISOControl() || c.bidiControl() ||
             c in "\u2028\u2029") '_' else c)
@@ -24,8 +50,14 @@ internal fun recoveryFilename(nickname: String, date: LocalDate = LocalDate.now(
         end = next
     }
     val stem = cleaned.take(end).ifEmpty { "Chirp" }
-    return "${stem}_Android_$date.chirpkey"
+    return "${stem}_Android_$date"
 }
+
+internal fun recoveryFilename(nickname: String, date: LocalDate = LocalDate.now()): String =
+    "${recoveryFileStem(nickname, date)}.chirpkey"
+
+internal fun recoveryPasswordFilename(nickname: String, date: LocalDate = LocalDate.now()): String =
+    "${recoveryFileStem(nickname, date)}.txt"
 
 internal data class Receipt(
     val id: String, val account: String, val name: String, val fingerprint: String,
@@ -34,6 +66,10 @@ internal data class Receipt(
     fun matches(form: ApplicationRecord, device: DeviceRef): Boolean =
         id == form.id && kind == form.kind && account == device.account && fingerprint == device.fingerprint &&
             (form.name == null || name == form.name)
+
+    fun matches(form: ApplicationRecord, slot: IdentitySlot): Boolean =
+        id == form.id && kind == form.kind && account == slot.account && fingerprint == slot.fingerprint &&
+            (form.correcting || form.name == null || name == form.name)
 
     companion object {
         fun parse(body: Any?): Receipt = body.obj().run {
@@ -44,6 +80,19 @@ internal data class Receipt(
             }
         }
     }
+}
+
+/** Check an application's receipt on the server using only authenticated local slot metadata. */
+internal suspend fun Gateway.checkApplication(slot: IdentitySlot): Receipt {
+    val app = slot.application ?: invalid()
+    verify(slot.pending, "IDENTITY_CHANGED")
+    val body = try {
+        post("/request", fields("request" to app.id))
+    } catch (e: ChirpException) {
+        if (e.status == 404 && e.code == "NOT_FOUND") invalid("APPLICATION_NOT_RECEIVED")
+        throw e
+    }
+    return Receipt.parse(body).also { verify(it.matches(app, slot), "IDENTITY_CHANGED") }
 }
 
 internal suspend fun Gateway.application(device: LocalDevice, submit: Boolean): Receipt {

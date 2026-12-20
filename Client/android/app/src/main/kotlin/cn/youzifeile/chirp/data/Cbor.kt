@@ -91,32 +91,44 @@ internal object Cbor {
         return try { put(value, 0); out.toByteArray() } finally { out.erase() }
     }
 
-    fun decode(wire: ByteArray): Any? {
+    fun decode(wire: ByteArray, allowUInt64: Boolean = false): Any? {
         verify(wire.size in 1..LIMIT)
         val source = wire.inputStream()
         // A fully received HTTP body cannot encounter a transport interruption.
         // Preserve EOFException only for a live, unbounded event stream.
-        val value = try { read(source) } catch (_: EOFException) { invalid() }
+        val value = try { read(source, allowUInt64 = allowUInt64) } catch (_: EOFException) { invalid() }
         verify(source.read() == -1)
         return value
     }
 
+    // A finite sequence shares one budget. Header bytes count even on a truncated item.
+    class Budget(val item: Int = LIMIT, total: Int = LIMIT, val array: Int = 32768,
+                 val error: String = "INVALID_RESPONSE") {
+        init { require(item in 1..LIMIT && total > 0 && array in 1..32768) }
+        var remaining = total
+            private set
+        fun consume(bytes: Int) { remaining -= bytes }
+    }
+
     // Exactly one object, even when frames end inside a length, UTF-8 scalar or map key.
-    fun read(input: InputStream): Any? {
-        var left = LIMIT
+    fun read(input: InputStream, budget: Budget = Budget(), allowUInt64: Boolean = false): Any? {
+        var left = minOf(budget.item, budget.remaining)
         var nodes = 65536
         fun one(): Int {
-            verify(--left >= 0)
-            return input.read().also { if (it < 0) throw EOFException() }
+            verify(--left >= 0, budget.error)
+            val byte = input.read()
+            if (byte < 0) throw EOFException()
+            budget.consume(1)
+            return byte
         }
         fun take(n: Int): ByteArray {
-            verify(n <= left)
             left -= n
             val result = ByteArray(n)
             var offset = 0
             while (offset < n) {
                 val bytes = input.read(result, offset, n - offset)
                 if (bytes <= 0) throw EOFException()
+                budget.consume(bytes)
                 offset += bytes
             }
             return result
@@ -133,10 +145,14 @@ internal object Cbor {
                 val width = 1 shl (tag - 24)
                 length = 0
                 repeat(width) { length = (length shl 8) or one().toLong() }
+                // TRUST_VIEW high-water marks can use all 64 bits. Keep ordinary HTTP numbers signed-range.
+                if (major == 0 && length < 0 && allowUInt64) return length.toULong()
+                if (major != 0 && length < 0) invalid(budget.error)
                 verify(length >= if (width == 1) 24L else 1L shl (4 * width))
             }
             if (major == 0) return length
-            verify(length <= LIMIT)
+            // Even the smallest array element or map entry needs at least one byte.
+            verify(length <= left, budget.error)
             val n = length.toInt()
             return when (major) {
                 2 -> take(n)
@@ -144,11 +160,13 @@ internal object Cbor {
                     try { bytes.textUtf8() } catch (_: CharacterCodingException) { invalid() }
                 }
                 4 -> {
-                    verify(n <= 32768 && n <= left && n <= nodes)
+                    verify(n <= budget.array, budget.error)
+                    verify(n <= nodes)
                     List(n) { value(depth + 1) }
                 }
                 else -> {
                     verify(n <= 32)
+                    verify(n * 2 <= left, budget.error)
                     val result = linkedMapOf<String, Any?>()
                     var previous = byteArrayOf()
                     repeat(n) {

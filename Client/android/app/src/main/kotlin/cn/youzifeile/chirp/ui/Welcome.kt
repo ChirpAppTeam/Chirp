@@ -3,10 +3,10 @@
 package cn.youzifeile.chirp.ui
 
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -16,22 +16,32 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
-import cn.youzifeile.chirp.media.*
-import kotlinx.coroutines.*
 
 @Composable
 internal fun Welcome(activity: ComponentActivity, state: MainState, model: MainViewModel, open: (Page) -> Unit) {
     LogScreen(LogEvent.login)
     val site = state.site
     val available = state.siteReady
-    val showTide = state.siteInput == null && state.proposed == null
+    val showSavedCard = !available && state.proposed == null && !state.choosingSite && state.lastLogin != null
+    val showTide = state.proposed == null
     val sky = if (showTide) LocalTidePainting.current.sky else MaterialTheme.colorScheme.surface
+    var confirmLogin by remember(site?.key, state.accounts) { mutableStateOf<IdentitySlot?>(null) }
+
+    if (available) {
+        BackHandler(state.idle && confirmLogin == null && state.receiptNotice == null &&
+            state.discardReview == null && state.missingResubmit == null) {
+            model.disconnect()
+        }
+    }
+
     FormPane {
         Scaffold(topBar = {
             ScreenBar("", brand = true, containerColor = sky, actions = {
@@ -48,9 +58,9 @@ internal fun Welcome(activity: ComponentActivity, state: MainState, model: MainV
                 val wide = maxWidth >= 840.dp && maxHeight >= 360.dp
                 val cover = when {
                     wide || maxHeight < 460.dp || !showTide -> 0.dp
-                    available -> minOf(136.dp, maxHeight * .18f)
-                    site != null -> minOf(308.dp, maxHeight * .36f)
-                    else -> minOf(396.dp, maxHeight * .47f)
+                    available -> minOf(128.dp, maxHeight * .16f)
+                    showSavedCard -> minOf(240.dp, maxHeight * .30f)
+                    else -> minOf(220.dp, maxHeight * .26f)
                 }
                 val viewport = maxHeight
                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
@@ -68,32 +78,12 @@ internal fun Welcome(activity: ComponentActivity, state: MainState, model: MainV
                             .padding(horizontal = 24.dp, vertical = if (cover > 0.dp) 24.dp else 16.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             ClockNotice(state.clock, model::retryClock)
-                            if (!available || site == null) {
-                                Connect(activity, state, model)
-                            } else {
-                                val returning = state.accountsUnavailable || state.accounts.isNotEmpty() || state.attempt != null
-                                if (!returning) ItemHeading(stringResource(R.string.first_visit), stringResource(R.string.first_visit_help))
-                                SiteRow(site, model::disconnect, state.idle)
-                                SignIn(state, model)
-                                var more by remember(site.key, returning) { mutableStateOf(!returning) }
-                                if (!state.accountsUnavailable) SettingsGroup {
-                                    if (returning) SettingRow(R.drawable.ic_account, stringResource(R.string.account_actions),
-                                        onClick = { more = !more }, expanded = more)
-                                    if (more) {
-                                        if (returning) SettingsDivider()
-                                        SettingRow(R.drawable.ic_person_add, stringResource(R.string.register), stringResource(R.string.register_hint),
-                                            onClick = { open(Page.Register) }, enabled = state.idle)
-                                        SettingsDivider()
-                                        SettingRow(R.drawable.ic_qr, stringResource(R.string.pair_this), stringResource(R.string.pair_hint),
-                                            onClick = { open(Page.Pair) }, enabled = state.idle)
-                                        SettingsDivider()
-                                        SettingRow(R.drawable.ic_key, stringResource(R.string.recover), stringResource(R.string.recover_hint),
-                                            onClick = { open(Page.Recover) }, enabled = state.idle)
-                                    }
+                            when {
+                                available && site != null -> ConnectedAccountPicker(site, state, model, open) { slot ->
+                                    confirmLogin = slot
                                 }
-                                TextButton(model::disconnect, Modifier.align(Alignment.CenterHorizontally), enabled = state.idle) {
-                                    Text(stringResource(R.string.other_site))
-                                }
+                                showSavedCard -> SavedLoginView(activity, checkNotNull(state.lastLogin), state, model)
+                                else -> Connect(activity, state, model)
                             }
                         }
                     }) { children, constraints ->
@@ -101,7 +91,7 @@ internal fun Welcome(activity: ComponentActivity, state: MainState, model: MainV
                         // the extra sky first, keeping all connection options in view.
                         val form = children.last().measure(constraints.copy(minHeight = 0))
                         val height = (viewport.roundToPx() - form.height)
-                            .coerceIn(minOf(cover, 136.dp).roundToPx(), cover.roundToPx())
+                            .coerceIn(minOf(cover, 128.dp).roundToPx(), cover.roundToPx())
                         val artwork = if (cover > 0.dp) children.first().measure(
                             Constraints.fixed(form.width, height + 32.dp.roundToPx())) else null
                         layout(form.width, constraints.constrainHeight(height + form.height)) {
@@ -112,6 +102,114 @@ internal fun Welcome(activity: ComponentActivity, state: MainState, model: MainV
                 }
             }
         }
+    }
+
+    if (site != null) {
+        confirmLogin?.let { target ->
+            LoginConfirmDialog(site, target, state, model) { confirmLogin = null }
+        }
+        state.receiptNotice?.takeIf { it.site == site && state.idle }?.let { notice ->
+            ReceiptNoticeDialog(notice, state, onDismiss = model::dismissReceiptNotice) { slot ->
+                model.dismissReceiptNotice()
+                confirmLogin = slot
+            }
+        }
+        state.missingResubmit?.takeIf { state.idle }?.let { missing ->
+            MissingResubmitDialog(missing, state, model)
+        }
+        state.discardReview?.takeIf { it.site == site && state.idle }?.let { review ->
+            DiscardReviewDialog(review, state, model)
+        }
+    }
+}
+
+@Composable
+private fun SavedLoginView(activity: ComponentActivity, saved: SavedLogin, state: MainState, model: MainViewModel) {
+    val lan = rememberLocalNetwork(activity) { model.continueSaved(saved, automatic = false) }
+    Column(
+        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        SavedPortrait(saved.slot.account, saved.slot.displayName, saved.avatarPng, size = 84.dp)
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                saved.slot.displayName,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                saved.site.authority,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+        }
+        if (lan.denied) Notice(stringResource(R.string.lan_connection_denied), icon = R.drawable.ic_link)
+        Spacer(Modifier.height(4.dp))
+        WideButton(
+            stringResource(R.string.continue_saved_login),
+            R.drawable.ic_fingerprint,
+            enabled = state.idle && state.clock.ready,
+        ) {
+            if (saved.site.needsLocalAccess && !activity.hasLocalAccess()) lan.ask()
+            else model.continueSaved(saved, automatic = false)
+        }
+        TextButton({ model.showSiteChooser(true) }, enabled = state.idle) {
+            Text(stringResource(R.string.switch_site_or_account))
+        }
+    }
+}
+
+@Composable
+private fun ConnectedAccountPicker(
+    site: Site,
+    state: MainState,
+    model: MainViewModel,
+    open: (Page) -> Unit,
+    onRequestLogin: (IdentitySlot) -> Unit,
+) {
+    val firstAccount = !state.accountsUnavailable && state.accounts.isEmpty() && state.attempt == null && state.pickup == null
+    ItemHeading(
+        stringResource(if (firstAccount) R.string.add_account_title else R.string.choose_account_title),
+        if (firstAccount) stringResource(R.string.first_visit_help) else null,
+    )
+    SiteRow(site, model::disconnect, state.idle)
+    if (state.accountsUnavailable) {
+        AccountReadNotice(state, model)
+    } else if (firstAccount) {
+        WideButton(stringResource(R.string.register_new_account), R.drawable.ic_person_add, enabled = state.idle) {
+            open(Page.Register)
+        }
+        SectionHeading(stringResource(R.string.already_have_account))
+        SettingsGroup {
+            SettingRow(R.drawable.ic_qr, stringResource(R.string.pair_this), stringResource(R.string.pair_hint),
+                onClick = { open(Page.Pair) }, enabled = state.idle)
+            SettingsDivider()
+            SettingRow(R.drawable.ic_key, stringResource(R.string.recover), stringResource(R.string.recover_hint),
+                onClick = { open(Page.Recover) }, enabled = state.idle)
+        }
+    } else {
+        SignIn(site, state, model, onRequestLogin)
+        val canPair = state.pickup == null && state.attempt == null
+        SettingsGroup(stringResource(R.string.account_actions)) {
+            SettingRow(R.drawable.ic_person_add, stringResource(R.string.register_new_account), stringResource(R.string.register_hint),
+                onClick = { open(Page.Register) }, enabled = state.idle)
+            if (canPair) {
+                SettingsDivider()
+                SettingRow(R.drawable.ic_qr, stringResource(R.string.pair_this), stringResource(R.string.pair_hint),
+                    onClick = { open(Page.Pair) }, enabled = state.idle)
+            }
+            SettingsDivider()
+            SettingRow(R.drawable.ic_key, stringResource(R.string.recover), stringResource(R.string.recover_hint),
+                onClick = { open(Page.Recover) }, enabled = state.idle)
+        }
+    }
+    TextButton(model::disconnect, Modifier.fillMaxWidth(), enabled = state.idle) {
+        Text(stringResource(R.string.other_site))
     }
 }
 
@@ -137,150 +235,267 @@ internal fun AccountReadNotice(state: MainState, model: MainViewModel) {
 }
 
 @Composable
-private fun SignIn(state: MainState, model: MainViewModel) {
+private fun SignIn(site: Site, state: MainState, model: MainViewModel, onRequestLogin: (IdentitySlot) -> Unit) {
     if (state.accountsUnavailable) return AccountReadNotice(state, model)
-    var select by remember { mutableStateOf(false) }
-    val choice = state.choice
     if (state.interrupted) {
         Banner(stringResource(R.string.resume_title), stringResource(R.string.resume_help), R.drawable.ic_fingerprint) {
             Button(model::resumeLogin, enabled = state.clock.ready && state.idle) { Text(stringResource(R.string.resume_unlock)) }
         }
     }
-    if (state.accounts.isNotEmpty()) {
-        ItemHeading(stringResource(R.string.this_account))
-        SettingsGroup {
-            SettingRow(R.drawable.ic_account, choice?.id?.shortID() ?: stringResource(R.string.choose_local),
-                when {
-                    choice == null -> stringResource(R.string.choose_before_unlock)
-                    choice.pending != null -> stringResource(R.string.pending_here)
-                    else -> stringResource(R.string.choose_local)
-                }, onClick = { select = true }, enabled = state.idle)
-        }
-        if (select) ReadOnlyDialog(stringResource(R.string.choose_local), { select = false }, R.drawable.ic_account) {
-            val colors = MaterialTheme.colorScheme
-            Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (row in state.accounts) {
-                    val chosen = row.id == state.selected
-                    Row(
-                        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium)
-                            .background(if (chosen) colors.primaryContainer else colors.surface)
-                            .selectable(chosen, enabled = state.idle, role = Role.RadioButton) {
-                                select = false
-                                if (!chosen) model.selectAccount(row.id)
-                            }.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        RadioButton(chosen, onClick = null, enabled = state.idle)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(stringResource(if (row.pending != null) R.string.pending_here else R.string.saved_identity),
-                                style = MaterialTheme.typography.labelLarge, color = colors.primary)
-                            Text(row.id.groupedID(), fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodySmall, color = colors.onSurface)
-                        }
-                    }
-                }
+    state.pickup?.let { pickup ->
+        PickupNotice(pickup, state, model)
+    }
+    state.attempt?.let { attempt ->
+        AttemptNotice(attempt, state, model)
+    }
+    // Prioritize the last signed-in identity and any pending tasks at the top.
+    val ordered = state.accounts.sortedWith(
+        compareByDescending<AccountChoice> { row ->
+            val saved = state.lastLogin
+            saved != null && row.active != null && saved.matches(site, row.active)
+        }.thenByDescending { it.id == state.selected }
+            .thenByDescending { it.pending != null },
+    )
+    for (row in ordered) {
+        row.pending?.let { pending ->
+            key("pending-${pending.account}-${pending.device}") {
+                PendingIdentity(pending, state, model, onRequestLogin)
             }
         }
-        val pending = choice?.pending
-        if (pending != null) PendingIdentity(pending, state, model)
-        choice?.active?.let { slot ->
-            if (slot == state.promoted) Notice(stringResource(R.string.sign_in_saved_identity))
-            if (state.attempt?.savedIn(state.accounts) == slot)
-                CopyValue(stringResource(R.string.last_paired_device), slot.device, share = true)
-            LoginButton(if (pending != null) stringResource(R.string.use_active) else stringResource(R.string.unlock_sign_in), state, model, slot)
+        row.active?.let { active ->
+            key("active-${active.account}-${active.device}") {
+                ActiveIdentityCard(site, active, hasPending = row.pending != null, state, onRequestLogin)
+            }
         }
-    }
-    state.attempt?.let {
-        if (it.savedIn(state.accounts)?.account != state.selected || state.selected == null) AttemptNotice(it, state, model)
     }
 }
 
 @Composable
-private fun LoginButton(label: String, state: MainState, model: MainViewModel, slot: IdentitySlot) {
-    var confirm by remember(slot) { mutableStateOf(false) }
-    val launch = state.launchConfirmation == slot
-    val close = { confirm = false; if (launch) model.dismissLaunch() }
-    WideButton(label, R.drawable.ic_fingerprint, state.clock.ready && state.idle) { confirm = true }
-    if (confirm || launch) Decision(label, stringResource(R.string.sign_in), close, {
-        close()
-        model.login(slot)
-    }, enabled = state.idle && state.clock.ready, icon = R.drawable.ic_fingerprint) {
-        val form = slot.application?.takeIf { slot.pending }
-        if (form != null && (state.receipt?.id != form.id || state.receipt.state != "approved")) {
+private fun ActiveIdentityCard(
+    site: Site,
+    slot: IdentitySlot,
+    hasPending: Boolean,
+    state: MainState,
+    onRequestLogin: (IdentitySlot) -> Unit,
+) {
+    var details by remember(slot) { mutableStateOf(false) }
+    val isLastLogin = state.lastLogin?.matches(site, slot) == true
+    SettingsCard {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SavedPortrait(slot.account, slot.displayName, state.savedAvatarFor(slot), size = 48.dp)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(slot.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Detail(stringResource(R.string.saved_identity))
+            }
+            if (isLastLogin) {
+                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Text(
+                        stringResource(R.string.last_sign_in_badge),
+                        Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+            }
+            IconButton({ details = true }) {
+                Glyph(R.drawable.ic_fingerprint, label = stringResource(R.string.identity_details))
+            }
+        }
+        if (state.promoted?.sameIdentity(slot) == true) {
+            Notice(stringResource(R.string.sign_in_saved_identity))
+        }
+        val label = stringResource(if (hasPending) R.string.use_active else R.string.unlock_sign_in)
+        if (!hasPending) {
+            WideButton(label, R.drawable.ic_fingerprint, enabled = state.clock.ready && state.idle) { onRequestLogin(slot) }
+        } else {
+            OutlinedButton({ onRequestLogin(slot) }, Modifier.fillMaxWidth(), enabled = state.clock.ready && state.idle) {
+                Glyph(R.drawable.ic_fingerprint, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(label)
+            }
+        }
+    }
+    if (details) ReadOnlyDialog(stringResource(R.string.identity_details), { details = false }, R.drawable.ic_fingerprint) {
+        Text(slot.displayName, style = MaterialTheme.typography.titleMedium)
+        CopyValue(stringResource(R.string.account_id), slot.account)
+        CopyValue(stringResource(R.string.device_id), slot.device)
+        CopyValue(stringResource(R.string.device_fingerprint), slot.fingerprint)
+    }
+}
+
+@Composable
+private fun LoginConfirmDialog(
+    site: Site,
+    slot: IdentitySlot,
+    state: MainState,
+    model: MainViewModel,
+    onDismiss: () -> Unit,
+) {
+    val form = slot.application?.takeIf { slot.pending }
+    val registering = form?.registering == true
+    var autoSignIn by remember(site.key, slot, state.lastLogin) {
+        mutableStateOf(LaunchLoginGate.defaultFor(site, slot, state.lastLogin))
+    }
+    val actionLabel = stringResource(when {
+        registering -> R.string.activate
+        else -> R.string.sign_in
+    })
+    Decision(
+        title = stringResource(R.string.confirm_sign_in_title),
+        action = actionLabel,
+        dismiss = onDismiss,
+        confirm = {
+            onDismiss()
+            model.login(slot, autoSignIn)
+        },
+        enabled = state.idle && state.clock.ready,
+        icon = R.drawable.ic_fingerprint,
+    ) {
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SavedPortrait(slot.account, slot.displayName, state.savedAvatarFor(slot), size = 64.dp)
+            Text(slot.displayName, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Detail(site.authority)
+        }
+        if (form != null && state.receiptFor(slot)?.state != "approved") {
             Text(stringResource(if (form.registering) R.string.check_activation_effect else R.string.check_recovery_effect))
         }
-        Text(stringResource(R.string.sign_in_effect))
+        if (!registering) Text(stringResource(R.string.sign_in_effect))
         ReplacingActiveIdentity(state, slot)
+        SettingsToggle(stringResource(R.string.auto_sign_in_next_time), autoSignIn, enabled = state.idle) {
+            autoSignIn = it
+        }
+        Detail(stringResource(R.string.auto_sign_in_hint))
         if (form != null) CopyValue(stringResource(R.string.request_id), form.id)
         CopyValue(stringResource(R.string.device_fingerprint), slot.fingerprint)
     }
 }
 
 @Composable
-internal fun PendingIdentity(slot: IdentitySlot, state: MainState, model: MainViewModel) {
+internal fun PendingIdentity(
+    slot: IdentitySlot,
+    state: MainState,
+    model: MainViewModel,
+    onRequestLogin: (IdentitySlot) -> Unit,
+) {
     val request = slot.application
-    val receipt = state.receipt?.takeIf { it.id == request?.id }
-    val missing = state.missing == slot
-    var discard by remember(slot) { mutableStateOf(false) }
-    var retry by remember(slot) { mutableStateOf(false) }
+    val receipt = state.receiptFor(slot)
+    val missing = state.missing?.sameIdentity(slot) == true
+    var details by remember(slot) { mutableStateOf(false) }
     var newName by remember(slot) { mutableStateOf(request?.name.orEmpty()) }
     var correction by remember(slot) { mutableStateOf<String?>(null) }
     val correcting = request?.correcting == true
+    val kindLabel = when {
+        request == null -> stringResource(R.string.paired_pending)
+        request.registering -> stringResource(R.string.registration_request)
+        else -> stringResource(R.string.recovery_request)
+    }
+    val statusText = when {
+        request == null -> stringResource(R.string.paired_pending)
+        correcting -> stringResource(R.string.correct_registration)
+        missing -> stringResource(R.string.not_found_request)
+        receipt?.state == "pending" -> stringResource(R.string.pending_review)
+        receipt?.state == "approved" -> stringResource(R.string.request_approved)
+        receipt?.state == "rejected" -> stringResource(R.string.request_rejected)
+        else -> stringResource(R.string.request_unconfirmed)
+    }
     SettingsCard {
-        val status = when {
-            request == null -> stringResource(R.string.paired_pending)
-            correcting -> stringResource(R.string.correct_registration)
-            missing -> stringResource(R.string.not_found_request)
-            receipt?.state == "pending" -> stringResource(R.string.pending_review)
-            receipt?.state == "approved" -> stringResource(R.string.request_approved)
-            receipt?.state == "rejected" -> stringResource(R.string.request_rejected)
-            else -> stringResource(R.string.request_unconfirmed)
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SavedPortrait(slot.account, slot.displayName, null, size = 44.dp)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(slot.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("$kindLabel · $statusText", style = MaterialTheme.typography.bodySmall,
+                    color = if (receipt?.state == "rejected" || correcting) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite })
+            }
+            IconButton({ details = true }) {
+                Glyph(R.drawable.ic_fingerprint, label = stringResource(R.string.identity_details))
+            }
         }
-        Text(status, style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite })
         if (receipt?.state == "pending") Detail(stringResource(R.string.pending_instructions))
         if (receipt?.state == "approved") Detail(stringResource(R.string.approved_instructions))
-        if (request != null && !correcting && receipt == null && !missing)
-            Detail(stringResource(R.string.check_before_retry))
-        if (request != null) {
-            val name = receipt?.name ?: request.name
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Detail(stringResource(if (request.registering) R.string.registration_request else R.string.recovery_request))
-                if (name != null) Text(name, style = MaterialTheme.typography.titleSmall)
-            }
-        }
-        if (request == null && state.attempt?.savedIn(state.accounts) == slot)
-            CopyValue(stringResource(R.string.last_paired_device), slot.device, share = true)
-        // Put the next action above the full identifiers. The login and correction
-        // confirmations still present the device fingerprint before submission.
-        if (state.canSignIn(slot))
-            LoginButton(stringResource(when {
-                request != null && receipt?.state != "approved" -> R.string.check_and_sign_in
-                request?.registering == true -> R.string.activate
-                state.attempt?.savedIn(state.accounts) == slot -> R.string.pair_login
-                else -> R.string.use_saved_device
-            }), state, model, slot)
-        if (correcting) {
-            Detail(stringResource(R.string.correct_registration_help))
-            FieldsWithActions {
-                NicknameField(newName) { newName = it }
-                Button({ correction = newName.trim() },
-                    enabled = state.idle && validName(newName.trim()) && newName.trim() != request.name) {
-                    Text(stringResource(R.string.confirm_nickname))
+        if (request != null && !correcting && receipt == null && !missing) Detail(stringResource(R.string.check_before_retry))
+        when {
+            request == null -> {
+                WideButton(stringResource(R.string.pair_login), R.drawable.ic_fingerprint, enabled = state.idle && state.clock.ready) {
+                    onRequestLogin(slot)
+                }
+                TextButton({ model.prepareDiscard(slot) }, enabled = state.idle) {
+                    Text(stringResource(R.string.discard_staged), color = MaterialTheme.colorScheme.error)
                 }
             }
-        } else if (request != null && receipt?.state != "rejected") {
-            Actions {
-                if (missing) TextButton({ retry = true }, enabled = state.idle) { Text(stringResource(R.string.retry_original)) }
-                OutlinedButton({ model.checkRequest(slot) }, enabled = state.idle) { Text(stringResource(R.string.check_original)) }
+            correcting -> {
+                Detail(stringResource(R.string.correct_registration_help))
+                FieldsWithActions {
+                    NicknameField(newName) { newName = it }
+                    Button({ correction = newName.trim() },
+                        enabled = state.idle && validName(newName.trim()) && newName.trim() != request.name) {
+                        Text(stringResource(R.string.confirm_nickname))
+                    }
+                }
+                TextButton({ model.prepareDiscard(slot) }, enabled = state.idle) {
+                    Text(stringResource(R.string.discard_application), color = MaterialTheme.colorScheme.error)
+                }
+            }
+            receipt?.state == "approved" -> {
+                WideButton(
+                    stringResource(if (request.registering) R.string.activate else R.string.unlock_sign_in),
+                    R.drawable.ic_fingerprint,
+                    enabled = state.idle && state.clock.ready,
+                ) { onRequestLogin(slot) }
+            }
+            receipt?.state == "rejected" -> {
+                Button(
+                    { model.prepareDiscard(slot) },
+                    Modifier.fillMaxWidth(),
+                    enabled = state.idle,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) { Text(stringResource(R.string.discard_application)) }
+            }
+            missing -> {
+                WideButton(stringResource(R.string.retry_original), R.drawable.ic_send, enabled = state.idle) {
+                    model.checkRequest(slot)
+                }
+                Actions {
+                    OutlinedButton({ model.checkRequest(slot) }, enabled = state.idle) {
+                        Text(stringResource(R.string.check_status))
+                    }
+                    TextButton({ model.prepareDiscard(slot) }, enabled = state.idle) {
+                        Text(stringResource(R.string.discard_application), color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+            else -> {
+                // Highlight checking progress as the primary step before approval.
+                WideButton(stringResource(R.string.check_status), R.drawable.ic_search, enabled = state.idle) {
+                    model.checkRequest(slot)
+                }
+                TextButton({ model.prepareDiscard(slot) }, enabled = state.idle) {
+                    Text(stringResource(R.string.discard_application), color = MaterialTheme.colorScheme.error)
+                }
             }
         }
+    }
+    if (details) ReadOnlyDialog(kindLabel, { details = false }, R.drawable.ic_fingerprint) {
+        Text(slot.displayName, style = MaterialTheme.typography.titleMedium)
+        CopyValue(stringResource(R.string.account_id), slot.account)
         if (request != null) CopyValue(stringResource(R.string.request_id), request.id, share = receipt != null)
         CopyValue(stringResource(R.string.device_fingerprint), slot.fingerprint, share = receipt != null)
-        if (request?.registering != true || missing || correcting || receipt?.state == "rejected") {
-            TextButton({ discard = true }, enabled = state.idle) { Text(stringResource(R.string.discard_staged), color = MaterialTheme.colorScheme.error) }
-        }
     }
     correction?.let { name ->
         Decision(stringResource(R.string.submit_correction), stringResource(R.string.submit), { correction = null }, {
@@ -293,16 +508,108 @@ internal fun PendingIdentity(slot: IdentitySlot, state: MainState, model: MainVi
             CopyValue(stringResource(R.string.device_fingerprint), slot.fingerprint)
         }
     }
-    if (retry) Decision(stringResource(R.string.retry_original), stringResource(R.string.submit), { retry = false },
-        { retry = false; model.checkRequest(slot, true) }, enabled = state.idle && missing && !correcting) {
+}
+
+@Composable
+private fun ReceiptNoticeDialog(
+    notice: ReceiptNotice,
+    state: MainState,
+    onDismiss: () -> Unit,
+    onSignIn: (IdentitySlot) -> Unit,
+) {
+    val receipt = notice.receipt
+    val registering = receipt.kind == "register"
+    val approved = receipt.state == "approved"
+    val offerLogin = approved && notice.slot != null && state.clock.ready
+    val title = stringResource(when {
+        registering && approved -> R.string.registration_approved_title
+        registering && receipt.state == "rejected" -> R.string.registration_rejected_title
+        registering && notice.checked -> R.string.registration_pending_title
+        registering -> R.string.registration_submitted_title
+        approved -> R.string.request_approved
+        receipt.state == "rejected" -> R.string.request_rejected
+        else -> R.string.application_receipt_title
+    })
+    val detail = stringResource(when {
+        registering && approved -> R.string.registration_approved_detail
+        registering && receipt.state == "rejected" -> R.string.registration_rejected_detail
+        registering && notice.checked -> R.string.registration_pending_detail
+        registering -> R.string.registration_submitted_detail
+        approved -> R.string.recovery_approved_detail
+        receipt.state == "rejected" -> R.string.recovery_rejected_detail
+        else -> R.string.pending_instructions
+    })
+    ChirpDialog(
+        onDismissRequest = onDismiss,
+        icon = if (approved) R.drawable.ic_check else R.drawable.ic_notice,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(detail)
+                CopyValue(stringResource(R.string.request_id), receipt.id, share = true)
+                CopyValue(stringResource(R.string.device_fingerprint), receipt.fingerprint, share = true)
+            }
+        },
+        confirmButton = {
+            if (offerLogin) {
+                Button({ onSignIn(checkNotNull(notice.slot)) }, enabled = state.idle) {
+                    Text(stringResource(if (registering) R.string.activate else R.string.sign_in))
+                }
+            } else {
+                TextButton(onDismiss) { Text(stringResource(R.string.ok)) }
+            }
+        },
+        dismissButton = if (offerLogin) ({ TextButton(onDismiss) { Text(stringResource(R.string.later)) } }) else null,
+    )
+}
+
+@Composable
+private fun MissingResubmitDialog(slot: IdentitySlot, state: MainState, model: MainViewModel) {
+    Decision(
+        title = stringResource(R.string.application_not_received_title),
+        action = stringResource(R.string.retry_original),
+        dismiss = model::dismissMissingResubmit,
+        confirm = { model.resubmitRequest(slot) },
+        enabled = state.idle && slot.application?.correcting == false,
+        icon = R.drawable.ic_send,
+    ) {
         Text(stringResource(R.string.retry_original_effect))
-        request?.let { CopyValue(stringResource(R.string.request_id), it.id) }
+        slot.application?.let { CopyValue(stringResource(R.string.request_id), it.id) }
+        CopyValue(stringResource(R.string.device_fingerprint), slot.fingerprint)
     }
-    if (discard) Decision(stringResource(R.string.discard_staged), stringResource(R.string.discard), { discard = false }, {
-        discard = false
-        model.forget(slot)
-    }, enabled = state.idle && (request?.registering != true || missing || correcting || receipt?.state == "rejected"), danger = true) {
-        Text(stringResource(R.string.discard_staged_effect))
+}
+
+@Composable
+private fun DiscardReviewDialog(review: DiscardReview, state: MainState, model: MainViewModel) {
+    val slot = review.slot
+    val registering = slot.application?.registering == true
+    val title = stringResource(when {
+        registering -> R.string.discard_registration_title
+        slot.application != null -> R.string.discard_recovery_title
+        else -> R.string.discard_staged
+    })
+    val confirmLabel = stringResource(if (slot.application != null) R.string.discard_application else R.string.discard)
+    val keep = stringResource(if (slot.application != null) R.string.keep_application else R.string.cancel)
+    Decision(
+        title = title,
+        action = confirmLabel,
+        dismiss = model::dismissDiscardReview,
+        confirm = { model.confirmDiscard(review) },
+        enabled = state.idle,
+        danger = true,
+        dismissLabel = keep,
+        icon = R.drawable.ic_delete,
+    ) {
+        when (review.status) {
+            DiscardStatus.Pending -> {
+                Notice(stringResource(R.string.discard_pending_registration_warning), isError = true)
+                Detail(stringResource(R.string.contact_admin_if_needed))
+            }
+            DiscardStatus.Rejected -> Text(stringResource(R.string.discard_rejected_registration_detail))
+            DiscardStatus.Missing -> Text(stringResource(R.string.discard_missing_registration_detail))
+            DiscardStatus.NonRegistration -> Text(stringResource(R.string.discard_staged_effect))
+        }
+        slot.application?.let { CopyValue(stringResource(R.string.request_id), it.id) }
         CopyValue(stringResource(R.string.device_fingerprint), slot.fingerprint)
     }
 }

@@ -103,6 +103,7 @@ func TestQueuedOrderAndRecheckAfterRosterGrowth(t *testing.T) {
 	if r.next != rotation || r.waitingStatus(d.Entry) != "queued" || r.waitingStatus(e.Entry) != "queued" {
 		t.Fatal("a final confirmation was displaced")
 	}
+	seedRotationRows(rotation)
 	r.commit(rotation, now)
 	r.refreshRounds(now)
 	if r.next.joining != d.Entry || r.next.base != rotation.id {
@@ -188,6 +189,7 @@ func TestAdditionReservesRotationAndHonorsKeyAge(t *testing.T) {
 		if rotate == nil || rotate.kind != "rotate" {
 			t.Fatal("repeated applications blocked independent rotation")
 		}
+		seedRotationRows(rotate)
 		r.commit(rotate, start.Add(Rotate))
 		r.refreshRounds(start.Add(Rotate))
 		if r.next == nil || r.next.joining != d.Entry || r.next.base != rotate.id || r.next.id == c.id {
@@ -240,8 +242,19 @@ func confirmTarget(t *testing.T, r *room, kind string) *candidate {
 			t.Fatal(err)
 		}
 	}
+	if kind == "rotate" {
+		for _, p := range c.members {
+			q := Request{Entry: p.Entry, Round: c.id, Challenge: p.Device}
+			if _, err := c.handle("readies", ReportRequest{Request: q}, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	for _, p := range c.members {
-		q := ReportRequest{Request: Request{Entry: p.Entry, Round: c.id, Hash: c.hash}}
+		q := ReportRequest{Request: Request{Room: store.DefaultRoomID, Entry: p.Entry, Round: c.id, Hash: c.hash}}
+		if kind == "rotate" {
+			q.RotateBoxes = rotationRow(c, p.Entry)
+		}
 		if _, err := c.handle("accept", q, r); err != nil {
 			t.Fatal(err)
 		}
@@ -289,6 +302,12 @@ func TestAdditionRotationOrder(t *testing.T) {
 					r.commit(confirmTarget(t, r, "rotate"), time.Now())
 					r.refreshRounds(time.Now())
 					base = rotation.id
+					for _, p := range r.members {
+						if e, ok := r.poll(r.streams[p.Entry], time.Now()); !ok || e.Kind != "switch" || e.Round != rotation.id ||
+							e.Base != old.id || e.Revision != revision || !slices.Equal(e.Target, old.entries) || e.RotateInit.Grant == nil {
+							t.Fatal("lost the original roster decision")
+						}
+					}
 				}
 				if r.next == nil || r.next.base != base || r.revision != revision || r.content(d.Entry, base, time.Now()) != nil {
 					t.Fatal("wrong base or premature admission")
@@ -304,11 +323,6 @@ func TestAdditionRotationOrder(t *testing.T) {
 					wantBase := base
 					if p.Entry == d.Entry {
 						wantBase = ""
-					} else if name == "rotation-first" {
-						if e, ok := r.poll(s, time.Now()); !ok || e.Kind != "switch" || e.Round != rotation.id ||
-							e.Base != old.id || e.Revision != revision || !slices.Equal(e.Target, old.entries) {
-							t.Fatal("lost the original roster decision")
-						}
 					}
 					e, ok := r.poll(s, time.Now())
 					if !ok || e.Kind != "switch" || e.Round != add.id || e.Base != wantBase || e.Revision != revision+1 ||

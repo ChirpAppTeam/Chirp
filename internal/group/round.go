@@ -11,10 +11,12 @@ import (
 )
 
 type material struct {
-	offer                      [][]byte
-	trust                      [][]byte
-	pkg, consent, ready        []byte
-	consented, built, accepted bool
+	offer               [][]byte
+	trust               [][]byte
+	pkg, consent, ready []byte
+	consented, built    bool
+	challenge           []byte
+	rotateBoxes         [][]byte
 }
 type candidate struct {
 	id            string
@@ -27,7 +29,9 @@ type candidate struct {
 	rows          map[string]*material
 	welcome, hash []byte
 	published     bool
-	accepted      int
+	challenges    [][]byte // Complete and immutable once published, otherwise nil.
+	accepts       acceptDigests
+	committing    bool
 	readyCount    int
 	verifyReady   bool
 	kind, base    string
@@ -53,14 +57,19 @@ func (q Request) validFields(op string) bool {
 		q.Peer = ""
 	case "ready":
 		q.Data, q.Hash = nil, nil
+	case "readies":
+		if q.Challenge != nil && len(q.Challenge) != 32 {
+			return false
+		}
+		q.Challenge = nil
 	case "accept":
 		if len(q.Hash) != 48 {
 			return false
 		}
-		q.Hash = nil
+		q.Hash, q.RotateBoxes = nil, nil
 	}
 	return q.Session == nil && q.Peer == "" && q.Flight == 0 && q.Data == nil &&
-		q.Package == nil && q.Hash == nil && q.AudioBoxes == nil
+		q.Package == nil && q.Hash == nil && q.AudioBoxes == nil && q.Challenge == nil && q.RotateBoxes == nil
 }
 
 func (r *room) pairsReady(c *candidate) bool {
@@ -254,7 +263,7 @@ func (c *candidate) handle(op string, q ReportRequest, r *room) (any, error) {
 		if !c.published || me == nil {
 			return nil, store.ErrConflict
 		}
-		if len(q.Hash) != 48 || len(q.Data) != 32*(n-1) || !validTrustBoxes(q.TrustBoxes, n-1, candidateBoxSize) {
+		if len(q.Hash) != 48 || len(q.Data) != 32*(n-1) || !validReportBoxes(q.TrustBoxes, n-1, candidateBoxSize) {
 			return nil, store.ErrInvalid
 		}
 		if c.hash == nil {
@@ -269,10 +278,7 @@ func (c *candidate) handle(op string, q ReportRequest, r *room) (any, error) {
 			return nil, nil // Lost reply. Do not advance readiness or renew the build.
 		}
 		me.ready = bytes.Clone(q.Data)
-		me.trust = make([][]byte, len(q.TrustBoxes))
-		for i, box := range q.TrustBoxes {
-			me.trust[i] = bytes.Clone(box)
-		}
+		me.trust = cloneBoxes(q.TrustBoxes)
 		me.built = true
 		c.readyCount++
 		c.progress = time.Now()
@@ -281,22 +287,46 @@ func (c *candidate) handle(op string, q ReportRequest, r *room) (any, error) {
 		}
 		stage = readyStage
 	case "readies":
-		return c.inbox(e, true)
+		if (q.Challenge != nil) != (c.kind == "rotate") || !q.validFields(op) {
+			return nil, store.ErrInvalid
+		}
+		if !c.verifyReady || c.readyCount != n {
+			return nil, store.ErrConflict
+		}
+		in, err := c.inbox(e, true)
+		if err != nil || c.kind != "rotate" {
+			return in, err
+		}
+		if err := c.recordChallenge(r, me, q.Challenge); err != nil {
+			return nil, err
+		}
+		return in, nil
 	case "accept":
-		if !c.verifyReady {
+		digest, err := q.acceptDigest(c.kind == "rotate", n)
+		if err != nil {
+			return nil, err
+		}
+		if !c.verifyReady || c.readyCount != n || !bytes.Equal(q.Hash, c.hash) ||
+			(c.kind == "rotate" && c.challenges == nil) {
 			return nil, store.ErrConflict
 		}
 		if _, err := c.inbox(e, true); err != nil {
 			return nil, err
 		}
-		if !bytes.Equal(q.Hash, c.hash) {
-			return nil, store.ErrConflict
+		if prior, ok := c.accepts[e]; ok {
+			if prior != digest {
+				return nil, store.ErrConflict
+			}
+			return nil, nil
 		}
-		if !me.accepted {
-			me.accepted = true
-			c.accepted++
-			c.progress = time.Now()
+		if c.accepts == nil {
+			c.accepts = make(acceptDigests, n)
 		}
+		c.accepts[e] = digest
+		if c.kind == "rotate" {
+			me.rotateBoxes = cloneBoxes(*q.RotateBoxes)
+		}
+		c.progress = time.Now()
 		return nil, nil // The committed cutover signals all streams.
 	default:
 		return nil, store.ErrNotFound

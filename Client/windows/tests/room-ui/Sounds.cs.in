@@ -19,8 +19,11 @@ internal sealed partial class AudioService
     }
     internal void QueueRemote(string current)
     {
-        Play("A", current, "B", [0xf8, 0xff, 0xfe], Now + 100);
-        mixer.Add("B", [12345], Now + 100);
+        Play(new JsonObject { ["entry"] = "A", ["group"] = current, ["peer"] = "B",
+            ["deliveryGroup"] = current, ["deliveryGeneration"] = installed!.Generation,
+            ["leaseRevision"] = installed.Revision, ["trackGeneration"] = 1L, ["rtpSequence"] = 1L,
+            ["rtpTimestamp"] = 960L, ["deadline"] = Now + 100 }, [0xf8, 0xff, 0xfe]);
+        mixer.Add("B", [12345], Now + 100, current);
         if (decoders.Count != 1) throw new InvalidOperationException("Expected one remote decoder");
     }
     internal bool Retired => decoders.Count == 0 && Pull(1)[0] == 0;
@@ -112,6 +115,57 @@ public sealed partial class MainPage
                 await Presence(true, false);
                 await Presence(false, false);
                 break;
+            case "slow":
+            {
+                // Hold the dispatcher notification, not the dispatcher timer.
+                // Expire the old view while an actual activityClock tick runs.
+                var old = call!.DeepClone();
+                var until = AudioService.Now + 80;
+                old["leaseRevision"] = (long)++revision;
+                old["deadline"] = until;
+                old["security"]!["deadline"] = until;
+                old["peers"]![1]!["audioDeadline"] = until;
+                UpdateCall(old);
+                var next = old.DeepClone();
+                next["leaseRevision"] = (long)++revision;
+                next["deliveryGeneration"] = old.Num("deliveryGeneration") + 1;
+                next["previousGroup"] = Group;
+                next["group"] = "rotation";
+                next["continuous"] = true;
+                next["deadline"] = AudioService.Now + 60000;
+                next["previousPlaybackDeadline"] = until;
+                next["security"]!["deadline"] = AudioService.Now + 3000;
+                var peer = next["peers"]![1]!;
+                peer["previousPlaybackDeadline"] = until;
+                peer["audioDeadline"] = AudioService.Now + 3000;
+                peer["listening"] = true;
+                var tick = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void Watch(object? sender, object args)
+                {
+                    if (AudioService.Now > until) tick.TrySetResult();
+                }
+                activityClock.Tick += Watch;
+                try
+                {
+                    await Task.Run(() => audio.BeforeDispatch("room", next));
+                    await tick.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    var own = seats.Values.Single(s => s.Peer.Bool("self"));
+                    var remote = seats.Values.Single(s => !s.Peer.Bool("self"));
+                    RequireSound(Group == old.Str("group") && audio.Capturing("rotation") && MicLive &&
+                        own.Microphone.Glyph == "\uE720" && remote.Microphone.Glyph == "\uE720" &&
+                        remote.Speaker.Glyph == "\uE767" && securityView is { Level: "verified", Done: 1, Total: 1 } &&
+                        stageStatus!.Text.Contains("通话中") && micButton!.Caption.Text == "静音" &&
+                        captureStarts == 1 && soundReceipts.IsEmpty && audio.AlertsDone.IsCompleted,
+                        "stale activity clock or duplicate alert");
+                    audio.Pulse()();
+                    RequireSound(packets == 1, "no audio before the dispatcher");
+                    UpdateCall(old);
+                    RequireSound(MicLive && audio.Capturing("rotation"), "old snapshot undid handoff");
+                    UpdateCall(next);
+                }
+                finally { activityClock.Tick -= Watch; }
+                return "PASS real activityClock, expired UI group, one active recorder, new uplink and icons, verified 1/1";
+            }
             case "live":
                 RequireSound(MicLive, "Expected open microphone");
                 audio.Activation = true;
@@ -122,7 +176,7 @@ public sealed partial class MainPage
                 RequireSound(MicLive && captureStarts == 1, $"Continuity lost: live={MicLive} starts={captureStarts}");
                 await Task.Delay(480);
                 audio.Pulse()();
-                RequireSound(packets == 1 && presencePlays == 0 && soundReceipts.IsEmpty && audio.AlertsDone.IsCompleted,
+                RequireSound(packets == 2 && presencePlays == 0 && soundReceipts.IsEmpty && audio.AlertsDone.IsCompleted,
                     "A pending report stopped speech or caused an alert");
                 receiver = OpusCodecFactory.CreateDecoder(48000, 1);
                 FixtureRoom("limited", soundRoster);
@@ -146,7 +200,7 @@ public sealed partial class MainPage
                 UpdateInvitations();
                 await Restore(2);
                 return $"PASS pending for {confirmedAt-pendingAt} ms, one live packet, first mix +{onset} ms after limited snapshot, " +
-                    $"Chinese join, leave, warning and recovery once each, one SAS invitation, VAD closed, {packets - 1} Opus packets, decoded peak {receivedPeak}";
+                    $"Chinese join, leave, warning and recovery once each, one SAS invitation, VAD closed, {packets - 2} Opus packets, decoded peak {receivedPeak}";
             case "minimized":
                 RequireSound(!MicLive && english && DesktopStorage.GetInt("sounds", 1) == 0, "Expected muted English UI");
                 SetPresenceSounds(true);

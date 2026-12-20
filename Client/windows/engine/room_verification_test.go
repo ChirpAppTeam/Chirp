@@ -74,7 +74,7 @@ func (p *sasMember) checkEvent(t *testing.T, data obj, other *sasMember, a argum
 	if data["source"] != "room" || data["room"] != p.room || data["session"] != hx(p.view.Load().Session) ||
 		data["entry"] != p.entry || data["peerEntry"] != other.entry || data["verification"] != a.Verification ||
 		data["account"] != a.Account || data["device"] != a.Device || data["fingerprint"] != a.Fingerprint ||
-		data["stage"] != stage || data["saved"] != saved || data["purpose"] != "friend" || data["id"] != a.ID {
+		data["stage"] != stage || data["saved"] != saved || data["result"] != nil || data["purpose"] != "friend" || data["id"] != a.ID {
 		t.Fatalf("misbound %s update, stage=%v saved=%v", stage, data["stage"], data["saved"])
 	}
 }

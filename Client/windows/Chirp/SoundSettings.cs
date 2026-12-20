@@ -250,7 +250,7 @@ public sealed partial class MainPage
         var resume = Identify(ActionButton(T("恢复声音", "Resume audio"), ResumeAudio, glyph: "\uE768"), "ResumeRoomAudio");
         listen.Toggled += async (_, _) =>
         {
-            if (call != null && !changingListening && listen.IsOn != call.Bool("listening")) await Run(ToggleListening);
+            if (call != null && !changingListening && listen.IsOn != audio.Listen) await Run(ToggleListening);
         };
         var cuesSwitch = Identify(Switch(T("成员进出提示", "Join and leave sounds"), DesktopStorage.GetInt("sounds", 1) != 0), "PresenceSounds");
         cuesSwitch.Toggled += (_, _) => SetPresenceSounds(cuesSwitch.IsOn);
@@ -388,7 +388,7 @@ public sealed partial class MainPage
                 T("收听开关只影响本机播放。", "Listening only controls playback on this PC.");
             resume.Visibility = Visible(interrupted && call.Bool("formal"));
             resume.IsEnabled = !resumingAudio;
-            if (call != null && !changingListening) listen.IsOn = call.Bool("listening");
+            if (call != null && !changingListening && listen.IsOn != audio.Listen) listen.IsOn = audio.Listen;
             UpdateMonitor();
             start.IsEnabled = changes && hasMic && !audio.HasInput && call == null;
             var mode = audio.Preset switch

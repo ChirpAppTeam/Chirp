@@ -15,20 +15,35 @@ fun chirpVoiceCryptoOptions(): CryptoOptions = CryptoOptions.builder()
 
 fun RemoteAudioTrack.installChirpReceiver(install: (RtpReceiver) -> Unit) = install(receiver)
 
-/** Called behind an audio-record fence. Keep the publication, but drain the old encoder before rebinding Tx. */
-fun LocalAudioTrack.withFreshAudioEncoder(cutover: (RtpSender) -> Unit) {
+private fun LocalAudioTrack.encoding(rtp: RtpSender, active: Boolean) {
+    check(sender === rtp)
+    val parameters = rtp.parameters
+    parameters.encodings.single().active = active
+    check(rtp.setParameters(parameters))
+    check(sender === rtp && rtp.parameters.encodings.single().active == active)
+}
+
+/** M150 drains and resets the codec on stop. With a retained recorder
+ * this runs entirely on its reader between two native deliveries. Always
+ * restore the native buffer on failure. Both the retired sender and a
+ * pending replacement are unable to encrypt in the meantime. */
+fun LocalAudioTrack.rotateChirpEncoder(cutover: (RtpSender) -> Unit) {
     val rtp = checkNotNull(sender)
-    fun encoding(active: Boolean) {
-        val parameters = rtp.parameters
-        check(parameters.encodings.size == 1)
-        parameters.encodings.single().active = active
-        check(rtp.setParameters(parameters))
+    encoding(rtp, false)
+    try {
+        cutover(rtp)
+    } finally {
+        encoding(rtp, true)
     }
+}
+
+/** Stopped recorder or synthetic input. Rebuild the processing configuration as well. */
+fun LocalAudioTrack.withFreshAudioEncoder(cutover: (RtpSender) -> Unit) {
     val capture = options
-    encoding(false)
-    applyOptions(capture.copy(echoCancellation = false, noiseSuppression = false, autoGainControl = false,
-        highPassFilter = false)).getOrThrow()
-    applyOptions(capture).getOrThrow()
-    cutover(rtp)
-    encoding(true)
+    rotateChirpEncoder { rtp ->
+        applyOptions(capture.copy(echoCancellation = false, noiseSuppression = false, autoGainControl = false,
+            highPassFilter = false)).getOrThrow()
+        applyOptions(capture).getOrThrow()
+        cutover(rtp)
+    }
 }

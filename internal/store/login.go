@@ -122,15 +122,8 @@ func (s *Store) Challenge(ctx context.Context, instance Instance, account, devic
 	return ct, &LoginProof{account: id, device: bytes.Clone(device), expected: expected, activation: activate, generation: instance.Generation, until: time.Now().Add(time.Minute)}, nil
 }
 
-// The tunnel hands off exclusive ownership of the single-use proof.
-// Recheck eligibility in the transaction so a revocation committed
-// during the round trip always wins.
-func (s *Store) Finish(ctx context.Context, login string, p *LoginProof, mac []byte, backupConfirmed bool) error {
-	if backupConfirmed {
-		return s.finish(ctx, login, p, mac, true, LoginCondition{}, nil)
-	}
-	_, err := s.FinishLogin(ctx, login, p, mac, LoginCondition{})
-	return err
+func (s *Store) FinishActivation(ctx context.Context, login string, p *LoginProof, mac []byte) error {
+	return s.finish(ctx, login, p, mac, true, LoginCondition{}, nil)
 }
 
 // A reconnect still proves the device key against the new TLS exporter.
@@ -148,6 +141,9 @@ func (s *Store) FinishLogin(ctx context.Context, login string, p *LoginProof, ma
 	return marker, nil
 }
 
+// The tunnel hands off exclusive ownership of the single-use proof.
+// Recheck eligibility in the transaction so a revocation committed
+// during the round trip always wins.
 func (s *Store) finish(ctx context.Context, login string, p *LoginProof, mac []byte, backupConfirmed bool, condition LoginCondition, marker []byte) error {
 	if p == nil {
 		return ErrDenied
@@ -184,8 +180,7 @@ func (s *Store) finish(ctx context.Context, login string, p *LoginProof, mac []b
 		return err
 	}
 	if !p.activation {
-		// Login proves possession of the login key. The Apple client saves
-		// the complete identity first and no longer needs delivery on login.
+		// A successful login proves the device already has its keys.
 		if _, err = tx.ExecContext(ctx, "UPDATE devices SET claim=NULL,pair_box=NULL WHERE member_id=? AND id=? AND claim IS NOT NULL", p.account, p.device); err != nil {
 			return err
 		}

@@ -27,6 +27,7 @@ internal class ProfileImages(
     parent: CoroutineScope,
     private val sessionOwner: String,
     private val load: suspend (Profile) -> ByteArray,
+    private val onOwnAvatar: ((Profile, ByteArray) -> Unit)? = null,
 ) {
     private data class Key(val member: String, val revision: String)
 
@@ -50,6 +51,7 @@ internal class ProfileImages(
                 val data = slots.withPermit { load(profile) }
                 val bitmap = withContext(Dispatchers.Default) { PreparedAvatar.decodeStored(data) }
                 if (bitmap == null) invalidImages.add(key)
+                else if (profile.id == sessionOwner) onOwnAvatar?.invoke(profile, data.copyOf())
                 return bitmap
             }
             for (attempt in 1..2) {

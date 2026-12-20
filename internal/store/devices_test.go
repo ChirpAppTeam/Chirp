@@ -82,8 +82,7 @@ func TestPairDeliveryLifetime(t *testing.T) {
 				check(false, false)
 			}
 			// A device that saved its keys can still complete its first login.
-			p, mac := child.proof(t, s, false)
-			requireOK(t, s.Finish(ctx, "child", p, mac, false))
+			child.signIn(t, s, "child")
 			check(false, false)
 		})
 	}

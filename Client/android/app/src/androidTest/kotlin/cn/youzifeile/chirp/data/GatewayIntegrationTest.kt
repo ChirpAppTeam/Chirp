@@ -51,7 +51,7 @@ class GatewayIntegrationTest {
         instrumentation.sendStatus(2, Bundle().apply { putString("chirp", "$runID $value") })
     }
 
-    @Test fun twoAccountsOnLocalGateway() {
+    @Test fun unverifiedCallOnLocalGateway() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Needs the local Go fixture", args.containsKey("chirpRun"))
         check(Build.HARDWARE in setOf("ranchu", "goldfish"))
@@ -67,29 +67,75 @@ class GatewayIntegrationTest {
         val rotation = args.getString("chirpRotation") == "1"
         val peerExit = args.getString("chirpPeerExit") == "1"
         val telecom = args.getString("chirpTelecom") == "1"
+        val captureRotation = args.getString("chirpRecordingRotation") == "1"
+        require(!captureRotation || !args.containsKey("chirpRecording"))
+        val recording = args.getString("chirpRecording") == "1" || captureRotation
+        val trio = args.getString("chirpTrio")
+        val mixed = args.getString("chirpMixed")
+        require(mixed == null || (trio == null && !recording && !media && !rotation))
+        require(trio == null || (!recording && !media))
+        require(!recording || !media)
         require(!(frames || telecom) || media)
         require(!(peerExit || rotation) || frames)
         if (media) requireNoCapturePermission(context)
         val http = localClient(decode("chirpCert"))
         try {
             runBlocking {
-                withTimeout(if (rotation) 270_000L else 180_000L) {
+                withTimeout(if (mixed != null) 450_000L else if (rotation) 270_000L else 180_000L) {
                     val clock = localClock(http, site)
+                    if (mixed != null) {
+                        TrioLink(mixed, runID).use { link ->
+                            check(link.first)
+                            link.connect()
+                            account(http, site, clock, "Nimbus", null) { alice ->
+                                val admin = checkNotNull(alice.session.administration)
+                                admin.confirm(admin.prepare(AdminAction.Registration(true)))
+                                link.approve(admin, "Fjord")
+                                verifyGatewayRecording(context, alice, null, ::report, rotation = false, mixed = link) {
+                                    error("Unexpected second Android actor")
+                                }
+                            }
+                        }
+                        report("mixed-ended")
+                        return@withTimeout
+                    }
+                    if (trio != null) {
+                        requireNoCapturePermission(context)
+                        TrioLink(trio, runID).use { link ->
+                            link.connect()
+                            account(http, site, clock, if (link.first) "Nimbus" else "Cirrus", null, link) { user ->
+                                link.call(user, context.cacheDir) { reserve(user) }
+                            }
+                        }
+                        report("trio")
+                        return@withTimeout
+                    }
                     account(http, site, clock, "Nimbus", null) { alice ->
                         val admin = Administration(alice.api, SystemClock::elapsedRealtime)
                         admin.confirm(admin.prepare(AdminAction.Registration(true)))
                         check(admin.read().open)
-                        account(http, site, clock, "Cumulus", admin) { bob ->
+                        account(http, site, clock, "Cumulus", admin) second@{ bob ->
                             report("accounts")
+                            if (recording) {
+                                verifyGatewayRecording(context, alice, bob, ::report, captureRotation) { reserve(bob) }
+                                return@second
+                            }
                             profile(alice, bob)
                             report("profile")
-                            // RoomMedia and the ordered group actor must share the main dispatcher.
-                            if (media) withContext(Dispatchers.Main.immediate) {
-                                room(alice, bob, MediaTest(frames, rotation, peerExit))
-                            } else room(alice, bob)
+                            account(http, site, clock, "Cirrus", admin) { carol ->
+                                // RoomMedia and the ordered group actor share the main dispatcher.
+                                if (media) withContext(Dispatchers.Main.immediate) {
+                                    room(alice, bob, carol, MediaTest(frames, rotation, peerExit))
+                                } else room(alice, bob, carol)
+                                withContext(Dispatchers.Main.immediate) {
+                                    rejoin(alice, bob, carol, frames)
+                                    passwordRoom(admin, alice, bob, carol)
+                                }
+                            }
                             if (telecom) verifyGatewayTelecom(context, alice, ::report)
                             // The issuer signs out during this last step, after both peers leave the room.
                             verifyGatewayDevicePairing(http, clock, bob, Friend(alice.device.ref, alice.name))
+                            report("device-paired")
                         }
                     }
                 }
@@ -133,31 +179,26 @@ class GatewayIntegrationTest {
         return clock
     }
 
-    internal class User(val api: Gateway, val device: LocalDevice, val name: String) {
+    internal class User(val api: Gateway, val device: LocalDevice, val name: String, login: Login) {
         val pins = Pins(GatewayRecords())
-        val authority = Authority(api, pins, SystemClock::elapsedRealtime)
-        val sync = FriendSync(api, device, pins)
-        suspend fun trust(friends: FriendList = FriendList()) =
-            RoomTrust(api.site, authority.refresh(device.ref), friends, SystemClock::elapsedRealtime)
+        val session = ActiveAccount(api, device, login, pins, SystemClock::elapsedRealtime) { _, _ -> }
+        val authority get() = session.authority
+        suspend fun trust(): RoomTrust {
+            session.refreshTrust()
+            return session.trust()
+        }
 
         suspend fun refreshTrust(group: GroupSession) {
             if (group.stopped) return
-            var friends: FriendList? = null
-            sync.refresh { friends = it }
-            val current = trust(checkNotNull(friends))
+            val current = trust()
             if (!group.stopped) group.updateTrust(current)
         }
 
-        suspend fun save(other: User, group: GroupSession) {
-            var list = FriendList()
-            sync.update(edit = { it.adding(Friend(other.device.ref, other.name)) }) { list = it }
-            sync.refresh { check(it == list && it.known(other.device.ref) != null) }
-            group.updateTrust(trust(list))
-        }
     }
 
     private suspend fun account(
         http: ChirpHttp, site: Site, clock: NetworkClock, name: String, admin: Administration?,
+        trio: TrioLink? = null,
         run: suspend (User) -> Unit,
     ) {
         http.connect(site, 0).use { api ->
@@ -169,7 +210,10 @@ class GatewayIntegrationTest {
                     val device = enrollment.device
                     val receipt = api.application(device, submit = true)
                     check(receipt.state == "pending" && api.application(device, submit = true) == receipt)
-                    if (admin == null) {
+                    if (trio?.first == false) {
+                        trio.applyForApproval(receipt)
+                        check(api.application(device, submit = false).state == "approved")
+                    } else if (admin == null) {
                         // Only this synthetic public receipt crosses back to the gateway's stdin.
                         report("bootstrap " + receipt.id + " " + receipt.fingerprint)
                         withTimeout(20_000) {
@@ -179,14 +223,14 @@ class GatewayIntegrationTest {
                         admin.confirm(admin.prepare(AdminAction.Decision(receipt, true)))
                     }
                     val login = api.login(device, clockCheck = { check(clock.read().ready) })
-                    login.continuity.fill(0)
-                    check(login.admin == (admin == null) && login.name == name)
+                    check(login.admin == (admin == null && trio?.first != false) && login.name == name)
                     device.application = null
-                    val user = User(api, device, name)
+                    val user = User(api, device, name, login)
                     user.pins.remember(site, api.generation)
-                    user.sync.refresh { check(it.entries.isEmpty()) }
+                    user.session.load()
+                    check(user.session.snapshot().friends.entries.isEmpty())
                     check(api.lobby(device.account).rooms.any { it.id == "friends" })
-                    run(user)
+                    try { run(user) } finally { user.session.retire(retainDevice = false) }
                 }
             }
         }
@@ -247,38 +291,92 @@ class GatewayIntegrationTest {
         check(done == true) { "Timed out during $step" }
     }
 
-    private suspend fun room(alice: User, bob: User, media: MediaTest? = null) = coroutineScope {
-        // Both independent state machines share one event loop.
+    private suspend fun CoroutineScope.reserve(
+        user: User, transport: Gateway = user.api, room: String = "friends", password: String = "",
+    ): GroupSession {
         val actor = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
-        suspend fun reserve(user: User): GroupSession {
-            val trust = user.trust()
-            val admission = user.api.reserve(user.api.preflight("friends", ""))
-            return GroupSession(user.api, admission, user.device, trust, SystemClock::elapsedRealtime, this, actor)
-                .apply { failed = { failure = it } }
-        }
+        val trust = user.trust()
+        val admission = user.api.reserve(user.api.preflight(room, password))
+        return GroupSession(transport, admission, user.device, trust, SystemClock::elapsedRealtime, this, actor)
+            .apply {
+                failed = { failure = it }
+                user.session.trustChanged = ::updateTrust
+                user.session.roomDevices = ::protectedDevices
+            }
+    }
+
+    private suspend fun room(alice: User, bob: User, carol: User, media: MediaTest? = null) = coroutineScope {
+        val actor = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
         reserve(alice).use { a ->
             a.start()
             until("initial permit") { a.permitted }
             val solo = checkNotNull(a.audience)
-            reserve(bob).use { b ->
+            check(a.activeMembers.size == 1 && alice.session.snapshot().friends.entries.isEmpty())
+            check(a.security.level == SecurityLevel.Solo && a.security.total == 0)
+            report("solo")
+            val gate = AdmissionGate(bob.api)
+            reserve(bob, gate).use { b ->
                 b.start()
-                until("waiting room") { a.targets.isNotEmpty() && b.targets.isNotEmpty() }
+                until("waiting room") { a.requests.isNotEmpty() && b.requests.isNotEmpty() }
                 check(a.permitted && a.audience == solo && !b.permitted && b.audience == null)
-                verifyFriends(alice, a, bob, b)
+                check(a.security.level == SecurityLevel.Solo && b.security == RoomSecurity.Connecting)
+                check(a.verification(b.place.entry) == null && b.verification(a.place.entry) == null)
+                gate.proceed()
                 until("joint permit") {
                     a.permitted && b.permitted && a.activeMembers.size == 2 && b.active == a.active
                 }
                 check(a.audience != solo && a.audience == b.audience)
-                report("paired")
+                val users = listOf(alice, bob, carol)
+                check(users.all { it.session.snapshot().friends.entries.isEmpty() })
+                check(a.roster()?.authors?.single { it.remote }?.identity == RoomIdentity.Unverified)
+                check(b.roster()?.authors?.single { it.remote }?.identity == RoomIdentity.Unverified)
+                check(listOf(a, b).all { it.security.level == SecurityLevel.Limited &&
+                    it.security.mine.single().status == PairStatus.CheckDevice })
+                report("unverified-pair")
+                val pair = a.audience
+                val held = AdmissionGate(carol.api)
+                val cancelled = reserve(carol, held).use { waiting ->
+                    waiting.start()
+                    until("cancel reservation") { waiting.requests.isNotEmpty() && a.requests.isNotEmpty() }
+                    check(!waiting.permitted && waiting.audience == null && a.permitted && b.permitted)
+                    check(waiting.withdraw() == ReleasedPlace.reservation)
+                    waiting.place
+                }
+                until("released reservation") { a.requests.isEmpty() && b.requests.isEmpty() }
+                reserve(carol).use { c ->
+                    check(cancelled != c.place)
+                    c.start()
+                    val groups = listOf(a, b, c)
+                    until("three permits") { groups.all { it.permitted && it.active == a.active && it.activeMembers.size == 3 } }
+                    check(users.all { it.session.snapshot().friends.entries.isEmpty() })
+                    check(groups.all { g -> g.roster()?.authors?.count { it.identity == RoomIdentity.Unverified } == 2 })
+                    check(groups.all { it.security.total == 3 && it.security.done == 0 && !it.security.allMine })
+                    val trio = checkNotNull(c.audience)
+                    val inboxes = groups.associateWith { mutableSetOf<String>() }
+                    for (group in groups) group.received = { sender, file, bytes ->
+                        check(!file && bytes.textUtf8() == "三人通话" && inboxes.getValue(group).add(sender.entry))
+                    }
+                    for (group in groups) group.send(trio, "三人通话".utf8())
+                    until("three conversations") { groups.all { inboxes.getValue(it).size == 2 } }
+                    report("unverified-trio")
+                    val previous = a.active
+                    check(c.withdraw() == ReleasedPlace.admission)
+                    check(!c.permitted && c.audience == null)
+                    until("rebuild") { a.permitted && b.permitted && a.active != previous && b.active == a.active &&
+                        a.audience == pair && b.audience == pair }
+                    check(runCatching { a.send(trio, "stale".utf8()) }.isFailure)
+                    report("rebuild")
+                }
                 if (media != null) {
-                    // Like ActiveAccount, keep both real directory authorizations fresh during the wait.
-                    val renewal = if (media.rotation) launch {
+                    // Carol stays signed in for the later re-entry, too.
+                    val renewal = launch {
                         while (isActive) {
                             delay(18_000)
                             alice.refreshTrust(a)
                             bob.refreshTrust(b)
+                            carol.session.refreshTrust()
                         }
-                    } else null
+                    }
                     try {
                         withLocalLiveKit(context, a, b, checkGroups = { failure?.let { throw it } },
                             onFrames = if (media.frames) ({ report("livekit-frames") }) else null,
@@ -288,10 +386,11 @@ class GatewayIntegrationTest {
                             exchange(a, b, actor)
                         }
                     } finally {
-                        renewal?.cancelAndJoin()
+                        renewal.cancelAndJoin()
                     }
                     report("livekit-disconnected")
                 } else exchange(a, b, actor)
+                check(listOf(alice, bob).all { it.session.snapshot().friends.entries.isEmpty() })
                 if (media?.peerExit == true) check(b.stopped && bob.api.leaveRoom(b.place) == ReleasedPlace.absent)
                 else check(b.withdraw() == ReleasedPlace.admission)
             }
@@ -302,28 +401,196 @@ class GatewayIntegrationTest {
         failure?.let { throw it }
     }
 
-    private suspend fun verifyFriends(alice: User, a: GroupSession, bob: User, b: GroupSession) = coroutineScope {
-        val at = a.targets.single()
-        val bt = b.targets.single()
+    private suspend fun rejoin(alice: User, bob: User, carol: User, frames: Boolean) = coroutineScope {
+        val sounds = RoomPresenceSounds(context)
+        sounds.prepare()
+        reserve(alice).use { a ->
+            a.start()
+            until("solo re-entry") { a.permitted }
+            reserve(bob).use { b ->
+                b.start()
+                until("pair re-entry") { a.permitted && b.permitted && a.active == b.active }
+                if (frames) {
+                    // Swap sender and receiver on fresh admissions, still before any friend proof.
+                    withLocalLiveKit(context, b, a, checkGroups = { failure?.let { throw it } },
+                        onFrames = { report("livekit-reverse") }, onRotation = null, onPeerExit = null) {
+                        check(alice.session.snapshot().friends.entries.isEmpty() && bob.session.snapshot().friends.entries.isEmpty())
+                    }
+                }
+                val changes = mutableListOf<SecurityChange>()
+                val observer = launch(start = CoroutineStart.UNDISPATCHED) { a.securityEvents.collect { changes.add(it) } }
+                val greeting = CompletableDeferred<Unit>()
+                b.received = { sender, file, bytes ->
+                    check(!file && sender.entry == a.place.entry && bytes.textUtf8() == "before verification")
+                    greeting.complete(Unit)
+                }
+                a.send(checkNotNull(a.audience), "before verification".utf8())
+                withTimeout(5000) { greeting.await() }
+                check(changes.isEmpty() && a.security.level == SecurityLevel.Limited)
+                var warning: SecurityChange? = null
+                a.beforeDowngrade = {
+                    check(a.lease == null && !a.permitted && a.security.level == SecurityLevel.Limited)
+                    warning = it
+                }
+                verifyFriends(alice, a, bob, b)
+                until("verified pair") { a.security.allMine && b.security.allMine && changes.size == 1 }
+                report("paired")
+                reserve(carol).use { temporary ->
+                    val timing = warningTrial(a, b, SystemClock::elapsedRealtime, sounds, sounds::chinese) {
+                        temporary.start()
+                        until("unverified visitor") {
+                            temporary.permitted && a.security.total == 3 && a.security.done == 1 &&
+                                a.security.level == SecurityLevel.Limited && changes.size == 2
+                        }
+                    }
+                    report("warning $timing")
+                    check(warning == changes[1])
+                    check(temporary.withdraw() == ReleasedPlace.admission)
+                }
+                until("automatic recovery") {
+                    a.permitted && b.permitted && a.security.allMine && b.security.allMine && changes.size == 3
+                }
+                check(changes.map { it.to } == listOf(SecurityLevel.Verified, SecurityLevel.Limited, SecurityLevel.Verified))
+                report("sas-visitor-left")
+                reserve(carol).use { c ->
+                    c.start()
+                    val groups = listOf(a, b, c)
+                    suspend fun progress(done: Int) {
+                        until("verified $done/3") {
+                            groups.all { it.permitted && it.active == a.active && it.security.total == 3 &&
+                                it.security.done == done }
+                        }
+                        report("security-$done-of-3")
+                    }
+                    progress(1)
+                    until("downgrade delivered") { changes.size == 4 }
+                    check(warning == changes[3])
+                    verifyFriends(alice, a, carol, c)
+                    progress(2)
+                    check(a.security.allMine && a.security.othersIncomplete == 1 && !b.security.allMine)
+                    verifyFriends(bob, b, carol, c)
+                    progress(3)
+                    until("five changes") { changes.size == 5 }
+                    check(changes.takeLast(2).map { it.to } == listOf(SecurityLevel.Limited, SecurityLevel.Verified))
+                    check(changes.map { it.eventId } == (1L..5L).toList())
+                    check(changes.last().scope == a.security.scope && changes[3].scope == a.security.scope)
+                    check(c.withdraw() == ReleasedPlace.admission)
+                }
+                until("verified rebuild") { a.permitted && b.permitted && a.security.total == 1 && a.security.allMine }
+                observer.cancelAndJoin()
+                check(changes.size == 5)
+                a.beforeDowngrade = {}
+                val original = a.active
+                val old = checkNotNull(alice.session.snapshot().friends.known(bob.device.ref))
+                verifyFriends(alice, a, bob, b, mismatch = true)
+                check(alice.session.snapshot().friends.known(bob.device.ref) == old)
+                check(a.security.allMine && b.security.allMine && a.active == original && a.permitted && b.permitted)
+                report("sas-mismatch")
+                alice.session.edit(old, null)
+                until("local removal") {
+                    a.security.mine.singleOrNull()?.status == PairStatus.CheckDevice &&
+                        b.security.mine.singleOrNull()?.status == PairStatus.WaitingForPeer
+                }
+                verifyFriends(bob, b, alice, a, recheck = true)
+                until("reverified without re-entry") { a.security.allMine && b.security.allMine }
+                check(a.permitted && b.permitted && a.active == original && b.active == original)
+                check(alice.session.snapshot().friends.known(bob.device.ref) == old)
+                report("sas-restored")
+                check(b.withdraw() == ReleasedPlace.admission)
+            }
+            until("pairing withdrawal") { a.permitted && a.activeMembers.size == 1 }
+            check(a.withdraw() == ReleasedPlace.admission)
+        }
+    }
+
+    // Same devices, different room and fresh entries. Never count the previous room's reports.
+    private suspend fun passwordRoom(admin: Administration, alice: User, bob: User, carol: User) = coroutineScope {
+        suspend fun configure(action: AdminAction.Room) =
+            LobbyRoom.parse(admin.confirm(admin.prepare(action)), config = true)
+        val created = configure(AdminAction.Room(null, AdminAction.Room.Operation.Create, "Rain"))
+        val password = randomBytes().url64()
+        val locked = configure(AdminAction.Room(created, AdminAction.Room.Operation.Password, password))
+        check(locked.passwordRequired && locked.id != "friends")
+        val rejection = runCatching { bob.api.preflight(locked.id, "incorrect") }.exceptionOrNull()
+        check(rejection is ChirpException && rejection.status == 403 && rejection.code == "CLIENT_ROOM_ENTRY_DENIED")
+        // The admin configuration omits occupants. Check the member lobby after denial.
+        val vacant = bob.api.lobby(bob.device.account).rooms.single { it.id == locked.id }
+        check(vacant.occupied == 0 && !vacant.hasPlace)
+        reserve(alice, room = locked.id, password = password).use { a ->
+            a.start()
+            until("password solo") { a.permitted }
+            reserve(bob, room = locked.id, password = password).use { b ->
+                b.start()
+                until("password pair") { a.permitted && b.permitted && a.security.done == 1 && b.security.done == 1 }
+                val previous = checkNotNull(a.audience)
+                reserve(carol, room = locked.id, password = password).use { c ->
+                    c.start()
+                    val groups = listOf(a, b, c)
+                    until("password trio") {
+                        groups.all { it.permitted && it.active == a.active && it.security.done == 3 &&
+                            it.security.level == SecurityLevel.Verified }
+                    }
+                    check(runCatching { a.send(previous, "wrong audience".utf8()) }.isFailure)
+                    val trio = checkNotNull(c.audience)
+                    val received = groups.associateWith { mutableSetOf<String>() }
+                    for (group in groups) group.received = { sender, file, bytes ->
+                        check(!file && bytes.textUtf8() == "Rain" && received.getValue(group).add(sender.entry))
+                    }
+                    for (group in groups) group.send(trio, "Rain".utf8())
+                    until("password deliveries") { groups.all { received.getValue(it).size == 2 } }
+                    check(c.withdraw() == ReleasedPlace.admission)
+                    until("password rebuild") { a.permitted && b.permitted && a.audience == previous && b.audience == previous }
+                    check(runCatching { b.send(trio, "old roster".utf8()) }.isFailure)
+                }
+                check(b.withdraw() == ReleasedPlace.admission)
+            }
+            until("password last member") { a.permitted && a.activeMembers.size == 1 }
+            check(a.withdraw() == ReleasedPlace.admission)
+        }
+        report("password-room")
+    }
+
+    private suspend fun verifyFriends(alice: User, a: GroupSession, bob: User, b: GroupSession,
+                                      mismatch: Boolean = false, recheck: Boolean = false) = coroutineScope {
+        val at = checkNotNull(a.verification(b.place.entry))
+        val bt = checkNotNull(b.verification(a.place.entry))
         check(at.peer == bob.device.ref && bt.peer == alice.device.ref)
-        DevicePairing.friend(alice.api, alice.device, at.target, alice.authority, SystemClock::elapsedRealtime).use { offer ->
-            val invitation = bob.api.lobby(bob.device.account).invitations.single()
-            DevicePairing.friend(bob.api, bob.device, PeerTarget.from(invitation), bob.authority,
-                SystemClock::elapsedRealtime).use { accept ->
+        DevicePairing.openFriend(alice.session, a, at, SystemClock::elapsedRealtime).use { offer ->
+            val invitation = checkNotNull(bob.session.findInvitation(bt))
+            val choices = bob.session.snapshot().verificationChoices(listOf(bt), checkNotNull(b.roster()).authors)
+            check(choices.single().invitation == invitation && invitation.id == offer.session)
+            DevicePairing.joinFriend(bob.session, b, bt, invitation, SystemClock::elapsedRealtime).use { accept ->
                 val first = async { offer.compare() }
                 val code = accept.compare()
                 check(first.await() == code)
-                val result = async {
-                    offer.confirm(code, { a.requireSave(at, offer.session) }, { error("Unexpected issuer") }, {})
+                if (mismatch) {
+                    val ended = async {
+                        try { accept.watch(); false }
+                        catch (e: ChirpException) { e.code == "VERIFICATION_ENDED" }
+                    }
+                    delay(80)
+                    check(offer.rejectFriend(offer.session, code))
+                    offer.cancel()
+                    check(withTimeout(3000) { ended.await() })
+                    return@coroutineScope
                 }
-                val other = accept.confirm(code, { b.requireSave(bt, accept.session) }, { error("Unexpected issuer") }, {})
-                check((result.await() as SasResult.Trusted).peer == bob.device.ref)
-                check((other as SasResult.Trusted).peer == alice.device.ref)
-                alice.save(bob, a)
-                bob.save(alice, b)
-                a.saved(at, offer.session)
-                check(!b.permitted)
-                b.saved(bt, accept.session)
+                val save = async { offer.confirmFriend(code, bob.name) }
+                if (recheck) {
+                    accept.confirmFriend(code, alice.name)
+                    save.await()
+                    return@coroutineScope
+                }
+                val other = accept.confirm(code, {}, { error("Unexpected issuer") }, {}) as SasResult.Trusted
+                check(other.peer == alice.device.ref && other.id == invitation.id)
+                save.await()
+                alice.refreshTrust(a)
+                until("one-sided save") {
+                    a.security.mine.single { it.second == b.place.entry }.status == PairStatus.WaitingForPeer &&
+                        b.security.mine.single { it.second == a.place.entry }.status == PairStatus.CheckDevice
+                }
+                bob.session.save(other, alice.name, b.platform(bt)) {}
+                bob.refreshTrust(b)
+                check(a.permitted && b.permitted && a.audience == b.audience)
             }
         }
     }
@@ -331,20 +598,18 @@ class GatewayIntegrationTest {
     private inner class Conversation(
         val group: GroupSession, cache: AttachmentCache, scope: CoroutineScope, actor: CoroutineDispatcher,
     ) : Closeable {
-        val chat = RoomChat(group.author(group.activeMembers.single { it.entry == group.place.entry }), group.place.room) {}
+        val chat = group.transcript {}
         var panel = FilePanel()
         val files = RoomAttachments(cache, group, scope, chat, { AttachmentPolicy.Normal },
             { panel = it }, { failure = ChirpException(it) }, actor)
 
         init {
             group.received = { peer, file, data ->
-                val author = group.author(peer)
                 if (file) {
                     AttachmentDescriptor.open(data, checkNotNull(group.audience), group.place.room, peer.entry).use {
                         check(files.receive(it))
-                        chat.receive(author, info = it.info)
                     }
-                } else chat.receive(author, data.textUtf8())
+                } else chat.receive(peer.entry, data.textUtf8())
             }
             files.update(false)
         }

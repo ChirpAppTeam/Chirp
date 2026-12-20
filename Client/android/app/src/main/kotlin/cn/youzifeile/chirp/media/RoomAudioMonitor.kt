@@ -1,14 +1,20 @@
 package cn.youzifeile.chirp.media
 
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
+import android.media.AudioRouting
 import android.media.MediaRecorder.AudioSource
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import cn.youzifeile.chirp.data.verify
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -17,6 +23,28 @@ import livekit.org.webrtc.audio.JavaAudioDeviceModule
 
 internal const val AUDIO_TAKEN_OVER = "CLIENT_AUDIO_TAKEN_OVER"
 internal const val CAPTURE_SILENCED = "MICROPHONE_SILENCED"
+
+/** Application lifetime, including checks and release before a CallService exists. */
+internal class MicrophoneProtection(context: Context, stop: () -> Unit) {
+    private val manager = context.getSystemService(AudioManager::class.java)
+    private val keyguard = context.getSystemService(KeyguardManager::class.java)
+    private val power = context.getSystemService(PowerManager::class.java)
+    private fun safeMode(mode: Int) = mode == AudioManager.MODE_NORMAL || mode == AudioManager.MODE_IN_COMMUNICATION
+    val safe get() = power.isInteractive && !keyguard.isKeyguardLocked && !manager.isMicrophoneMute && safeMode(manager.mode)
+
+    init {
+        context.registerReceiver(object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == Intent.ACTION_SCREEN_OFF || manager.isMicrophoneMute) stop()
+            }
+        }, IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+            addAction(AudioManager.ACTION_MICROPHONE_MUTE_CHANGED)
+        }, Context.RECEIVER_NOT_EXPORTED)
+        manager.addOnModeChangedListener(context.mainExecutor) { mode ->
+            if (!safeMode(mode)) stop()
+        }
+    }
+}
 
 internal data class MicrophoneSession(val id: Int, val silenced: Boolean)
 internal enum class CaptureAccess { Available, Silenced, TakenOver }
@@ -46,6 +74,13 @@ internal class RoomAudioMonitor(
     private val main = context.mainExecutor
     var captureModule: JavaAudioDeviceModule? = null
     private var lastCaptureSession: Int? = null
+    private var observed: AudioRecord? = null
+    private var input: Int? = null
+    private val moved = AudioRouting.OnRoutingChangedListener { source ->
+        // A queued route callback from the previous recorder cannot close a
+        // new action. Never adopt the replacement input on this action.
+        if (source === observed && source.routedDevice?.id != input) captureSilenced()
+    }
 
     suspend fun duringCall(block: suspend () -> Unit) {
         manager.addOnModeChangedListener(main, this)
@@ -57,6 +92,7 @@ internal class RoomAudioMonitor(
                 currentCoroutineContext().ensureActive()
                 block()
             } finally {
+                stopObservingInput()
                 manager.unregisterAudioRecordingCallback(this)
             }
         } finally {
@@ -74,6 +110,25 @@ internal class RoomAudioMonitor(
 
     fun available() = access() != CaptureAccess.TakenOver
 
+    fun recordingInput(): Int? {
+        val source = captureModule?.let(ChirpAudioDeviceRoutes::recordingSource)
+            ?.takeIf { it.recordingState == AudioRecord.RECORDSTATE_RECORDING } ?: return null
+        val id = source.routedDevice?.id ?: return null
+        if (observed == null) {
+            source.addOnRoutingChangedListener(moved, Handler(Looper.getMainLooper()))
+            observed = source
+            input = id
+        }
+        return id.takeIf { source === observed && it == input }
+    }
+
+    fun stopObservingInput() {
+        val old = observed
+        observed = null
+        input = null
+        runCatching { old?.removeOnRoutingChangedListener(moved) }
+    }
+
     fun checkCapture(): Boolean {
         when (access()) {
             CaptureAccess.Available -> return true
@@ -83,17 +138,25 @@ internal class RoomAudioMonitor(
         return false
     }
 
+    private fun recordings() = manager.activeRecordingConfigurations.mapNotNull {
+        if (it.clientAudioSource in microphoneSources) MicrophoneSession(it.clientAudioSessionId, it.isClientSilenced) else null
+    }
+
+    // Read-only check for the first buffer on an already established input.
+    // The main actor alone may invoke the takeover callbacks or change routes.
+    fun permitsRecording(session: Int): Boolean {
+        return !manager.isMicrophoneMute &&
+            captureAccess(recordings(), session, session, manager.mode in systemModes) == CaptureAccess.Available
+    }
+
     private fun access(): CaptureAccess {
         // A queued start/stop notification can outlive its recorder. Compare a fresh snapshot with
         // WebRTC's session, retaining its ID while Android finishes removing a stopped recording.
-        val recordings = manager.activeRecordingConfigurations.mapNotNull {
-            if (it.clientAudioSource in microphoneSources) MicrophoneSession(it.clientAudioSessionId, it.isClientSilenced) else null
-        }
         val recorder = captureModule?.let(ChirpAudioDeviceRoutes::recordingSource)
         val session = recorder?.audioSessionId?.takeIf { it > 0 }
         if (session != null) lastCaptureSession = session
         val current = if (recorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) session else null
-        return captureAccess(recordings, current, lastCaptureSession, manager.mode in systemModes)
+        return captureAccess(recordings(), current, lastCaptureSession, manager.mode in systemModes)
     }
 
     fun playoutFailed() {

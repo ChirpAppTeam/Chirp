@@ -4,6 +4,8 @@ package main
 
 import "time"
 
+func ticks() int64 { return continuousTime().Milliseconds() }
+
 // A lease is a hard deadline, including while permit, heartbeat, file or
 // group requests are outstanding. The independent native clock is the last
 // line of enforcement for each individual protected direction. Caller holds gate.
@@ -59,6 +61,23 @@ func (r *admission) watchExpiry() {
 		if r.security.expires > now {
 			left = min(left, r.security.expires-now)
 		}
+		for peer, a := range r.audio {
+			if a.until <= now {
+				delete(r.audio, peer)
+				refresh = true
+			} else {
+				left = min(left, a.until-now)
+			}
+		}
+		if r.grace > now {
+			left = min(left, r.grace-now)
+		} else if r.grace > 0 {
+			r.grace, r.previousPeers = 0, nil
+			refresh = true
+		}
+		if refresh {
+			r.revision++
+		}
 		if err != nil {
 			r.stop(err)
 		}
@@ -78,11 +97,10 @@ func (r *admission) watchExpiry() {
 // Keep the original grant as the expiry bound, even when it can no longer
 // authorize sending. A 403 never keeps a receive path open. Caller holds gate.
 func (r *admission) suspendSending(keep bool) error {
-	r.suspended = true
-	r.grace = 0
-	if keep {
-		r.grace = r.grant
-	}
+	r.cancelRenewals()
+	r.suspended, r.receiveOnly = true, keep
+	r.grace, r.previousPeers = 0, nil
+	r.requestView()
 	r.audio = nil
 	if keep && r.replacing != nil && r.replacing.kind == "rotate" && sameRoster(r.live.members, r.replacing.roster) && r.rotation != nil {
 		r.rotation.historical = true

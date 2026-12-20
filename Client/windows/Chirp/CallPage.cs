@@ -21,7 +21,7 @@ public sealed partial class MainPage
     private readonly Dictionary<string, Seat> seats = new();
     private bool preferChat, hideWideChat;
     private long roomSnapshotAt;
-    private bool HasPermit => call.Bool("ready") && Group != "" && call.Num("deadline") > AudioService.Now;
+    private bool HasPermit => RoomSecurity.Permitted(CurrentCall, AudioService.Now);
     private static string PanelTime(long milliseconds)
     {
         var seconds = Math.Max(0, (milliseconds + 999) / 1000);
@@ -49,15 +49,16 @@ public sealed partial class MainPage
     };
     private string CallStatus()
     {
-        if (call == null) return "";
-        if (!call.Bool("formal")) return T("正在候场", "Waiting to join");
-        var status = !readiness.Started && !routeSuspended && !call.Bool("interrupted") &&
-            call.Str("status") is "preparing" or "waitingPermit" ? T("正在连接语音…", "Connecting audio…") : Phase(call);
+        var view = CurrentCall;
+        if (view == null) return "";
+        if (!view.Bool("formal")) return T("正在候场", "Waiting to join");
+        var status = !readiness.Started && !routeSuspended && !view.Bool("interrupted") &&
+            view.Str("status") is "preparing" or "waitingPermit" ? T("正在连接语音…", "Connecting audio…") : Phase(view);
         if (CanMute && !MicLive) status += MicPendingText;
-        var count = call.List("peers").Count;
+        var count = view.List("peers").Count;
         status += T($" · {count} 人", $" · {count} in room");
-        var elapsed = AudioService.Now - roomSnapshotAt;
-        var preparing = call.Rows("waiting").Where(w => !w.Bool("self") && w.Num("remaining") > elapsed).ToArray();
+        var elapsed = AudioService.Now - view.Num("sampledAt");
+        var preparing = view.Rows("waiting").Where(w => !w.Bool("self") && w.Num("remaining") > elapsed).ToArray();
         if (preparing.Length > 0)
         {
             status += T($" · {preparing.Length} 人正在加入", $" · {preparing.Length} joining");
@@ -74,7 +75,7 @@ public sealed partial class MainPage
         var count = UnreadCount;
         if (roomUnread != count) RefreshLobby();
         if (micButton == null || listenButton == null || chatButton == null || leaveButton == null) return;
-        var listen = call.Bool("listening");
+        var listen = audio.Listen && CurrentCall.Bool("listening");
         micButton.Update(MicAction, CanMute || CanOpenMic, MicLive ? "\uE720" : "\uEC54");
         listenButton.Update(listen ? T("停止收听", "Deafen") : T("收听", "Listen"),
             !changingListening && !routeSuspended && !call.Bool("interrupted") && call.Bool("formal"), listen ? "\uE767" : "\uE74F");
@@ -99,7 +100,20 @@ public sealed partial class MainPage
         }
         if (callMic == null || !callMic.Matches(sessionNumber, value)) return;
         var first = call == null;
-        if (!first && value.Num("leaseRevision") < call.Num("leaseRevision")) return;
+        if (first)
+        {
+            Volatile.Write(ref mayCapture, false);
+            audio.CancelTest();
+            audio.BeginEntry(value.Str("entry"));
+        }
+        // Also covers snapshots read before the enter receipt was dispatched.
+        // Never reapply an older projection over the reader's current lease.
+        if (!routeSuspended && !audio.Renew(value, dispatched: true))
+        {
+            ApplyAudio();
+            if (first || CurrentCall == call) return;
+        }
+        value = audio.Latest(value)!;
         if (!first && call?["security"].Str("session") != value["security"].Str("session"))
         {
             StopCues();
@@ -112,14 +126,10 @@ public sealed partial class MainPage
         roomSnapshotAt = Math.Min(value.Num("sampledAt"), AudioService.Now);
         if (first)
         {
-            Volatile.Write(ref mayCapture, false);
-            audio.CancelTest();
-            audio.BeginEntry(Entry);
             UpdateShell();
             if (routeSuspended) protocol?.Notify("interrupt", new { entry = Entry, enabled = true });
             Navigate("stage");
         }
-        audio.RetainPeers(value.Rows("peers").Select(row => row.Str("id")));
         ApplyAudio();
         ObserveAudio();
         TryJoinMic();
@@ -216,8 +226,8 @@ public sealed partial class MainPage
     {
         internal void Update(string caption, bool enabled, string? glyph = null)
         {
-            if (glyph != null) Icon.Glyph = glyph;
-            Control.IsEnabled = enabled;
+            if (glyph != null && Icon.Glyph != glyph) Icon.Glyph = glyph;
+            if (Control.IsEnabled != enabled) Control.IsEnabled = enabled;
             if (Caption.Text == caption) return;
             Caption.Text = caption;
             Label(Control, caption);
@@ -433,7 +443,7 @@ public sealed partial class MainPage
 
     private sealed record Seat(Border Card, TextBlock Title, Button Info, Border Ring, FontIcon Microphone, FontIcon Speaker)
     {
-        internal bool Speaking;
+        internal (bool Speaking, bool? Mic, bool? Listening, bool Pending)? Shown;
         internal JsonNode? Peer;
     }
 
@@ -479,23 +489,42 @@ public sealed partial class MainPage
         return new Seat(card, title, info, ring, mic, speaker);
     }
 
-    private void ShowActivity(Seat seat, bool refresh)
+    // A tick can overtake a queued room notification. Use one installed
+    // snapshot for the entire sweep, including expiry with no activity change.
+    private void ActivityTick()
     {
-        if (seat.Peer is not { } row) return;
-        var self = row.Bool("self");
-        var speaking = MediaOpen && (self ? MicLive && audio.Speaking : audio.PeerSpeaking(row.Str("id")));
-        if (!refresh && seat.Speaking == speaking) return;
-        seat.Speaking = speaking;
-        seat.Ring.Opacity = speaking ? 1 : 0;
+        var view = CurrentCall;
+        var now = AudioService.Now;
+        if (view == null || !Online) return;
+        if (roomDialog == null) RefreshRotation(now);
+        if (view != displayedSecurity || now >= nextEvidence)
+        {
+            RefreshSecurity();
+            RenderSecurity();
+            UpdateDock();
+            if (stageStatus != null) stageStatus.Text = CallStatus();
+        }
+        foreach (var seat in seats.Values) ShowActivity(seat, view, now, false);
+    }
+
+    private void ShowActivity(Seat seat, JsonNode? view, long now, bool refresh)
+    {
+        if (seat.Peer is not { } previous) return;
+        var id = previous.Str("id");
+        var row = view.Rows("peers").FirstOrDefault(p => p.Str("id") == id);
+        var self = previous.Bool("self");
+        bool live = self && MicLive;
+        var speaking = !routeSuspended && RoomSecurity.MediaOpen(view, now) &&
+            (self ? live && audio.Speaking : audio.PeerSpeaking(id));
+        var (mic, listening) = self ? ((bool?)live, (bool?)(audio.Listen && view.Bool("listening"))) :
+            RoomSecurity.Controls(view, row, now);
+        var shown = (speaking, mic, listening, self && !live && CanMute);
+        if (!refresh && seat.Shown == shown) return;
+        seat.Shown = shown;
+        if (seat.Ring.Opacity != (speaking ? 1 : 0)) seat.Ring.Opacity = speaking ? 1 : 0;
         var active = Design(speaking ? "ChirpVoiceActive" : "ChirpVoiceSeat");
         if (seat.Card.Style != active) seat.Card.Style = active;
-
-        // Listening is the member's own switch, independent of how loudly we play them here.
-        var reported = HasPermit && row.Bool("confirmed");
-        bool? mic = self ? MicLive : reported && row["mic"] != null ? row.Bool("mic") : null;
-        bool? listening = self ? audio.Listen && call.Bool("listening") :
-            reported && row["listening"] != null ? row.Bool("listening") : null;
-        var micText = self && !MicLive && CanMute
+        var micText = self && !live && CanMute
             ? callMic?.On == true ? T("发送暂停", "Sending paused") : T("等待开麦", "Waiting to unmute")
             : mic switch
             {
@@ -512,18 +541,21 @@ public sealed partial class MainPage
         var status = micText + " · " + listenText;
         if (speaking) status += T(" · 正在说话", " · Speaking");
         if (!self && audio.PeerVolume(row.Str("id")) == 0) status += T(" · 已在本机静音", " · Muted on this PC");
-        AutomationProperties.SetHelpText(seat.Info, status);
+        if (AutomationProperties.GetHelpText(seat.Info) != status) AutomationProperties.SetHelpText(seat.Info, status);
     }
 
     private static void UpdateStatusIcon(FontIcon icon, bool? on, string enabled, string disabled, string label, bool speaking = false)
     {
-        icon.Glyph = on switch { true => enabled, false => disabled, null => "\uE9CE" };
-        icon.Style = Design(speaking ? "ChirpMintIcon" : on == true ? "ChirpToolIcon" : "ChirpQuietIcon");
+        var glyph = on switch { true => enabled, false => disabled, null => "\uE9CE" };
+        if (icon.Glyph != glyph) icon.Glyph = glyph;
+        var style = Design(speaking ? "ChirpMintIcon" : on == true ? "ChirpToolIcon" : "ChirpQuietIcon");
+        if (icon.Style != style) icon.Style = style;
         if (AutomationProperties.GetName(icon) != label) Label(icon, label);
     }
     private void RefreshStage()
     {
         if (stagePage == null || stageColumns == null || seatList == null || seatsHeading == null || call == null || !Online) return;
+        if (displayedSecurity != CurrentCall || AudioService.Now >= nextEvidence) RefreshSecurity();
         RenderSecurity();
         var name = RoomName(call.Str("room"));
         if (stageName!.Text != name || ToolTipService.GetToolTip(stageName) == null)
@@ -558,12 +590,14 @@ public sealed partial class MainPage
         RefreshRotation(AudioService.Now);
         RefreshAudioNotice();
         if (audioNotice != null) audioNotice.Visibility = Visible(audioNotice.IsOpen);
-        int count = call.List("peers").Count;
+        var view = CurrentCall!;
+        long now = AudioService.Now;
+        int count = view.List("peers").Count;
         seatsHeading.Text = T($"成员 · {count}", $"People · {count}");
         var present = new HashSet<string>();
         int position = 0;
         bool seatsChanged = false;
-        foreach (var row in call.Rows("peers"))
+        foreach (var row in view.Rows("peers"))
         {
             var id = row.Str("id");
             var self = row.Bool("self");
@@ -582,7 +616,7 @@ public sealed partial class MainPage
             seat.Peer = row;
             seat.Title.Text = row.Bool("confirmed") ? MemberName(row) + (self ? T(" · 我", " · You") : "") :
                 T("正在确认身份", "Confirming identity");
-            ShowActivity(seat, true);
+            ShowActivity(seat, view, now, true);
         }
         foreach (var key in seats.Keys.Where(k => !present.Contains(k)).ToArray())
         {
@@ -603,7 +637,7 @@ public sealed partial class MainPage
         "blocked" => T("身份已阻止", "Identity blocked"),
         "unavailable" => T("授权不可用", "Unavailable"), _ => T("等待回报", "Pending")
     };
-    private Task ReadInCall(string title, FrameworkElement content, Action? update = null) =>
+    private Task ReadInCall(string title, FrameworkElement content, Action update) =>
         InCallDialog(title, content, "", update);
 
     private async Task<bool> InCallDialog(string title, FrameworkElement content, string action,

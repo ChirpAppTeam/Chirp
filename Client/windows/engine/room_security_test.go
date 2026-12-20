@@ -22,6 +22,13 @@ type roomHook func(context.Context, string, []byte) (int, []byte)
 
 func relayRoom(t *testing.T, l *login, before, after roomHook) {
 	t.Helper()
+	relayDecisions(t, l, before, after, nil)
+}
+
+// Decode complete events only in fault cases. A delayed HTTP response
+// no longer stalls the ordered stream, so delay that stream explicitly.
+func relayDecisions(t *testing.T, l *login, before, after roomHook, event func(context.Context, *group.Event)) {
+	t.Helper()
 	live := l.t
 	h2 := directoryHTTP2(t, func(w http.ResponseWriter, req *http.Request) {
 		path, ctx := req.URL.Path, req.Context()
@@ -56,6 +63,20 @@ func relayRoom(t *testing.T, l *login, before, after roomHook) {
 			w.Header().Set("Content-Type", seqType)
 			flush := w.(http.Flusher)
 			flush.Flush()
+			if path == "/room/events" && event != nil {
+				reader := dec.NewDecoder(body)
+				for {
+					var item group.Event
+					if reader.Decode(&item) != nil {
+						return
+					}
+					event(ctx, &item)
+					if _, err := w.Write(pack(item)); err != nil {
+						return
+					}
+					flush.Flush()
+				}
+			}
 			buf := make([]byte, 16384)
 			for {
 				n, e := body.Read(buf)
@@ -375,7 +396,10 @@ func TestWindowsPermitOvertakesAccept(t *testing.T) {
 	hold := make(chan struct{})
 	release := sync.OnceFunc(func() { close(hold) })
 	defer release()
-	relayRoom(t, a, func(_ context.Context, path string, data []byte) (int, []byte) {
+	decision := make(chan struct{})
+	deliver := sync.OnceFunc(func() { close(decision) })
+	defer deliver()
+	relayDecisions(t, a, func(_ context.Context, path string, data []byte) (int, []byte) {
 		if adding.Load() && path == "/room/group/accept" && attempts.Add(1) > 1 {
 			return 429, pack("BUSY")
 		}
@@ -389,6 +413,13 @@ func TestWindowsPermitOvertakesAccept(t *testing.T) {
 			return 500, pack("INTERNAL")
 		}
 		return 0, nil
+	}, func(ctx context.Context, e *group.Event) {
+		if e.Kind == "switch" && e.CandidateKind == "add" {
+			select {
+			case <-decision:
+			case <-ctx.Done():
+			}
+		}
 	})
 	x := enterTest(t, a)
 	old := x.liveRound(t, 1)
@@ -406,6 +437,8 @@ func TestWindowsPermitOvertakesAccept(t *testing.T) {
 		t.Fatal("HTTP replaced the switch")
 	}
 	release()
+	x.wait(t, func(obj) bool { return attempts.Load() == 3 })
+	deliver()
 	if x.liveRound(t, 2) != next || attempts.Load() != 3 || x.viewData()["muted"] != false {
 		t.Fatal("lost ordered decision after 500 and two 429s", attempts.Load())
 	}

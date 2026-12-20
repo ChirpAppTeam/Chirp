@@ -140,6 +140,9 @@ func validateState(s *group.State, entry string, d *device) ([]store.Place, erro
 			return nil, e
 		}
 	}
+	if s.RotateChallenges != nil && (s.CandidateKind != "rotate" || !s.VerifyReady || !validChallenges(s.RotateChallenges, len(s.Members))) {
+		return nil, invalid
+	}
 	if s.Candidate == "" {
 		if s.Creator != "" || s.CandidateKind != "" || s.Target != nil || s.Base != "" || s.VerifyReady {
 			return nil, invalid
@@ -191,8 +194,9 @@ func validateState(s *group.State, entry string, d *device) ([]store.Place, erro
 	return target, nil
 }
 func validSwitch(old *group.State, c *candidate, e group.Event) bool {
-	if c == nil || old == nil || !old.VerifyReady || !c.checked || !c.accepted || c.end <= ticks() || old.Candidate != c.name ||
-		e.Round != c.name || e.CandidateKind != c.kind || e.Base != c.base || !bytes.Equal(e.Session, old.Session) ||
+	if c == nil || old == nil || !old.VerifyReady || !c.checked || !c.sent() || c.end <= ticks() || old.Candidate != c.name ||
+		e.Kind != "switch" || e.State != nil || e.From != "" || e.Flight != 0 || e.Data != nil ||
+		(c.kind == "rotate") != (e.RotateInit != nil) || e.Round != c.name || e.CandidateKind != c.kind || e.Base != c.base || !bytes.Equal(e.Session, old.Session) ||
 		!slices.Equal(old.Target, e.Target) || !sameRoster(c.roster, e.Members) || validateRoster(e.Members, nil) != nil ||
 		len(e.Hash) != 48 || !bytes.Equal(e.Hash, c.hash) || e.OldReceiveMS < 0 || e.OldReceiveMS > 1000 || e.Base == "" && e.OldReceiveMS != 0 {
 		return false

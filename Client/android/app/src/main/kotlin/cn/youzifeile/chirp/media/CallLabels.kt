@@ -10,11 +10,10 @@ internal val CallState.phaseLabel: Int
         phase == CallPhase.Leaving -> if (!admitted && leftRoom != null) R.string.cancelling_join else R.string.leaving_room
         held -> R.string.held_call
         phase == CallPhase.Joining -> R.string.requesting_place
-        phase == CallPhase.Connected -> R.string.protected_call
+        phase == CallPhase.Connected -> R.string.audio_connected
         switchingKeys -> R.string.switching_keys
         recoveringVoice -> R.string.recovering_voice
         chatVisible -> R.string.updating_connection
-        verificationCount > 0 -> R.string.pending_verification
         connectingMedia -> R.string.connecting_media
         waiting.any { it.id == entryID } -> R.string.waiting_place
         else -> R.string.securing_call
@@ -25,6 +24,7 @@ internal val CallState.phaseLabel: Int
 internal val CallState.microphoneNotice: Int?
     get() = when {
         !wantsMic || held || systemMuted || phase == CallPhase.Leaving -> null
+        !chatVisible && !live -> R.string.join_microphone
         switchingKeys -> R.string.mic_waiting_for_key
         !live -> R.string.mic_return_notice
         listening -> null

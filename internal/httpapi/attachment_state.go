@@ -24,14 +24,15 @@ type attachmentFeed struct {
 	started      time.Time
 	floor        uint64
 	rooms        map[string]*attachmentRevision
-	streams      map[string]chan struct{}
+	streams      map[string]uint64
+	nextStream   uint64
 	disconnected map[string]time.Time
 }
 
 const attachmentDisconnectGrace = 6 * time.Second
 
 func newAttachmentFeed() *attachmentFeed {
-	return &attachmentFeed{started: time.Now(), floor: 1, rooms: map[string]*attachmentRevision{}, streams: map[string]chan struct{}{}, disconnected: map[string]time.Time{}}
+	return &attachmentFeed{started: time.Now(), floor: 1, rooms: map[string]*attachmentRevision{}, streams: map[string]uint64{}, disconnected: map[string]time.Time{}}
 }
 
 func (f *attachmentFeed) roomLocked(room string) *attachmentRevision {
@@ -43,7 +44,7 @@ func (f *attachmentFeed) roomLocked(room string) *attachmentRevision {
 	return r
 }
 
-// Keep the channel attached to its room for the entire lifetime of each SSE.
+// Keep the channel attached to its room for the lifetime of the file event stream.
 func (f *attachmentFeed) watchRoom(room string) func() {
 	f.mu.Lock()
 	r := f.roomLocked(room)
@@ -107,17 +108,16 @@ func (f *attachmentFeed) notifyRooms(rooms []string) {
 	}
 }
 
-func (f *attachmentFeed) registerLocked(identity string) (<-chan struct{}, func()) {
-	if previous := f.streams[identity]; previous != nil {
-		close(previous)
-	}
-	stop := make(chan struct{})
-	f.streams[identity] = stop
+func (f *attachmentFeed) registerLocked(identity string) func() {
+	// A late disconnect must not take a replacement stream offline.
+	f.nextStream++
+	stream := f.nextStream
+	f.streams[identity] = stream
 	delete(f.disconnected, identity)
-	return stop, func() {
+	return func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.streams[identity] == stop {
+		if f.streams[identity] == stream {
 			delete(f.streams, identity)
 			f.disconnected[identity] = time.Now()
 		}
@@ -125,7 +125,7 @@ func (f *attachmentFeed) registerLocked(identity string) (<-chan struct{}, func(
 }
 
 func (f *attachmentFeed) onlineLocked(identity string) bool {
-	if f.streams[identity] != nil {
+	if _, ok := f.streams[identity]; ok {
 		return true
 	}
 	when, ok := f.disconnected[identity]
@@ -140,7 +140,7 @@ func (f *attachmentFeed) online(identity string) bool {
 
 // Serialize reconnect with expiry and audience capture. A connection returning
 // after the grace period cannot reclaim pending deliveries from its old entry.
-func (f *AttachmentStorage) connect(ctx context.Context, identity string) (<-chan struct{}, func(), error) {
+func (f *AttachmentStorage) connect(ctx context.Context, identity string) (func(), error) {
 	f.feed.mu.Lock()
 	var changed []store.Attachment
 	if when, ok := f.feed.disconnected[identity]; ok && time.Since(when) >= attachmentDisconnectGrace {
@@ -148,16 +148,16 @@ func (f *AttachmentStorage) connect(ctx context.Context, identity string) (<-cha
 		changed, err = f.db.SkipAttachmentRecipients(ctx, []string{identity})
 		if err != nil {
 			f.feed.mu.Unlock()
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	stop, unregister := f.feed.registerLocked(identity)
+	unregister := f.feed.registerLocked(identity)
 	f.feed.mu.Unlock()
 	if err := f.applyDeliveryChanges(ctx, changed); err != nil {
 		unregister()
-		return nil, nil, err
+		return nil, err
 	}
-	return stop, unregister, nil
+	return unregister, nil
 }
 
 func (f *AttachmentStorage) applyDeliveryChanges(ctx context.Context, changed []store.Attachment) error {

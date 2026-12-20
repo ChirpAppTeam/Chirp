@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// Use GetTickCount64 on both sides of the pipe. The real admission and
+// Use QueryInterruptTimePrecise on both sides of the pipe. The real admission and
 // its switch timer run throughout, including while the desktop is reading.
 func TestDesktopWarningPipe(t *testing.T) {
 	checks := os.Getenv("CHIRP_WINDOWS_CORE_CHECKS")
@@ -101,7 +101,8 @@ func TestDesktopWarningPipe(t *testing.T) {
 		t.Fatal("warning and frame out of order")
 	}
 	z.liveRound(t, 3)
-	if !z.openVoice(x.entry, "audio/opus", packet, func() bool { return true }, func(group string, data []byte, end int64) {
+	if !z.openVoice(x.entry, "audio/opus", packet, func() bool { return true }, func(d voiceDelivery, data []byte) {
+		group := d.source
 		if group != next || !bytes.Equal(data, []byte{0xf8, 0xff, 0xfe}) {
 			t.Fatal("local alert changed uplink silence")
 		}

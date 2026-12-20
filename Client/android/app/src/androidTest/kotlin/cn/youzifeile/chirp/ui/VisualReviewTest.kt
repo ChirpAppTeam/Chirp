@@ -61,6 +61,8 @@ class VisualReviewTest {
     private val me = original.ref
     private val other = original.friends.entries.first().ref
     private val guest = DeviceRef("ab".repeat(32), "ac".repeat(2592), "ad".repeat(32), "ae".repeat(48))
+    private val incomingScope = call.chat.messages.first().scope
+    private val outgoingScope = call.chat.messages.first { it.own }.scope
     private val lobbyRoom = requireNotNull(call.room).let { it.copy(members = it.members.drop(1), hasPlace = false, waiting = 1) }
     private val studio = LobbyRoom("studio", "声音工作室", "试音与合奏", true, false, emptyList(), 0, false)
     private val rooms = listOf(lobbyRoom, studio, studio.copy(id = "forest", name = "林间小憩", description = "", passwordRequired = false))
@@ -69,15 +71,17 @@ class VisualReviewTest {
         allowed = original.allowed + (guest.id to guest))
     private val active = connected.copy(signed = user)
     private val inRoom = active.copy(signed = user.copy(lobby = lobby.copy(rooms = listOf(requireNotNull(call.room)) + rooms.drop(1))))
-    private val invitation = Invitation("a9".repeat(32), guest.account, guest.id, guest.fingerprint)
-    private val inbox = active.copy(signed = user.copy(lobby = lobby.copy(invitations = listOf(invitation))))
     private val application = ApplicationRecord("dc".repeat(32), "小云")
-    private val slot = IdentitySlot(me.account, me.id, me.fingerprint, application, true)
+    private val slot = IdentitySlot(me.account, me.id, me.fingerprint, application, true, name = "小云")
     private val receipt = Receipt(application.id, me.account, "小云", me.fingerprint, "register", "pending")
-    private val pending = connected.copy(accounts = listOf(AccountChoice(me.account, null, slot)), selected = me.account, receipt = receipt)
-    private val saved = pending.copy(receipt = null, accounts = listOf(
+    private val receiptKey = checkNotNull(ReceiptKey.forSlot(site, slot))
+    private val keyFile = SavedBackupFile(Uri.parse("content://example.org/Chirp.chirpkey"), "小云_Android.chirpkey")
+    private val passFile = SavedBackupFile(Uri.parse("content://example.org/Chirp.txt"), "小云_Android.txt")
+    private val pending = connected.copy(accounts = listOf(AccountChoice(me.account, null, slot)),
+        selected = me.account, receipts = mapOf(receiptKey to receipt))
+    private val saved = pending.copy(receipts = emptyMap(), accounts = listOf(
         AccountChoice(me.account, slot.copy(application = null, pending = false), null),
-        AccountChoice(other.account, IdentitySlot(other.account, other.id, other.fingerprint, null, false), null)))
+        AccountChoice(other.account, IdentitySlot(other.account, other.id, other.fingerprint, null, false, name = "阿青"), null)))
     private val devices = listOf(
         RegisteredDevice(me.account, "Nimbus", me.id, me.fingerprint, false, false),
         RegisteredDevice(me.account, "Nimbus", "de".repeat(32), "df".repeat(48), false, false),
@@ -88,10 +92,9 @@ class VisualReviewTest {
         devices, rooms)
     private val admin = active.copy(signed = user.copy(admin = true, certificateExpiry = nowSeconds() + 345600), adminData = adminData)
     private val applicant = RoomMember("cd".repeat(32), guest.account, guest.id, false, null)
-    private val request = WaitingRequest(applicant, WaitingStatus.verification,
-        listOf(WaitingPair(call.members.first().person, TrustResult.missing, TrustResult.trusted)), deadline(), true)
-    private val target = RoomVerification("ed".repeat(32), 3, requireNotNull(call.entryID), applicant.entry, guest)
-    private val awaiting = call.copy(waiting = listOf(request), targets = listOf(target))
+    private val request = WaitingRequest(applicant, WaitingStatus.checking,
+        listOf(WaitingPair(call.members.first().person, null, null)), deadline(), true)
+    private val awaiting = call.copy(waiting = listOf(request))
     private var scene by mutableStateOf<@Composable (MainViewModel) -> Unit>({})
     private var firstFrame = true
     private fun deadline() = SystemClock.elapsedRealtime() + 114_000
@@ -108,6 +111,10 @@ class VisualReviewTest {
             owner.enableEdgeToEdge()
             owner.window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             owner.window.isNavigationBarContrastEnforced = false
+            androidx.core.view.WindowCompat.getInsetsController(owner.window, owner.window.decorView).apply {
+                isAppearanceLightStatusBars = theme != "dark"
+                isAppearanceLightNavigationBars = theme != "dark"
+            }
         }
         compose.setContent {
             val model = viewModel { MainViewModel(app) }
@@ -145,7 +152,7 @@ class VisualReviewTest {
     }
 
     private fun assertGain(value: String) {
-        compose.onNode(hasContentDescription("Cirrus") and hasStateDescription(value)).assertIsDisplayed()
+        compose.onNode(hasContentDescription(call.members[1].author.deviceName()) and hasStateDescription(value)).assertIsDisplayed()
     }
 
     private fun assertPairedScanButtons() {
@@ -156,7 +163,7 @@ class VisualReviewTest {
             kotlin.math.abs(scan.width - image.width) <= 1f) { "QR source buttons differ in size or alignment" }
     }
 
-    private fun label(id: Int) = activity.getString(id)
+    private fun label(id: Int, vararg args: Any) = if (args.isEmpty()) activity.getString(id) else activity.getString(id, *args)
     private fun tap(id: Int) = tap(label(id))
     private fun tap(text: String) = compose.onAllNodes(hasText(text) and hasClickAction()).onFirst().performClick()
     private fun icon(id: Int) = compose.onAllNodesWithContentDescription(label(id)).onFirst().performClick()
@@ -214,7 +221,7 @@ class VisualReviewTest {
     private fun back() = compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
 
     private fun capture(name: String) {
-        if (name in setOf("30-pair-qr", "57-my-code", "332-pair-clock")) {
+        if (name in setOf("30-pair-qr", "332-pair-clock")) {
             compose.waitUntil(5000) { compose.onAllNodesWithText(label(R.string.save_qr)).fetchSemanticsNodes().isNotEmpty() }
         }
         compose.waitForIdle()
@@ -255,14 +262,7 @@ class VisualReviewTest {
 
     @Test fun connectAndResume() {
         home("01-welcome", ready)
-        val (scan, image, manual) = listOf(R.string.scan_qr, R.string.pair_choose_image, R.string.enter_site_code).map {
-            compose.onNode(hasText(label(it)) and hasClickAction()).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-        }
-        check(listOf(image, manual).all {
-            it.left == scan.left && it.right == scan.right && it.height == scan.height
-        } && image.top > scan.bottom && image.top - scan.bottom == manual.top - image.bottom) {
-            "Connection actions should have equal widths, heights and gaps"
-        }
+        assertPairedScanButtons()
         home("02-manual", ready.copy(siteInput = "chirp://connect?v=6"))
         home("03-invitation", ready.copy(proposed = site))
         tap(R.string.check_root)
@@ -272,7 +272,7 @@ class VisualReviewTest {
         tap(site.authority)
         capture("07-site")
         home("08-account", saved)
-        tap(R.string.unlock_sign_in)
+        compose.onAllNodes(hasText(label(R.string.unlock_sign_in)) and hasClickAction()).onFirst().performScrollTo().performClick()
         capture("09-sign-in")
         home("10-interrupted", saved.copy(interrupted = true))
         show("11-resume") { ResumeContent(true, true, false) {} }
@@ -281,13 +281,13 @@ class VisualReviewTest {
     }
 
     @Test fun enrollment() {
-        val draft = SetupState(me, application, false, false, null)
+        val draft = SetupState(me, application)
         fun setup(name: String, form: SetupState?, register: Boolean = true) =
             show(name) { Setup(activity, register, connected.copy(setup = form), it) {} }
         setup("14-register", null)
         setup("15-export", draft)
-        val exported = draft.copy(exported = true)
-        val recheck = BackupRecheck().apply { bind(draft, "chirp visual example".utf8()) }
+        val exported = draft.copy(keyFile = keyFile, passwordFile = passFile)
+        val recheck = BackupRecheck().apply { bind(draft, generateRecoveryPassword()) }
         var picks = 0
         val picker = TestDocumentPicker {
             check(it is ActivityResultContracts.OpenDocument)
@@ -300,13 +300,17 @@ class VisualReviewTest {
             }
         }
         compose.onNode(hasSetTextAction()).assertDoesNotExist()
-        tap(R.string.verify_saved_file)
-        compose.onNodeWithText(label(R.string.verify_saved_file)).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.verify_saved_files)).assertIsEnabled()
         compose.onNodeWithText(label(R.string.submit_review)).assertDoesNotExist()
+        tap(R.string.choose_saved_files_manually)
+        tap(R.string.choose_file)
         compose.runOnIdle { check(picks == 1 && recheck.matches(exported)) }
-        setup("17-confirm", draft.copy(exported = true, checked = true))
+        setup("17-confirm", exported.copy(checked = true))
         compose.runOnIdle { check(!recheck.matches(exported)) }
-        tap(R.string.submit_review)
+        compose.waitUntil(8_000) {
+            compose.onAllNodes(hasText(label(R.string.submit_registration)) and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+        }
+        tap(R.string.submit_registration)
         capture("18-submit")
         setup("19-recover", null, false)
         val old = slot.copy(device = devices[1].id, fingerprint = devices[1].fingerprint)
@@ -314,17 +318,15 @@ class VisualReviewTest {
         tap(R.string.submit_review)
         capture("21-compare-replacement")
         home("22-pending", pending)
-        compose.onNodeWithText(label(R.string.check_original)).assertIsDisplayed()
-        home("23-approved", pending.copy(receipt = receipt.copy(state = "approved")))
+        compose.onNodeWithText(label(R.string.check_status)).assertIsDisplayed()
+        home("23-approved", pending.copy(receipts = mapOf(receiptKey to receipt.copy(state = "approved"))))
         compose.onNodeWithText(label(R.string.activate)).assertIsDisplayed()
-        home("24-rejected", pending.copy(receipt = receipt.copy(state = "rejected")))
-        scroll(R.string.discard_staged).performClick()
-        capture("25-discard")
-        home("26-missing", pending.copy(receipt = null, missing = slot))
-        scroll(R.string.retry_original).performClick()
-        capture("27-resubmit")
+        home("24-rejected", pending.copy(receipts = mapOf(receiptKey to receipt.copy(state = "rejected"))))
+        home("25-discard", pending.copy(discardReview = DiscardReview(site, slot, DiscardStatus.Pending)))
+        home("26-missing", pending.copy(receipts = emptyMap(), missing = slot))
+        home("27-resubmit", pending.copy(receipts = emptyMap(), missingResubmit = slot))
         val corrected = slot.copy(application = application.copy(correcting = true))
-        home("28-correct", pending.copy(receipt = null, accounts = listOf(AccountChoice(me.account, null, corrected))))
+        home("28-correct", pending.copy(receipts = emptyMap(), accounts = listOf(AccountChoice(me.account, null, corrected))))
     }
 
     @Test fun pairingAndComparison() {
@@ -335,22 +337,20 @@ class VisualReviewTest {
         home("31-save-device", connected.copy(comparison = compare))
         home("32-authorize", active.copy(comparison = compare.copy(kind = ComparisonKind.Authorize, peer = null)))
         home("33-paired", saved.copy(attempt = PairingAttempt(me.account, me.id)))
-        home("34-invite", active.copy(comparison = session.copy(kind = ComparisonKind.Friend, qr = null,
-            target = PeerTarget(guest.account, guest.id, guest.fingerprint))))
-        home("35-compare-friend", active.copy(comparison = compare.copy(kind = ComparisonKind.Friend)))
+        home("35-compare-device", active.copy(comparison = compare))
         tap(R.string.numbers_match)
         capture("36-matched")
         scroll(R.string.details).performClick()
         compose.onAllNodesWithText(other.fingerprint.groupedID()).onLast().performScrollTo()
         capture("37-peer-id")
-        home("38-verify-room", active.copy(comparison = compare.copy(kind = ComparisonKind.Room, room = target, peer = guest)), awaiting)
+        home("38-issue-device", active.copy(comparison = compare.copy(kind = ComparisonKind.Authorize, peer = null)))
         tap(R.string.minimize_verification)
         capture("39-minimized")
         home("40-confirming", active.copy(busy = Operation.Confirming,
-            comparison = compare.copy(kind = ComparisonKind.Friend, step = ComparisonStep.Confirming)))
+            comparison = compare.copy(kind = ComparisonKind.Authorize, step = ComparisonStep.Confirming)))
     }
 
-    @Test fun roomsAndInvitations() {
+    @Test fun roomsAndMembers() {
         home("41-directory", active)
         tap(studio.name)
         capture("42-password")
@@ -368,10 +368,9 @@ class VisualReviewTest {
         capture("47-filter")
         val window = Maintenance(3, true, nowSeconds(), nowSeconds() + 240)
         home("48-maintenance", active.copy(signed = user.copy(lobby = lobby.copy(maintenance = window))))
-        val next = RoomSwitch(Admission(lobbyRoom.id, requireNotNull(call.entryID)), studio, "")
+        val next = RoomSwitch(Admission(lobbyRoom.id, requireNotNull(call.entryID)), studio)
         home("49-switch-room", active.copy(switching = next), call)
         home("50-active-call", active, call.copy(micRequested = true, micOn = true))
-        home("51-conflict", inbox.copy(conflict = InvitationConflict(VerificationRequest(PeerTarget(guest.account)), listOf(invitation))))
     }
 
     private fun friends(state: MainState = active) {
@@ -388,18 +387,21 @@ class VisualReviewTest {
         capture("54-rename")
         friends()
         tap("阿青")
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(label(R.string.remove_trust)))
         tap(R.string.remove_trust)
         capture("55-remove")
-        friends()
-        icon(R.string.add_friend)
-        capture("56-add-friend")
-        friends()
-        icon(R.string.my_friend_qr)
-        capture("57-my-code")
-        friends(inbox)
-        capture("58-inbox")
+        friends(active.copy(signed = user.copy(blocked = mapOf(guest.id to BlockedDevice(guest, false, true)))))
+        tap(R.string.blacklist)
+        capture("56-blacklist")
         tap("听雨")
-        capture("59-invitation")
+        capture("57-revoked")
+        friends()
+        tap(R.string.blacklist)
+        capture("58-empty-blacklist")
+        val usage = TrustUsage(user.friends.version, TRUST_LIMIT, listOf(SeenDevice(guest.account, guest.id, guest.fingerprint)))
+        show("59-manage-seen") {
+            ManageSeen(active, usage, it::previewForget, it::forgetSeen) {}
+        }
         friends(active.copy(signed = user.copy(allowed = user.allowed - other.id)))
         capture("60-unavailable-friend")
         friends(active.copy(signed = user.copy(friends = FriendList(), profiles = mapOf(me.account to user.me))))
@@ -407,11 +409,10 @@ class VisualReviewTest {
     }
 
     @Test fun profileAndSettings() {
-        home("62-account-home", admin.copy(signed = requireNotNull(admin.signed).copy(
-            lobby = lobby.copy(invitations = listOf(invitation)))))
+        home("62-account-home", admin)
         tap(R.string.my_tab)
         capture("63-me")
-        tap(R.string.identity_details)
+        scroll(R.string.identity_details).performClick()
         capture("64-identity")
         tap(R.string.close)
         scroll(R.string.logout)
@@ -422,7 +423,7 @@ class VisualReviewTest {
         show("68-changed-profile") { EditProfile(activity, active.copy(profileDraft = ProfileDraft(name = "云中漫步")), it) {} }
         var checking by mutableStateOf(false)
         show("69-local-settings") { LocalPreferences(activity, connected.copy(checkingOnWake = checking), it, {}, {}) }
-        val clear = compose.onNodeWithText(label(R.string.erase_all)).fetchSemanticsNode()
+        val clear = scroll(R.string.erase_all).fetchSemanticsNode()
         val bottom = compose.runOnUiThread {
             val window = activity.window.decorView
             window.height - window.rootWindowInsets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
@@ -430,7 +431,7 @@ class VisualReviewTest {
         check(clear.boundsInWindow.height >= clear.size.height - 1 && clear.boundsInWindow.bottom <= bottom) {
             "The local identity action and its explanation must fit above the gesture area"
         }
-        tap(R.string.language)
+        scroll(R.string.language).performClick()
         val tags = AppLanguage.selected(activity)
         val selection = when (AppLanguage.option(tags)) {
             "" -> label(R.string.language_system)
@@ -486,7 +487,7 @@ class VisualReviewTest {
             outputs = listOf(AudioDevice(2, "Pixel 7", AudioDeviceInfo.TYPE_BUILTIN_EARPIECE),
                 AudioDevice(3, "Pixel 7", AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)))
         show("81-presets") { AudioSettingsForm(options, CallState(), {}) }
-        tap(R.string.preset_webrtc)
+        scroll(R.string.preset_webrtc).performClick()
         capture("82-selection")
         scroll(R.string.audio_input).performClick()
         scroll(R.string.audio_output).performClick()
@@ -499,15 +500,27 @@ class VisualReviewTest {
         compose.onNodeWithText(label(R.string.microphone_test_listen)).assertIsDisplayed()
         scroll(R.string.voice_activation)
         capture("86-threshold")
-        show("87-applying") { AudioSettingsForm(options.copy(changingPreset = true), call, {}) }
-        show("88-failed") { AudioSettingsForm(options.copy(error = "AUDIO_PRESET_FAILED"), call, {}) }
-        show("89-unconfirmed") { AudioSettingsForm(options.copy(unconfirmed = true), call.copy(held = true), {}) }
+        compose.runOnIdle { scene = { AudioSettingsForm(options.copy(changingPreset = true), call, {}) } }
+        scroll(R.string.preset_changing)
+        capture("87-applying")
+        compose.runOnIdle { scene = { AudioSettingsForm(options.copy(error = "AUDIO_PRESET_FAILED"), call, {}) } }
+        scroll(R.string.audio_presets)
+        capture("88-failed")
+        compose.runOnIdle { scene = { AudioSettingsForm(options.copy(unconfirmed = true), call.copy(held = true), {}) } }
+        scroll(R.string.retry_preset)
+        capture("89-unconfirmed")
         frameAction(R.string.audio_resume_call)
         capture("90-resume-audio")
     }
 
     private fun manage(tab: AdminPage, state: MainState = admin) {
         compose.runOnIdle { scene = { ChirpApp(activity, state, CallState(), it) } }
+        // Resetting a search scene dismisses the IME asynchronously. On phones the
+        // navigation bar returns only after the window reports the new insets.
+        val adminTab = hasText(label(R.string.admin_tab)) and hasClickAction()
+        compose.waitUntil("Admin navigation visible after search", 6_000) {
+            compose.onAllNodes(adminTab).fetchSemanticsNodes().isNotEmpty()
+        }
         tap(R.string.admin_tab)
         if (tab != AdminPage.Requests) tap(tab.label)
     }
@@ -596,24 +609,25 @@ class VisualReviewTest {
         capture("134-leave")
     }
 
-    @Test fun verificationQueue() {
-        room("135-waiting", awaiting, state = inbox)
-        fun expand() {
-            compose.onNode(hasText(activity.getString(R.string.waiting_total, 1), substring = true) and hasClickAction()).performClick()
-        }
-        expand()
-        capture("136-respond")
+    @Test fun admissionQueue() {
+        check(awaiting.members.map { it.person.platform } == listOf("android", "windows", "android"))
+        room("135-waiting", awaiting, state = active)
+        compose.onNodeWithText(label(R.string.someone_joining)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.manage_waiting)).assertDoesNotExist()
         room("137-chat-waiting", awaiting, chat = true, state = admin)
-        expand()
+        // On compact windows the chat occupies the entire member pane.
+        room("136-admin-waiting", awaiting, state = admin)
+        compose.onNodeWithText(label(R.string.manage_waiting)).assertIsDisplayed()
+        tap(R.string.manage_waiting)
+        compose.onNodeWithText(label(R.string.remove_waiting)).assertIsDisplayed()
         capture("138-request-admin")
         val own = request.copy(applicant = call.members[0].person.copy(admitted = false, alias = null),
-            pairs = listOf(WaitingPair(call.members[1].person, TrustResult.missing, TrustResult.trusted),
-                WaitingPair(call.members[2].person, TrustResult.trusted, TrustResult.trusted)))
-        val waiting = CallState(lobbyRoom, CallPhase.Securing, call.entryID, waiting = listOf(own),
-            targets = listOf(target.copy(peer = other, peerEntry = call.members[1].person.entry)))
+            pairs = listOf(WaitingPair(call.members[1].person, null, TrustResult.eligible),
+                WaitingPair(call.members[2].person, TrustResult.eligible, TrustResult.eligible)))
+        val waiting = CallState(lobbyRoom, CallPhase.Securing, call.entryID, waiting = listOf(own))
         room("139-own-wait", waiting)
         room("140-queued", waiting.copy(waiting = listOf(own.copy(status = WaitingStatus.queued,
-            pairs = own.pairs.map { it.copy(memberResult = TrustResult.trusted) })), targets = emptyList()))
+            pairs = own.pairs.map { it.copy(memberResult = TrustResult.eligible) }))))
         room("141-joining", CallState(lobbyRoom, CallPhase.Joining, call.entryID))
     }
 
@@ -635,15 +649,16 @@ class VisualReviewTest {
         icon(R.string.attach)
         capture("150-attach")
         val file = requireNotNull(call.files.upload).info
+        val incoming = file.copy(sender = incomingScope.author.entry)
         val rows = listOf(
-            TransferState(file, false, TransferPhase.Available, 100, cached = true, remote = FileState.delivered),
-            TransferState(file.copy(id = "01".repeat(16), name = "海边.png", mime = "image/png"),
-                false, TransferPhase.Available, 100, cached = true, remote = FileState.expired, saved = true),
-            TransferState(file.copy(id = "02".repeat(16)), false, TransferPhase.Paused, 52),
-            TransferState(file.copy(id = "03".repeat(16)), false, TransferPhase.Downloading, waitingForUpload = true, remote = FileState.paused),
-            TransferState(file.copy(id = "04".repeat(16)), false, TransferPhase.Retryable, error = "ATTACHMENT_BUSY",
+            TransferState(incoming, incomingScope, TransferPhase.Available, 100, cached = true, remote = FileState.delivered),
+            TransferState(incoming.copy(id = "01".repeat(16), name = "海边.png", mime = "image/png"),
+                incomingScope, TransferPhase.Available, 100, cached = true, remote = FileState.expired, saved = true),
+            TransferState(incoming.copy(id = "02".repeat(16)), incomingScope, TransferPhase.Paused, 52),
+            TransferState(incoming.copy(id = "03".repeat(16)), incomingScope, TransferPhase.Downloading, waitingForUpload = true, remote = FileState.paused),
+            TransferState(incoming.copy(id = "04".repeat(16)), incomingScope, TransferPhase.Retryable, error = "ATTACHMENT_BUSY",
                 retryAtMillis = System.currentTimeMillis() + 60000),
-            TransferState(file.copy(id = "05".repeat(16)), true, TransferPhase.Available, 100, cached = true, remote = FileState.completed,
+            TransferState(file.copy(id = "05".repeat(16)), outgoingScope, TransferPhase.Available, 100, cached = true, remote = FileState.completed,
                 expires = nowSeconds() + 540, delivery = DeliveryCount(1, 1, 0)))
         val mixed = call.copy(files = FilePanel(rows.associateBy { it.info.id }))
         room("151-files", mixed, true)
@@ -657,7 +672,7 @@ class VisualReviewTest {
 
     @Test fun fileReviewAndPreview() {
         val file = requireNotNull(call.files.upload).info.copy(name = "海鸥.jpg", mime = "image/jpeg")
-        val selection = AttachmentSelection(java.util.UUID.randomUUID(), file.audience)
+        val selection = AttachmentSelection(java.util.UUID.randomUUID(), file.audience, file.sender)
         val picked = listOf(file.name, "试听.wav", "曲谱.pdf", "旅途.mp4", "录音.zip", "附言.txt", "记录").mapIndexed { i, name ->
             SelectedDocument(Uri.parse("content://example.org/$i"), name, if (i == 6) -1 else 123456L,
                 if (i == 0) file.mime else "application/octet-stream")
@@ -667,8 +682,10 @@ class VisualReviewTest {
             FileReview(state, selection, result, true, {}, {})
         }
         review("155-review-files", reviewing, Result.success(picked))
-        val lastFriend = checkNotNull(call.members.last().author?.friend)
-        compose.onAllNodesWithText(lastFriend.ref.fingerprint.groupedID()).onLast().performScrollTo()
+        val fingerprint = checkNotNull(call.members.last().author.fingerprint)
+        val prefix = activity.getString(R.string.fingerprint_prefix, fingerprint.take(12))
+        compose.onNode(hasText(prefix) and hasClickAction()).performScrollTo().performClick()
+        compose.onAllNodesWithText(fingerprint.groupedID()).onLast().performScrollTo()
         capture("156-review-devices")
         review("157-review-changed", reviewing.copy(audience = file.audience.copy(roster = "cf".repeat(48))), Result.success(picked.take(1)))
         val single = reviewing.copy(selectedFiles = listOf(picked[0].uri))
@@ -689,7 +706,7 @@ class VisualReviewTest {
         val bitmap = activity.assets.open("artwork/ChirpTidePanorama.jpg").use {
             checkNotNull(BitmapFactory.decodeStream(it))
         }
-        val row = TransferState(file, false, TransferPhase.Available, 100, cached = true)
+        val row = TransferState(file.copy(sender = incomingScope.author.entry), incomingScope, TransferPhase.Available, 100, cached = true)
         show("161-image") { ImageViewerContent(row, bitmap, false, true, {}, {}) }
         icon(R.string.zoom_in)
         capture("162-zoom")
@@ -699,8 +716,8 @@ class VisualReviewTest {
         show("164-image-loading") { ImageViewerContent(row, null, false, false, {}, {}) }
         val waiting = row.copy(phase = TransferPhase.Waiting, cached = false, progress = 0, remote = FileState.completed)
         val pending = call.copy(files = FilePanel(mapOf(file.id to waiting)))
-        show("165-download-preview") { TransferList(pending, it.calls, {}, {}, {}) }
-        show("166-no-transfers") { TransferList(call.copy(files = FilePanel()), it.calls, {}, {}, {}) }
+        show("165-download-preview") { TransferList(pending, it.calls, {}, {}, {}) { _, _ -> } }
+        show("166-no-transfers") { TransferList(call.copy(files = FilePanel()), it.calls, {}, {}, {}) { _, _ -> } }
         show("167-thumbnail") {
             ReadOnlyDialog(file.displayName, {}, R.drawable.ic_image) {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { AttachmentThumbnail(bitmap, true) {} }
@@ -709,27 +726,21 @@ class VisualReviewTest {
     }
 
     @Test fun returningAndRegistration() {
-        home("168-previous-site", ready.copy(site = site))
-        tap(R.string.pair_choose_image)
-        capture("169-input-sources")
+        home("168-previous-site", ready.copy(site = site, sites = listOf(site), choosingSite = true))
         home("170-manual-empty", ready.copy(siteInput = ""))
-        home("171-manual-ready", ready.copy(siteInput = site.code("connect", "v" to "6", "root" to site.rootFingerprint)))
+        home("171-manual-ready", ready.copy(siteInput = site.connectionCode()))
         home("172-account-chooser", saved.copy(selected = null))
-        tap(R.string.choose_local)
-        capture("173-local-identities")
-        tap(R.string.close)
-        tap(R.string.account_actions)
         scroll(R.string.recover)
         capture("174-alternate-login")
-        val approved = pending.copy(receipt = receipt.copy(state = "approved"),
+        val approved = pending.copy(receipts = mapOf(receiptKey to receipt.copy(state = "approved")),
             accounts = pending.accounts + saved.accounts.last())
         compose.runOnIdle { scene = { ChirpApp(activity, approved, CallState(), it) } }
-        compose.onAllNodesWithText(slot.fingerprint.groupedID()).onLast().performScrollTo()
+        scroll(R.string.activate)
         capture("175-activate")
-        scroll(R.string.activate).performClick()
+        tap(R.string.activate)
         capture("176-activate-confirm")
         val correction = slot.copy(application = application.copy(correcting = true))
-        home("177-correct-request", pending.copy(receipt = null, accounts = listOf(AccountChoice(me.account, null, correction))))
+        home("177-correct-request", pending.copy(receipts = emptyMap(), accounts = listOf(AccountChoice(me.account, null, correction))))
         focusField(R.string.nickname)
         input(R.string.nickname, "海风")
         aboveKeyboard(R.string.confirm_nickname)
@@ -745,27 +756,15 @@ class VisualReviewTest {
         input(R.string.nickname, "晴".repeat(81))
         capture("180-create")
         input(R.string.nickname, "晴云")
-        focusField(R.string.backup_password)
-        input(R.string.backup_password, "short")
-        aboveKeyboard(R.string.make_backup)
-        capture("181-short-passphrase")
-        input(R.string.backup_password, "chirp visual example")
-        focusField(R.string.repeat_password)
-        input(R.string.repeat_password, "different")
-        aboveKeyboard(R.string.make_backup)
-        capture("182-mismatch")
-        input(R.string.repeat_password, "chirp visual example")
         aboveKeyboard(R.string.make_backup)
         capture("183-create-ready")
-        val draft = SetupState(me, application, exported = true, checked = false, replacing = null)
+        val draft = SetupState(me, application, keyFile = keyFile, passwordFile = passFile, checked = false,
+            needsManualReadBack = true)
         compose.runOnIdle { scene = connectedSetup(true, draft) }
-        focusField(R.string.backup_password)
-        input(R.string.backup_password, "chirp visual example")
-        aboveKeyboard(R.string.check_file)
         capture("184-backup-exported")
         back()
         capture("185-discard-backup")
-        show("186-backup-recovered", connectedSetup(false, draft.copy(request = application.copy(name = null), checked = true)))
+        show("186-backup-recovered", connectedSetup(false, SetupState(me, application.copy(name = null), checked = true)))
         back()
         capture("187-discard-recovery")
         val attempt = PairingAttempt(me.account, devices[1].id)
@@ -961,9 +960,6 @@ class VisualReviewTest {
             capture(choose)
         }
         scan("221-virtual-camera", "222-scanner-source", R.string.scan_site)
-        friends()
-        icon(R.string.add_friend)
-        scan("468-friend-camera", "469-friend-import", R.string.scan_friend)
         compose.runOnIdle { scene = { Devices(activity, active.copy(devices = devices.take(2)), it) {} } }
         scan("470-device-camera", "471-device-import", R.string.scan_device)
     }
@@ -978,6 +974,7 @@ class VisualReviewTest {
         frameAction(R.string.reset_name)
         capture("224-revoked-device")
         compose.onNodeWithText(label(R.string.ban_device)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.ban_account)).assertIsDisplayed()
         val rows = devices.map { if (it.account == other.account) it.copy(banned = true) else it }
         manage(AdminPage.Members, admin.copy(adminData = adminData.copy(devices = rows)))
         compose.onNodeWithText(label(R.string.own_account), substring = true).assertIsDisplayed()
@@ -1171,6 +1168,81 @@ class VisualReviewTest {
         capture("291-chat-latest")
     }
 
+    @Test fun securityTasksAndOriginalAudience() {
+        val (state, sample) = previewCall()
+        val guest = sample.verificationTargets.last()
+        val invite = Invitation("6a".repeat(32), guest.peer.account, guest.peer.id, guest.peer.fingerprint, guest.incoming)
+        val account = checkNotNull(state.signed)
+        val invited = state.copy(signed = account.copy(lobby = account.lobby.copy(invitations = listOf(invite))))
+        room("623-invited", sample, state = invited)
+        tap(R.string.security_details)
+        compose.onNodeWithText(label(R.string.sas_accept)).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.sas_again)).assertDoesNotExist()
+        capture("624-invited-first")
+        tap(activity.getString(R.string.security_completed, 1))
+        scroll(R.string.sas_again).assertIsEnabled()
+        capture("625-verified-expanded")
+        scroll(R.string.security_others).performClick()
+        scroll(R.string.pair_incomplete)
+        capture("626-read-only-pairs")
+        room("627-live-member", sample, state = state)
+        tap("阿青")
+        scroll(R.string.sas_again).assertIsEnabled()
+        capture("628-same-device")
+        val received = sample.chat.messages.first()
+        room("629-authored-message", sample.copy(chat = ChatState(listOf(received)), files = FilePanel()), true, state)
+        icon(R.string.message_details)
+        capture("630-original-folded")
+        scroll(R.string.sas_again).assertIsEnabled()
+        tap(activity.getString(R.string.message_recipients, received.scope.recipients.size))
+        capture("631-original-recipients")
+    }
+
+    @Test fun roomRiskAndVerificationStayAboveTheKeyboard() {
+        val (session, sample) = previewCall(longName = true)
+        val live = sample.copy(micOn = true, micRequested = true, files = FilePanel(), listening = false)
+        var stage by mutableStateOf(live)
+        var state by mutableStateOf(session.previewComparison(live))
+        var chat by mutableStateOf(false)
+        compose.runOnIdle {
+            scene = { model ->
+                RoomScreen(activity, state, stage, model, chat, { chat = it == Page.Chat }, {},
+                    editComparison = { shown, note, hide ->
+                        state = state.copy(comparison = shown.copy(note = note, minimized = hide))
+                    })
+            }
+        }
+        capture("616-sas-long-name")
+        for (digits in listOf("0 0 4 2", "0 9 0 0", "0 0 0 7"))
+            compose.onNodeWithContentDescription(digits, substring = true).performScrollTo().assertIsDisplayed()
+        focusField(R.string.private_label)
+        fun checkRisk() {
+            aboveKeyboard(R.string.security_limited)
+            aboveKeyboard(label(R.string.mute), hasContentDescription(label(R.string.mute)))
+            aboveKeyboard(R.string.mic_still_on)
+        }
+        checkRisk()
+        aboveKeyboard(R.string.minimize_verification)
+        aboveKeyboard(label(R.string.private_label), hasSetTextAction())
+        capture("617-sas-note-ime")
+        tap(R.string.minimize_verification)
+        capture("618-sas-minimized")
+        icon(R.string.room_chat)
+        compose.onNode(hasSetTextAction()).performClick()
+        checkRisk()
+        aboveKeyboard(label(R.string.send), hasContentDescription(label(R.string.send)))
+        aboveKeyboard(R.string.sas_resume)
+        capture("619-chat-risk-ime")
+        compose.runOnIdle { stage = live.copy(security = RoomSecurity.Pending.copy(rosterChanged = true)) }
+        aboveKeyboard(R.string.security_changed)
+        capture("620-chat-members-changed")
+        tap(R.string.sas_resume)
+        compose.onNodeWithContentDescription("0 0 4 2", substring = true).assertIsDisplayed()
+        capture("621-sas-resumed")
+        tap(R.string.security_changed)
+        capture("622-pending-progress")
+    }
+
     @Test fun chatKeyboard() {
         fun edit() {
             compose.onNode(hasSetTextAction()).performClick()
@@ -1216,7 +1288,7 @@ class VisualReviewTest {
         compose.runOnIdle {
             scene = { model ->
                 val empty = sample.copy(chat = sample.chat.copy(messages = emptyList(), unread = 0))
-                ChatPanel(inRoom, empty, model, {})
+                RoomScreen(activity, inRoom, empty, model, true, {}, {})
             }
         }
         dismissByDrag(empty = true)
@@ -1256,11 +1328,14 @@ class VisualReviewTest {
     @Test fun transferStates() {
         val base = checkNotNull(call.files.upload)
         val sample = call.copy(files = FilePanel(), chat = ChatState())
-        fun row(index: Int, name: String, phase: TransferPhase, outgoing: Boolean = false) =
-            TransferState(base.info.copy(id = index.toString(16).padStart(32, '0'), name = name), outgoing, phase)
+        fun row(index: Int, name: String, phase: TransferPhase, outgoing: Boolean = false): TransferState {
+            val scope = if (outgoing) outgoingScope else incomingScope
+            return TransferState(base.info.copy(id = index.toString(16).padStart(32, '0'), name = name,
+                sender = scope.author.entry), scope, phase)
+        }
         fun panel(name: String, vararg rows: TransferState, policy: AttachmentPolicy = AttachmentPolicy.Normal) {
             val value = sample.copy(files = FilePanel(rows.reversed().associateBy { it.info.id }, policy = policy))
-            show(name) { TransferList(value, it.calls, {}, {}, {}) }
+            show(name) { TransferList(value, it.calls, {}, {}, {}) { _, _ -> } }
         }
         room("298-empty-transfers", sample, true)
         icon(R.string.transfers)
@@ -1291,7 +1366,7 @@ class VisualReviewTest {
         room("308-slow-transfer", call.copy(files = call.files.copy(policy = AttachmentPolicy.Constrained)), true)
         icon(R.string.transfers)
         capture("309-slow-panel")
-        val selection = AttachmentSelection(java.util.UUID.randomUUID(), base.info.audience)
+        val selection = AttachmentSelection(java.util.UUID.randomUUID(), base.info.audience, base.info.sender)
         val track = SelectedDocument(Uri.parse("content://example.org/track"), "新年音乐会.wav", 4_321_000, "audio/wav")
         val review = sample.copy(selecting = selection, selectedFiles = listOf(track.uri))
         fun checkFile(name: String, value: CallState) {
@@ -1306,50 +1381,21 @@ class VisualReviewTest {
     }
 
     @Test fun friendActions() {
-        friends(inbox)
-        icon(R.string.my_friend_qr)
-        compose.waitUntil(5000) { compose.onAllNodesWithText(label(R.string.save_qr)).fetchSemanticsNodes().isNotEmpty() }
-        capture("315-qr-inbox")
-        tap(activity.getString(R.string.invitation_count, 1))
-        compose.onNodeWithText(label(R.string.my_friend_qr)).assertDoesNotExist()
-        capture("316-qr-back-to-invitations")
         friends()
         tap("阿青")
         tap(R.string.edit_note)
-        compose.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).assertIsFocused()
+        focusField(R.string.private_label)
         input(R.string.private_label, "阿青 · 吉他手")
         aboveKeyboard(R.string.save)
         capture("317-rename-keyboard")
         tap(R.string.cancel)
         tap(R.string.edit_note)
         capture("318-rename-reset")
-        friends()
-        input(R.string.find_friend, "Cirrus")
-        capture("319-friend-by-name")
-        input(R.string.find_friend, "zzzzz")
-        capture("320-friend-no-match")
-        icon(R.string.clear_search)
-        icon(R.string.add_friend)
-        assertPairedScanButtons()
-        focusField(R.string.search_member)
-        input(R.string.search_member, "not-a-member")
-        aboveKeyboard(R.string.no_match)
-        capture("580-directory-no-result")
-        input(R.string.search_member, "听雨")
-        val match = hasText("听雨") and hasAnyAncestor(isDialog()) and hasClickAction() and !hasSetTextAction()
-        aboveKeyboard("听雨", match)
-        capture("321-search-directory")
-        compose.onNode(match).assertIsDisplayed().performClick()
-        capture("322-invite-member")
-        val profiles = user.profiles + (guest.account to Profile(guest.account, "云".repeat(22), 1, null))
-        val comparison = Comparison("ca".repeat(32), ComparisonKind.Friend, deadline(),
-            step = ComparisonStep.Compare, peer = guest, code = "0682-0059-0712")
-        home("323-long-nickname", active.copy(comparison = comparison, signed = user.copy(profiles = profiles)))
-        scroll(R.string.use_nickname).performClick()
-        capture("324-review-long-nickname")
-        input(R.string.private_label, "听雨")
-        scroll(R.string.numbers_match).performClick()
-        capture("325-verified-note")
+        input(R.string.private_label, "云".repeat(80))
+        capture("319-long-account-note")
+        input(R.string.private_label, "云".repeat(81))
+        compose.onNodeWithText(label(R.string.save)).assertIsNotEnabled()
+        capture("320-invalid-account-note")
     }
 
     @Test fun accountContinuations() {
@@ -1361,7 +1407,7 @@ class VisualReviewTest {
         scroll(R.string.reviewed).performClick()
         capture("329-reviewed-previous")
         val blocked = pending.copy(accounts = pending.accounts + saved.accounts.last(), selected = other.account,
-            receipt = null, failure = ClientFailure("ACTIVATION_REQUIRED"), pendingApplication = slot)
+            receipts = emptyMap(), failure = ClientFailure("ACTIVATION_REQUIRED"), pendingApplication = slot)
         home("330-pending-account", blocked)
         home("331-review-pending-id", blocked.copy(selected = me.account, failure = null, pendingApplication = null))
         val comparison = Comparison("fe".repeat(32), ComparisonKind.Request, deadline(),
@@ -1406,7 +1452,6 @@ class VisualReviewTest {
         }
         home("340-muted-while-rekeying", inRoom, mic.copy(micOn = false, phase = CallPhase.Securing, audience = null))
         home("341-held-during-call", inRoom, mic.interrupted())
-        room("342-muted-invitation", awaiting.copy(mutedRequests = setOf(request.id)), state = inbox)
     }
 
     @Test fun artworkAndKeyStates() {
@@ -1416,7 +1461,7 @@ class VisualReviewTest {
         home("343-long-room", directory)
         tap(title)
         capture("344-long-room-details")
-        scroll(R.string.join_muted)
+        scroll(R.string.join_room)
         capture("345-long-room-join")
         room("346-long-call", call.copy(room = large), state = directory)
         icon(R.string.room_details)
@@ -1425,29 +1470,29 @@ class VisualReviewTest {
         icon(R.string.room_details)
         capture("349-key-unavailable")
         val own = request.copy(applicant = call.members[0].person.copy(admitted = false, alias = null),
-            pairs = listOf(WaitingPair(call.members[1].person, TrustResult.missing, TrustResult.trusted)))
-        room("350-checking-devices", CallState(lobbyRoom, CallPhase.Securing, call.entryID, waiting = listOf(own),
-            targets = listOf(target.copy(peer = other, peerEntry = call.members[1].person.entry))))
+            pairs = listOf(WaitingPair(call.members[1].person, null, TrustResult.eligible)))
+        room("350-checking-devices", CallState(lobbyRoom, CallPhase.Securing, call.entryID, waiting = listOf(own)))
         icon(R.string.room_details)
         capture("351-key-pending")
         room("352-before-audio", CallState(lobbyRoom, CallPhase.Joining, call.entryID))
         icon(R.string.room_details)
         capture("353-key-establishing")
         val admission = Admission(lobbyRoom.id, requireNotNull(call.entryID))
-        val changed = RoomSwitch(admission, studio.copy(name = "录音棚"), "")
+        val changed = RoomSwitch(admission, studio.copy(name = "录音棚"))
         home("354-updated-room", active.copy(switching = changed), call)
     }
 
     @Test fun applicationAndOperationFeedback() {
         val stored = pending.copy(accounts = pending.accounts + saved.accounts.last(), selected = other.account,
-            receipt = null, failure = ClientFailure("STAGED_NOT_SELECTED"), pendingApplication = slot)
+            receipts = emptyMap(), failure = ClientFailure("STAGED_NOT_SELECTED"), pendingApplication = slot)
         home("355-stored-application", stored)
+        val recoverSlot = slot.copy(application = application.copy(name = null), device = devices[1].id,
+            fingerprint = devices[1].fingerprint)
+        val recoverKey = checkNotNull(ReceiptKey.forSlot(site, recoverSlot))
         home("356-stored-account", stored.copy(selected = me.account, failure = null,
-            pendingApplication = null, receipt = receipt.copy(state = "approved", kind = "recover",
-                fingerprint = devices[1].fingerprint),
-            accounts = listOf(AccountChoice(me.account, saved.choice?.active,
-                slot.copy(application = application.copy(name = null), device = devices[1].id,
-                    fingerprint = devices[1].fingerprint))) + saved.accounts.last()))
+            pendingApplication = null, receipts = mapOf(recoverKey to receipt.copy(state = "approved", kind = "recover",
+                fingerprint = devices[1].fingerprint)),
+            accounts = listOf(AccountChoice(me.account, saved.choice?.active, recoverSlot)) + saved.accounts.last()))
         home("357-check-admin-change", admin.copy(failure = ClientFailure("RESTORED_CHANGE_UNKNOWN")))
         home("358-return-admin", admin.copy(notice = Success.LoginRestored))
     }
@@ -1472,7 +1517,10 @@ class VisualReviewTest {
         home("363-clearing", active.copy(busy = Operation.ClearingFiles))
         home("364-before-cover", active)
         val cover = compose.runOnIdle {
-            TaskPreview(activity.window.decorView, activity::setRecentsScreenshotEnabled).apply { checkingOnWake(true) }
+            TaskPreview(activity.window.decorView, activity::setRecentsScreenshotEnabled).apply {
+                setDark(theme == "dark")
+                checkingOnWake(true)
+            }
         }
         try {
             capture("365-task-cover")
@@ -1487,11 +1535,11 @@ class VisualReviewTest {
     @Test fun feedbackAndInterruptedAudio() {
         val mic = call.copy(files = FilePanel(), micRequested = true, micOn = true)
         home("367-feedback-in-directory", active.copy(notice = Success.Updated), mic)
-        home("368-feedback-in-call", active.copy(openedEntry = mic.entryID, notice = Success.FriendSaved), mic)
+        home("368-feedback-in-call", active.copy(openedEntry = mic.entryID, notice = Success.Forgotten), mic)
         icon(R.string.room_chat)
         capture("369-feedback-in-chat")
         val newest = compose.onNodeWithText(mic.chat.messages.last().text).assertIsDisplayed().fetchSemanticsNode()
-        val feedback = compose.onNodeWithText(label(R.string.saved_friend)).assertIsDisplayed().fetchSemanticsNode()
+        val feedback = compose.onNodeWithText(label(R.string.forgotten_devices)).assertIsDisplayed().fetchSemanticsNode()
         check(newest.boundsInWindow.bottom < feedback.boundsInWindow.top)
         val paused = mic.copy(listening = false).interrupted()
         room("370-held-paused", paused)
@@ -1602,12 +1650,12 @@ class VisualReviewTest {
         val seat = studio.copy(passwordRequired = false, waiting = 1, hasPlace = true)
         home("400-capacity", active.copy(signed = user.copy(lobby = lobby.copy(rooms = listOf(full, seat)))))
         tap(full.name)
-        compose.onNodeWithText(label(R.string.join_muted)).assertIsNotEnabled()
+        compose.onNodeWithText(label(R.string.join_room)).assertIsNotEnabled()
         compose.onNodeWithText(label(R.string.room_full_help)).assertIsDisplayed()
         capture("401-full")
         back()
         tap(seat.name)
-        compose.onNodeWithText(label(R.string.join_muted)).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.join_room)).assertIsEnabled()
         capture("402-reserved")
         home("403-new-admin", admin.copy(signed = user.copy(admin = true, lobby = lobby.copy(rooms = emptyList())),
             adminData = adminData.copy(rooms = emptyList())))
@@ -1618,16 +1666,16 @@ class VisualReviewTest {
         capture("405-switch-prompt")
         focusField(R.string.room_password)
         input(R.string.room_password, "demo")
-        compose.onNodeWithText(label(R.string.switch_room)).assertIsNotEnabled()
-        aboveKeyboard(R.string.switch_room)
+        compose.onNodeWithText(label(R.string.join_room)).assertIsNotEnabled()
+        aboveKeyboard(R.string.join_room)
         capture("406-invalid-password")
         input(R.string.room_password, "demo-room")
         icon(R.string.password_show)
         compose.onNodeWithContentDescription(label(R.string.password_hide)).assertIsDisplayed()
         capture("407-visible-password")
         icon(R.string.password_hide)
-        compose.onNodeWithText(label(R.string.switch_room)).assertIsEnabled()
-        aboveKeyboard(R.string.switch_room)
+        compose.onNodeWithText(label(R.string.join_room)).assertIsEnabled()
+        aboveKeyboard(R.string.join_room)
         capture("408-ready-to-switch")
         val pending = CallState(lobbyRoom, CallPhase.Joining, call.entryID)
         home("409-joining-elsewhere", active, pending)
@@ -1636,38 +1684,23 @@ class VisualReviewTest {
     }
 
     @Test fun waitingActions() {
-        val compare = Comparison("aa".repeat(32), ComparisonKind.Room, deadline(), target.target, target)
-        fun sheet(name: String, state: MainState, value: CallState = awaiting) = show(name) {
-            WaitingSheet(state, value, it, {}) {}
-        }
-        sheet("411-waiting-invite", active.copy(comparison = compare))
-        sheet("412-waiting-accepted", active.copy(comparison = compare.copy(target = target.target.copy(invitation = invitation.id))))
-        val codes = compare.copy(step = ComparisonStep.Compare, code = "0682-0059-0712", peer = guest)
-        sheet("413-resume-check", active.copy(comparison = codes))
-        sheet("414-both-confirm", active.copy(comparison = codes.copy(step = ComparisonStep.Confirming)))
-        sheet("415-enable-sound", inbox, awaiting.copy(mutedRequests = setOf(request.id)))
+        val ownEntry = call.members.first().person.copy(admitted = false, alias = null)
+        val pending = request.copy(applicant = ownEntry, pairs = listOf(WaitingPair(call.members[1].person, null, null)))
+        val stage = CallState(lobbyRoom, CallPhase.Securing, call.entryID, waiting = listOf(pending))
+        room("411-checking-authorization", stage)
         compose.onNodeWithText(label(R.string.place_expiry)).assertIsDisplayed()
-        val timedOut = awaiting.copy(waiting = listOf(request.copy(expires = 0)))
-        sheet("582-expired-place", inbox, timedOut)
+        room("582-expired-place", stage.copy(waiting = listOf(pending.copy(expires = 0))))
         compose.onNodeWithText(label(R.string.place_elapsed)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.place_expiry)).assertDoesNotExist()
-        compose.onNodeWithText(label(R.string.accept)).assertIsNotEnabled()
-        val done = request.copy(pairs = request.pairs.map { it.copy(memberResult = TrustResult.trusted) })
-        val waitingForPeers = awaiting.copy(waiting = listOf(done), targets = emptyList())
-        room("598-waiting-for-peers", waitingForPeers)
-        compose.onNodeWithText(label(R.string.waiting_for_others), substring = true).assertIsDisplayed()
-        sheet("416-others", active, waitingForPeers)
-        val checking = request.copy(status = WaitingStatus.checking, pairs = request.pairs.map {
-            it.copy(memberResult = TrustResult.unavailable, waitingResult = null)
-        })
-        sheet("417-authorization", active, awaiting.copy(waiting = listOf(checking), targets = emptyList()))
+        val checking = pending.copy(pairs = pending.pairs.map { it.copy(memberResult = TrustResult.unavailable) })
+        room("417-authorization", stage.copy(waiting = listOf(checking)))
         val kick = AdminAction.Kick(lobbyRoom.id, applicant.entry, RoomPerson(applicant.entry, applicant.account, "听雨"),
             AdminAction.Kick.WaitingTarget(requireNotNull(call.entryID), applicant.device))
         val intent = Administration.Intent(kick, byteArrayOf(), "ce".repeat(32), deadline())
         home("418-kick-waiting", admin.copy(intent = intent), awaiting)
-        compose.onNode(hasText(label(R.string.kick)) and hasClickAction()).assertIsEnabled()
+        compose.onNode(hasText(label(R.string.remove_waiting)) and hasClickAction()).assertIsEnabled()
         home("419-expired-waiter", admin.copy(intent = intent), call)
-        compose.onNode(hasText(label(R.string.kick)) and hasClickAction()).assertIsNotEnabled()
+        compose.onNode(hasText(label(R.string.remove_waiting)) and hasClickAction()).assertIsNotEnabled()
         val listing = request.copy(applicant = call.members[0].person.copy(admitted = false, alias = null),
             status = WaitingStatus.checking, pairs = emptyList())
         val own = CallState(lobbyRoom, CallPhase.Securing, call.entryID, waiting = listOf(listing))
@@ -1676,7 +1709,7 @@ class VisualReviewTest {
         room("421-waiting-trust", own.copy(waiting = listOf(listing.copy(pairs = pairs))))
         room("422-preparing-again", own.copy(retrying = listing.id, waiting = listOf(listing.copy(
             status = WaitingStatus.preparing, pairs = listOf(WaitingPair(call.members[1].person,
-                TrustResult.trusted, TrustResult.trusted))))))
+                TrustResult.eligible, TrustResult.eligible))))))
     }
 
     @Test fun accountAndProgressDialogs() {
@@ -1711,24 +1744,18 @@ class VisualReviewTest {
         home("440-confirming", admin.copy(busy = Operation.Confirming))
     }
 
-    @Test fun friendListsAndConflicts() {
+    @Test fun friendListsAndStorage() {
         friends(active.copy(signed = user.copy(allowed = user.allowed - other.id)))
         tap("阿青")
         capture("441-trust-expired")
-        val extra = (1..25).map { i -> Profile((i + 16).toString(16).repeat(32), "合唱团 · " + i.toString().padStart(2, '0'), 1, null) }
-        friends(active.copy(signed = user.copy(profiles = user.profiles + extra.associateBy { it.id })))
-        icon(R.string.add_friend)
-        frameAction(R.string.more_results)
-        capture("442-more-friends")
-        tap(R.string.more_results)
-        compose.onAllNodesWithText(extra.last().name).onLast().performScrollTo()
-        capture("443-last-friend")
-        val check = VerificationRequest(PeerTarget(guest.account))
-        home("444-no-match", active.copy(conflict = InvitationConflict(check, emptyList())))
-        val another = invitation.copy(id = "f5".repeat(32), device = devices[1].id, fingerprint = devices[1].fingerprint)
-        val many = listOf(invitation, another)
-        home("445-several-matches", active.copy(signed = user.copy(lobby = lobby.copy(invitations = many)),
-            conflict = InvitationConflict(check, many)))
+        val second = other.copy(id = guest.id, fingerprint = guest.fingerprint)
+        val rows = listOf(Friend(other, "Cloud", "android"), Friend(second, "Cloud", "windows"))
+        friends(active.copy(signed = user.copy(friends = FriendList(1, rows))))
+        tap("Cloud")
+        capture("442-two-devices")
+        show("443-nothing-to-forget") {
+            ManageSeen(active, TrustUsage(user.friends.version, TRUST_LIMIT, emptyList()), it::previewForget, it::forgetSeen) {}
+        }
         compose.runOnIdle { scene = { ChirpApp(activity, active, awaiting, it) } }
         tap(R.string.friends_tab)
         capture("446-pending-in-room")
@@ -1758,7 +1785,7 @@ class VisualReviewTest {
         tap("阿青")
         capture("450-paused-volume")
         val waiting = call.members.toMutableList()
-        waiting[1] = waiting[1].copy(author = null, audio = null)
+        waiting[1] = waiting[1].copy(author = RoomAuthor.unavailable(waiting[1].person), audio = null)
         room("451-identity-unknown", call.copy(members = waiting, speaking = emptySet(),
             phase = CallPhase.Securing, audience = null))
         tap(R.string.confirming_room_identity)
@@ -1792,7 +1819,7 @@ class VisualReviewTest {
         checkTrack(track.copy(quality = "LOST"), R.string.track_network_lost, "586-track-lost")
         checkTrack(track.copy(subscribed = false, playable = false), R.string.track_unsubscribed, "587-track-unsubscribed")
         checkTrack(track.copy(playable = false), R.string.track_not_playable, "588-track-not-ready")
-        checkTrack(track.copy(decryptionFailure = VoiceFailure.DecryptionFailed),
+        checkTrack(track.copy(decryptionFailed = true),
             R.string.track_decrypt_failed, "589-track-not-verified")
         checkTrack(track, R.string.track_waiting, "590-track-waiting")
         checkTrack(track.copy(muted = true), R.string.microphone_off, "591-track-muted")
@@ -1919,7 +1946,8 @@ class VisualReviewTest {
             check(contract is ActivityResultContracts.OpenDocument)
             Uri.parse("content://example.org/Chirp.chirpkey")
         }
-        val draft = SetupState(me, application, exported = true, checked = false, replacing = null)
+        val draft = SetupState(me, application, keyFile = keyFile, passwordFile = passFile, checked = false,
+            needsManualReadBack = true)
         fun open(register: Boolean) = compose.runOnIdle {
             scene = { model ->
                 CompositionLocalProvider(LocalActivityResultRegistryOwner provides source) {
@@ -1937,15 +1965,15 @@ class VisualReviewTest {
         capture("473-read-recovery")
         open(true)
         tap(R.string.choose_file)
-        input(R.string.backup_password, "chirp visual example")
-        compose.onNode(hasText(label(R.string.backup_password)) and hasSetTextAction()).performImeAction()
+        tap(R.string.enter_saved_password_instead)
+        input(R.string.backup_password, "ABCDEFGHJKLMNPQRSTUV")
         scroll(R.string.check_file).assertIsEnabled().assertIsDisplayed()
         capture("474-read-again")
-        compose.runOnIdle { scene = connectedSetup(true, draft.copy(exported = false)) }
+        compose.runOnIdle { scene = connectedSetup(true, SetupState(me, application)) }
         back()
         capture("475-discard-unsaved")
         val correction = slot.copy(application = application.copy(correcting = true))
-        val state = pending.copy(receipt = null, accounts = listOf(AccountChoice(me.account, null, correction)))
+        val state = pending.copy(receipts = emptyMap(), accounts = listOf(AccountChoice(me.account, null, correction)))
         compose.runOnIdle { scene = { ChirpApp(activity, state, CallState(), it) } }
         input(R.string.nickname, "海".repeat(81))
         compose.onNode(hasText(label(R.string.nickname)) and hasSetTextAction()).performImeAction()
@@ -1989,15 +2017,16 @@ class VisualReviewTest {
 
     @Test fun checkingPendingIdentities() {
         compose.runOnIdle { scene = { ChirpApp(activity, pending, CallState(), it) } }
-        scroll(R.string.check_and_sign_in).performClick()
-        compose.onNodeWithText(label(R.string.check_activation_effect)).assertIsDisplayed()
+        scroll(R.string.check_status).assertIsDisplayed()
         capture("484-check-register")
-        val old = IdentitySlot(me.account, devices[1].id, devices[1].fingerprint, null, false)
+        val old = IdentitySlot(me.account, devices[1].id, devices[1].fingerprint, null, false, name = "小云")
         val recovery = slot.copy(application = application.copy(name = null))
+        val recKey = checkNotNull(ReceiptKey.forSlot(site, recovery))
         val choice = AccountChoice(me.account, old, recovery)
-        val both = pending.copy(receipt = null, accounts = listOf(choice))
+        val both = pending.copy(receipts = mapOf(recKey to receipt.copy(kind = "recover", state = "approved")),
+            accounts = listOf(choice))
         home("485-recovery-check", both)
-        scroll(R.string.check_and_sign_in).performClick()
+        scroll(R.string.unlock_sign_in).performClick()
         compose.onNodeWithText(label(R.string.active_identity_notice)).assertIsDisplayed()
         capture("486-recovery-choice")
         tap(R.string.cancel)
@@ -2010,7 +2039,7 @@ class VisualReviewTest {
         compose.onNodeWithText(label(R.string.check_pairing)).assertDoesNotExist()
         show("489-pair-reread") { NewDevice(unreadable, it) {} }
         compose.onNodeWithText(label(R.string.reread_accounts)).assertIsDisplayed()
-        val draft = SetupState(me, application, exported = true, checked = true, replacing = null)
+        val draft = SetupState(me, application, keyFile = keyFile, passwordFile = passFile, checked = true)
         show("490-setup-reread") { Setup(activity, true, unreadable.copy(setup = draft), it) {} }
         val promoted = recovery.copy(pending = false)
         home("491-identity-saved", both.copy(accounts = listOf(AccountChoice(me.account, promoted, null)), promoted = promoted))
@@ -2056,56 +2085,6 @@ class VisualReviewTest {
         compose.onAllNodesWithText(label(R.string.audio_unknown)).onFirst().assertExists()
     }
 
-    @Test fun friendsWhileWaitingAndAfterABadCode() {
-        val session = Comparison("b1".repeat(32), ComparisonKind.Room, deadline(), target.target, target)
-        var current by mutableStateOf(active.copy(comparison = session))
-        var status by mutableStateOf(awaiting)
-        compose.runOnIdle { scene = { ChirpApp(activity, current, status, it) } }
-        tap(R.string.minimize_verification)
-        tap(R.string.friends_tab)
-        compose.onNodeWithText(label(R.string.invitation_sent)).assertIsDisplayed()
-        capture("501-ongoing-verification")
-        compose.runOnIdle { current = active.copy(comparison = session.copy(target = PeerTarget.from(invitation))) }
-        compose.onNodeWithText(label(R.string.invitation_accepted)).assertIsDisplayed()
-        capture("502-ongoing-accepted")
-        val compare = session.copy(step = ComparisonStep.Compare, peer = guest, code = "0682-0059-0712")
-        compose.runOnIdle { current = active.copy(comparison = compare) }
-        capture("503-ongoing-ready")
-        tap(R.string.continue_verification)
-        capture("504-return-to-check")
-        tap(R.string.minimize_verification)
-        compose.runOnIdle { current = active.copy(busy = Operation.Confirming,
-            comparison = compare.copy(step = ComparisonStep.Confirming)) }
-        capture("505-ongoing-confirm")
-        compose.runOnIdle {
-            status = awaiting.copy(waiting = listOf(request.copy(expires = 0)))
-            current = active.copy(comparison = compare)
-        }
-        compose.onNodeWithText(label(R.string.continue_verification)).assertIsNotEnabled()
-        compose.onNodeWithText(label(R.string.verification_ready)).assertDoesNotExist()
-        compose.onNodeWithText(label(R.string.verification_ended)).assertIsDisplayed()
-        capture("506-ongoing-expired")
-        compose.runOnIdle {
-            current = active
-            status = CallState()
-        }
-        icon(R.string.add_friend)
-        val raw = "chirp://unrelated"
-        focusField(R.string.paste_friend)
-        input(R.string.paste_friend, "chirp://example/" + "sample".repeat(36))
-        aboveKeyboard(R.string.start_comparison)
-        capture("581-long-friend-code")
-        input(R.string.paste_friend, raw)
-        aboveKeyboard(R.string.start_comparison)
-        compose.onNodeWithText(label(R.string.start_comparison)).performClick()
-        compose.runOnIdle { current = active.copy(failure = ClientFailure("INVALID_FRIEND_CODE")) }
-        capture("507-other-code")
-        compose.runOnIdle { current = active }
-        compose.onNode(hasSetTextAction() and hasText(label(R.string.paste_friend))).assertTextContains(raw)
-        scroll(R.string.start_comparison)
-        capture("508-correct-friend-code")
-    }
-
     @Test fun attachmentsWhenUpdatingKeys() {
         val change = awaiting.copy(phase = CallPhase.Securing, files = FilePanel(), chat = ChatState(draft = "录音整理好了"))
         room("509-rekey-chat", change, true)
@@ -2113,10 +2092,10 @@ class VisualReviewTest {
         compose.onNodeWithText(label(R.string.pick_photos)).assertIsEnabled()
         capture("510-rekey-select")
         val original = checkNotNull(call.files.upload).info
-        val selection = AttachmentSelection(java.util.UUID.randomUUID(), original.audience)
+        val selection = AttachmentSelection(java.util.UUID.randomUUID(), original.audience, original.sender)
         val track = SelectedDocument(Uri.parse("content://example.org/track"), "周末录音.wav", 4_321_000, "audio/wav")
         val review = change.copy(selecting = selection, selectedFiles = listOf(track.uri))
-        val comparing = active.copy(comparison = Comparison("cb".repeat(32), ComparisonKind.Room, deadline(), target.target, target))
+        val comparing = active.copy(comparison = Comparison("cb".repeat(32), ComparisonKind.Authorize, deadline()))
         fun file(name: String, value: CallState) = show(name) {
             FileReview(value, selection, Result.success(listOf(track)), comparing.canUseChat(value, obscured = false), {}, {})
         }
@@ -2125,11 +2104,11 @@ class VisualReviewTest {
         file("512-minimized-review", review.copy(phase = CallPhase.Connected))
         compose.onNodeWithText(label(R.string.send)).assertIsEnabled()
         val picture = original.copy(id = "55".repeat(16), name = "海浪.jpg", mime = "image/jpeg", sender = call.members[1].person.entry)
-        val download = TransferState(picture, false, TransferPhase.Waiting, remote = FileState.completed)
+        val download = TransferState(picture, incomingScope, TransferPhase.Waiting, remote = FileState.completed)
         val paused = download.copy(info = picture.copy(id = "76".repeat(16), name = "曲谱.jpg"), phase = TransferPhase.Paused)
-        val upload = TransferState(original, true, TransferPhase.Retryable, cached = true)
+        val upload = TransferState(original, outgoingScope, TransferPhase.Retryable, cached = true)
         val panel = FilePanel(listOf(upload, paused, download).associateBy { it.info.id }, policy = AttachmentPolicy.Paused)
-        show("513-rekey-queue") { TransferList(change.copy(files = panel), it.calls, {}, {}, {}) }
+        show("513-rekey-queue") { TransferList(change.copy(files = panel), it.calls, {}, {}, {}) { _, _ -> } }
         for (id in listOf(R.string.resume_download, R.string.retry_upload, R.string.save_after_download, R.string.preview_after_download))
             compose.onNodeWithText(label(id)).assertIsEnabled()
     }
@@ -2164,8 +2143,8 @@ class VisualReviewTest {
         compose.runOnIdle { check(closed) }
     }
 
-    @Test fun savingAndImportingVerificationCodes() = fixtureFile(".png") { document, uri ->
-        val payload = me.code(site)
+    @Test fun savingAndImportingPairingCodes() = fixtureFile(".png") { document, uri ->
+        val payload = site.pairingCode(me.id.unhex(), me.fingerprint.unhex(48))
         var source = uri
         var fail = false
         val registry = TestDocumentPicker { contract ->
@@ -2181,14 +2160,12 @@ class VisualReviewTest {
                 CompositionLocalProvider(LocalActivityResultRegistryOwner provides registry) { body(model) }
             }
         }
-        screen { ChirpApp(activity, active, CallState(), it) }
-        tap(R.string.friends_tab)
-        icon(R.string.my_friend_qr)
+        val request = Comparison("ff".repeat(32), ComparisonKind.Request, deadline(), qr = payload)
+        screen { ChirpApp(activity, connected.copy(comparison = request), CallState(), it) }
         wait(R.string.save_qr)
         tap(R.string.save_qr)
-        wait(R.string.friend_qr_saved)
+        wait(R.string.pair_qr_saved)
         capture("517-code-saved")
-        val friendPng = document.readBytes()
         val png = checkNotNull(BitmapFactory.decodeFile(document.path))
         val pixels = IntArray(png.width * png.height)
         try {
@@ -2201,25 +2178,13 @@ class VisualReviewTest {
         fail = true
         tap(R.string.save_qr)
         wait(R.string.qr_save_failed)
-        compose.onNodeWithText(label(R.string.friend_qr_saved)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.pair_qr_saved)).assertDoesNotExist()
         capture("518-save-qr-failed")
         fail = false
-        val request = Comparison("ff".repeat(32), ComparisonKind.Request, deadline(), qr = "chirp://pair?v=6&example=1")
-        screen { ChirpApp(activity, connected.copy(comparison = request), CallState(), it) }
-        wait(R.string.save_qr)
-        tap(R.string.save_qr)
-        wait(R.string.pair_qr_saved)
-        compose.onNodeWithText(label(R.string.friend_qr_saved)).assertDoesNotExist()
-        capture("524-pair-code-saved")
-        // Import the original friend code, never the device code from the other flow.
-        document.writeBytes(friendPng)
         val seen = java.util.concurrent.CopyOnWriteArrayList<String>()
         screen {
-            SettingsPage(label(R.string.friends_tab)) {
-                ReadOnlyDialog(label(R.string.add_friend), {}, R.drawable.ic_person_add) {
-                    Detail(label(R.string.verify_only))
-                    ScanButtons(activity, label(R.string.scan_friend), true, { seen.add(it) })
-                }
+            SettingsPage(label(R.string.authorize_device)) {
+                ScanButtons(activity, label(R.string.scan_device), true, { seen.add(it) })
             }
         }
         fun choose(button: Int = R.string.choose_photo_file) {
@@ -2292,7 +2257,7 @@ class VisualReviewTest {
     }
 
     @Test fun deviceRestrictionsAndProfileValidation() {
-        val compare = Comparison("b1".repeat(32), ComparisonKind.Room, deadline(), target.target, target)
+        val compare = Comparison("b1".repeat(32), ComparisonKind.Authorize, deadline())
         val value = active.copy(comparison = compare, devices = devices.take(2))
         home("526-check-device-in-room", value, awaiting)
         tap(R.string.minimize_verification)
@@ -2333,7 +2298,7 @@ class VisualReviewTest {
             scene = {
                 CompositionLocalProvider(LocalActivityResultRegistryOwner provides registry) {
                     SettingsPage(label(R.string.settings)) {
-                        SettingsGroup(label(R.string.app_settings)) { LocalNetworkRow(host) }
+                        SettingsGroup(label(R.string.settings_general_login)) { LocalNetworkRow(host) }
                     }
                 }
             }
@@ -2360,7 +2325,7 @@ class VisualReviewTest {
         settings(pending.copy(phase = CallPhase.Securing), R.string.preset_pending_audio, "534-preset-pending")
         val item = checkNotNull(call.files.upload).copy(phase = TransferPhase.Retryable)
         val sample = call.copy(files = FilePanel(mapOf(item.info.id to item)))
-        compose.runOnIdle { scene = { TransferList(sample, it.calls, {}, {}, {}) } }
+        compose.runOnIdle { scene = { TransferList(sample, it.calls, {}, {}, {}) { _, _ -> } } }
         tap(R.string.stop_upload)
         compose.onNodeWithText(label(R.string.back)).assertIsDisplayed()
         capture("535-return-to-upload")
@@ -2387,7 +2352,7 @@ class VisualReviewTest {
         compose.runOnIdle { session = attempt.copy(busy = null, failure = ClientFailure("CLIENT_ROOM_ENTRY_DENIED")) }
         compose.onNodeWithText(label(R.string.attention)).assertDoesNotExist()
         compose.onNodeWithContentDescription(label(R.string.password_show)).assertIsDisplayed()
-        scroll(R.string.join_muted)
+        scroll(R.string.join_room)
         capture("539-retry-password")
         compose.runOnIdle { session = active }
         input(R.string.room_password, "fixed-password")
@@ -2398,7 +2363,7 @@ class VisualReviewTest {
         compose.runOnIdle { session = active; stage = applying.leaving() }
         capture("541-withdrawing")
         compose.runOnIdle { stage = CallState(leftRoom = applying.leaving().leftRoom) }
-        compose.onNodeWithText(label(R.string.join_muted)).assertIsNotEnabled()
+        compose.onNodeWithText(label(R.string.join_room)).assertIsNotEnabled()
         capture("542-restored-preview")
         compose.runOnIdle { stage = call; session = inRoom.copy(openedEntry = call.entryID) }
         icon(R.string.audio_settings)
@@ -2431,9 +2396,9 @@ class VisualReviewTest {
         compose.runOnIdle { stage = call; session = inRoom }
         tap(R.string.my_tab)
         scroll(R.string.audio_settings).performClick()
-        compose.onNodeWithText(label(R.string.audio_presets)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.audio_section_devices)).assertIsDisplayed()
         compose.runOnIdle { stage = CallState(); session = active }
-        compose.onNodeWithText(label(R.string.audio_presets)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.audio_section_devices)).assertDoesNotExist()
         scroll(R.string.local_test).assertIsDisplayed()
         capture("550-after-audio-account")
     }
@@ -2450,13 +2415,13 @@ class VisualReviewTest {
         capture("552-connecting-from-detail")
         compose.runOnIdle { stage = call }
         input(R.string.room_password, "valid password")
-        compose.onNodeWithText(label(R.string.switch_room)).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.join_room)).assertIsEnabled()
         compose.runOnIdle { stage = call.leaving() }
         compose.onNodeWithText(label(R.string.finish_request_first)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.switch_wait_for_release)).assertIsDisplayed()
         capture("553-old-place-leaving")
         compose.runOnIdle { stage = CallState() }
-        compose.onNodeWithText(label(R.string.join_muted)).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.join_room)).assertIsNotEnabled()
         capture("554-destination-after-leave")
         compose.runOnIdle { stage = connecting }
         tap(R.string.my_tab)
@@ -2465,7 +2430,7 @@ class VisualReviewTest {
         scroll(R.string.output_pending_detail)
         capture("555-awaiting-endpoints")
         compose.runOnIdle { stage = connecting.leaving() }
-        compose.onNodeWithText(label(R.string.audio_presets)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.audio_section_devices)).assertDoesNotExist()
         scroll(R.string.audio_settings).assertIsNotEnabled()
         capture("556-audio-closing")
         room("557-accepted-before-voice", connecting.leaving())
@@ -2532,12 +2497,12 @@ class VisualReviewTest {
                 tap(R.string.dynamic_color)
                 waitForColor(false)
             }
-            val palette = compose.onNodeWithText(label(R.string.dynamic_color))
-            val audio = compose.onNodeWithText(label(R.string.audio_settings)).fetchSemanticsNode().boundsInWindow
+            val palette = scroll(R.string.dynamic_color)
             val row = palette.fetchSemanticsNode().boundsInWindow
+            val audio = scroll(R.string.audio_settings).fetchSemanticsNode().boundsInWindow
             check(row.left == audio.left && row.right == audio.right)
             // The leading palette icon must be part of the same switch.
-            palette.performTouchInput { click(androidx.compose.ui.geometry.Offset(36.dp.toPx(), centerY)) }
+            scroll(R.string.dynamic_color).performTouchInput { click(androidx.compose.ui.geometry.Offset(36.dp.toPx(), centerY)) }
             waitForColor(true)
             capture("569-wallpaper-settings")
             back()
@@ -2582,16 +2547,18 @@ class VisualReviewTest {
         tap(studio.name)
         focusField(R.string.room_password)
         input(R.string.room_password, "demo-room")
-        aboveKeyboard(R.string.switch_room)
-        compose.onNode(hasText(studio.name) and !hasAnyAncestor(hasScrollAction())).assertIsDisplayed()
-        compose.onNodeWithText(label(R.string.switch_room)).assert(hasStateDescription(studio.name))
+        aboveKeyboard(R.string.join_room)
+        compose.onNode(hasText(activity.getString(R.string.room_destination, studio.name, studio.id)) and !hasAnyAncestor(hasScrollAction())).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.join_room)).assert(hasStateDescription(activity.getString(R.string.room_destination, studio.name, studio.id)))
         checkMute()
         capture("608-live-switch-keyboard")
 
         var current by mutableStateOf(mic)
         compose.runOnIdle { scene = { ChirpApp(activity, inRoom, current, it) } }
         tap(R.string.friends_tab)
-        focusField(R.string.find_friend)
+        tap("阿青")
+        tap(R.string.edit_note)
+        focusField(R.string.private_label)
         checkMute()
         capture("609-live-friend-keyboard")
         compose.runOnIdle { current = mic.copy(micOn = false) }
@@ -2599,8 +2566,7 @@ class VisualReviewTest {
         compose.onNodeWithText(label(R.string.mic_starting)).assertIsDisplayed()
         capture("610-starting-friend-keyboard")
 
-        val request = Comparison("ca".repeat(32), ComparisonKind.Friend, deadline(),
-            PeerTarget(guest.account, guest.id, guest.fingerprint))
+        val request = Comparison("ca".repeat(32), ComparisonKind.Authorize, deadline())
         compose.runOnIdle { scene = { ChirpApp(activity, active.copy(comparison = request), CallState(), it) } }
         tap(R.string.minimize_verification)
         focusField(R.string.search_rooms)
@@ -2609,7 +2575,7 @@ class VisualReviewTest {
     }
 
     @Test fun composingDuringAnUploadAndVerificationLeavesRoomForTheLatestMessage() {
-        val session = Comparison("c7".repeat(32), ComparisonKind.Room, deadline(), target.target, target)
+        val session = Comparison("c7".repeat(32), ComparisonKind.Authorize, deadline())
         val draft = "前奏留两拍\n从海浪声开始\n第二遍加入和声\n再听一遍尾奏\n周末见！"
         val live = awaiting.copy(micOn = true, micRequested = true,
             chat = call.chat.copy(draft = draft, draftFor = call.audience))
@@ -2638,14 +2604,14 @@ class VisualReviewTest {
         compose.onNodeWithText(label(R.string.file_paused_audio)).assertIsDisplayed()
         checkChat("613-compose-paused-upload")
         compose.runOnIdle {
-            state = inRoom.copy(notice = Success.FriendSaved)
-            current = live.copy(targets = emptyList())
+            state = inRoom.copy(notice = Success.Forgotten)
+            current = live
         }
-        compose.onNodeWithText(label(R.string.saved_friend)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.forgotten_devices)).assertIsDisplayed()
         checkChat("614-compose-check-finished")
         compose.runOnIdle {
             state = inRoom
-            current = live.copy(waiting = emptyList(), targets = emptyList(),
+            current = live.copy(waiting = emptyList(),
                 phase = CallPhase.Securing, audience = null)
         }
         checkChat("615-compose-key-rotation", ready = false)
@@ -2653,7 +2619,7 @@ class VisualReviewTest {
 
     @Test fun keyboardLeavesTheCurrentFormActionVisible() {
         compose.runOnIdle { scene = { ChirpApp(activity, ready.copy(siteInput = ""), CallState(), it) } }
-        compose.onNode(hasText(label(R.string.connection_code)) and hasSetTextAction()).assertIsFocused()
+        focusField(R.string.connection_code)
         aboveKeyboard(R.string.check_site)
         capture("575-keyboard-connection")
 
@@ -2677,5 +2643,93 @@ class VisualReviewTest {
         focusField(R.string.room_description)
         aboveKeyboard(R.string.save_description)
         capture("579-keyboard-description")
+    }
+
+    @Test fun an15SettingsAudioAdminAndLicenses() {
+        val minTouchPx = with(compose.density) { 48.dp.toPx() } - 1f
+        // 1. Account hero actions & grouped settings
+        compose.runOnIdle { scene = { ChirpApp(activity, admin, CallState(), it) } }
+        tap(R.string.my_tab)
+        val editBtn = compose.onNode(hasText(label(R.string.edit_profile)) and hasClickAction()).assertIsDisplayed()
+        val authBtn = compose.onNode(hasText(label(R.string.authorize_device)) and hasClickAction()).assertIsDisplayed()
+        check(editBtn.fetchSemanticsNode().size.height >= minTouchPx) { "Edit profile button < 48 dp" }
+        check(authBtn.fetchSemanticsNode().size.height >= minTouchPx) { "Authorize device button < 48 dp" }
+        compose.onNode(hasText(label(R.string.account_admin_badge)) and !hasClickAction()).assertIsDisplayed()
+        capture("632-account-hero-actions")
+
+        // 2. Theme picker dialog & grouped preference headings
+        scroll(R.string.settings_general_login).assertIsDisplayed()
+        scroll(R.string.theme).performClick()
+        compose.onNode(hasText(label(R.string.theme_system)) and isSelectable()).assertIsDisplayed()
+        compose.onNode(hasText(label(R.string.theme_light)) and isSelectable()).assertIsDisplayed()
+        compose.onNode(hasText(label(R.string.theme_dark)) and isSelectable()).assertIsDisplayed()
+        capture("633-theme-picker")
+        tap(R.string.cancel)
+        scroll(R.string.settings_storage_support).assertIsDisplayed()
+        scroll(R.string.open_source_licenses).performClick()
+
+        // 3. Third-party licenses viewer loads every bundled notice from APK assets
+        for ((index, pair) in listOf(
+            R.string.license_rust to "ChirpMLS",
+            R.string.license_livekit to "Apache License",
+            R.string.license_rnnoise to "Jean-Marc Valin",
+            R.string.license_android to "Chirp for Android",
+        ).withIndex()) {
+            tap(pair.first)
+            compose.waitUntil("Load license ${pair.second}", 5_000) {
+                compose.onAllNodesWithText(pair.second, substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            capture("${634 + index}-licenses-${index}")
+        }
+
+        // 4. Grouped audio settings: Devices & test, Playback & alerts, Audio processing
+        val mutedAudio = AudioState(
+            inputVolume = 0,
+            playbackVolume = 0,
+            inputs = listOf(AudioDevice(1, "Pixel 7", AudioDeviceInfo.TYPE_BUILTIN_MIC)),
+            outputs = listOf(AudioDevice(2, "Pixel 7", AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)),
+            output = 2,
+        )
+        show("638-audio-devices-zero-mic") { AudioSettingsForm(mutedAudio, CallState(), {}) }
+        scroll(R.string.audio_mic_volume_zero).assertIsDisplayed()
+        scroll(R.string.audio_test_playback_muted).assertIsDisplayed()
+
+        val boostAudio = mutedAudio.copy(inputVolume = 150, playbackVolume = 160)
+        val riskCall = call.copy(listening = false, micOn = true, micRequested = true)
+        compose.runOnIdle { scene = { AudioSettingsForm(boostAudio, riskCall, {}) } }
+        scroll(R.string.audio_section_playback).assertIsDisplayed()
+        scroll(R.string.audio_playback_volume_boost).assertIsDisplayed()
+        scroll(R.string.mic_still_on).assertIsDisplayed()
+        capture("639-audio-playback-boost-risk")
+        scroll(R.string.audio_section_processing).assertIsDisplayed()
+        scroll(R.string.audio_chain_note).assertIsDisplayed()
+        scroll(R.string.audio_gain_ceiling_note).assertIsDisplayed()
+        capture("640-audio-processing-chain")
+
+        // 5. Admin search (Requests & Rooms), duplicate room IDs, default room non-deletable & Site certificate card
+        manage(AdminPage.Requests)
+        input(R.string.search_admin_requests, "小云")
+        compose.onNode(hasText("小云") and !hasSetTextAction()).assertIsDisplayed()
+        capture("641-admin-requests-search")
+
+        val twinA = studio.copy(id = "studio-east", name = "合奏室")
+        val twinB = studio.copy(id = "studio-west", name = "合奏室")
+        val twinAdmin = admin.copy(
+            adminData = adminData.copy(rooms = listOf(lobbyRoom, twinA, twinB)),
+            signed = admin.signed!!.copy(
+                certificateExpiry = nowSeconds() + 90 * 86_400L,
+                lobby = lobby.copy(rooms = listOf(lobbyRoom, twinA, twinB)),
+            ),
+        )
+        manage(AdminPage.Rooms, twinAdmin)
+        input(R.string.search_admin_rooms, "studio-west")
+        compose.onNode(hasText("studio-west", substring = true) and !hasSetTextAction()).assertIsDisplayed()
+        compose.onNode(hasText("studio-east", substring = true) and !hasSetTextAction()).assertDoesNotExist()
+        capture("642-admin-duplicate-rooms")
+
+        manage(AdminPage.Site, twinAdmin)
+        scroll(R.string.admin_certificate).assertIsDisplayed()
+        scroll(R.string.admin_certificate_operator).assertIsDisplayed()
+        capture("643-admin-site-certificate")
     }
 }

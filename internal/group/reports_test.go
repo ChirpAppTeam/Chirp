@@ -146,6 +146,18 @@ func TestReadyDuringRotationIsIndependentOfActiveReports(t *testing.T) {
 		post(qa, nil)
 		post(qb, nil)
 		sealed := c.progress
+		for _, p := range c.members {
+			s := r.streams[p.Entry]
+			r.poll(s, time.Now()) // Initial switch.
+			if ev, ok := r.poll(s, time.Now()); !ok || ev.State.VerifyReady {
+				t.Fatal("unexpected verification state at 49 seconds")
+			}
+			q := Request{Entry: p.Entry, Round: c.id, Challenge: nonce()}
+			if _, err := c.handle("readies", ReportRequest{Request: q}, r); !errors.Is(err, store.ErrConflict) ||
+				c.rows[p.Entry].challenge != nil || s.changed || len(c.accepts) != 0 || c.progress != sealed {
+				t.Fatal("early read registered a challenge or changed progress")
+			}
+		}
 		time.Sleep(6 * time.Second)
 		post(qa, nil)
 		for _, field := range []string{"tags", "hash", "trust"} {
@@ -181,8 +193,15 @@ func TestReadyDuringRotationIsIndependentOfActiveReports(t *testing.T) {
 		if _, err := r.permit(renew, time.Now()); err != nil {
 			t.Fatal(err)
 		}
+		for _, p := range c.members {
+			q := Request{Entry: p.Entry, Round: c.id, Challenge: p.Device}
+			if _, err := c.handle("readies", ReportRequest{Request: q}, r); err != nil {
+				t.Fatal(err)
+			}
+		}
 		for _, q := range []ReportRequest{qa, qb} {
 			q.Data, q.TrustBoxes = nil, nil
+			q.RotateBoxes = rotationRow(c, q.Entry)
 			if _, err := c.handle("accept", q, r); err != nil {
 				t.Fatal(err)
 			}

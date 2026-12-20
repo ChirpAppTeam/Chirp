@@ -25,6 +25,22 @@ val prepareTide = tasks.register<Sync>("prepareTide") {
     into(tideAssets)
 }
 
+// Keep stable asset names even in shrunk APKs. Only the invitation is shared with Apple.
+val soundAssets = layout.buildDirectory.dir("generated/room-sounds")
+val prepareRoomSounds = tasks.register<Sync>("prepareRoomSounds") {
+    for (language in listOf("CN", "EN")) {
+        for (name in listOf("Join", "Left", "Warning", "SecurityRestored")) {
+            val clip = rootProject.file("../VoiceFiles/$language/$name$language.mp3")
+            inputs.file(clip)
+            from(clip) { into("sounds/$language") }
+        }
+    }
+    val invitation = rootProject.file("../apple/Shared/Resources/Sounds/VerificationNeeded.m4a")
+    inputs.file(invitation)
+    from(invitation) { into("sounds"); rename { "verification_needed.m4a" } }
+    into(soundAssets)
+}
+
 val rnnoiseDirectory = layout.buildDirectory.dir("generated/rnnoise")
 val rnnoiseAssets = layout.buildDirectory.dir("generated/rnnoise-assets")
 val prepareRNNoise = tasks.register<Exec>("prepareRNNoise") {
@@ -45,8 +61,18 @@ val prepareRNNoise = tasks.register<Exec>("prepareRNNoise") {
         }
     }
 }
+val webrtcLicenses = layout.buildDirectory.dir("generated/webrtc-licenses")
+val prepareLicenses = tasks.register<Sync>("prepareLicenses") {
+    for (name in listOf("LICENSE", "PATENTS")) {
+        val notice = file("src/main/cpp/webrtc/$name")
+        inputs.file(notice)
+        from(notice) { into("licenses/webrtc") }
+    }
+    into(webrtcLicenses)
+}
 tasks.configureEach {
-    if (name == "preBuild") dependsOn(prepareTide)
+    if (name == "preBuild") dependsOn(prepareTide, prepareRoomSounds)
+    if (name == "preBuild") dependsOn(prepareLicenses)
     if (name == "preBuild" || name.startsWith("configureCMake") || name.startsWith("buildCMake")) dependsOn(prepareRNNoise)
 }
 
@@ -63,9 +89,9 @@ android {
         minSdk = 35
         targetSdk = 37
         // Android upgrades use versionCode. Chirp displays and reports the build within each versionName.
-        versionCode = 34
-        versionName = "2026.12.14"
-        buildConfigField("int", "CLIENT_BUILD", "8")
+        versionCode = 35
+        versionName = "2026.12.20"
+        buildConfigField("int", "CLIENT_BUILD", "1")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild.cmake.arguments += "-DCHIRP_RNNOISE_DIR=${rnnoiseDirectory.get().asFile}"
@@ -74,6 +100,9 @@ android {
     sourceSets["main"].assets.directories.add("../../apple/MLS/Sources/ChirpMLS/Resources")
     sourceSets["main"].assets.directories.add(rnnoiseAssets.get().asFile.absolutePath)
     sourceSets["main"].assets.directories.add(tideAssets.get().asFile.absolutePath)
+    sourceSets["main"].assets.directories.add(soundAssets.get().asFile.absolutePath)
+    sourceSets["main"].assets.directories.add(webrtcLicenses.get().asFile.absolutePath)
+    androidResources.noCompress += listOf("mp3", "m4a")
     val identityVectors = rootProject.file("../../internal/identity/testdata").absolutePath
     sourceSets["test"].resources.directories.add(identityVectors)
     sourceSets["test"].resources.directories.add(rootProject.file("../../internal/group/testdata").absolutePath)

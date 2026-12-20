@@ -19,6 +19,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class AttachmentResumeTest {
+    private val roster = formalRoom(listOf(4 to bob, 6 to alice, 24 to carol), owner = 6)
     @get:Rule val tmp = TemporaryFolder()
 
     /** All requests end at this in-process interceptor. The bytes and lease use real per-record authentication. */
@@ -99,7 +100,7 @@ class AttachmentResumeTest {
 
     private fun download(test: suspend (FileGateway, AttachmentLease, AttachmentTransport) -> Unit) = runBlocking {
         val plain = ByteArray(110_000) { it.toByte() }
-        val draft = AttachmentInfo(RoomAudience(fixture.sid, hexId(1), hexId(2, 48)), hexId(3, 16),
+        val draft = AttachmentInfo(roster.audience, hexId(3, 16),
             "room_A", hexId(4), "document", "application/octet-stream", plain.size.toLong(), hexId(5, 48), false)
         AttachmentLease(tmp.newFolder()).use { lease ->
             AttachmentDescriptor(draft, randomBytes(), null).use { lease.register(it, incoming = false) }
@@ -133,7 +134,7 @@ class AttachmentResumeTest {
                 }
                 var panel = FilePanel()
                 val failures = mutableListOf<String>()
-                val queue = RoomAttachments(cache, session, this, RoomChat(RoomAuthor(hexId(7))) {},
+                val queue = RoomAttachments(cache, session, this, roster.chat(),
                     { AttachmentPolicy.Normal }, { panel = it }, { failures += it },
                     coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
                 try {
@@ -324,6 +325,69 @@ class AttachmentResumeTest {
         assertNull(panel().items.getValue(api.info.id).retryAtMillis)
         assertTrue(queue.ensureDownloaded(api.info))
         assertEquals(2, api.requests.size)
+    }
+
+    @Test fun resumedUploadVerifiesTheCommittedPrefixAndSendsOnlyTheOriginalCiphertextTail() = runBlocking {
+        val plain = ByteArray(NETWORK_CHUNK + 31) { it.toByte() }
+        val sender = formalRoom()
+        val draft = AttachmentInfo(sender.audience, hexId(3, 16), sender.place.room, sender.place.entry,
+            "tail.bin", "application/octet-stream", plain.size.toLong(), hexId(5, 48), false)
+        AttachmentLease(tmp.newFolder()).use { lease ->
+            AttachmentDescriptor(draft, randomBytes(), null).use { lease.register(it, incoming = false) }
+            val file = AttachmentCrypto.encrypt(draft, lease, plain.inputStream()) {}
+            val sealed = lease.file(file.id).readBytes()
+            val transfer = hexId(88)
+            val expires = 253402300799L
+            var prefix = hexId(81, 48)
+            val calls = mutableListOf<String>()
+            val puts = CopyOnWriteArrayList<ByteArray>()
+            fun report(complete: Boolean) = fields(
+                "room_id" to file.room, "id" to file.id, "transfer_id" to transfer,
+                "ciphertext_sha384" to file.digest, "ciphertext_size" to file.ciphertextSize,
+                "updated_at" to 2L, "completed_at" to if (complete) 2L else 0L,
+                "uploaded_chunks" to if (complete) 2L else 1L, "revision" to if (complete) 4L else 3L,
+                "expires_at" to expires, "state" to if (complete) "completed" else "paused")
+            val gateway = object : Gateway by TestGateway() {
+                override val outer = OkHttpClient.Builder().addInterceptor { chain ->
+                    val request = chain.request()
+                    check(request.method == "PUT" && request.url.encodedPath == "/v6/transfers/$transfer/chunks/1")
+                    val buffer = okio.Buffer()
+                    checkNotNull(request.body).writeTo(buffer)
+                    puts.add(buffer.readByteArray())
+                    Response.Builder().request(request).protocol(Protocol.HTTP_2).code(204)
+                        .message("").body(byteArrayOf().toResponseBody()).build()
+                }.build()
+                override suspend fun post(path: String, body: Fields): Any {
+                    check(body.text("entry_id") == sender.place.entry && body.text("id") == file.id)
+                    calls += path
+                    return when (path) {
+                        "/files/state" -> fields("file" to report(false), "chunk_sha384" to listOf(prefix))
+                        "/files/ticket" -> {
+                            check(body["index"] == 1 && body.text("method") == "PUT")
+                            fields("transfer_id" to transfer, "expires_at" to expires, "token" to ByteArray(48).url64())
+                        }
+                        "/files/complete" -> report(true)
+                        else -> error("Unexpected operation $path")
+                    }
+                }
+            }
+            try {
+                val transport = AttachmentTransport(gateway, sender.place)
+                rejects("ATTACHMENT_INTEGRITY") { transport.upload(file, lease, {}) {} }
+                assertTrue(puts.isEmpty())
+                prefix = sha384(sealed.copyOf(NETWORK_CHUNK)).hex()
+                val done = transport.upload(file, lease, {}) {}
+                assertEquals(FileState.completed, done.state)
+                assertEquals(listOf("/files/state", "/files/state", "/files/ticket", "/files/complete"), calls)
+                assertArrayEquals(sealed.copyOfRange(NETWORK_CHUNK, sealed.size), puts.single())
+                val reentry = Admission(file.room, hexId(22))
+                rejects { AttachmentTransport(gateway, reentry).upload(file, lease, {}) {} }
+                assertEquals(1, puts.size)
+            } finally {
+                gateway.outer.dispatcher.executorService.shutdown()
+                gateway.outer.connectionPool.evictAll()
+            }
+        }
     }
 
     @Test fun corruptAlignedTailIsReplacedOnceAndCannotBecomeAnExportableFile() = download { api, lease, transport ->

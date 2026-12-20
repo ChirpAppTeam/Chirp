@@ -86,7 +86,7 @@ func sas(tx, a, b, ra, rb, ephemeral, ab, ba []byte) (code, initiator, responder
 func roomIntent(room string, cert []byte) []byte {
 	creator := seed(2)
 	offer := []any{creator, seed(3), signing(53), []byte{}}
-	join := pack("chirp-voice-tree-v1", site.SID[:], site.Origin, room, seed(1), seed(7), []any{[]any{creator, seed(5), identity.Hash(cert)}})
+	join := pack("chirp-voice-tree-v2", site.SID[:], site.Origin, room, seed(1), seed(7), []any{[]any{creator, seed(5), identity.Hash(cert)}})
 	s := []any{"chirp-room-security-v1", site.SID[:], site.Origin, room, seed(1)}
 	r := []any{[]any{creator, seed(4), seed(5), identity.Hash(cert)}}
 	t := []any{"first", nil, 2}

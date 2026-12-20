@@ -48,7 +48,9 @@ internal fun FileSelection(activity: ComponentActivity, call: CallState, control
                 Result.success(activity.contentResolver.reviewAttachments(uris))
             } catch (e: Exception) { ensureActive(); Result.failure(e) }
         }
-        FileReview(call, selection, result, enabled, controller::discardSelection) { controller.sendFiles(selection, it) }
+        FileReview(call, selection, result, enabled, { controller.discardSelection(selection.id) }) {
+            controller.sendFiles(selection, it)
+        }
     }
 }
 
@@ -56,7 +58,8 @@ internal fun FileSelection(activity: ComponentActivity, call: CallState, control
 internal fun FileReview(call: CallState, selection: AttachmentSelection, result: Result<List<SelectedDocument>>?,
                         enabled: Boolean, discard: () -> Unit, send: (List<SelectedDocument>) -> Unit) {
     val files = result?.getOrNull()
-    val changed = call.selecting != selection || (call.audience != null && call.audience != selection.audience) ||
+    val changed = call.selecting != selection || call.entryID != selection.entry ||
+        (call.audience != null && call.audience != selection.audience) ||
         (files != null && files.map { it.uri } != call.selectedFiles)
     val fits = files != null && call.files.canFit(files.map { it.size })
     Decision(stringResource(R.string.confirm_files), stringResource(R.string.send), discard,
@@ -141,6 +144,7 @@ internal fun TransferPolicyNotice(files: FilePanel, modifier: Modifier = Modifie
 @Composable
 internal fun TransferList(
     call: CallState, controller: CallController, close: () -> Unit, open: (AttachmentInfo) -> Unit, save: (AttachmentInfo) -> Unit,
+    inspect: (MessageScope, Boolean) -> Unit,
 ) {
     val data = call.files.items.values.toList().asReversed()
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
@@ -158,7 +162,7 @@ internal fun TransferList(
                 if (call.files.preparing) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(R.string.preparing_file), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                        TextButton(controller::cancelPreparation) { Text(stringResource(R.string.cancel)) }
+                        TextButton({ controller.cancelPreparation(call.files) }) { Text(stringResource(R.string.cancel)) }
                     }
                 }
                 LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), contentPadding = PaddingValues(vertical = 12.dp),
@@ -167,7 +171,16 @@ internal fun TransferList(
                     if (data.isEmpty() && !call.files.preparing) item { Detail(stringResource(R.string.no_files)) }
                     items(data, key = { it.info.id }) { row ->
                         Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer) {
-                            TransferCard(row, call, controller, open, save)
+                            Column {
+                                val author = row.scope.author
+                                TextButton({ close(); inspect(row.scope, row.unpublished) }) {
+                                    Glyph(R.drawable.ic_fingerprint, label = stringResource(R.string.message_details))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(author.title() + " · " + author.platformName() + " · " + author.statusLabel(),
+                                        maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                }
+                                TransferCard(row, call, controller, open, save)
+                            }
                         }
                     }
                 }
@@ -265,11 +278,11 @@ internal fun TransferCard(
         Actions {
             if (row.isUpload && !finished && (phase != TransferPhase.Cancelling || row.error != null)) {
                 if (phase == TransferPhase.Cancelling)
-                    TextButton({ controller.cancelUpload(id) }) { Text(stringResource(R.string.retry_cancel)) }
+                    TextButton({ controller.cancelUpload(row) }) { Text(stringResource(R.string.retry_cancel)) }
                 else TextButton({ cancel = true }) { Text(stringResource(R.string.stop_upload)) }
             }
             if (!row.isUpload && phase in setOf(TransferPhase.Waiting, TransferPhase.Downloading, TransferPhase.Verifying)) {
-                TextButton({ controller.pause(id) }) {
+                TextButton({ controller.pause(row) }) {
                     Text(stringResource(if (phase == TransferPhase.Waiting) R.string.pause_automatic else R.string.pause_download))
                 }
             }
@@ -277,7 +290,7 @@ internal fun TransferCard(
                 (!row.isUpload && phase == TransferPhase.Waiting && !row.canOpen) ||
                 row.pendingReceipt && row.error != null) {
                 val canRetry = if (row.pendingReceipt) call.dataReady else call.canQueueTransfer
-                FilledTonalButton({ controller.retry(id) }, enabled = canRetry && (!row.isUpload || !call.files.senderBusy)) {
+                FilledTonalButton({ controller.retry(row) }, enabled = canRetry && (!row.isUpload || !call.files.senderBusy)) {
                     Text(when {
                         row.pendingReceipt -> stringResource(R.string.retry_receipt)
                         row.isUpload -> stringResource(R.string.retry_upload)
@@ -300,7 +313,7 @@ internal fun TransferCard(
         }
     }
     if (cancel) Decision(stringResource(R.string.stop_upload), stringResource(R.string.stop_upload), { cancel = false },
-        { cancel = false; controller.cancelUpload(id) }, enabled = row.isUpload && phase != TransferPhase.Cancelling,
+        { cancel = false; controller.cancelUpload(row) }, enabled = row.isUpload && phase != TransferPhase.Cancelling,
         danger = true, dismissLabel = stringResource(R.string.back)) {
         Text(info.displayName)
         Text(stringResource(R.string.cancel_upload_effect))

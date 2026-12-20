@@ -6,10 +6,14 @@ namespace Chirp;
 // protocol process was suspended while there was queued audio.
 internal class AudioMix(Func<long> clock)
 {
-    private sealed record Block(short[] Samples, long Until, long Revision = 0,
-        TaskCompletionSource<string>? Start = null, TaskCompletionSource? Finished = null)
+    private sealed class Block(short[] samples, long until, long revision = 0,
+        TaskCompletionSource<string>? start = null, TaskCompletionSource? finished = null, string source = "")
     {
-        public long Deadline = Until;
+        public readonly short[] Samples = samples;
+        public readonly long Revision = revision;
+        public readonly string Source = source;
+        public readonly TaskCompletionSource<string>? Start = start;
+        public long Deadline = until;
         public int Position;
         public void Discard(string reason)
         {
@@ -19,7 +23,7 @@ internal class AudioMix(Func<long> clock)
         public void Finish()
         {
             Array.Clear(Samples);
-            Finished?.TrySetResult();
+            finished?.TrySetResult();
         }
     }
     private readonly Dictionary<string, Queue<Block>> streams = new();
@@ -30,7 +34,12 @@ internal class AudioMix(Func<long> clock)
     private readonly object guard = new();
     private readonly Queue<short> reference = new(5760);
     private bool referenceEnabled;
+    internal long Time => clock();
+    private string current = "", previous = "";
     private long lease;
+    private IReadOnlyDictionary<string, long> grace = new Dictionary<string, long>();
+    private long Limit(string peer, string source) => source == current ? lease :
+        source == previous ? grace.GetValueOrDefault(peer) : 0;
     private volatile int master = 100;
     private bool systemMuted;
     public int Master
@@ -54,7 +63,7 @@ internal class AudioMix(Func<long> clock)
         }
     }
     private readonly Dictionary<string, int> beforeMute = new();
-    private readonly Dictionary<string, long> activity = new();
+    private readonly Dictionary<string, (string Source, long Until)> activity = new();
     private volatile bool listening = true;
     internal bool Listen
     {
@@ -83,7 +92,8 @@ internal class AudioMix(Func<long> clock)
     }
     internal bool Speaking(string peer)
     {
-        lock (guard) return listening && activity.TryGetValue(peer, out var until) && clock() < Math.Min(until, lease);
+        lock (guard) return listening && activity.TryGetValue(peer, out var last) &&
+            clock() < Math.Min(last.Until, Limit(peer, last.Source));
     }
     private static void Discard(Queue<Block> queue, string reason = "failed")
     {
@@ -121,7 +131,7 @@ internal class AudioMix(Func<long> clock)
     }
     internal void AddCue(short[] samples, long until, TaskCompletionSource? finished = null)
     {
-        lock (guard) cues.Enqueue(new Block(samples, until, Finished: finished));
+        lock (guard) cues.Enqueue(new Block(samples, until, finished: finished));
     }
     internal void ClearCues() { lock (guard) Discard(cues); }
     internal Task AlertsDone { get { lock (guard) return alertsDone?.Task ?? Task.CompletedTask; } }
@@ -195,7 +205,44 @@ internal class AudioMix(Func<long> clock)
             ClearAlerts(reason);
         }
     }
-    internal void SetDeadline(long until) { lock (guard) lease = until; }
+    // Change both limits and retire old samples in the same critical section
+    // as Read. No subsequent renewal can extend a queued block.
+    internal void Install(string group, long until, string prior, IReadOnlyDictionary<string, long> limits,
+        HashSet<string> retained)
+    {
+        lock (guard)
+        {
+            current = group;
+            previous = prior;
+            grace = limits;
+            lease = until;
+            long now = clock();
+            foreach (var (peer, q) in streams)
+            {
+                if (peer == "local-test") continue;
+                if (!retained.Contains(peer))
+                {
+                    Discard(q);
+                    activity.Remove(peer);
+                    reference.Clear();
+                    continue;
+                }
+                for (int n = q.Count; n > 0; --n)
+                {
+                    var block = q.Dequeue();
+                    block.Deadline = Math.Min(block.Deadline, Limit(peer, block.Source));
+                    if (block.Deadline <= now) block.Discard("expired");
+                    else q.Enqueue(block);
+                }
+                if (activity.TryGetValue(peer, out var last))
+                {
+                    var end = Math.Min(last.Until, Limit(peer, last.Source));
+                    if (end <= now) activity.Remove(peer);
+                    else activity[peer] = (last.Source, end);
+                }
+            }
+        }
+    }
     internal void EnableReference(bool enabled)
     {
         lock (guard) { reference.Clear(); referenceEnabled = enabled; }
@@ -206,27 +253,29 @@ internal class AudioMix(Func<long> clock)
             for (int i = 0; i < samples.Length; i++)
                 samples[i] = reference.TryDequeue(out var sample) ? sample : (short)0;
     }
-    internal void Add(string peer, short[] samples, long until)
+    internal void Add(string peer, short[] samples, long until, string source = "")
     {
         lock (guard)
         {
             if (peer != "local-test")
             {
                 long now = clock();
-                if (!listening || now >= Math.Min(lease, until)) { Array.Clear(samples); return; }
-                if (Audible(samples)) activity[peer] = Math.Min(now + 750, until);
+                until = Math.Min(until, Limit(peer, source));
+                if (!listening || now >= until) { Array.Clear(samples); return; }
+                if (Audible(samples)) activity[peer] = (source, Math.Min(now + 750, until));
             }
             if (!streams.TryGetValue(peer, out var q)) streams[peer] = q = new Queue<Block>();
             if (q.Count >= 8) Array.Clear(q.Dequeue().Samples);
-            q.Enqueue(new Block(samples, until));
+            q.Enqueue(new Block(samples, until, source: source));
         }
     }
-    private static void Mix(Queue<Block> queue, Span<short> samples, long now, double gain, bool audible)
+    private void Mix(Queue<Block> queue, Span<short> samples, long now, double gain, bool audible, string? peer = null)
     {
         int offset = 0;
         while (offset < samples.Length && queue.TryPeek(out var block))
         {
-            if (!audible || now >= block.Deadline) { block.Discard("failed"); queue.Dequeue(); continue; }
+            if (!audible || now >= block.Deadline || peer != null && now >= Limit(peer, block.Source))
+            { block.Discard("failed"); queue.Dequeue(); continue; }
             int count = Math.Min(samples.Length - offset, block.Samples.Length - block.Position);
             for (int i = 0; i < count; i++)
                 samples[offset + i] = (short)Math.Clamp(samples[offset + i] + block.Samples[block.Position + i] * gain, short.MinValue, short.MaxValue);
@@ -245,7 +294,8 @@ internal class AudioMix(Func<long> clock)
             foreach (var (peer, q) in streams)
             {
                 var gain = Master * volumes.GetValueOrDefault(peer, 100) / 10000d;
-                Mix(q, samples, now, gain, peer == "local-test" || Listen && now < lease);
+                bool local = peer == "local-test";
+                Mix(q, samples, now, gain, local || Listen, local ? null : peer);
             }
             var cueGain = Math.Min(Master, 100) / 100d;
             if (alerts.Count > 0)

@@ -178,8 +178,12 @@ impl Members {
             .zip(self.devices.iter().map(Identity::from))
             .collect()
     }
-    fn target(&self) -> Result<Target> {
-        reports::Target::parse(&decode(&array(["add".into(), V::Null, 11.into()]))?)
+    fn target(&self, base: Option<Id>) -> Result<Target> {
+        let (kind, previous) = match base {
+            Some(id) => ("rotate", b(id)),
+            None => ("add", V::Null),
+        };
+        reports::Target::parse(&decode(&array([kind.into(), previous, 11.into()]))?)
     }
     fn members(&self) -> V {
         V::Array(
@@ -199,7 +203,7 @@ impl Members {
             .collect();
         let site = &self.devices[0].site;
         array([
-            "chirp-voice-tree-v1".into(),
+            "chirp-voice-tree-v2".into(),
             b(site.sid),
             site.origin.as_str().into(),
             ROOM_ID.into(),
@@ -226,7 +230,7 @@ impl Members {
                 let mut r = Room::new(ROOM_ID, self.session, self.entries[i], d.clone()).unwrap();
                 r.media.auth_begin().unwrap();
                 r.media.auth_finish(600000).unwrap();
-                r.start(self.round, self.roster(), self.target().unwrap())
+                r.start(self.round, self.roster(), self.target(None).unwrap())
                     .unwrap();
                 r
             })
@@ -372,6 +376,9 @@ fn record_pairs(
 
 #[derive(Clone)]
 struct Transcript {
+    base: Option<Id>,
+    challenges: Vec<u8>,
+    supplements: Vec<Vec<u8>>,
     round: Id,
     session: Id,
     entries: Vec<Id>,
@@ -605,7 +612,7 @@ fn record(
     bundles: &[Bundle],
     keys: &Secrets,
     live: Option<&Seed>,
-) -> Result<Transcript> {
+) -> Result<[Transcript; 2]> {
     let mut entries = (0..N).map(|_| random::<32>()).collect::<Result<Vec<_>>>()?;
     entries.sort();
     let mut m = Members {
@@ -622,8 +629,23 @@ fn record(
     // Replace the candidate before making offers. The archived flights belong
     // to this session, while consent and confirmation bind the new round.
     m.round = random()?;
-    for r in &mut rooms {
-        r.start(m.round, m.roster(), m.target()?)?;
+    let initial = record_round(site, &m, &mut rooms, &flights, live.is_some(), None)?;
+    let base = m.round;
+    m.round = random()?;
+    let next = record_round(site, &m, &mut rooms, &flights, live.is_some(), Some(base))?;
+    Ok([initial, next])
+}
+
+fn record_round(
+    site: &identity::Site,
+    m: &Members,
+    rooms: &mut [Room],
+    flights: &[Flights],
+    live: bool,
+    base: Option<Id>,
+) -> Result<Transcript> {
+    for r in rooms.iter_mut() {
+        r.start(m.round, m.roster(), m.target(base)?)?;
     }
     let mut offers = vec![];
     let mut packages = vec![];
@@ -658,8 +680,8 @@ fn record(
         .as_ref()
         .unwrap()
         .digest;
-    if live.is_some() {
-        bad_tags(&rooms, &m, b"round_consent", &intent, &consent)?
+    if live {
+        bad_tags(rooms, m, b"round_consent", &intent, &consent)?
     }
     let mut ready = vec![];
     let mut welcome = vec![];
@@ -679,7 +701,7 @@ fn record(
         ready.push(bytes(t)?.to_vec())
     }
     let mut matrix = vec![];
-    for r in &mut rooms {
+    for r in rooms.iter_mut() {
         r.media.reports(|ledger, now| ledger.set(m.round, 0, now))?;
         matrix.push(decode(&r.trust_ready()?)?);
     }
@@ -694,7 +716,7 @@ fn record(
                 .collect::<Vec<_>>(),
         )
     };
-    if live.is_some() {
+    if live {
         let original = inbox(&ready, VERIFIER);
         // Substitute each genuine tag for another recipient into the
         // victim's slot at the verifier.
@@ -711,19 +733,69 @@ fn record(
             }
         }
     }
+    let mut qs = vec![];
+    if base.is_some() {
+        for r in rooms.iter_mut() {
+            qs.push(b(r.rotate_challenge()?));
+        }
+    }
+    let challenges = array(qs.clone());
+    let mut supplements = vec![];
     for (i, r) in rooms.iter_mut().enumerate() {
         r.verify_ready(&confirmation, &inbox(&ready, i), &boxes(i))?;
         r.trust_check()?;
+        if base.is_some() {
+            supplements.push(r.rotate_report(&challenges, 2)?);
+        }
+    }
+    let empty = V::Array(vec![V::Null; N - 1]);
+    for (i, r) in rooms.iter_mut().enumerate() {
         r.begin_switch()?;
-        r.activate(&confirmation, &inbox(&ready, i), 0)?
+        if base.is_some() {
+            let mut incoming = vec![];
+            for (j, wire) in supplements.iter().enumerate() {
+                if j != i {
+                    let row = decode(wire)?;
+                    incoming.push(row.as_array().ok_or(INVALID)?[i - usize::from(j < i)].clone());
+                }
+            }
+            let init = array([
+                b(m.entries[i]),
+                qs[i].clone(),
+                V::Array(incoming),
+                V::Array(vec![3000.into(), 1000.into()]),
+                0.into(),
+                0.into(),
+                0.into(),
+                3000.into(),
+                1.into(),
+            ]);
+            let out = decode(&r.rotate_activate(&confirmation, &inbox(&ready, i), 0, &init)?)?;
+            let [grant, proof, audio] = fields(&out)?;
+            if num(grant)? <= 1000 || num(proof)? == 0 || audio != &V::Array(vec![2.into(); N - 1])
+            {
+                return Err(AUTH);
+            }
+        } else {
+            r.activate(&confirmation, &inbox(&ready, i), 0)?;
+            if i != 0 {
+                let req = decode(&r.media.begin(m.round, 2)?)?;
+                let token = id(&fields::<3>(&req)?[0])?;
+                r.media
+                    .finish_permit(m.round, token, 3000, 1000, &empty, &empty)?;
+            }
+        }
     }
     // The same production state machine generates a frame and a progress
     // report for the independent Go calculation. All identities are synthetic.
     let media = &rooms[0].media;
-    let first = decode(&media.begin(m.round, 0)?)?;
-    let [ticket, empty, first_trust] = fields(&first)?;
-    let active_box = bytes(&first_trust.as_array().ok_or(INVALID)?[0])?.to_vec();
-    media.finish_permit(m.round, id(ticket)?, 3000, 1000, empty, empty)?;
+    let mut first = None;
+    if base.is_none() {
+        let req = decode(&media.begin(m.round, 0)?)?;
+        let [ticket, audio, trust] = fields(&req)?;
+        first = Some(trust.clone());
+        media.finish_permit(m.round, id(ticket)?, 3000, 1000, audio, audio)?;
+    }
     media.intent(true, false)?;
     let tx = media.bind(m.entries[0], true)?;
     let mut voice = vec![0; 33];
@@ -734,7 +806,9 @@ fn record(
         return Err(AUTH);
     }
     let next = decode(&media.begin(m.round, 2)?)?;
-    let [_, boxes, _] = fields(&next)?;
+    let [_, boxes, trust] = fields(&next)?;
+    let active_box =
+        bytes(&first.as_ref().unwrap_or(trust).as_array().ok_or(INVALID)?[0])?.to_vec();
     let progress = bytes(&boxes.as_array().ok_or(INVALID)?[0])?.to_vec();
     let (descriptor, file_ciphertext) = sample_file(
         &m.file_context(site, VICTIM),
@@ -750,8 +824,8 @@ fn record(
     ] {
         let source = &rooms[from];
         let msg = source.chat.message(&source.media, Some(kind), plain)?;
-        if live.is_some() && (chat.is_empty() || kind == 1) {
-            bad_chat(&mut rooms, &m, &msg, kind)?
+        if live && (chat.is_empty() || kind == 1) {
+            bad_chat(rooms, m, &msg, kind)?
         }
         for (i, r) in rooms.iter_mut().enumerate() {
             if i != from {
@@ -764,10 +838,13 @@ fn record(
         chat.push(msg);
     }
     Ok(Transcript {
+        base,
+        challenges,
+        supplements,
         session: m.session,
         round: m.round,
-        entries: m.entries,
-        flights,
+        entries: m.entries.clone(),
+        flights: flights.to_vec(),
         offers,
         packages,
         consent,
@@ -790,7 +867,7 @@ fn SimulateTranscript(
     site: &identity::Site,
     victim_public: &Bundle,
     colluders: &[Bundle],
-) -> Result<Transcript> {
+) -> Result<[Transcript; 2]> {
     let mut public = colluders.to_vec();
     public.insert(VICTIM, victim_public.clone());
     record(site, &public, &Secrets::new(), None)
@@ -986,7 +1063,7 @@ fn review(
         "round".into(),
         s.clone(),
         b(m.round),
-        m.target()?.value(),
+        m.target(t.base)?.value(),
         m.members(),
         b(m.join()),
     ])]);
@@ -1111,6 +1188,51 @@ fn review(
         expected[7] = 1;
         check(&open(key.as_slice(), iv, &aad, ct)?, &expected)?;
     }
+    // Reconstruct all 90 directed reports from the archived second Welcome.
+    // The first sender allocated one base audio sequence. All other senders
+    // only requested their first (null audio) lease before the rotation.
+    if let Some(base) = t.base {
+        let encoded = decode(&t.challenges)?;
+        let qs = encoded.as_array().ok_or(INVALID)?;
+        if qs.len() != N || t.supplements.len() != N {
+            return Err(INVALID);
+        }
+        let rh = hash(&[&array(["roster".into(), s.clone(), 11.into(), m.members()])]);
+        let salt = export("chirp-voice-tree-v2/rotate", &confirmation)?;
+        for (i, wire) in t.supplements.iter().enumerate() {
+            let row = decode(wire)?;
+            let row = row.as_array().ok_or(INVALID)?;
+            if row.len() != N - 1 || qs[..i].contains(&qs[i]) {
+                return Err(INVALID);
+            }
+            let mut expected = [0; 19];
+            expected[7] = 1;
+            expected[10] = 2;
+            expected[18] = u8::from(i == 0);
+            for j in (0..N).filter(|j| *j != i) {
+                let x = V::Array(vec![
+                    s.clone(),
+                    b(binding),
+                    b(confirmation),
+                    b(base),
+                    b(m.round),
+                    b(rh),
+                    b(m.entries[i]),
+                    b(m.entries[j]),
+                    b(hash(&[&t.challenges])),
+                    b(id(&qs[j])?),
+                ]);
+                let key = derive::<32>(
+                    salt.as_ref(),
+                    pairs[&(i, j)].as_ref(),
+                    &array(["rotate-key".into(), x.clone()]),
+                );
+                let aad = array(["rotate-report".into(), x]);
+                let ct = bytes(&row[j - usize::from(i < j)])?;
+                check(&open(key.as_ref(), [0; 12], &aad, ct)?, &expected)?;
+            }
+        }
+    }
     if cross_check {
         // Only this standalone, synthetic, offline experiment has a reviewer
         // with retained join state. Pipe one fresh vector to Go in memory.
@@ -1132,6 +1254,10 @@ fn review(
             b(t.voice.as_slice()),
             b(t.progress.as_slice()),
             b(encode(&m.members())),
+            b(t.base.ok_or(STATE)?),
+            b(t.challenges.as_slice()),
+            b(export("chirp-voice-tree-v2/rotate", &confirmation)?.as_ref()),
+            b(t.supplements[0].as_slice()),
         ]));
         std::io::stdout().write_all(&sample).map_err(|_| STATE)?;
     }
@@ -1214,14 +1340,14 @@ fn experiment_inner() -> Result<()> {
     let absent = people.remove(VICTIM);
     let colluders = people.iter().collect::<Vec<_>>();
     let (bundles, keys) = inputs(&absent.bundle, &colluders);
-    let real = record(&site, &bundles, &keys, Some(&absent.seed))?;
+    let [real, rotated] = record(&site, &bundles, &keys, Some(&absent.seed))?;
     let public = absent.bundle.clone();
     drop(absent); // Wipe before starting the offline experiment.
     let coalition_public = colluders
         .iter()
         .map(|c| c.bundle.clone())
         .collect::<Vec<_>>();
-    let simulated = SimulateTranscript(&site, &public, &coalition_public)?;
+    let [simulated, simulated_next] = SimulateTranscript(&site, &public, &coalition_public)?;
     let m = Members {
         devices: bundles
             .iter()
@@ -1329,13 +1455,25 @@ fn experiment_inner() -> Result<()> {
     eprintln!(
         "Both pqKK roles rejected saved flights. The verifier rejected other recipients' MACs for consent, ready, text and attachment (8/8 each)."
     );
-    let actual = review(&site, &bundles, &keys, &real, true)?;
+    let actual = review(&site, &bundles, &keys, &real, false)?;
     let synthetic = review(&site, &bundles, &keys, &simulated, false)?;
     if actual != [10, 45, 9, 90, 10, 90, 3, 1] || synthetic != actual {
         return Err(AUTH);
     }
-    for record in [&real, &simulated] {
-        for i in 0..12 {
+    for (base, next, sample) in [
+        (&real, &rotated, true),
+        (&simulated, &simulated_next, false),
+    ] {
+        if next.base != Some(base.round)
+            || next.session != base.session
+            || next.entries != base.entries
+            || review(&site, &bundles, &keys, next, sample)? != actual
+        {
+            return Err(AUTH);
+        }
+    }
+    for record in [&real, &simulated, &rotated, &simulated_next] {
+        for i in 0..if record.base.is_some() { 14 } else { 12 } {
             let mut invalid = record.clone();
             let target = match i {
                 0 => &mut invalid.flights[0].m1,
@@ -1349,7 +1487,9 @@ fn experiment_inner() -> Result<()> {
                 8 => &mut invalid.offers,
                 9 => &mut invalid.candidate_box,
                 10 => &mut invalid.active_box,
-                _ => &mut invalid.file_ciphertext,
+                11 => &mut invalid.file_ciphertext,
+                12 => &mut invalid.challenges,
+                _ => &mut invalid.supplements[VICTIM],
             };
             let last = target.last_mut().ok_or(INVALID)?;
             *last ^= 1;
@@ -1361,7 +1501,8 @@ fn experiment_inner() -> Result<()> {
     eprintln!(
         "Both samples passed the same checks on 10 pinned bundles, 45 pqKK exchanges, 9 KeyPackages, \
          90 consent MACs, 10 Welcome leaves, 90 ready MACs, both report phases, 3 texts and 1 attachment. \
-         Simulation used public bundles only. Rejected 24/24 transcript mutations. \
+         Repeated after rotation including 90 directed supplements per sample. \
+         Simulation used public bundles only. Rejected 52/52 transcript mutations. \
          Both Apple descriptors passed, including thumbnail and multi-record authentication. \
          These checks do not prove indistinguishability."
     );

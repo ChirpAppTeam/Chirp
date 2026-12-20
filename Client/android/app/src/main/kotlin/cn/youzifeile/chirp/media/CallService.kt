@@ -9,6 +9,7 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.telecom.DisconnectCause
 import androidx.core.app.ServiceCompat
 import androidx.core.telecom.CallAttributesCompat
@@ -29,6 +30,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -50,6 +53,7 @@ class CallService : Service() {
     private var foreground = false
     private var usingMicrophone = false
     private var lastNotice: CallNotice? = null
+    private var lastPosted = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -58,7 +62,7 @@ class CallService : Service() {
         if (intent?.action == HANG_UP || intent?.action == MUTE_CALL) {
             val entry = calls.entryForAction(intent.identifier)
             if (entry != null) {
-                if (intent.action == HANG_UP) calls.leaveEntry(entry) else calls.microphone(entry, false)
+                if (intent.action == HANG_UP) calls.leaveEntry(entry) else calls.mute(entry)
             }
             if (worker == null) stopSelfResult(startId)
             return START_NOT_STICKY
@@ -160,13 +164,18 @@ class CallService : Service() {
                 if (activation is CallControlResult.Error) throw CallException(activation.errorCode)
                 if (!current() || remoteEnd) return@withTelecomCall
                 coroutineScope {
-                    launch { calls.audio.observeCallOutput() }
-                    launch { active.availableEndpoints.collect(calls::setEndpoints) }
-                    launch { active.currentCallEndpoint.collect(calls::setEndpoint) }
-                    launch { active.isMuted.collect(calls::setSystemMute) }
+                    launch { calls.audio.observeCallOutput { if (current()) calls.outputChanged(join) } }
+                    launch { active.availableEndpoints.collect { calls.setEndpoints(join, it) } }
+                    launch { active.currentCallEndpoint.collect { calls.setEndpoint(join, it) } }
+                    launch { active.isMuted.collect { calls.setSystemMute(join, it) } }
                     launch {
-                        calls.state.map { it.notification() }.distinctUntilChanged().collect { notice ->
-                            if (current() && foreground && !remoteEnd && notice != lastNotice) updateNotification(notice)
+                        calls.state.map { it.notification() }.distinctUntilChanged().collectLatest { notice ->
+                            // Android can silently shed bursts of notify(). Coalesce
+                            // presentation only. Type changes and mute are immediate.
+                            if (notice == lastNotice) return@collectLatest
+                            delay((lastPosted + 400 - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                            if (current() && foreground && !remoteEnd && notice != lastNotice &&
+                                calls.state.value.notification() == notice) updateNotification(notice)
                         }
                     }
                     calls.run(join, audio)
@@ -207,20 +216,24 @@ class CallService : Service() {
                     state.entryID == entryID && state.endpoint?.identifier == endpoint.identifier &&
                         state.endpoint.type == endpoint.type
                 }
-                if (control === active && switched != true && calls.group != null) calls.showError("AUDIO_ROUTE_UNAVAILABLE")
+                if (control === active && switched != true) calls.routeFailed(entryID)
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { if (control === active && calls.group != null) calls.showError("AUDIO_ROUTE_UNAVAILABLE") }
+            catch (_: Exception) { if (control === active) calls.routeFailed(entryID) }
             finally { calls.setRouteChanging(entryID, false) }
         }
     }
 
-    internal fun promoteMicrophone() {
-        if (!foreground) throw ChirpException("CALL_SERVICE_UNAVAILABLE")
+    internal fun microphoneActive(call: JoinRequest) = usingMicrophone && foreground && !telecomHeld &&
+        actionId == call.actionId && control != null && !call.releasing
+
+    internal fun promoteMicrophone(call: JoinRequest) {
+        if (!foreground || telecomHeld || call.actionId != actionId || call.releasing || control == null)
+            throw ChirpException("CALL_SERVICE_UNAVAILABLE")
         if (!usingMicrophone) startCallForeground(microphone = true)
     }
 
     internal fun demoteMicrophone() {
-        if (foreground && usingMicrophone) runCatching { startCallForeground(microphone = false) }
+        if (foreground && usingMicrophone) startCallForeground(microphone = false)
     }
 
     // The collector is cancelled with the worker. Remove its actions on the
@@ -245,11 +258,14 @@ class CallService : Service() {
                 CALL_CHANNEL, getString(R.string.call_channel), NotificationManager.IMPORTANCE_LOW,
             ))
         }
-        val notice = calls.state.value.notification()
+        val state = calls.state.value
+        // A manual promotion precedes publication of the new UI snapshot.
+        val notice = (if (microphone) state.copy(micRequested = true) else state).notification()
         val notification = notice.build(this, checkNotNull(actionId))
         val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
             (if (microphone) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
         ServiceCompat.startForeground(this, CALL_NOTICE, notification, type)
+        lastPosted = SystemClock.elapsedRealtime()
         lastNotice = notice
         usingMicrophone = microphone
     }
@@ -264,6 +280,7 @@ class CallService : Service() {
         // the service's microphone type or requesting foreground access again.
         try {
             getSystemService(NotificationManager::class.java).notify(CALL_NOTICE, notice.build(this, id))
+            lastPosted = SystemClock.elapsedRealtime()
             lastNotice = notice
         } catch (_: SecurityException) {
             // A notification policy change must not interrupt an ongoing call.

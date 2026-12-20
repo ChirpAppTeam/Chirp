@@ -32,8 +32,7 @@ func (s *Store) Instance(ctx context.Context) (Instance, error) {
 // A generation becomes visible only after its complete key directory exists.
 func (s *Store) Publish(ctx context.Context, i Instance) error {
 	if i.Generation == 1 {
-		_, err := s.write(ctx, "INSERT INTO instance VALUES(1,?,?,?,1)", i.Site.SID[:], i.Site.Origin, i.Root)
-		return err
+		return s.write(ctx, "INSERT INTO instance VALUES(1,?,?,?,1)", i.Site.SID[:], i.Site.Origin, i.Root)
 	}
 	tx, err := s.beginWrite(ctx)
 	if err != nil {

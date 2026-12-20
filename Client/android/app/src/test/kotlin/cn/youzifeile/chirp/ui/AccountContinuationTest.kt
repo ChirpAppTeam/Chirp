@@ -49,7 +49,7 @@ class AccountContinuationTest {
         assertEquals(other.id, waiting.selected)
         val recovery = pending.copy(application = request.copy(name = null))
         val replaced = pending.copy(application = request.copy(id = hexId(8)))
-        val setup = SetupState(alice, request, true, true, null)
+        val setup = SetupState(alice, request, checked = true, replacing = null)
         for (invalid in listOf(
             waiting.copy(site = null), waiting.copy(connected = false), waiting.copy(signed = signed),
             waiting.copy(setup = setup), waiting.copy(failure = null), waiting.copy(pendingApplication = null),
@@ -122,21 +122,21 @@ class AccountContinuationTest {
         val known = AccountChoice(alice.account, original, pending)
         val attempt = PairingAttempt(original.account, original.device)
         val before = active.copy(signed = null, accounts = listOf(known), selected = known.id, attempt = attempt,
-            launchConfirmation = original, missing = pending, pendingApplication = pending, promoted = original)
+            missing = pending, pendingApplication = pending, promoted = original,
+            discardReview = DiscardReview(site, pending, DiscardStatus.Pending))
         val unavailable = before.withoutAccountIndex()
         assertTrue(unavailable.accountsUnavailable)
         assertNull(unavailable.choice)
         assertNull(unavailable.selected)
-        assertNull(unavailable.launchConfirmation)
+        assertNull(unavailable.discardReview)
         assertNull(unavailable.missing)
         assertNull(unavailable.pendingApplication)
         assertFalse(unavailable.canSignIn(original))
-        assertEquals(attempt, unavailable.attempt)
+        assertNull(unavailable.attempt)
         val restored = unavailable.withAccountIndex(site, AccountIndex(listOf(known), original.account, attempt))
         assertFalse(restored.accountsUnavailable)
         assertEquals(original, restored.attempt?.savedIn(restored.accounts))
         assertTrue(restored.canSignIn(original))
-        assertNull(restored.launchConfirmation)
         assertEquals(original, restored.promoted)
         val empty = unavailable.withAccountIndex(site, AccountIndex(emptyList(), null, null))
         assertNull(empty.promoted)
@@ -150,15 +150,17 @@ class AccountContinuationTest {
             val choice = AccountChoice(alice.account, old, slot)
             val form = checkNotNull(slot.application)
             val receipt = Receipt(form.id, slot.account, "Alice", slot.fingerprint, form.kind, "pending")
+            val key = checkNotNull(ReceiptKey.forSlot(site, slot))
             val state = active.copy(signed = null, accounts = listOf(choice), selected = alice.account)
             assertTrue(state.canSignIn(slot))
-            assertTrue(state.copy(receipt = receipt).canSignIn(slot))
-            assertTrue(state.copy(receipt = receipt.copy(state = "approved")).canSignIn(slot))
-            for (changed in listOf(state.copy(receipt = receipt.copy(state = "rejected")), state.copy(missing = slot))) {
+            assertTrue(state.copy(receipts = mapOf(key to receipt)).canSignIn(slot))
+            assertTrue(state.copy(receipts = mapOf(key to receipt.copy(state = "approved"))).canSignIn(slot))
+            for (changed in listOf(state.copy(receipts = mapOf(key to receipt.copy(state = "rejected"))),
+                state.copy(missing = slot))) {
                 assertFalse(changed.canSignIn(slot))
                 assertTrue(changed.canSignIn(old))
             }
-            assertFalse(state.copy(selected = null).canSignIn(slot))
+            assertTrue(state.copy(selected = null).canSignIn(slot))
             assertFalse(state.canSignIn(slot.copy(device = hexId(12))))
             if (form.registering) {
                 val correcting = slot.copy(application = form.copy(correcting = true))
@@ -168,7 +170,7 @@ class AccountContinuationTest {
     }
 
     @Test fun externalLinksOnlyProposeAValidSiteOnTheDisconnectedForm() {
-        val invite = site.code("connect", "v" to "6", "root" to site.rootFingerprint)
+        val invite = site.connectionCode()
         val empty = MainState(busy = null)
         assertEquals(site, empty.incomingSite(invite, launching = false))
         assertEquals(site, MainState().incomingSite(invite, launching = true))
@@ -180,7 +182,7 @@ class AccountContinuationTest {
         val prior = site.copy(origin = "https://different.test")
         for (state in listOf(
             active, active.copy(signed = null), review, review.copy(connected = false), empty.copy(checkingOnWake = true),
-            empty.copy(interrupted = true), empty.copy(setup = SetupState(alice, request, true, true, null)),
+            empty.copy(interrupted = true), empty.copy(setup = SetupState(alice, request, checked = true, replacing = null)),
             empty.copy(proposed = prior), empty.copy(siteInput = "partial"), empty.copy(busy = Operation.Connecting),
             empty.copy(comparison = Comparison(hexId(1), ComparisonKind.Request, 30_000)),
         )) assertNull(state.incomingSite(invite, launching = true))

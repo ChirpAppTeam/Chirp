@@ -87,7 +87,7 @@ internal fun TideArtwork(placement: TidePlacement, modifier: Modifier = Modifier
             )
             TidePlacement.Room, TidePlacement.Keys -> Brush.horizontalGradient(
                 0f to base.copy(alpha = .98f), .36f to base.copy(alpha = .91f),
-                .51f to base.copy(alpha = .82f), .58f to base.copy(alpha = .67f),
+                .51f to base.copy(alpha = .85f), .58f to base.copy(alpha = .74f),
                 .68f to base.copy(alpha = .16f), .75f to base.copy(alpha = 0f),
             )
         }

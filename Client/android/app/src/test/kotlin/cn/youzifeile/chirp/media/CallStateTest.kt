@@ -7,10 +7,57 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CallStateTest {
+    @Test fun leavingDropsTheRoomSecuritySnapshot() {
+        val state = CallState(phase = CallPhase.Connected, entryID = hexId(1), admitted = true,
+            security = RoomSecurity.Pending)
+        assertSame(RoomSecurity.Pending, state.copy(listening = false).security)
+        assertEquals(RoomSecurity.Connecting, state.leaving().security)
+        assertFalse(state.leaving().security.allMine)
+    }
+
+    private fun RoomRoster.views() = authors.map { author ->
+        MemberView(RoomMember(author.entry, author.account, author.device, true, null, author.platform), author, null)
+    }
+
+    @Test fun unverifiedMembersHaveIndependentPlaybackAndRetryTargetsAcrossReentry() {
+        for ((id, _) in trio) {
+            val roster = formalRoom(owner = id)
+            val peers = roster.authors.filter { it.remote }
+            val (a, b) = peers
+            val entries = roster.authors.map { it.entry }.toSet()
+            val sample = ReceptionSample("round", 0, entries, emptyList(), entries)
+            val current = CallState(phase = CallPhase.Connected, entryID = roster.place.entry,
+                audience = roster.audience, members = roster.views(), reception = sample, chat = ChatState(draft = "send"))
+            assertEquals(peers, current.recipients)
+            assertTrue(current.canSendFile && current.canSendChat)
+            assertTrue(current.currentRemote(roster.place.entry, a))
+            assertFalse(current.currentRemote(roster.place.entry, roster.authors.single { it.own }))
+            assertEquals(setOf(a.entry, b.entry), current.delayedAudio)
+            val muted = current.withMemberVolume(a.entry, 0f).withMemberVolume(b.entry, 1.5f)
+            assertEquals(setOf(b.entry), muted.delayedAudio)
+            assertEquals(0f, muted.volumes[a.entry])
+            assertEquals(1.5f, muted.volumes[b.entry])
+            assertFalse(muted.copy(entryID = hexId(77)).currentRemote(roster.place.entry, a))
+            val returned = formalRoom(trio.map { if (it.second.id == a.device) 31 to it.second else it }.sortedBy { it.first },
+                owner = id)
+            val changed = muted.copy(members = returned.views(), audience = returned.audience)
+            assertFalse(changed.currentRemote(roster.place.entry, a))
+            assertSame(changed, changed.withMemberVolume(a.entry, 1f))
+            assertSame(current, current.withMemberVolume(roster.place.entry, 0f))
+            assertTrue(changed.currentRemote(roster.place.entry, b))
+            assertNull(changed.volumes[hexId(31)])
+            val incomplete = current.copy(members = current.members.map {
+                if (it.author == a) it.copy(author = RoomAuthor.unavailable(it.person)) else it
+            })
+            assertNull(incomplete.recipients)
+            assertFalse(incomplete.canSendFile || incomplete.canSendChat || incomplete.currentRemote(roster.place.entry, a))
+        }
+    }
+
     @Test fun aSystemHangupOrReentryEndsBothPreviewsBeforeReleasingTheSource() {
         val source = Admission("friends", hexId(1))
         val room = LobbyRoom("studio", "Studio", "", true, false, emptyList(), 0, false)
-        val pending = RoomSwitch(source, room, "demo-password")
+        val pending = RoomSwitch(source, room)
         val original = CallState(room.copy(id = source.room), CallPhase.Connected, source.entry, chatVisible = true)
         assertTrue(pending.stillInSource(original))
         assertTrue(pending.stillInSource(original.copy(phase = CallPhase.Securing)))
@@ -22,23 +69,16 @@ class CallStateTest {
     @Test fun anApplicantCanReopenThePreviewButAnEstablishedCallClearsItsHistory() {
         val room = LobbyRoom("studio", "Studio", "", true, false, emptyList(), 0, true)
         val waiting = CallState(room, CallPhase.Securing, hexId(1))
-        val target = RoomVerification(hexId(2), 4, hexId(1), hexId(3), bob)
-        assertFalse(waiting.copy(targets = listOf(target)).verificationEnded(target))
-        assertTrue(waiting.verificationEnded(target))
-        assertFalse(waiting.copy(entryID = hexId(4)).verificationEnded(target))
-        val leaving = waiting.copy(targets = listOf(target)).leaving()
+        val leaving = waiting.leaving()
         assertEquals(room.id, leaving.leftRoom)
         assertEquals(waiting.entryID, leaving.entryID)
         assertEquals(CallPhase.Leaving, leaving.phase)
-        assertFalse(leaving.verificationEnded(target))
-        assertFalse(CallState().verificationEnded(target))
         for (phase in listOf(CallPhase.Connected, CallPhase.Securing)) {
             val joined = waiting.copy(phase = phase, chatVisible = true, micRequested = true,
-                chat = ChatState(unread = 5), targets = listOf(target))
+                chat = ChatState(unread = 5))
             val exiting = joined.leaving()
             assertNull(exiting.leftRoom)
             assertFalse(exiting.chatVisible || exiting.wantsMic || exiting.canSwitchRooms)
-            assertTrue(exiting.targets.isEmpty())
             assertEquals(0, exiting.chat.unread)
         }
     }
@@ -157,7 +197,7 @@ class CallStateTest {
     }
 
     @Test fun aLatePermissionGrantCannotOutliveASystemMuteOrInterruption() {
-        val call = CallState(phase = CallPhase.Connected, chatVisible = true, preparingAllowed = true)
+        val call = CallState(phase = CallPhase.Connected, chatVisible = true)
         val pending = call.microphoneRevision
         assertTrue(call.canOpenMicrophone(pending))
         val muted = call.withSystemMute(true)
@@ -181,30 +221,27 @@ class CallStateTest {
         assertTrue(call.copy(routeChanging = true, micRequested = true).canToggleMic)
     }
 
-    @Test fun aTemporarilyUnavailableAuthorizationStillCountsButCannotBeUsedToVerify() {
+    @Test fun waitingForEligibilityOrBuildingNeverOpensContentOrMicrophone() {
         val owner = RoomMember(hexId(1), alice.account, alice.id, false, null)
-        val first = RoomMember(hexId(2), bob.account, bob.id, true, null)
-        val second = RoomMember(hexId(3), hexId(30), hexId(31), true, null)
-        val done = RoomMember(hexId(4), hexId(40), hexId(41), true, null)
-        val request = WaitingRequest(owner, WaitingStatus.verification, listOf(
-            WaitingPair(first, TrustResult.trusted, TrustResult.missing),
-            WaitingPair(second, TrustResult.missing, TrustResult.unavailable),
-            WaitingPair(done, TrustResult.trusted, TrustResult.trusted),
-        ), 1_000, false)
-        val target = RoomVerification(hexId(7), 1, owner.entry, first.entry, bob)
-        val applicant = CallState(entryID = owner.entry, waiting = listOf(request), targets = listOf(target))
-        assertEquals(2, applicant.verificationCount)
-        assertEquals(listOf(target), applicant.targets)
-        val member = CallState(entryID = done.entry, waiting = listOf(request.copy(pairs = request.pairs.takeLast(1))))
-        assertEquals(0, member.verificationCount)
-        assertEquals(WaitingStatus.verification, member.waiting.single().status)
+        val peer = RoomMember(hexId(2), bob.account, bob.id, true, null)
+        for (status in WaitingStatus.entries) {
+            val result = if (status == WaitingStatus.checking) TrustResult.unavailable else TrustResult.eligible
+            val request = WaitingRequest(owner, status, listOf(WaitingPair(peer, result, TrustResult.eligible)), 1_000, false)
+            val applicant = CallState(phase = CallPhase.Securing, entryID = owner.entry, waiting = listOf(request))
+            assertFalse(applicant.admitted || applicant.dataReady || applicant.canSendChat || applicant.canSendFile ||
+                applicant.chatVisible || applicant.canSwitchRooms || applicant.canToggleMic)
+        }
     }
 
     @Test fun audioReportsDescribeActualCaptureAndListeningNotPendingUserChoices() {
         val call = CallState(phase = CallPhase.Connected, micRequested = true, micOn = true, listening = true)
         assertEquals(RoomAudioStatus(true, true), call.reportedAudio(true))
-        assertEquals(RoomAudioStatus(false, true), call.reportedAudio(false))
-        assertEquals(RoomAudioStatus(false, true), call.copy(micChanging = true).reportedAudio(true))
+        assertNull(call.reportedAudio(false))
+        assertNull(call.copy(micChanging = true).reportedAudio(true))
+        assertEquals(RoomAudioStatus(true, true), call.reportedAudio(false, handingOff = true))
+        assertNull(call.copy(micOn = false).reportedAudio(false, handingOff = true))
+        assertNull(call.copy(routeChanging = true).reportedAudio(true, handingOff = true))
+        assertEquals(RoomAudioStatus(false, true), call.copy(micRequested = false).reportedAudio(false, handingOff = true))
         assertEquals(RoomAudioStatus(false, true), call.copy(systemMuted = true).reportedAudio(true))
         assertEquals(RoomAudioStatus(true, false), call.copy(listening = false).reportedAudio(true))
         val held = call.interrupted()
@@ -216,14 +253,14 @@ class CallStateTest {
 
     @Test fun warningsOnlyOfferRetryForConfirmedAudibleMembers() {
         val peer = RoomMember(hexId(2), bob.account, bob.id, true, hexId(44))
-        val member = MemberView(peer, RoomAuthor(bob.account, Friend(bob, "B"), peer.entry), null)
+        val member = MemberView(peer, formalRoom(listOf(1 to alice, 2 to bob)).authors.last(), null)
         val sample = ReceptionSample("r", 1234, setOf(peer.entry), emptyList(), setOf(peer.entry, "gone"))
         val state = CallState(phase = CallPhase.Connected, members = listOf(member), reception = sample)
         assertEquals(setOf(peer.entry), state.delayedAudio)
         val starting = state.copy(phase = CallPhase.Securing)
         assertEquals(setOf(peer.entry), starting.copy(audioStartDelayed = true).delayedAudio)
         for (quiet in listOf(starting, state.copy(held = true), state.copy(listening = false),
-            state.copy(members = listOf(member.copy(author = null))), state.withMemberVolume(peer.entry, 0f))) {
+            state.copy(members = listOf(member.copy(author = RoomAuthor.unavailable(peer)))), state.withMemberVolume(peer.entry, 0f))) {
             assertTrue(quiet.delayedAudio.isEmpty())
         }
     }
@@ -232,7 +269,7 @@ class CallStateTest {
         val sample = Rotation(1, "initial_connection", 1, 1, 60_000, 1200, 2,
             null, null, 2, false, 0, 0, 1000, 4000)
         val gap = CallState(phase = CallPhase.Securing, keys = KeySchedule(sample, ScheduleMode.Previous),
-            chatVisible = true, entryID = hexId(1), audience = RoomAudience(fixture.sid, hexId(3), hexId(4, 48)),
+            chatVisible = true, entryID = hexId(4), audience = formalRoom().audience, members = formalRoom().views(),
             chat = ChatState(draft = "编辑中"), micRequested = true)
         assertTrue(gap.switchingKeys)
         assertFalse(gap.showWarning)
@@ -256,21 +293,27 @@ class CallStateTest {
     }
 
     @Test fun volumeRestoresTheLastAudibleLevelAndRejectsInvalidSamples() {
-        val original = CallState().withMemberVolume("a", 1.64f).withMemberVolume("b", 1.15f)
-        val muted = original.withMemberVolume("a", original.toggledVolume("a"))
-        assertEquals(0f, muted.volumes["a"])
-        assertEquals(1.65f, muted.toggledVolume("a"))
-        assertEquals(1.15f, muted.volumes["b"])
-        assertSame(muted, muted.withMemberVolume("b", Float.NaN))
-        assertEquals(2f, muted.withMemberVolume("a", 10f).volumes["a"])
-        assertEquals(0.05f, muted.withMemberVolume("a", 0.025f).volumes["a"])
-        assertEquals(1.05f, muted.withMemberVolume("a", 1.025f).volumes["a"])
+        val roster = formalRoom()
+        val a = hexId(18)
+        val b = hexId(24)
+        val original = CallState(members = roster.views()).withMemberVolume(a, 1.64f).withMemberVolume(b, 1.15f)
+        val muted = original.withMemberVolume(a, original.toggledVolume(a))
+        assertEquals(0f, muted.volumes[a])
+        assertEquals(1.65f, muted.toggledVolume(a))
+        assertEquals(1.15f, muted.volumes[b])
+        assertSame(muted, muted.withMemberVolume(b, Float.NaN))
+        assertEquals(2f, muted.withMemberVolume(a, 10f).volumes[a])
+        assertEquals(0.05f, muted.withMemberVolume(a, 0.025f).volumes[a])
+        assertEquals(1.05f, muted.withMemberVolume(a, 1.025f).volumes[a])
     }
 
     @Test fun selectingDocumentsSurvivesAnOrdinaryCutoverButNeverMovesToANewRoster() {
         val audience = RoomAudience(fixture.sid, hexId(1), hexId(2, 48))
-        val selection = AttachmentSelection(java.util.UUID.randomUUID(), audience)
-        val choosing = CallState(selecting = selection, audience = audience)
+        val selection = AttachmentSelection(java.util.UUID.randomUUID(), audience, hexId(4))
+        val choosing = CallState(entryID = selection.entry, selecting = selection, audience = audience)
+        assertNull(choosing.copy(entryID = hexId(91)).reconcileSelection().selecting)
+        assertEquals("MAINTENANCE", choosing.copy(maintenance = true).reconcileSelection().failure?.code)
+        assertSame(choosing, choosing.discardSelection("older"))
         assertSame(choosing, choosing.reconcileSelection())
         assertSame(selection, choosing.copy(audience = null).reconcileSelection().selecting)
         val changed = choosing.copy(audience = audience.copy(roster = hexId(3, 48))).reconcileSelection()
@@ -280,17 +323,18 @@ class CallStateTest {
     }
 
     @Test fun selectionCanWaitForAPeerButPublicationRequiresACurrentAudience() {
-        val me = MemberView(RoomMember(hexId(1), alice.account, alice.id, true, null), RoomAuthor(alice.account), null)
-        val solo = CallState(phase = CallPhase.Connected, members = listOf(me),
-            audience = RoomAudience(fixture.sid, hexId(10), hexId(22, 48)))
+        val alone = formalRoom(trio.take(1))
+        val solo = CallState(phase = CallPhase.Connected, entryID = alone.place.entry, members = alone.views(),
+            audience = alone.audience)
         assertTrue(solo.canSelectFile)
         assertFalse(solo.canSendFile)
-        val pair = solo.copy(members = listOf(me, MemberView(RoomMember(hexId(2), bob.account, bob.id, true, null), null, null)))
+        val joined = formalRoom(trio.take(2))
+        val pair = solo.copy(members = joined.views(), audience = joined.audience)
         assertTrue(pair.canSendFile)
         val preparing = pair.copy(files = FilePanel(senderBusy = true))
         assertTrue(preparing.canSelectFile)
         assertFalse(preparing.canSendFile)
-        val reviewed = preparing.copy(selecting = AttachmentSelection(java.util.UUID.randomUUID(), checkNotNull(pair.audience)))
+        val reviewed = preparing.copy(selecting = AttachmentSelection(java.util.UUID.randomUUID(), checkNotNull(pair.audience), alone.place.entry))
         assertFalse(reviewed.canSelectFile || reviewed.canSendFile)
         assertTrue(reviewed.copy(files = FilePanel()).canSendFile)
         assertFalse(reviewed.copy(files = FilePanel(), chat = ChatState(pending = true)).canSendFile)
@@ -301,10 +345,9 @@ class CallStateTest {
     }
 
     @Test fun holdingAudioPreservesPermittedDataButNeverBridgesACutover() {
-        val local = MemberView(RoomMember(hexId(1), alice.account, alice.id, true, null), RoomAuthor(alice.account), null)
-        val peer = MemberView(RoomMember(hexId(2), bob.account, bob.id, true, null), RoomAuthor(bob.account, Friend(bob, "B")), null)
-        val connection = CallState(phase = CallPhase.Connected, entryID = local.person.entry, chatVisible = true,
-            members = listOf(local, peer), audience = RoomAudience(fixture.sid, hexId(10), hexId(22, 48)),
+        val roster = formalRoom(trio.take(2))
+        val connection = CallState(phase = CallPhase.Connected, entryID = roster.place.entry, chatVisible = true,
+            members = roster.views(), audience = roster.audience,
             chat = ChatState(draft = "message"), micRequested = true, micOn = true)
         val held = connection.interrupted()
         assertTrue(held.canSwitchRooms && held.dataReady && held.canSendChat && held.canSelectFile && held.canSendFile)

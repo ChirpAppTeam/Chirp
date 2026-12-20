@@ -18,8 +18,10 @@ public sealed partial class MainPage
     private bool CanMute => call != null && callMic?.Wanted == true;
     private bool changingMicrophone => callMic?.Opening == true;
     private bool mayCapture, changingListening, resumingAudio;
-    private bool MicLive => mayCapture && !call.Bool("muted") && MediaOpen &&
-        audio.Capturing(Group) && audio.Permitted(Entry, Group);
+    private bool locallyDeafened;
+    private long listenAfter = -1;
+    private JsonNode? CurrentCall => audio.Latest(call);
+    private bool MicLive => Volatile.Read(ref mayCapture) && !routeSuspended && audio.Live(Entry);
     private string MicAction => !CanMute ? T("开麦", "Unmute") : MicLive ?
         T("静音", "Mute") : T("取消开麦", "Cancel unmute");
     private string MicPendingText => callMic?.On == true ? T(" · 麦克风暂停", " · Mic paused") :
@@ -73,8 +75,9 @@ public sealed partial class MainPage
         if (routeSuspended || closed || !audio.Listen) return;
         try
         {
+            if (value == null || value.Num("deadline") <= AudioService.Now) return;
             var packet = value.Data("packet");
-            try { audio.Play(value.Str("entry"), value.Str("group"), value.Str("peer"), packet, value.Num("deadline")); }
+            try { audio.Play(value, packet); }
             finally { Array.Clear(packet); }
         }
         catch (Exception)
@@ -124,9 +127,9 @@ public sealed partial class MainPage
         captureAction++;
         Volatile.Write(ref mayCapture, false);
         callMic?.Mute();
-        if (Entry != "") StopMicrophone(Entry);
         try { audio.RevokeCapture(); audio.CancelTest(); }
         catch (Exception) { LogAudio("captureFailed"); }
+        if (Entry != "") StopMicrophone(Entry);
         UpdateDock();
         RefreshStage();
     }
@@ -162,7 +165,7 @@ public sealed partial class MainPage
         }
         var ticket = ++captureAction;
         string entry = Entry, group = Group;
-        choice.Request(group);
+        choice.Request(group, audio.CaptureEpoch);
         UpdateDock();
         RefreshStage();
         bool Current() => ticket == captureAction && callMic == choice && choice.Matches(sessionNumber, call);
@@ -171,7 +174,8 @@ public sealed partial class MainPage
             await Rpc("mute", new { entry, group, enabled = false });
             if (!Current()) return;
             if (!Online || !choice.Opening || !Owner.AtFront() || !MediaOpen || !CanPrepareMic ||
-                group != Group || !RoomSecurity.Active(call) || !choice.Observe(sessionNumber, call))
+                group != Group || choice.Epoch != audio.CaptureEpoch || group != CurrentCall.Str("group") ||
+                !RoomSecurity.Active(call) || !choice.Observe(sessionNumber, call))
             {
                 MuteLocally();
                 return;
@@ -193,13 +197,26 @@ public sealed partial class MainPage
         if (call == null || changingListening || routeSuspended || call.Bool("interrupted")) return;
         var entry = Entry;
         var owner = sessionNumber;
-        bool next = !call.Bool("listening");
+        var current = CurrentCall;
+        bool next = locallyDeafened || !current.Bool("listening");
         changingListening = true;
         try
         {
-            if (!next) { audio.Listen = false; StopCues(); }
+            if (!next)
+            {
+                locallyDeafened = true;
+                audio.Listen = false;
+                StopCues();
+                UpdateDock();
+                RefreshStage();
+            }
             else presence.Resynchronize();
             await Rpc("listening", new { entry, enabled = next });
+            if (next && entry == Entry && owner == sessionNumber)
+            {
+                locallyDeafened = false;
+                listenAfter = current.Num("leaseRevision");
+            }
         }
         finally
         {
@@ -212,56 +229,58 @@ public sealed partial class MainPage
             }
         }
     }
-    private bool MediaOpen => call.Bool("formal") && HasPermit && call.Bool("mediaReady") &&
-        !call.Bool("interrupted") && !routeSuspended;
-    private bool CanPrepareMic => readiness.CanPrepareMic(call, AudioService.Now, routeSuspended);
+    private bool MediaOpen => RoomSecurity.MediaOpen(CurrentCall, AudioService.Now) && !routeSuspended;
+    private bool CanPrepareMic => readiness.CanPrepareMic(CurrentCall, AudioService.Now, routeSuspended);
     private void ApplyAudio()
     {
         if (call == null || !Online || callMic is not { } choice) return;
-        var active = MediaOpen;
-        var receive = routeSuspended || call.Bool("interrupted") ? 0 : call.Num("playbackDeadline");
+        var view = CurrentCall!;
+        var id = view.Str("group");
+        var now = AudioService.Now;
+        var active = RoomSecurity.MediaOpen(view, now) && !routeSuspended;
+        // These are local choices. They must run even when a newer lease
+        // was installed on the pipe while the dispatcher was busy.
+        if (!changingListening || !view.Bool("listening"))
+        {
+            bool listen = !locallyDeafened && !routeSuspended && !view.Bool("interrupted") &&
+                view.Bool("listening") && view.Num("leaseRevision") > listenAfter;
+            if (listen != audio.Listen)
+            {
+                audio.Listen = listen;
+                if (!listen) StopCues();
+            }
+        }
         try
         {
-            // A forced stop also fences an unmute that hasn't reached the
-            // protocol process yet. Acknowledge with the same immediate mute.
-            var blocked = active && !call.Bool("canPrepareMic") && !call.Bool("exhausted");
+            var blocked = active && !view.Bool("canPrepareMic") && !view.Bool("exhausted");
             var opening = choice.Opening;
-            var matches = choice.Observe(sessionNumber, call);
+            var matches = choice.Observe(sessionNumber, view);
             if (blocked || choice.Wanted && (!matches || routeSuspended || WaitingExpired ||
+                (opening || choice.On) && choice.Epoch != audio.CaptureEpoch ||
                 opening && (!active || !Owner.AtFront() || !CanPrepareMic)))
                 MuteLocally();
-            // Input failure must not skip the independent playback renewal
-            // or let the previous roster retain its receive window.
-            if (audio.InputFaulted || choice.Wanted && call.Bool("formal") && !audio.InputAvailable(resolvedInput))
+            if (audio.InputFaulted || choice.Wanted && view.Bool("formal") && !audio.InputAvailable(resolvedInput))
                 InputUnavailable();
-            var capture = choice.On && active && CanPrepareMic && RoomSecurity.Active(call);
-            if (!capture) Volatile.Write(ref mayCapture, false);
-            if (!audio.Renew(Entry, Group, capture ? call.Num("deadline") : 0, call.Num("leaseRevision"),
-                call.Str("previousGroup"), receive)) return;
-            if (!changingListening || !call.Bool("listening"))
-                audio.Listen = !routeSuspended && !call.Bool("interrupted") && call.Bool("listening");
-            if (!audio.Listen) StopCues();
-            var keepDevice = choice.On && !active && receive > AudioService.Now && Group != "" && audio.Capturing(Group);
-            if (!capture && !keepDevice)
+            var capture = choice.On && active && CanPrepareMic && RoomSecurity.Active(view);
+            if (!capture)
             {
-                if (audio.HasInput && !audio.TestBusy) audio.PauseCapture();
+                Volatile.Write(ref mayCapture, false);
+                bool keep = choice.On && !active && id != "" && audio.Capturing(id) &&
+                    Math.Max(view.Num("playbackDeadline"), view.Num("previousPlaybackDeadline")) > now;
+                if (!keep && audio.HasInput && !audio.TestBusy) audio.PauseCapture();
+                return;
             }
-            else if (capture)
+            if (!choice.Started && !Owner.AtFront()) { MuteLocally(); return; }
+            if (!audio.ConfirmCapture(choice.Epoch, view)) return;
+            if (!audio.Capturing(id))
             {
-                if (!audio.Capturing(Group))
-                {
-                    // StartRecording can call back before initialization returns.
-                    Volatile.Write(ref mayCapture, false);
-                    audio.StartCapture(Group, resolvedInput);
-                }
-                if (!audio.Capturing(Group) || !audio.Permitted(Entry, Group))
-                {
-                    Volatile.Write(ref mayCapture, false);
-                    audio.PauseCapture();
-                    return;
-                }
-                Volatile.Write(ref mayCapture, true);
+                // StartRecording can call back before initialization returns.
+                Volatile.Write(ref mayCapture, false);
+                audio.StartCapture(id, resolvedInput);
             }
+            bool live = audio.Live(Entry);
+            choice.Started |= live;
+            Volatile.Write(ref mayCapture, live);
         }
         catch (Exception)
         {
@@ -271,8 +290,10 @@ public sealed partial class MainPage
     private void ClearAudio()
     {
         captureAction++;
-        changingListening = false;
+        changingListening = locallyDeafened = false;
+        listenAfter = -1;
         Volatile.Write(ref mayCapture, false);
+        audio.EndEntry(Entry);
         StopCues();
         presence.Reset();
         try { audio.Reset(); }
@@ -336,13 +357,13 @@ public sealed partial class MainPage
     {
         interruption++;
         routeSuspended = true;
+        audio.Suspend();
         InterruptUnlock();
         presence.Resynchronize();
         StopCues();
         RevokeEntryMic();
         MuteLocally();
         audio.Listen = false;
-        audio.BeginEntry(Entry);
         if (Entry != "") protocol?.Notify("interrupt", new { entry = Entry, enabled = true });
         try { audio.StopOutput(); }
         finally { UpdateDock(); }
@@ -359,6 +380,7 @@ public sealed partial class MainPage
         {
             if (Online && Entry != "") await Rpc("interrupt", new { entry = Entry, enabled = false });
             if (closed || current != interruption || owner != sessionNumber || entry != Entry) return;
+            audio.Resume();
             routeSuspended = false;
             nextPlaybackCheck = 0;
             RefreshRoutes();
@@ -438,8 +460,7 @@ public sealed partial class MainPage
         }
         // An explicit preset change on the same devices may keep an
         // already-open microphone. Never start from a muted state.
-        bool live = changePreset && !needInput && !needOutput && audio.Capturing(Group) &&
-            mayCapture && !call.Bool("muted") && MediaOpen && !audio.TestBusy;
+        bool live = changePreset && !needInput && !needOutput && MicLive && !audio.TestBusy;
         if (changePreset && !live && audio.HasInput) MuteLocally();
         void Apply(AudioRoute route, bool canPlay)
         {
@@ -465,7 +486,7 @@ public sealed partial class MainPage
     private void SecurityChanged(SecurityChange change)
     {
         if (change.Warning) StopPresence();
-        var result = routeSuspended || call.Bool("interrupted") || !call.Bool("listening")
+        var result = routeSuspended || CurrentCall.Bool("interrupted") || !audio.Listen
             ? Task.FromResult("muted") : audio.PlaySecurity(change, english);
         if (change.Warning) _ = ReportWarning(protocol, change, result);
         if (!playingCues && cues.Count != 0) _ = PlayCues(cueGeneration);

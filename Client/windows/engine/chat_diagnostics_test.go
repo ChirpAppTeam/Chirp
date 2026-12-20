@@ -38,7 +38,7 @@ func TestAttachmentControlEvents(t *testing.T) {
 // No IPC fields, identifiers or file data should reach the exported database.
 func TestChatDiagnostics(t *testing.T) {
 	dir := t.TempDir()
-	log := openClientLog(dir, dir, time.Now)
+	log := openClientLog(dir, time.Now)
 	t.Cleanup(log.shutdown)
 	e := &application{log: log}
 	invoke(t, e, "logs", arguments{Action: "compose"})

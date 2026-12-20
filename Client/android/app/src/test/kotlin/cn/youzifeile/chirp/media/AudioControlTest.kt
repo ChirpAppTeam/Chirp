@@ -14,6 +14,21 @@ class AudioControlTest {
     private val earType = CallEndpointCompat.TYPE_EARPIECE
     private val endpoints = listOf(earType, speakerType)
 
+    @Test fun anInputCannotMoveToOrFromBluetoothOrFallBackSilently() {
+        val phone = AudioDevice(6, "Phone", AudioDeviceInfo.TYPE_BUILTIN_MIC)
+        val selected = AudioState(input = headset.id, inputs = listOf(headset, phone))
+        assertTrue(selected.acceptsInput(headset.id, null))
+        assertFalse(selected.acceptsInput(phone.id, null))
+        val automatic = selected.copy(input = 0)
+        assertFalse(automatic.acceptsInput(headset.id, phone.id))
+        assertFalse(automatic.acceptsInput(phone.id, headset.id))
+        assertFalse(automatic.acceptsInput(0, null))
+        val bluetooth = automatic.copy(outputs = listOf(headset), output = headset.id)
+        assertFalse(bluetooth.acceptsInput(phone.id, null))
+        assertTrue(bluetooth.acceptsInput(headset.id, null))
+        assertFalse(automatic.copy(inputs = listOf(phone)).acceptsInput(headset.id, headset.id))
+    }
+
     @Test fun observingTheActualRouteDoesNotOverwriteAnExplicitSystemChoice() {
         val automatic = AudioState().observedDevices(emptyList(), outputs, earpiece.id)
         assertEquals(0, automatic.preferredOutput)

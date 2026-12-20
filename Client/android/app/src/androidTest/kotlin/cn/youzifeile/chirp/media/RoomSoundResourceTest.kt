@@ -1,32 +1,47 @@
 package cn.youzifeile.chirp.media
 
-import android.media.MediaCodecList
-import android.media.MediaExtractor
-import android.media.MediaFormat
+import android.content.res.Configuration
+import android.os.LocaleList
+import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.youzifeile.chirp.R
+import cn.youzifeile.chirp.ui.FeaturePreviewActivity
 import org.junit.Assert.*
 import org.junit.Test
 
-/** Use the packaged file descriptors, without playing a cue or changing the device volume. */
 class RoomSoundResourceTest {
-    @Test fun everyRoomCueHasOneShortMonoTrackAndAnAndroidDecoder() {
-        val resources = InstrumentationRegistry.getInstrumentation().targetContext.resources
-        val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-        for (id in listOf(R.raw.join_the_room, R.raw.left_the_room, R.raw.verification_needed)) {
-            val name = resources.getResourceEntryName(id)
-            val extractor = MediaExtractor()
-            try {
-                resources.openRawResourceFd(id).use {
-                    extractor.setDataSource(it.fileDescriptor, it.startOffset, it.length)
-                }
-                assertEquals(name, 1, extractor.trackCount)
-                val format = extractor.getTrackFormat(0)
-                assertEquals(name, 1, format.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
-                assertTrue(name, format.getLong(MediaFormat.KEY_DURATION) in 1_000_001L until 3_000_000L)
-                assertNotNull(name, codecs.findDecoderForFormat(format))
-            } finally {
-                extractor.release()
+    private val context = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test fun ninePackagedTracksDecodeIntoDistinctNonSilentMonoPcm() {
+        val sounds = RoomPresenceSounds(context)
+        val hashes = mutableSetOf<Int>()
+        val clips = RoomSound.entries.flatMap { sound -> listOf(RoomClip(sound, true), RoomClip(sound, false)) }
+        for (path in clips.map { it.path }.distinct()) {
+            val pcm = sounds.decode(path)
+            assertTrue(path, pcm.size in CUE_RATE / 4..CUE_RATE * 10)
+            assertNotEquals(path, 0, pcm.first().toInt())
+            assertTrue(path, pcm.any { it.toInt() !in -1000..1000 })
+            assertTrue(path, hashes.add(pcm.contentHashCode()))
+        }
+        assertEquals(9, hashes.size)
+    }
+
+    @Test fun languageUsesTheSameResourcesAsTheRoomEvenWithSystemFallback() {
+        for (tag in listOf("zh-CN", "en-GB", "fr-FR", "zh-Hans-SG", "en-US", "zh-CN")) {
+            val resources = context.createConfigurationContext(Configuration().apply {
+                setLocales(LocaleList.forLanguageTags(tag))
+            }).resources
+            val chinese = resources.getBoolean(R.bool.chinese_room_sounds)
+            assertEquals(tag, resources.getString(R.string.membership_sounds) == "成员进出提示", chinese)
+            if (tag == "zh-CN") assertTrue(chinese)
+            if (tag.startsWith("en") || tag == "fr-FR") assertFalse(chinese)
+        }
+        // The instrumentation target context can still carry the system locale.
+        // Compare the application audio service with the actual settings screen.
+        ActivityScenario.launch(FeaturePreviewActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                assertEquals(activity.getString(R.string.membership_sounds) == "成员进出提示",
+                    RoomPresenceSounds(context).chinese())
             }
         }
     }

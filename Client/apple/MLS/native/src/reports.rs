@@ -4,11 +4,12 @@ use crate::{crypto::*, security::Pair, *};
 use zeroize::{Zeroize, Zeroizing};
 
 mod context;
-#[cfg(test)]
 pub(crate) use context::Kind;
 pub(crate) use context::{Context, Identity, Roster, Target, roster};
 mod ledger;
 pub(crate) use ledger::Ledger;
+mod rotation;
+pub(crate) use rotation::{Activation, Freeze, ROTATE_EXPORT, Rotation};
 #[cfg(test)]
 mod tests;
 
@@ -146,6 +147,9 @@ pub(crate) struct Prepared {
     verified: Option<Snapshot>,
 }
 impl Prepared {
+    pub fn sent_ready(&self) -> bool {
+        self.sent.is_some()
+    }
     pub fn new(scope: Scope, challenge: u64) -> Self {
         Self {
             scope,

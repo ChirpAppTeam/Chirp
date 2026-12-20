@@ -206,7 +206,7 @@ func (f *library) hideDeniedLocked(read catalogRead, err error) {
 	}
 }
 
-func (f *library) catalog(ctx context.Context, id string) ([]store.Attachment, error) {
+func (f *library) refreshCatalog(ctx context.Context, id string) error {
 	f.mu.Lock()
 	read := f.beginReadLocked(id)
 	f.mu.Unlock()
@@ -216,12 +216,9 @@ func (f *library) catalog(ctx context.Context, id string) ([]store.Attachment, e
 	defer f.mu.Unlock()
 	if err != nil {
 		f.hideDeniedLocked(read, err)
-		return nil, err
+		return err
 	}
-	if err = f.finishReadLocked(read, catalog); err != nil {
-		return nil, err
-	}
-	return catalog.Files, nil
+	return f.finishReadLocked(read, catalog)
 }
 
 // Pausing for an ordered switch must not publish to a different audience.

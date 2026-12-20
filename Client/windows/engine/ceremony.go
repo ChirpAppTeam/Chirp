@@ -215,15 +215,17 @@ func (e *application) nextSAS(result outcome) {
 		}
 	}
 	if result.err == nil && c.stage == "exchanging" && ticks() < x.until && x.room.compare(x.until) {
-		view := x.event("compare", x.compareView())
-		view["deadline"] = x.until
+		view := x.compareView()
 		c.run("compare", func(ctx context.Context) (obj, error) { _, err := x.next(ctx, "watch"); return nil, err })
 		e.notify("verification", view)
 		return
 	}
 	e.sas = nil
 	ok := result.err == nil && c.stage == "confirming"
-	data := x.event("complete", obj{"result": result.value})
+	data := x.event("complete", nil)
+	if result.value != nil {
+		data["result"] = result.value
+	}
 	if !ok {
 		data["stage"] = "failed"
 		if ticks() >= x.until {

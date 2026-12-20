@@ -1,0 +1,51 @@
+Chirp for Android — third-party notices
+
+The Android client includes the following open-source libraries in addition to ChirpMLS (Rust / OpenMLS), LiveKit / WebRTC, and RNNoise, whose full notices are available under their respective tabs.
+
+Kotlin Standard Library, Kotlinx Coroutines, Kotlinx Serialization
+License: Apache License 2.0
+https://github.com/JetBrains/kotlin
+https://github.com/Kotlin/kotlinx.coroutines
+https://github.com/Kotlin/kotlinx.serialization
+
+Android Jetpack (Activity, CameraX, Core, Core-Telecom, DataStore, Graphics Shapes, Lifecycle, Window, Jetpack Compose, Material 3, Material 3 Adaptive)
+License: Apache License 2.0
+https://developer.android.com/jetpack
+
+OkHttp & Okio (Square, Inc.)
+License: Apache License 2.0
+https://github.com/square/okhttp
+https://github.com/square/okio
+
+ZXing Core (Zebra Crossing)
+License: Apache License 2.0
+https://github.com/zxing/zxing
+
+LiveKit Android SDK & LiveKit FFI
+License: Apache License 2.0
+https://github.com/livekit/client-sdk-android
+
+AudioSwitch (Twilio / LiveKit fork)
+License: Apache License 2.0
+https://github.com/davidliu/audioswitch
+
+Dagger, Protocol Buffers (protobuf-javalite), Guava, Gson
+License: Apache License 2.0 / BSD-3-Clause (protobuf)
+https://github.com/google/dagger
+https://github.com/protocolbuffers/protobuf
+
+Auth0 JWTDecode.Android
+License: MIT License
+https://github.com/auth0/JWTDecode.Android
+
+Semver4j
+License: MIT License
+https://github.com/vdurmont/semver4j
+
+Android JAIN-SIP RI
+License: Public Domain / NIST
+https://github.com/RestComm/jain-sip
+
+For full Apache License 2.0 text, see the LiveKit · WebRTC notice tab.
+For Rust and OpenMLS dependency notices, see the Rust · OpenMLS notice tab.
+For RNNoise BSD-3-Clause text, see the RNNoise notice tab.

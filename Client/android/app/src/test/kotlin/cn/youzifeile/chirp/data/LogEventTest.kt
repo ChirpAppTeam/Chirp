@@ -1,7 +1,7 @@
 package cn.youzifeile.chirp.data
 
-import cn.youzifeile.chirp.media.RoomAuthor
-import cn.youzifeile.chirp.media.RoomChat
+import cn.youzifeile.chirp.media.formalRoom
+import cn.youzifeile.chirp.media.chat
 import java.time.Instant
 import org.junit.Assert.*
 import org.junit.Test
@@ -44,6 +44,7 @@ class LogEventTest {
             assertTrue(name, name in keys)
         }
         assertEquals(LogEvent.request, networkEvent("/private-input"))
+        assertEquals(LogEvent.declareProfile, networkEvent("/session/profile"))
         assertEquals(LogEvent.administration, networkEvent("/admin/private-input"))
     }
 
@@ -63,12 +64,13 @@ class LogEventTest {
             }
         }
         try {
-            val chat = RoomChat(RoomAuthor(alice.account)) {}
+            val roster = formalRoom()
+            val chat = roster.chat()
             chat.edit("private", null)
             chat.edit("private text", null)
             chat.edit("", null)
-            chat.edit("second attempt", null)
-            val row = chat.start()
+            chat.edit("second attempt", roster.audience)
+            val row = chat.start(roster.audience)
             chat.finish(row, false)
             chat.restore(row.id)
             chat.restore(row.id)

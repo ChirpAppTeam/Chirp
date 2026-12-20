@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/store"
 )
@@ -125,7 +126,7 @@ func privateWaitingView(st *group.State, entry string) bool {
 	w := st.Waiting[0]
 	return w.Entry == entry && !w.Admitted && w.Alias == "" &&
 		st.Active == "" && st.Hash == nil && st.Candidate == "" &&
-		st.CandidateKind == "" && st.Creator == "" && st.Base == "" && !st.VerifyReady && len(st.Target) == 0 &&
+		st.CandidateKind == "" && st.Creator == "" && st.Base == "" && !st.VerifyReady && len(st.Target) == 0 && st.RotateChallenges == nil &&
 		slices.EqualFunc(st.Members, w.Pairs, func(m store.Place, pair group.PairView) bool {
 			return m.Admitted && m.Alias == "" && pair.Peer == m.Entry
 		})
@@ -175,30 +176,31 @@ func requireReleased(t *testing.T, p *occupant) {
 	p.room("heartbeat", 403)
 }
 
+type trustView struct {
+	_        struct{} `cbor:",toarray"`
+	Revision uint64
+	Hash     []byte
+	Rows     [][4]any
+}
+
+func (p *occupant) trustView(raw []byte, count int) trustView {
+	var view trustView
+	check(p.t, httprequest.Decode(p.c.OK(73, raw), &view))
+	if len(view.Rows) != count || len(view.Hash) != 48 || view.Revision == 0 {
+		p.t.Fatal("incomplete native report view")
+	}
+	return view
+}
+
 // Compare every endpoint's authenticated view. Do not derive progress from
 // the presence, size or sequence of an opaque envelope at the gateway.
-func checkReportRows(t *testing.T, ps []*occupant, round string, revisions []uint64, pending bool) {
+func checkReportRows(t *testing.T, ps []*occupant, round string, revisions []uint64) {
 	t.Helper()
 	for i, p := range ps {
-		var view struct {
-			_        struct{} `cbor:",toarray"`
-			Revision uint64
-			Hash     []byte
-			Rows     [][4]any
-		}
-		unpackInto(t, p.c.OK(73, must(hex.DecodeString(round))), &view)
-		if len(view.Rows) != len(ps) || len(view.Hash) != 48 || view.Revision == 0 {
-			t.Fatal("incomplete native report view")
-		}
+		view := p.trustView(must(hex.DecodeString(round)), len(ps))
 		for j, row := range view.Rows {
 			if row[0] != revisions[j] {
 				t.Fatalf("receiver %d row %d revision %v, want %d", i, j, row[0], revisions[j])
-			}
-			if p != ps[j] && pending {
-				if row[1] != nil || row[2] != uint64(0) || row[3] != "pending" {
-					t.Fatal("late or superseded candidate revived a remote report")
-				}
-				continue
 			}
 			if row[1] != uint64(ps[j].verifiedMask(ps)) ||
 				(p == ps[j] && row[3] != "local") ||
@@ -219,7 +221,7 @@ func refreshReportRows(t *testing.T, ps []*occupant, round string, revisions []u
 			permit(t, p, round)
 		}
 	}
-	checkReportRows(t, ps, round, revisions, false)
+	checkReportRows(t, ps, round, revisions)
 }
 
 // Returning to the same two entries after an addition and a removal is a
@@ -297,7 +299,7 @@ func TestWaitingAcrossScheduledRotations(t *testing.T) {
 	prepareWaitingVoice(t, abc)
 	round, _ := admitInTurn(t, abc)
 	revisions := []uint64{1, 1, 1}
-	checkReportRows(t, abc, round, revisions, false)
+	checkReportRows(t, abc, round, revisions)
 	// Start on each grant, before any reservation or file work. The last
 	// round is shorter but must also renew through password change and leave.
 	stop := refreshPermits(t, abc, round, 50)
@@ -318,7 +320,7 @@ func TestWaitingAcrossScheduledRotations(t *testing.T) {
 		subscribeWaiting(t, e, "")
 		id := fmt.Sprintf("%032x", n)
 		chat(t, abc, round, n, []byte("while waiting"), false)
-		_, _, finish := startFile(t, f, abc, a, round, id)
+		_, descriptor, finish := startFile(t, f, abc, a, round, id)
 		requireWaitingOnly(t, d, round, id)
 		requireWaitingOnly(t, e, round, id)
 		if n == 1 {
@@ -375,16 +377,16 @@ func TestWaitingAcrossScheduledRotations(t *testing.T) {
 			}
 			update()
 		}
-		round, _ = acceptReady(t, abc, st, digest, func() {
-			if n == 2 {
-				update()
-			}
-			stop()
-			voice.switching.Add(1)
-		})
-		voice.switching.Add(1)
-		checkReportRows(t, abc, round, revisions, true)
-		refreshReportRows(t, abc, round, revisions)
+		x := newConfirmation(t, abc, st, digest)
+		x.readAll()
+		if n == 2 {
+			update()
+		}
+		late := a.c.OK(57, []byte("undelivered before rotation"))
+		voice.switchRound(x, stop)
+		round = st.Candidate
+		checkReportRows(t, abc, round, revisions)
+		rejectOldContent(abc, a, st.Base, round, late, descriptor)
 		minimum := 50
 		if n == 2 {
 			minimum = 2
@@ -564,7 +566,7 @@ func TestFormalRotationWithWaitingEntries(t *testing.T) {
 	for _, p := range []*occupant{d, e} {
 		view := p.state()
 		if len(view.Members) != 3 || len(view.Waiting) != 1 || view.Waiting[0].Entry != p.entry ||
-			view.Active != "" || view.Hash != nil || view.Candidate != "" || view.Base != "" || view.Target != nil {
+			view.Active != "" || view.Hash != nil || view.Candidate != "" || view.Base != "" || view.Target != nil || view.RotateChallenges != nil {
 			t.Fatal("waiting view included unrelated identities or material")
 		}
 		for _, op := range []string{"offer", "offers", "consent", "consents", "packages", "publish", "welcome", "ready", "readies", "accept"} {

@@ -26,8 +26,18 @@ internal data class Maintenance(val revision: Long, val active: Boolean, val sta
         }
     }
 }
-internal data class Invitation(val id: String, val account: String, val device: String, val fingerprint: String)
 internal data class RoomPerson(val entry: String, val account: String, val name: String)
+
+internal enum class RoomFilter {
+    All, Occupied, Available, Open;
+
+    fun accepts(room: LobbyRoom) = when (this) {
+        All -> true
+        Occupied -> room.occupied > 0
+        Available -> room.canRequestPlace
+        Open -> !room.passwordRequired
+    }
+}
 
 /** Only display text is folded. Account IDs, entry IDs and fingerprints remain literal. */
 internal class DirectorySearch(input: String) {
@@ -39,11 +49,11 @@ internal class DirectorySearch(input: String) {
     fun label(value: String) = value.contains(text, true) ||
         folded.isNotEmpty() && fold(value).contains(folded, true)
     fun identifier(value: String) = value.contains(text, true)
-    fun rooms(values: List<LobbyRoom>, defaultTitle: String): List<LobbyRoom> {
-        if (text.isEmpty()) return values
+    fun rooms(values: List<LobbyRoom>, defaultTitle: String, filter: RoomFilter = RoomFilter.All): List<LobbyRoom> {
+        if (text.isEmpty() && filter == RoomFilter.All) return values
         return values.filter { room ->
-            identifier(room.id) || label(room.name) || label(room.description) ||
-                room.usesDefaultTitle && label(defaultTitle) || room.members.any { label(it.name) }
+            filter.accepts(room) && (text.isEmpty() || identifier(room.id) || label(room.name) || label(room.description) ||
+                room.usesDefaultTitle && label(defaultTitle) || room.members.any { label(it.name) })
         }
     }
 }
@@ -73,6 +83,16 @@ internal data class LobbyRoom(val id: String, val name: String, val description:
 
 internal data class Lobby(val me: Profile, val rooms: List<LobbyRoom>, val invitations: List<Invitation>,
                           val maintenance: Maintenance) {
+    // A lobby update can precede or follow the ordered room switch. Keep the raw
+    // invitations and project again when either snapshot changes.
+    fun incoming(target: RoomVerification): Invitation? {
+        if (me.id != target.local.account) return null
+        val room = rooms.singleOrNull { it.id == target.room && it.hasPlace } ?: return null
+        if (room.members.none { it.entry == target.localEntry && it.account == target.local.account } ||
+            room.members.none { it.entry == target.peerEntry && it.account == target.peer.account }) return null
+        return invitations.singleOrNull(target::matches)
+    }
+
     companion object {
         fun parse(value: Any?, owner: String): Lobby = value.obj().run {
             val profile = Profile.parse(get("profile"))
@@ -82,11 +102,8 @@ internal data class Lobby(val me: Profile, val rooms: List<LobbyRoom>, val invit
                 val admitted = room.members.any { it.account == owner }
                 verify(if (room.hasPlace) admitted || room.waiting > 0 else !admitted)
             }
-            val invites = items("invitations").map {
-                it.obj().run { Invitation(bin("id", 32).hex(), bin("account", 32).hex(), bin("device", 32).hex(),
-                    bin("fingerprint", 48).hex()) }
-            }
-            verify(invites.size <= 64 && invites.none { it.account == owner } && invites.distinctBy { it.id }.size == invites.size)
+            val invites = items("invitations").also { verify(it.size <= 64) }.map(Invitation::parse)
+            verify(invites.none { it.account == owner } && invites.distinctBy { it.id }.size == invites.size)
             Lobby(profile, rooms, invites, Maintenance.parse(get("maintenance")))
         }
     }

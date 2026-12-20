@@ -7,13 +7,19 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import cn.youzifeile.chirp.data.*
+import cn.youzifeile.chirp.media.CallState
 
 internal class RoomDocumentActions(val pick: (Boolean) -> Unit, val save: (AttachmentInfo) -> Unit)
 
 /** Installed outside the adaptive panes. Only opaque request IDs enter saved state. */
 @Composable
-internal fun rememberRoomDocuments(model: MainViewModel): RoomDocumentActions {
+internal fun rememberRoomDocuments(model: MainViewModel, call: CallState): RoomDocumentActions =
+    key(call.entryID, call.cacheRevision) { roomDocuments(model, call) }
+
+@Composable
+private fun roomDocuments(model: MainViewModel, call: CallState): RoomDocumentActions {
     val controller = model.calls
+    fun current() = controller.state.value.let { it.entryID == call.entryID && it.cacheRevision == call.cacheRevision }
     var fileID by rememberSaveable { mutableStateOf<String?>(null) }
     var photoID by rememberSaveable { mutableStateOf<String?>(null) }
     var exportID by rememberSaveable { mutableStateOf<String?>(null) }
@@ -30,9 +36,9 @@ internal fun rememberRoomDocuments(model: MainViewModel): RoomDocumentActions {
         exportID = null
     }
     return RoomDocumentActions(pick = { photo ->
-        if (fileID == null && photoID == null && controller.state.value.canSelectFile) {
+        if (current() && fileID == null && photoID == null && controller.state.value.canSelectFile) {
             try {
-                val selection = controller.selectFiles()
+                val selection = controller.selectFiles(call.entryID, call.audience, call.cacheRevision)
                 if (photo) {
                     LogEvent.selectPhoto.record()
                     photoID = selection.id
@@ -50,7 +56,7 @@ internal fun rememberRoomDocuments(model: MainViewModel): RoomDocumentActions {
             }
         }
     }, save = { info ->
-        if (exportID == null && controller.state.value.canExport) {
+        if (current() && exportID == null && controller.state.value.canExport) {
             if (model.state.value.notice == Success.Exported) model.clearNotice()
             try {
                 exportID = controller.beginExport(info)

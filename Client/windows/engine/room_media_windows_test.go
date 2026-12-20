@@ -79,7 +79,13 @@ turn:
 	check(t, cmd.Start())
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait(); close(done) }()
-	t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-done
+		if t.Name() == "TestLiveKitSoak" {
+			t.Log("local SFU reaped")
+		}
+	})
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
 	for limit := time.Now().Add(10 * time.Second); time.Now().Before(limit); {
 		select {
@@ -101,11 +107,12 @@ type mediaPath struct{ group, from, to string }
 // Called only by the temporary, instrumented build. No audio is copied.
 var sentGroups sync.Map
 
-func traceLiveSend(r *admission, group string, at int64, err error) {
+func traceLiveSend(r *admission, group string, packet []byte, at, us int64, err error) {
 	if err != nil {
 		r.notify("testWriteError", obj{})
 		return
 	}
+	traceFrame("send", r.entry, "", group, us, packet)
 	if _, sent := sentGroups.LoadOrStore(group, true); !sent {
 		r.notify("testFirstSend", obj{"group": group, "at": at})
 	}
@@ -138,10 +145,6 @@ func livePermitResult(httpErr, renewErr error, retired bool) string {
 	return "applied"
 }
 
-func traceLivePermit(r *admission, httpErr, renewErr error, retired bool) {
-	r.notify("testPermit", obj{"result": livePermitResult(httpErr, renewErr, retired)})
-}
-
 func TestLivePermitResults(t *testing.T) {
 	replaced := &serviceError{status: 409, code: "REQUEST_FAILED"}
 	rejected := &serviceError{status: 403, code: denied}
@@ -154,6 +157,7 @@ func TestLivePermitResults(t *testing.T) {
 		{nil, nil, true, "retired_ok"},
 		{offline, nil, true, "retired_CONNECTION_LOST"},
 		{replaced, nil, false, "suspended_409"},
+		{replaced, nil, true, "retired_409"},
 		{rejected, nil, false, "suspended_403"},
 		{replaced, invalid, false, "failed_409_INVALID"},
 		{offline, offline, false, "failed_CONNECTION_LOST_CONNECTION_LOST"},
@@ -181,11 +185,13 @@ type mediaRoom struct {
 	tones                [][]string
 	mu                   sync.Mutex
 	send                 []string
+	delivered            []obj
 	paths                map[mediaPath]*mediaStats
 	changes              map[gradeKey]int64
 	firstSend            map[string]int64
 	permits              map[string]int
 	views                map[string]map[string]int64
+	trace                mediaTrace
 }
 
 // Event IDs restart with each admission, including a switch to another room.
@@ -202,6 +208,13 @@ func newMediaRoom(t *testing.T, n int, password bool) *mediaRoom {
 	m.firstSend = map[string]int64{}
 	m.permits = map[string]int{}
 	m.views = map[string]map[string]int64{}
+	m.trace.start(n)
+	m.delivered = make([]obj, n)
+	t.Cleanup(func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.trace.save(t)
+	})
 	m.codec = exec.CommandContext(t.Context(), "dotnet", os.Getenv("CHIRP_TEST_CODEC"), "--room-codec")
 	var err error
 	m.input, err = m.codec.StdinPipe()
@@ -277,21 +290,21 @@ func (m *mediaRoom) observe(i int, msg obj) bool {
 	case "testWriteError":
 		m.t.Error("failed to deliver protected sample to SDK", i)
 		return true
-	case "testPermit":
-		m.permits[data["result"].(string)]++
+	case "testTrace":
+		m.trace.collect(i, data, m.permits)
 		return true
 	case "room":
+		m.delivered[i] = data
+		m.trace.snapshot(i, data)
 		if group, ok := data["group"].(string); ok && group != "" {
 			key := fmt.Sprint(i, group)
 			if m.views[key] == nil {
-				m.views[key] = map[string]int64{"switch": now}
+				m.views[key] = map[string]int64{"switch": now, "at": m.trace.snapshots[len(m.trace.snapshots)-1]["observerUS"].(int64)}
 			}
-			if data["mediaReady"] == true {
-				s := data["security"].(obj)
-				level := s["level"].(string)
-				if m.views[key][level] == 0 {
-					m.views[key][level] = now
-				}
+			s := data["security"].(obj)
+			level := s["level"].(string)
+			if m.views[key][level] == 0 {
+				m.views[key][level] = now
 			}
 		}
 		m.send[i] = ""
@@ -299,6 +312,7 @@ func (m *mediaRoom) observe(i int, msg obj) bool {
 			m.send[i] = data["group"].(string)
 		}
 	case "left":
+		m.delivered[i] = nil
 		m.send[i] = ""
 	case "securityChanged":
 		key := gradeKey{data["entry"].(string), int(data["eventId"].(float64))}
@@ -307,6 +321,23 @@ func (m *mediaRoom) observe(i int, msg obj) bool {
 		}
 		m.changes[key] = now
 	case "audio":
+		last := m.delivered[i]
+		var track any
+		people, _ := last["peers"].([]any)
+		for _, p := range people {
+			if p.(obj)["id"] == data["peer"] {
+				track = p.(obj)["trackGeneration"]
+			}
+		}
+		if last["entry"] != data["entry"] || last["group"] != data["deliveryGroup"] ||
+			last["deliveryGeneration"] != data["deliveryGeneration"] || last["leaseRevision"] != data["leaseRevision"] ||
+			track != data["trackGeneration"] {
+			m.t.Error("audio crossed the published desktop binding", i)
+		}
+		if len(data) != 11 || data["deliveryGroup"] == "" || data["deliveryGeneration"].(float64) < 1 || data["trackGeneration"].(float64) < 1 ||
+			data["rtpSequence"] == nil || data["rtpTimestamp"] == nil || data["deadline"].(float64) > float64(now+160) {
+			m.t.Error("invalid checked audio metadata")
+		}
 		key := mediaPath{data["group"].(string), data["peer"].(string), data["entry"].(string)}
 		row := m.paths[key]
 		if row == nil {
@@ -398,6 +429,7 @@ func (m *mediaRoom) play(n int, silence bool) func() {
 			}
 			m.mu.Lock()
 			groups := append([]string(nil), m.send[:n]...)
+			m.trace.injection(groups)
 			m.mu.Unlock()
 			for i, group := range groups {
 				if group == "" {
@@ -688,6 +720,15 @@ func (m *mediaRoom) rotate(n int, old string) string {
 	if next == old {
 		t.Fatal("old round remained active")
 	}
+	// Keep the final round under load for the full +5 s observation window,
+	// checking even the unready and intermediate snapshots.
+	m.mu.Lock()
+	var latest int64
+	for i := range n {
+		latest = max(latest, m.views[fmt.Sprint(i, next)]["switch"])
+	}
+	m.mu.Unlock()
+	time.Sleep(time.Duration(latest+5250-ticks()) * time.Millisecond)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var low, high, recovered, gap int64
@@ -698,8 +739,34 @@ func (m *mediaRoom) rotate(n int, old string) string {
 		}
 		v := m.views[fmt.Sprint(i, next)]
 		elapsed := v["switch"] - m.views[fmt.Sprint(i, old)]["switch"]
-		if v["pending"] == 0 || v["verified"] < v["pending"] || elapsed < 59000 || elapsed > 64000 {
-			t.Fatal("incorrect cutover", i, elapsed, v["pending"] != 0)
+		if v["pending"] != 0 || v["verified"] != v["switch"] || elapsed < 59000 || elapsed > 64000 {
+			t.Error("incorrect cutover", i, elapsed, v["pending"] != 0) // keep draining traces on failure
+		}
+		// Include the last five seconds of the base as well. Every peer in
+		// these E01/E02 windows is speaking and listening throughout.
+		samples := 0
+		for _, snap := range m.trace.snapshots {
+			if snap["slot"] != i || snap["entry"] != m.trace.entries[p.entry] {
+				continue
+			}
+			at := snap["observerUS"].(int64)
+			if at < v["at"]-5000000 || at >= v["at"]+5000000 {
+				continue
+			}
+			samples++
+			if snap["ready"] != true || snap["mediaReady"] != true || snap["muted"] != false ||
+				snap["level"] != "verified" || snap["done"] != float64(n*(n-1)/2) || snap["total"] != snap["done"] ||
+				len(snap["members"].([]obj)) != n {
+				t.Errorf("rotation snapshot %d/%d at %+d us: ready=%v media=%v level=%v done=%v", i, samples, at-v["at"], snap["ready"], snap["mediaReady"], snap["level"], snap["done"])
+			}
+			for _, member := range snap["members"].([]obj) {
+				if member["confirmed"] != true || member["mic"] != true || member["listening"] != true {
+					t.Errorf("lost active controls at slot %d sample %d", i, samples)
+				}
+			}
+		}
+		if samples == 0 {
+			t.Fatal("no cutover snapshots")
 		}
 		if low == 0 || elapsed < low {
 			low = elapsed
@@ -717,8 +784,107 @@ func (m *mediaRoom) rotate(n int, old string) string {
 			gap = max(gap, first.first-last.last)
 		}
 	}
-	t.Logf("scheduled rotation: %d..%dms, pending to verified by +%dms, no grade event, max cutover gap %dms", low, high, recovered, gap)
+	t.Logf("scheduled rotation: %d..%dms, verified from +%dms, no grade event, max cutover gap %dms", low, high, recovered, gap)
 	return next
+}
+
+// Drop encrypted RTP after the SDK read, before authentication. One
+// counter per remote track. Never drop signalling or permit responses.
+func liveLoss(entry, peer string) func() bool {
+	percent, _ := strconv.Atoi(os.Getenv("CHIRP_TEST_RTP_LOSS"))
+	count := 0
+	return func() bool {
+		count++
+		if percent > 0 && count%(100/percent) == 0 {
+			traceFrame("loss", entry, peer, "", traceUS(), nil)
+			return true
+		}
+		return false
+	}
+}
+
+func TestLiveKitLoss(t *testing.T) {
+	for _, percent := range []int{0, 1, 5} {
+		t.Run(strconv.Itoa(percent), func(t *testing.T) {
+			t.Setenv("CHIRP_TEST_RTP_LOSS", strconv.Itoa(percent))
+			m := newMediaRoom(t, 2, false)
+			m.join(0)
+			m.ready(1, 0)
+			m.join(1)
+			m.ready(2, 0)
+			m.clients[0].compare(m.clients[1])
+			group := m.ready(2, 1)
+			for i := range 2 {
+				m.mic(i, true)
+			}
+			stop := m.play(2, false)
+			rounds := 1
+			if percent == 0 {
+				rounds = 2
+			}
+			for range rounds {
+				next := m.rotate(2, group)
+				m.decode(2, group, false)
+				group = next
+			}
+			stop()
+			m.decode(2, group, false)
+			m.end()
+			for i := range 2 {
+				counts := map[string]int{}
+				for _, path := range m.trace.tracks {
+					if path["slot"] == i {
+						counts[path["kind"].(string)] += len(path["times"].([]any))
+					}
+				}
+				lost, opened := counts["loss"], counts["auth"]
+				t.Logf("to %d: RTP drop=%d%% injected=%d authenticated=%d", i, percent, lost, opened)
+				if opened == 0 || (percent == 0) != (lost == 0) || lost < (opened+lost)*percent/100-1 {
+					t.Fatal("RTP loss probe did not run as requested")
+				}
+			}
+		})
+	}
+}
+
+// Use exactly the same setup, checks and timeout layers for the rehearsal.
+func TestLiveKitSoak(t *testing.T) {
+	rounds, err := strconv.Atoi(os.Getenv("CHIRP_TEST_SOAK_ROUNDS"))
+	if err != nil || rounds != 2 && rounds != 11 && rounds != 100 {
+		t.Fatal("use Test-RoomMedia.ps1 -Case Soak -Rounds 2, 11 or 100")
+	}
+	_, _, parent := soakBudgets()
+	checkSoakDeadline(t, parent)
+	m := newMediaRoom(t, 3, false)
+	for i := range 3 {
+		m.join(i)
+		m.ready(i+1, 0)
+	}
+	for i, p := range m.clients {
+		for _, q := range m.clients[i+1:] {
+			p.compare(q)
+		}
+	}
+	group := m.ready(3, 3)
+	for i := range 3 {
+		m.checkEvents(i, "verified")
+		m.mic(i, true)
+	}
+	stop := m.play(3, false)
+	for i := range rounds {
+		t.Logf("scheduled attempt %d/%d", i+1, rounds)
+		next := m.rotate(3, group)
+		m.decode(3, group, false)
+		m.text(3)
+		group = next
+	}
+	stop()
+	m.decode(3, group, false)
+	for i := range 3 {
+		m.checkEvents(i, "verified")
+	}
+	m.end()
+	t.Log("three protocol children exited cleanly")
 }
 
 func TestLiveKitE01(t *testing.T) {

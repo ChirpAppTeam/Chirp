@@ -149,6 +149,10 @@ public sealed partial class MainPage
                         if (contacts!.Items.OfType<Expander>().Single().IsExpanded)
                             throw new InvalidDataException("New friend group should be collapsed");
                         break;
+                    case "rotationMatrix":
+                        await RotationMatrix();
+                        Answer("PASS WinUI 2/3/10 members, verified and limited, muted, deafened, stable cards, no alert or capture");
+                        return;
                     case "checkSecurityStrip":
                         if (announcement?.Bar is not { ActualWidth: > 0 } bar || stageColumns == null ||
                             Math.Abs(bar.ActualWidth - stageColumns.Host.ActualWidth) > 1 ||
@@ -260,16 +264,75 @@ public sealed partial class MainPage
         Answer("ready");
     }
 
+    private async Task RotationMatrix()
+    {
+        foreach (var count in new[] { 2, 3, 10 })
+        foreach (var limited in new[] { false, true })
+        {
+            FixtureRoom("verified");
+            var before = call!.DeepClone();
+            var people = before.List("peers");
+            while (people.Count > count) people.RemoveAt(people.Count - 1);
+            while (people.Count < count)
+            {
+                var p = people[1]!.DeepClone();
+                var name = "P" + people.Count;
+                foreach (var k in new[] { "id", "name", "alias", "account", "device", "fingerprint", "verification" }) p[k] = name;
+                p["trackGeneration"] = (long)people.Count;
+                people.Add(p);
+            }
+            var security = before["security"]!;
+            var pairs = new JsonArray();
+            for (int i = 0; i < count; ++i)
+                for (int j = i + 1; j < count; ++j)
+                    pairs.Add(FixtureRow(new { a = people[i].Str("id"), b = people[j].Str("id"),
+                        state = limited && i == 0 && j == 1 ? "incomplete" : "complete" }));
+            var level = limited ? "limited" : "verified";
+            security["level"] = level;
+            security["myPending"] = limited ? new JsonArray("B") : new JsonArray();
+            security["pairs"] = pairs;
+            security["total"] = (long)pairs.Count;
+            security["done"] = pairs.Count - (limited ? 1L : 0L);
+            before["leaseRevision"] = (long)++revision;
+            before["listening"] = !limited;
+            before["peers"]![0]!["listening"] = !limited;
+            UpdateCall(before);
+            var cards = seats.Values.Select(s => (s.Card, Mic: s.Microphone.Glyph, Listen: s.Speaker.Glyph)).ToArray();
+            var next = before.DeepClone();
+            next["leaseRevision"] = (long)++revision;
+            next["deliveryGeneration"] = before.Num("deliveryGeneration") + 1;
+            next["previousGroup"] = Group;
+            next["group"] = "next" + revision;
+            next["continuous"] = true;
+            await Task.Run(() => audio.BeforeDispatch("room", next));
+            void Verify()
+            {
+                if (securityView.Level != level || securityView.Done != security.Num("done") || securityView.Total != pairs.Count ||
+                    seats.Count != count || cards.Any(c => c.Mic == "\uE9CE" || c.Listen == "\uE9CE") ||
+                    !cards.SequenceEqual(seats.Values.Select(s => (s.Card, s.Microphone.Glyph, s.Speaker.Glyph))) ||
+                    audio.HasInput || MicLive || audio.Listen == limited || !soundReceipts.IsEmpty || !audio.AlertsDone.IsCompleted)
+                    throw new InvalidOperationException("Rotation changed controls, grade, counts, cards or audio");
+            }
+            ActivityTick();
+            Verify();
+            UpdateCall(next);
+            Verify();
+        }
+        EndCall();
+    }
+
     private void FixtureRoom(string mode, int? soundRevision = null)
     {
         var formal = mode is not ("checking" or "queued" or "preparing" or "retrying" or "elapsed");
-        var level = mode switch { "otherPending" or "changed" or "rotate" or "awaitReports" => "pending", "solo" or "unsafe" or "verified" or "pending" => mode, _ => "limited" };
+        var rotation = mode is "rotate" or "rotateMissing";
+        var level = mode switch { "otherPending" or "changed" or "rotateMissing" or "awaitReports" => "pending",
+            "rotate" => "verified", "solo" or "unsafe" or "verified" or "pending" => mode, _ => "limited" };
         var single = level == "solo";
         var two = mode is "pair" or "pairDone";
         if (mode == "pairDone") level = "verified";
         var count = single ? 1 : two ? 2 : 3;
         var local = mode is "limited" or "reentered" or "pair" or "adding" or "allNew";
-        var complete = mode is "verified" or "others" or "pairDone" or "otherPending";
+        var complete = mode is "verified" or "rotate" or "others" or "pairDone" or "otherPending";
         var peer = mode == "reentered" ? "D" : "C";
         var now = AudioService.Now;
         var people = JsonNode.Parse("""
@@ -285,6 +348,14 @@ public sealed partial class MainPage
         if (!local) people[2]!["trust"] = "verified";
         if (mode is "pair" or "allNew") { people[1]!["trust"] = "seen"; people[1]!["label"] = ""; }
         while (people.Count > count) people.RemoveAt(people.Count - 1);
+        foreach (var participant in people.OfType<JsonNode>())
+        {
+            participant["alias"] = "alias-" + participant.Str("id");
+            participant["trackGeneration"] = participant.Bool("self") ? 0L : 1L;
+            participant["audioDeadline"] = now + 600000;
+            participant["verificationDeadline"] = now + 600000;
+            if (participant.Bool("self")) participant["mic"] = call != null && !call.Bool("muted");
+        }
         var pairs = new JsonArray();
         if (!single) pairs.Add(FixtureRow(new {a="A",b="B",state=mode is "pair" or "allNew" ? "incomplete" : "complete"}));
         if (count == 3)
@@ -292,19 +363,33 @@ public sealed partial class MainPage
             pairs.Add(FixtureRow(new {a="A",b=peer,state=complete?"complete":level=="pending"?"pending":"incomplete"}));
             pairs.Add(FixtureRow(new {a="B",b=peer,state=mode=="otherPending"?"pending":level is "verified" or "pending"?"complete":"incomplete"}));
         }
+        foreach (var pair in pairs.OfType<JsonNode>())
+            if (pair.Str("a") != "A" && pair.Str("state") == "incomplete") pair["incompleteDeadline"] = now + 600000;
         if (mode == "awaitReports") pairs.Clear();
         var waiting = new JsonArray();
         if (!formal || mode == "adding") waiting.Add(FixtureRow(new {id=formal?"X":"A", self=!formal,
             status=mode=="retrying"?"queued":mode, retrying=mode=="retrying", remaining=mode=="elapsed"?0:30000, expiring=true}));
-        var room = FixtureRow(new {room="test",entry="A",formal,group=formal ? soundRevision != null ? $"g{soundRevision}" : mode=="rotate"?"next":"g":"",
-            status=formal?"active":mode,ready=formal,mediaReady=formal,canPrepareMic=true,leaseRevision=1,
-            previousGroup=soundRevision != null ? Group : "",
+        var room = FixtureRow(new {room="test",entry="A",formal,group=formal ? soundRevision != null ? $"g{soundRevision}" : rotation?"next":"g":"",
+            status=formal?"active":mode,ready=formal,mediaReady=formal,canPrepareMic=true,leaseRevision=++revision,
+            deliveryGeneration=call.Num("deliveryGeneration")+1,scope="isolated",rosterHash="roster",roundDeadline=now+600000,authorizationDeadline=now+600000,
+            continuous=rotation, previousGroup=rotation ? "g" : soundRevision != null ? Group : "",
             deadline=now+600000, playbackDeadline=now+600000, sampledAt=now, muted=call==null || call.Bool("muted"),listening=true,peers=people,waiting,audience="sample",
             security=new {entry="A",session="session",rosterRevision=soundRevision ?? (mode=="changed"?3:2),level,
                 total=pairs.Count, done=pairs.Count(p=>p.Str("state")=="complete"),pairs,
                 myPending=mode=="allNew"?new[]{"B","C"}:local?new[]{two?"B":peer}:Array.Empty<string>()}});
+        room["security"]!["deadline"] = now + 600000;
+        if (room.Str("group") == Group && Group != "") room["deliveryGeneration"] = call.Num("deliveryGeneration");
         if (joining == null && callMic == null) callMic = new(sessionNumber, "test", "A", false);
         UpdateCall(room);
+    }
+
+    private void FixtureSwitch(string key, bool value)
+    {
+        var update = call!.DeepClone();
+        update[key] = value;
+        update["peers"]![0]![key == "muted" ? "mic" : key] = key == "muted" ? !value : value;
+        update["leaseRevision"] = (long)++revision;
+        UpdateCall(update);
     }
 
     private async Task<JsonNode?> FixtureRpc(string op, object? args)
@@ -317,8 +402,8 @@ public sealed partial class MainPage
             case "preflight": return FixtureRow(new {id="test-plan", room="test", entry="", switching=false, deadline=AudioService.Now+60000});
             case "enter": fixtureOpens++; FixtureRoom("checking"); return FixtureRow(new {room="test",entry="A"});
             case "leave": EndCall(); return null;
-            case "mute": fixtureMutes++; call!["muted"]=false; return null;
-            case "listening": call!["listening"]=!call.Bool("listening"); return null;
+            case "mute": fixtureMutes++; FixtureSwitch("muted", false); return null;
+            case "listening": FixtureSwitch("listening", !call.Bool("listening")); return null;
             case "friend":
                 var edit = FixtureRow(args!);
                 if (edit.Str("action")!="remove" || edit.Str("account")!="demo-b" || edit.Str("device")!="device-b" ||

@@ -164,7 +164,21 @@ func (s *securityState) progress(members []store.Place, entry string, now int64)
 			} else if b.Entry == entry && *s.rows[j].Mask&(1<<i) == 0 {
 				mine = append(mine, a.Entry)
 			}
-			pairs = append(pairs, obj{"a": a.Entry, "b": b.Entry, "state": state})
+			pair := obj{"a": a.Entry, "b": b.Entry, "state": state}
+			// For two remote peers either (or both) may have reported
+			// incomplete. Give the UI the last supporting expiry without
+			// exporting either member's mask or disclosing which side.
+			if state == "incomplete" && a.Entry != entry && b.Entry != entry {
+				var end int64
+				if left && *s.rows[i].Mask&(1<<j) == 0 {
+					end = s.sampled + s.rows[i].Remaining
+				}
+				if right && *s.rows[j].Mask&(1<<i) == 0 {
+					end = max(end, s.sampled+s.rows[j].Remaining)
+				}
+				pair["incompleteDeadline"] = end
+			}
+			pairs = append(pairs, pair)
 		}
 	}
 	return level, done, pairs, mine
@@ -173,6 +187,10 @@ func (s *securityState) progress(members []store.Place, entry string, now int64)
 // Called with gate held both at switch (before waking permits) and after
 // each authenticated refresh. Missing evidence never erases a stable grade.
 func (r *admission) sampleSecurity() error {
+	return r.sampleSecurityAtSwitch(false, 0)
+}
+
+func (r *admission) sampleSecurityAtSwitch(rotating bool, proof int64) error {
 	a := r.live
 	now := ticks()
 	raw, err := r.l.t.core.call(trustView, key(a.name))
@@ -186,6 +204,18 @@ func (r *admission) sampleSecurity() error {
 	rows, err := a.decodeRows(raw, r.entry, r.localMask(a.members, a.peers))
 	if err != nil {
 		return err
+	}
+	end := min(a.deadline, now+r.l.auth.Load().remaining())
+	if r.grant > 0 {
+		end = min(end, r.grant)
+	}
+	if rotating {
+		end = min(end, proof)
+	}
+	for i := range rows {
+		if rows[i].Status == "fresh" {
+			rows[i].Remaining = max(0, min(rows[i].Remaining, end-now))
+		}
 	}
 	s := &r.security
 	s.rows, s.sampled = rows, now
@@ -282,6 +312,18 @@ func (r *admission) securityView(v *snapshot, now int64) obj {
 			level, done, pairs, mine = r.security.progress(a.members, r.entry, now)
 		}
 	}
-	return obj{"session": hx(v.Session), "entry": r.entry, "rosterRevision": v.Revision, "level": level,
+	var deadline int64
+	if a != nil && a.name == v.Active && level != "unsafe" && !r.suspended {
+		deadline = min(a.deadline, now+r.l.auth.Load().remaining())
+		if r.grant > 0 {
+			deadline = min(deadline, r.grant)
+		}
+		for _, row := range r.security.rows {
+			if end := r.security.sampled + row.Remaining; row.Status == "fresh" && end > now {
+				deadline = min(deadline, end)
+			}
+		}
+	}
+	return obj{"session": hx(v.Session), "entry": r.entry, "rosterRevision": v.Revision, "level": level, "deadline": deadline,
 		"done": done, "total": len(pairs), "pairs": pairs, "myPending": mine}
 }

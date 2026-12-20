@@ -40,8 +40,8 @@ type clientLog struct {
 	retryAt    time.Time // writer only
 }
 
-func openClientLog(data, cache string, now func() time.Time) *clientLog {
-	l := &clientLog{store: logStore{dir: filepath.Join(cache, "ClientLogs")}, preference: filepath.Join(data, "client-log.enabled"),
+func openClientLog(dir string, now func() time.Time) *clientLog {
+	l := &clientLog{store: logStore{dir: filepath.Join(dir, "ClientLogs")}, preference: filepath.Join(dir, "client-log.enabled"),
 		segment: uuid.NewString(), now: now, wake: make(chan struct{}, 1), jobs: make(chan func()), done: make(chan struct{})}
 	if b, err := os.ReadFile(l.preference); err == nil && string(b) == "1" {
 		l.generation.Store(1)

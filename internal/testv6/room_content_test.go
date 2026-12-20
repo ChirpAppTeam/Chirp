@@ -20,6 +20,21 @@ func fileFields(p *occupant, id string) fieldsMap {
 	return fieldsMap{"room": "friends", "entry_id": p.entry, "id": id}
 }
 
+// Previously delivered descriptors remain usable for that attachment.
+// Neither an old descriptor nor a sealed but undelivered text can enter
+// the new chat chain, even when the complete audience stayed the same.
+func rejectOldContent(ps []*occupant, from *occupant, old, current string, packets ...[]byte) {
+	for _, packet := range packets {
+		from.action("chat", group.Request{Round: old, Data: packet}, 403)
+		from.action("chat", group.Request{Round: current, Data: packet}, 400)
+		for _, p := range ps {
+			if p != from {
+				p.c.Reject(59, packet)
+			}
+		}
+	}
+}
+
 func fileTicket(t *testing.T, p *occupant, id, method string, index, want int) (g ticket) {
 	t.Helper()
 	q := fileFields(p, id)
@@ -139,11 +154,7 @@ func TestContentAcrossAdmission(t *testing.T) {
 	receipt := fileFields(d, oldID)
 	receipt["sha384"] = retry["sha384"]
 	d.post("/files/received", receipt, 404)
-	a.action("chat", group.Request{Round: old, Data: late}, 403)
-	for _, packet := range [][]byte{late, descriptor} {
-		a.action("chat", group.Request{Round: current, Data: packet}, 400)
-		d.c.Reject(59, packet)
-	}
+	rejectOldContent(abcd, a, old, current, late, descriptor)
 	chat(t, abcd, current, slices.Index(abcd, a), []byte("after admission"), false)
 	chat(t, abcd, current, slices.Index(abcd, d), []byte("reply"), false)
 	_, _, complete := startFile(t, f, abcd, a, current, newID)

@@ -10,6 +10,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
 
@@ -21,15 +22,20 @@ MLS = ROOT / "Client/apple/MLS/native"
 CPP = ANDROID / "app/src/main/cpp"
 PACKAGE = "cn.youzifeile.chirp"
 SOURCE = Path("kotlin/cn/youzifeile/chirp")
-DATA = """Protocol Cbor LogEvent NativeCore ChirpHttp DeviceIdentity IdentitySetup AccountIndex Authorization Friends SessionRepository
-          Administration DevicePairing ActiveAccount ForegroundRecovery AttachmentCache AttachmentBandwidth AttachmentCrypto AttachmentResume
+DATA = """Protocol Cbor LogEvent NativeCore ChirpHttp Directory DeviceIdentity IdentitySetup LocalStorage AccountIndex Authorization Friends TrustCleanup RoomVerification TrustSync
+          SessionRepository Administration DevicePairing ActiveAccount ForegroundRecovery AttachmentCache AttachmentBandwidth AttachmentCrypto AttachmentResume
           AttachmentState AttachmentTransport"""
-MEDIA = """GroupIdentity RoomTrust SmoothJoin GroupTransport MediaPermit SecureGroup NativeVoice RoomChat RoomAttachments
-           PreviewTransform CaptureSettings VoiceActivity TrackDiagnostic RoomCues"""
-TESTS = """data.ProtocolTest data.IdentityVectorTest data.AuthorizationHistoryTest data.ForegroundRecoveryTest data.AdministrationTest data.LogEventTest
-           data.AttachmentCacheTest data.AttachmentCryptoTest data.AttachmentBandwidthTest data.AttachmentResumeTest data.AttachmentStateTest
-           media.CaptureSettingsTest media.VoiceActivityTest media.TrackDiagnosticTest media.MediaPermitTest media.RoomChatTest media.SecureGroupTest
-           media.SmoothJoinTest media.RoomPresenceTrackerTest media.RoomCuesTest"""
+MEDIA = """GroupIdentity RoomTrust SmoothJoin CallMicrophone RoomReports RoomRotation RoomSecurity RoomPresentation GroupTransport MediaPermit SecureGroup NativeVoice RoomChat RoomAttachments
+           PreviewTransform CaptureSettings VoiceActivity TrackDiagnostic RoomCues CuePcm WarningGate"""
+PROFILE_TESTS = """data.ProtocolTest data.TunnelProfileTest data.LocalStorageTest data.LogEventTest data.AttachmentCacheTest
+                   data.AuthorizationHistoryTest data.ForegroundRecoveryTest data.ExchangeLifecycleTest"""
+DIRECTORY_TESTS = "data.DirectoryTest data.DirectoryTunnelTest"
+TRUST_TESTS = "data.TrustStoreTest data.TrustSyncTest data.TrustCleanupTest"
+TESTS = PROFILE_TESTS + " " + DIRECTORY_TESTS + " " + TRUST_TESTS + """
+           data.IdentityVectorTest data.AdministrationTest
+           data.AttachmentCryptoTest data.AttachmentBandwidthTest data.AttachmentResumeTest data.AttachmentStateTest
+           media.CaptureSettingsTest media.CallMicrophoneTest media.VoiceActivityTest media.TrackDiagnosticTest media.MediaPermitTest media.RoomIdentityTest media.RoomChatTest media.SecureGroupTest
+           media.RoomReportsTest media.RoomRotationTest media.RoomSecurityTest media.RoomPresentationTest media.RoomVerificationTest media.SmoothJoinTest media.RoomPresenceTrackerTest media.RoomCuesTest media.CuePcmTest"""
 
 
 def run(*args):
@@ -64,18 +70,39 @@ def dependencies():
     return os.pathsep.join(jars["tool"] + jars["test"]), os.pathsep.join(jars["test"])
 
 
-def kotlin(java):
+def kotlin(java, *, profile_only=False, directory_only=False, trust_only=False, content_only=False, waiting_only=False,
+           reports_only=False):
     compiler, libraries = dependencies()
     src = ANDROID / "app/src"
     main = src / "main" / SOURCE
     test = src / "test" / SOURCE
-    classes = [f"{PACKAGE}.{name}" for name in TESTS.split()]
+    selected = PROFILE_TESTS if profile_only else TESTS
+    if directory_only:
+        selected = DIRECTORY_TESTS + " data.AuthorizationHistoryTest data.ForegroundRecoveryTest data.ProtocolTest"
+    if trust_only:
+        selected = (TRUST_TESTS + " data.AuthorizationHistoryTest data.DirectoryTest data.ProtocolTest"
+                    " data.ExchangeLifecycleTest data.AdministrationTest media.RoomVerificationTest media.SmoothJoinTest media.RoomChatTest")
+    if content_only:
+        selected = ("media.RoomIdentityTest media.RoomPresentationTest media.RoomChatTest media.TrackDiagnosticTest data.AttachmentCacheTest"
+                    " data.AttachmentCryptoTest data.AttachmentBandwidthTest data.AttachmentResumeTest data.AttachmentStateTest")
+    if waiting_only:
+        selected = ("media.SmoothJoinTest media.CallMicrophoneTest media.CaptureSettingsTest media.SecureGroupTest media.RoomPresenceTrackerTest media.RoomCuesTest media.CuePcmTest"
+                    " data.AdministrationTest media.RoomIdentityTest")
+    if reports_only:
+        selected = ("media.RoomReportsTest media.RoomRotationTest media.RoomSecurityTest media.RoomPresentationTest media.MediaPermitTest media.SecureGroupTest media.SmoothJoinTest"
+                    " media.CaptureSettingsTest media.CallMicrophoneTest media.VoiceActivityTest"
+                    " data.IdentityVectorTest data.ProtocolTest")
+    classes = [f"{PACKAGE}.{name}" for name in selected.split()]
     jar = OUT / "suite.jar"
     run(java, "--enable-native-access=ALL-UNNAMED", "-XX:TieredStopAtLevel=1", "-Xmx1500m", "-cp", compiler,
         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-jvm-target", "17", "-no-stdlib", "-no-reflect",
-        "-classpath", libraries, "-d", jar, HOST / "Interop.kt", HOST / "MultiParty.kt", HOST / "Transfers.kt",
-        HOST / "Signal.kt",
-        src / "androidTest" / SOURCE / "data/NativeVectors.kt", test / "data/Vectors.kt",
+        "-classpath", libraries, "-d", jar, HOST / "Interop.kt", HOST / "MultiParty.kt", HOST / "RoomFaults.kt",
+        HOST / "Transfers.kt", HOST / "SasInterop.kt",
+        HOST / "Signal.kt", HOST / "DirectoryInterop.kt", HOST / "TrustInterop.kt", HOST / "ReportsInterop.kt",
+        src / "androidTest" / SOURCE / "data/NativeVectors.kt", src / "androidTest" / SOURCE / "data/AdmissionGate.kt",
+        src / "androidTest" / SOURCE / "data/WarningTrial.kt", src / "androidTest" / SOURCE / "data/EndpointExchange.kt",
+        src / "androidTest" / SOURCE / "data/RotationEvidence.kt",
+        test / "data/Vectors.kt", test / "data/TunnelPeer.kt", test / "media/RoomFixtures.kt",
         *(main / "data" / f"{name}.kt" for name in DATA.split()),
         *(main / "media" / f"{name}.kt" for name in MEDIA.split()),
         *(test / (name.replace(".", "/") + ".kt") for name in TESTS.split()))
@@ -103,7 +130,7 @@ def native(jdk):
         flags = ["/nologo", "/MD", "/utf-8", "/O2", "/I", jdk / "include", "/I", jdk / "include/win32",
                  "/I", MLS / "include", "/I", CPP / "webrtc"]
         run("cl", *flags, "/std:c11", "/c", CPP / "mls_jni.c", f"/Fo{OUT / 'mls.obj'}")
-        run("cl", *flags, "/std:c++20", "/EHsc", "/GR-", "/LD", f"/Fo{OUT}\\", CPP / "voice_receiver.cpp",
+        run("cl", *flags, "/std:c++20", "/DCHIRP_HOST_FRAME_TEST", "/EHsc", "/GR-", "/LD", f"/Fo{OUT}\\", CPP / "voice_receiver.cpp",
             HOST / "Frames.cpp", OUT / "mls.obj", cargo / target / "release/chirp_mls_native.lib",
             "/link", f"/OUT:{OUT / 'chirp_mls.dll'}", f"/IMPLIB:{OUT / 'chirp_mls.lib'}",
             "mincore.lib", "ws2_32.lib", "bcrypt.lib",
@@ -115,7 +142,7 @@ def native(jdk):
     link = ["-dynamiclib", "-o", OUT / "libchirp_mls.dylib"] if system == "darwin" else [
         "-shared", "-o", OUT / "libchirp_mls.so", "-ldl", "-lpthread", "-lm"]
     run("clang", "-std=c11", *flags, "-c", CPP / "mls_jni.c", "-o", OUT / "mls.o")
-    run("clang++", "-std=c++20", "-fno-rtti", *flags, OUT / "mls.o", CPP / "voice_receiver.cpp",
+    run("clang++", "-std=c++20", "-DCHIRP_HOST_FRAME_TEST", "-fno-rtti", *flags, OUT / "mls.o", CPP / "voice_receiver.cpp",
         HOST / "Frames.cpp", archive, *link)
 
 
@@ -155,22 +182,53 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rotation", action="store_true", help="Wait through the real scheduled key rotation")
     parser.add_argument("--unit-only", action="store_true", help="Only run portable JVM tests, skipping Rust, JNI and Go")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--profile-only", action="store_true",
+                       help="Run tunnel and storage tests, stopping gateway interop before registration")
+    group.add_argument("--directory-only", action="store_true",
+                       help="Run finite directory tests and measure isolated gateway login and refresh")
+    group.add_argument("--trust-only", action="store_true",
+                       help="Check trust storage, cleanup, room SAS bindings, isolated pairing and recovery without joining rooms")
+    group.add_argument("--content-only", action="store_true",
+                       help="Run synthetic room identity, chat and attachment JVM tests without a gateway")
+    group.add_argument("--waiting-only", action="store_true",
+                       help="Run room selection, waiting reports and withdrawal JVM tests without a gateway")
+    group.add_argument("--reports-only", action="store_true",
+                       help="Check room report vectors and the desktop JNI ABI without starting a gateway")
+    group.add_argument("--windows-peer", type=Path, metavar="ENGINE.TEST.EXE",
+                       help="Exchange files and SAS with Windows. Add --rotation for two timed protocol switches (no SFU)")
     args = parser.parse_args()
+    if (args.profile_only or args.directory_only or args.trust_only or args.content_only or args.waiting_only
+            or args.reports_only or args.unit_only) and args.rotation:
+        parser.error("Focused tests do not run the rotation suite")
+    if args.windows_peer and args.unit_only:
+        parser.error("Windows interop requires the gateway and JNI")
+    if args.windows_peer and (os.name != "nt" or not args.windows_peer.is_file() or
+                              not args.windows_peer.with_name("chirp_mls_native.dll").is_file()):
+        parser.error("Supply a Windows protocol test executable with its native core")
     if not os.environ.get("JAVA_HOME"):
         parser.error("Set JAVA_HOME to a desktop JDK with JNI headers")
     jdk = Path(os.environ["JAVA_HOME"]).resolve()
     java = jdk / "bin/java"
     OUT.mkdir(exist_ok=True, parents=True)
-    cp = kotlin(java)
-    if args.unit_only:
+    cp = kotlin(java, profile_only=args.profile_only, directory_only=args.directory_only, trust_only=args.trust_only,
+                content_only=args.content_only, waiting_only=args.waiting_only, reports_only=args.reports_only)
+    if args.unit_only or args.content_only or args.waiting_only:
         return
     if os.name == "nt" and not shutil.which("cl"):
         parser.error("Use a Visual Studio x64 developer shell with C++ build tools")
     native(jdk)
+    if args.reports_only:
+        run(java, "--enable-native-access=ALL-UNNAMED", f"-Djava.library.path={OUT}", "-cp", cp,
+            PACKAGE + ".data.InteropKt", "--reports-only")
+        return
     binary = gateway()
     os.environ["CHIRP_TEST_ROTATION"] = "1" if args.rotation else "0"
     run(java, "--enable-native-access=ALL-UNNAMED", f"-Djava.library.path={OUT}", "-cp", cp,
-        PACKAGE + ".data.InteropKt", binary)
+        PACKAGE + ".data.InteropKt", binary, *(["--profile-only"] if args.profile_only else []),
+        *(["--directory-only"] if args.directory_only else []), *(["--trust-only"] if args.trust_only else []),
+        *(["--windows-peer", sys.executable, "-B", "-X", "utf8", HOST / "windows_peer.py", args.windows_peer.resolve()]
+          if args.windows_peer else []))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Android V6 contracts with Python 3.11+. No SDK, network, Gradle or signing input."""
+"""Check Android room security over V6 with Python 3.11+. No SDK, network, Gradle or signing input."""
 
 import argparse
 from collections import Counter
@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import struct
 import tomllib
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_STORED, ZipFile
@@ -18,6 +19,8 @@ MAIN = APP / "main"
 RES = MAIN / "res"
 PKG = MAIN / "kotlin/cn/youzifeile/chirp"
 ABI = ROOT / "Client/apple/MLS/native/include/ChirpMLSNative.h"
+PROFILE_PATH = "/session/profile"
+PROFILE = "chirp-room-security-v1"
 ATTR = "{http://schemas.android.com/apk/res/android}"
 
 
@@ -157,6 +160,45 @@ def jni_signatures(kt, cpp, prefix):
     return len(expected)
 
 
+def without_comments(source):
+    # Preserve quoted URLs. A commented-out operation or request is not a call site.
+    return re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/',
+                  lambda m: m[0] if m[0].startswith('"') else " ", source, flags=re.S)
+
+
+def room_buffers():
+    # Count top-level buffers in direct Kotlin calls. Contents are checked by vectors and JNI.
+    counts = {"ROOM_ENTER": 4, "PAIR_START": 4, "PAIR_REPLY": 5, "PAIR_FINISH": 3,
+              "PREPARE": 2, "CONSENT": 2, "BUILD": 3, "SWITCH_BEGIN": 1, "ACTIVATE": 4,
+              "SUSPEND": 2, "DISCARD": 1, "REMOVE": 1, "RETIRE": 0, "ROOM_LEAVE": 0,
+              "AUTH_BEGIN": 0, "AUTH_FINISH": 1,
+              "ROUND_START": 3, "TRUST_SET": 2, "TRUST_READY": 1, "VERIFY_READY": 4,
+              "TRUST_CHECK": 1, "TRUST_VIEW": 1, "PERMIT_BEGIN": 2, "PERMIT_FINISH": 6,
+              "ROTATE_CHALLENGE": 1, "ROTATE_REPORT": 3, "ROTATE_ACTIVATE": 5}
+    seen = set()
+    for file in PKG.rglob("*.kt"):
+        code = without_comments(file.read_text(encoding="utf-8"))
+        for call in re.finditer(r"\bcall(?:Empty)?\(\s*Op\.(\w+)\b", code):
+            name = call[1]
+            if name not in counts:
+                continue
+            depth = buffers = 0
+            for token in re.finditer(r'"(?:\\.|[^"\\])*"|[(),]', code[call.end():]):
+                if token[0] == "(":
+                    depth += 1
+                elif token[0] == ")":
+                    if not depth:
+                        break
+                    depth -= 1
+                elif token[0] == "," and not depth:
+                    buffers += 1
+            unit = "buffer" if counts[name] == 1 else "buffers"
+            require(buffers == counts[name], f"{file.name} {name} needs {counts[name]} {unit}, got {buffers}")
+            seen.add(name)
+    require(seen == counts.keys(), f"missing room ABI calls {counts.keys() - seen}")
+    return len(seen)
+
+
 def native():
     header = ABI.read_text(encoding="utf-8")
     enum = header.split("enum ChirpOperation {", 1)[1].split("\n};", 1)[0]
@@ -164,7 +206,8 @@ def native():
     for server_only in ("DELEGATE", "MANIFEST"):
         expected.pop(server_only)
     source = (PKG / "data/NativeCore.kt").read_text(encoding="utf-8")
-    provided = dict(re.findall(r"\b([A-Z_]+)\((\d+)\)", source))
+    operations = without_comments(source).split("enum class Op(", 1)[-1].split("}", 1)[0]
+    provided = dict(re.findall(r"\b([A-Z_]+)\((\d+)\)", operations))
     require(provided == expected, f"ABI op mismatch {provided.items() ^ expected.items()}")
     voice = (MAIN / "cpp/voice_receiver.cpp").read_text(encoding="utf-8")
     require("#define CHIRP_FRAME_ABI 2" in header and "static_assert(CHIRP_FRAME_ABI == 2)" in voice, "voice ABI")
@@ -175,7 +218,8 @@ def native():
         ("media/RNNoiseProcessor", "rnnoise_jni.c", None),
     ]:
         signatures += jni_signatures(kt, cpp, prefix)
-    print(f"PASS {len(provided)} client operations, {signatures} JNI declarations and frame ABI")
+    print(f"PASS {len(provided)} operation IDs, buffer counts for {room_buffers()} room operations, "
+          f"{signatures} JNI declarations and frame ABI")
 
 
 def go_cases(source):
@@ -184,9 +228,22 @@ def go_cases(source):
             for value in re.findall(r'"([^"]+)"', case)}
 
 
+def early_routes(server):
+    # Resolve actual pre-body dispatches, not a constant definition or the != profile guard.
+    constants = dict(re.findall(r'(?m)^\s*const\s+(\w+)\s*=\s*"([^"]+)"', server))
+    require(constants.get("ApplicationProfile") == PROFILE, "Go application profile")
+    handlers = {}
+    for path, method in re.findall(r'if\s+r\.URL\.Path\s*==\s*("[^"]+"|\w+)\s*\{\s*t\.(\w+)\(w,\s*r\)', server):
+        handlers[method] = path.strip('"') if path.startswith('"') else constants.get(path)
+    require(handlers.get("declareProfile") == PROFILE_PATH, "review Go ProfilePath and declareProfile dispatch")
+    require(handlers.get("proxySignal") == "/room/signal", "review duplex signal dispatch")
+    require(all(handlers.values()), "unresolved Go tunnel path constant")
+    return set(handlers.values())
+
+
 def server_routes():
     api = ROOT / "internal/httpapi"
-    server = (api / "server.go").read_text(encoding="utf-8")
+    server = without_comments((api / "server.go").read_text(encoding="utf-8"))
     files = (api / "transfers.go").read_text(encoding="utf-8")
     routes = set()
     for source in (server, (api / "sessions.go").read_text(encoding="utf-8"), (api / "sas.go").read_text(encoding="utf-8"),
@@ -197,13 +254,14 @@ def server_routes():
     group = server.split('strings.CutPrefix(path, "/room/group/")', 1)[1].split('strings.CutPrefix(path, "/files/")', 1)[0]
     routes.update("/room/group/" + op for op in go_cases(group))
     routes.update("/files/" + op for op in go_cases(files) | set(re.findall(r'\bop == "([a-z-]+)"', files)))
-    require('r.URL.Path == "/room/signal"' in server, "review duplex signal dispatch")
-    routes.add("/room/signal")
+    routes.update(early_routes(server))
     return routes
 
 
 def client_routes(sources, *, apple):
     """Read production request expressions, excluding log mappings, tests and fixtures."""
+    if not apple:
+        sources = {name: without_comments(source) for name, source in sources.items()}
     code = "\n".join(sources.values())
     routes = set(re.findall(r'\b(?:post|request|events|open)\(\s*"((?:/[a-z-]+)+)"', code))
     for expr in re.findall(r'\bpost\(([^,\n]+),', sources["IdentitySetup"]):
@@ -219,6 +277,18 @@ def client_routes(sources, *, apple):
         if '(":path", "/room/signal")' in sources["HTTP2"]:
             routes.add("/room/signal")
     else:
+        tunnel = sources["ChirpHttp"]
+        require(re.search(r'\bconst val APPLICATION_PROFILE\s*=\s*"' + re.escape(PROFILE) + '"',
+                          sources["Protocol"]), "Android application profile")
+        require(re.search(r'\bTunnelHttp2\.connect\(', tunnel) and re.search(r'\.declareProfile\(\)', tunnel) and
+                re.search(r'\bopen\(\s*"' + re.escape(PROFILE_PATH) + r'"\s*,\s*cborHeaders\(', tunnel) and
+                'Header(":method", "POST")' in tunnel and '"profile" to APPLICATION_PROFILE' in tunnel,
+                f"missing Android production POST {PROFILE_PATH}")
+        require(re.search(r'\bopen\(\s*"/status/targets"\s*,\s*cborHeaders\(', tunnel) and
+                re.search(r'\breadDirectory\(', tunnel) and
+                re.search(r'\bapi\.statusTargets\(', sources["Authorization"]) and
+                not re.search(r'\b(?:post|request|events)\(\s*"/status/targets"', code),
+                "expected finite Android POST /status/targets")
         routes.update(re.findall(r'"(/admin/[a-z/-]+)"', sources["Administration"]))
         require('post("/room/group/$op", payload)' in sources["GroupTransport"] and
                 'post("/files/$operation",' in sources["AttachmentTransport"], "review dynamic Android request paths")
@@ -234,23 +304,119 @@ def production_sources(paths):
     return {name: "\n".join(parts) for name, parts in sources.items()}
 
 
+def friend_entry_points():
+    # The JVM tests inspect the encoded bodies. Also catch a second, unbound sender
+    # or a UI path that bypasses the application’s formal-room target.
+    main = [path for path in PKG.rglob("*.kt") if path.stem != "LogEvent"]
+    sources = {path.relative_to(PKG).as_posix(): without_comments(path.read_text(encoding="utf-8"))
+               for path in main}
+    code = "\n".join(sources.values())
+    sas = sources["data/DevicePairing.kt"]
+    require(code.count('"/sas/open"') == 2 and code.count('"/sas/join"') == 1 and
+            'post("/sas/open", room.openBody())' in sas and 'post("/sas/open", fields("candidate" to tuple))' in sas and
+            'post("/sas/join", offer.body())' in sas, "expected only room and pairing SAS senders")
+    binding = sources["data/RoomVerification.kt"]
+    require(all(field in binding for field in ('"target_device" to peer.id.unhex()', '"room_context" to outgoing.wire()',
+                                               '"id" to id, "room_context" to context.wire()', '"id" to id, "hash" to hash'))
+            and 'account.requireInvitation(room, invitation)' in sas
+            and 'group.verificationState(room)' in sas and 'return msg.confirmationTag()' in sas
+            and 'tag.size != 48' in sas and 'it.hex() == ref.fingerprint' in sas,
+            "missing formal SAS binding or tag check")
+    require('DevicePairing.openFriend(' in sources["ui/MainViewModel.kt"]
+            and 'DevicePairing.joinFriend(' in sources["ui/MainViewModel.kt"]
+            and 'RoomComparison(' in sources["ui/RoomScreen.kt"]
+            and 'ComparisonKind.Friend' in sources["ui/ChirpApp.kt"],
+            "expected room-only verification actions")
+    require(not re.search(r'\b(?:SearchField|ScanButtons|ShowPairingQr|DevicePairing|invitations)\b', sources["ui/Friends.kt"])
+            and "invitations" not in sources["ui/ChirpApp.kt"].partition("fun HomeIcon(")[2].partition("fun ReturnToCall(")[0]
+            and not re.search(r'\b(?:PeerTarget|friendCode|AddFriend|VerificationOptions)\b|chirp://verify', code),
+            "obsolete Android friend entry point")
+    panels = {"ui/RoomScreen.kt", "ui/Verification.kt"}
+    for path, source in sources.items():
+        if path not in panels:
+            require(not re.search(r"\b(?:ReviewVerification|RoomComparison|InvitationNotice|ComparisonDigits)\s*\(", source),
+                    f"{path}: room verification must stay inside the call")
+    require(not re.search(r"\b(?:rememberSaveable|SavedStateHandle)\b", sources["ui/Verification.kt"]),
+            "verification secrets must stay out of saved state")
+    print("PASS room-bound friend SAS, separate device pairing and no old friend entry points")
+
+
+def onboarding_safety():
+    setup = without_comments((PKG / "ui/Setup.kt").read_text(encoding="utf-8"))
+    require(not re.search(r"\b(?:rememberSaveable|rememberTextFieldState|SavedStateHandle|ClipboardManager)\b", setup),
+            "registration and recovery passwords and staged IDs must stay out of saved state and clipboard")
+    vm = without_comments((PKG / "ui/MainViewModel.kt").read_text(encoding="utf-8"))
+    saved = vm.partition("fun continueSaved(")[2].partition("fun login(")[0]
+    require("LoginMode.OnlyIfIdle" in saved and "LoginMode.Manual" not in saved,
+            "cold-launch saved login must stay conditional (OnlyIfIdle)")
+    print("PASS onboarding password isolation and conditional saved-login guards")
+
+
+def mobile_privacy():
+    sources = {path.relative_to(PKG).as_posix(): without_comments(path.read_text(encoding="utf-8"))
+               for path in PKG.rglob("*.kt")}
+    for path, code in sources.items():
+        require("SavedStateHandle" not in code, f"{path}: sensitive UI state must stay out of SavedStateHandle")
+        require(not re.search(r"\bandroid\.util\.Log\b", code), f"{path}: never log to Android logcat")
+        require("setStreamVolume(" not in code, f"{path}: Chirp must never modify Android system volume")
+    app = sources["ui/ChirpApp.kt"]
+    require(not re.search(r"\baudioEntry\s+by\s+rememberSaveable\b", app),
+            "call entry identifiers must stay out of savedInstanceState")
+    notice = sources["media/CallNotification.kt"]
+    require("NotificationCompat.VISIBILITY_PRIVATE" in notice and "room.name" not in notice and "room.title" not in notice,
+            "call notification must stay private without room or member names")
+    audio_ctrl = sources["media/AudioControl.kt"]
+    room_media = sources["media/RoomMedia.kt"]
+    require("echoCancellation = true" in audio_ctrl and "autoGainControl = true" in audio_ctrl and
+            "setUseHardwareAcousticEchoCanceler(false)" in room_media and
+            "setUseHardwareNoiseSuppressor(false)" in room_media,
+            "audio chain must use software WebRTC AEC/AGC without stacking hardware processing")
+    print("PASS mobile privacy guards (saved state, logcat, notification, audio chain & system volume)")
+
+
+def license_sources():
+    notices = {
+        "assets/ThirdPartyNotices.txt": ROOT / "Client/apple/MLS/Sources/ChirpMLS/Resources/ThirdPartyNotices.txt",
+        "assets/licenses/RNNoise-LICENSE.txt": ROOT / "Client/apple/Audio/Sources/ChirpAudio/RNNoise-LICENSE.txt",
+        "assets/licenses/livekit/LICENSE": PROJECT / "livekit/src/main/assets/licenses/livekit/LICENSE",
+        "assets/licenses/webrtc/LICENSE": MAIN / "cpp/webrtc/LICENSE",
+        "assets/licenses/webrtc/PATENTS": MAIN / "cpp/webrtc/PATENTS",
+        "assets/licenses/AndroidNotices.txt": MAIN / "assets/licenses/AndroidNotices.txt",
+    }
+    for asset, path in notices.items():
+        require(path.is_file() and path.stat().st_size > 0, f"missing license notice {asset} ({path})")
+    return notices
+
+
+def packaged_licenses(archive, notices):
+    names = {i.filename for i in archive.infolist() if not i.is_dir()}
+    for asset, path in notices.items():
+        require(asset in names, f"missing packaged license {asset}")
+        require(archive.read(asset) == path.read_bytes(), f"modified packaged license {asset}")
+
+
 def routes():
     expected = server_routes()
     shared = ROOT / "Client/apple/Shared"
     apple = production_sources(shared.rglob("*.swift"))
     apple["HTTP2"] = (ROOT / "Client/apple/MLS/Sources/ChirpMLS/HTTP2.swift").read_text(encoding="utf-8")
     android = production_sources(path for path in PKG.rglob("*.kt") if path.stem != "LogEvent")
-    for label, sources in (("Apple", apple), ("Android", android)):
+    for label, sources in (("Android", android), ("Apple", apple)):
         actual = client_routes(sources, apple=label == "Apple")
-        require(actual == expected, f"{label} V6 call sites missing {sorted(expected - actual)}, "
-                                   f"unexpected {sorted(actual - expected)}")
+        target = expected if label == "Android" else expected - {PROFILE_PATH}
+        require(actual == target, f"{label} call sites missing {sorted(target - actual)}, "
+                                  f"unexpected {sorted(actual - target)}")
         tunnel = sources["APIClient" if label == "Apple" else "ChirpHttp"]
         require(all(f'+ "{path}"' in tunnel for path in ("/.well-known/chirp/v6", "/v6/tunnel")),
                 f"{label} discovery and tunnel URLs")
         transport = sources["AttachmentTransport"]
         require(re.search(r'/v6/transfers/[^"/]+/chunks/', transport) and
                 all(f'"{method}"' in transport for method in ("GET", "PUT")), f"{label} transfer requests")
-    print(f"PASS {len(expected)} V6 tunnel paths across Go, Apple and Android plus discovery, tunnel and chunks")
+        if label == "Android":
+            print(f"PASS {len(actual)} Go/Android tunnel paths including {PROFILE_PATH}, discovery, tunnel and chunks")
+        else:
+            print(f"BASELINE Apple legacy V6 has {len(actual)} paths, discovery, tunnel and chunks. "
+                  f"Missing {PROFILE_PATH}. No {PROFILE} support")
 
 
 def dependencies():
@@ -305,6 +471,64 @@ def icons(path):
     print("PASS 48 icon pack resource hashes")
 
 
+def room_sounds():
+    originals = {
+        f"sounds/{language}/{name}{language}.mp3": ROOT / "Client/VoiceFiles" / language / f"{name}{language}.mp3"
+        for language in ("CN", "EN") for name in ("Join", "Left", "Warning", "SecurityRestored")
+    }
+    originals["sounds/verification_needed.m4a"] = ROOT / "Client/apple/Shared/Resources/Sounds/VerificationNeeded.m4a"
+    manifest = (PROJECT / "app/room-sounds.sha256").read_text(encoding="utf-8").splitlines()
+    expected = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {name}" for name, path in originals.items()]
+    require(sorted(manifest) == sorted(expected), "room sound hashes or paths changed")
+    require(not any(path.suffix.lower() in {".mp3", ".m4a"} for path in RES.glob("raw*/*")),
+            "obsolete raw room sounds")
+    build = (PROJECT / "app/build.gradle.kts").read_text(encoding="utf-8")
+    require(all(source in build for source in ('../VoiceFiles/$language/$name$language.mp3', 'VerificationNeeded.m4a',
+                                               'verification_needed.m4a', 'dependsOn(prepareTide, prepareRoomSounds)')),
+            "room sound packaging")
+    return {"assets/" + name: path.read_bytes() for name, path in originals.items()}
+
+
+def packaged_sounds(archive, cues):
+    items = [i for i in archive.infolist() if not i.is_dir() and
+             (i.filename.startswith("assets/sounds/") or i.filename.lower().endswith((".mp3", ".m4a")))]
+    require(sorted(i.filename for i in items) == sorted(cues), "wrong APK room sound manifest")
+    for item in items:
+        cue = cues[item.filename]
+        require(item.compress_type == ZIP_STORED and item.file_size == len(cue) and archive.read(item) == cue,
+                f"missing, modified or compressed APK room cue {item.filename}")
+
+
+def check_elf(header, machine, name):
+    # ELF64 little-endian program headers. zipalign checks the container, not PT_LOAD.
+    require(len(header) >= 64 and header[:6] == b"\x7fELF\x02\x01" and
+            struct.unpack_from("<H", header, 18)[0] == machine, f"APK native ABI mismatch: {name}")
+    start = struct.unpack_from("<Q", header, 32)[0]
+    size, count = struct.unpack_from("<HH", header, 54)
+    require(size == 56 and start >= 64 and start + count * size <= len(header), f"APK native headers: {name}")
+    loads = 0
+    for index in range(count):
+        kind, _, offset, address, _, _, _, align = struct.unpack_from("<II6Q", header, start + index * size)
+        if kind == 1:
+            loads += 1
+            require(align >= 16384 and align & (align - 1) == 0 and (address - offset) % align == 0,
+                    f"APK native PT_LOAD alignment: {name}")
+    require(loads, f"APK native library has no PT_LOAD: {name}")
+
+
+def packaged_native(archive):
+    machines = {"arm64-v8a": 183, "x86_64": 62}
+    libs = {"chirp_audio", "chirp_mls", "androidx.graphics.path", "datastore_shared_counter",
+            "image_processing_util_jni", "jnidispatch", "livekit_ffi", "lkjingle_peerconnection_so", "surface_util_jni"}
+    expected = {f"lib/{abi}/lib{lib}.so": machine for abi, machine in machines.items() for lib in libs}
+    items = [item for item in archive.infolist() if item.filename.endswith(".so")]
+    require(sorted(item.filename for item in items) == sorted(expected), "APK native library list or ABIs changed")
+    for item in items:
+        require(item.compress_type == ZIP_STORED, f"APK compressed native library: {item.filename}")
+        check_elf(archive.read(item), expected[item.filename], item.filename)
+    print(f"PASS {len(items)} native libraries, both 64-bit ABIs and 16 KiB ELF segments")
+
+
 def shared_media(packages):
     folder = ROOT / "Client/apple/Shared/Brand.xcassets/ChirpTidePanorama.imageset"
     catalog = json.loads((folder / "Contents.json").read_text(encoding="utf-8"))
@@ -316,15 +540,10 @@ def shared_media(packages):
     require(len(set(files.values())) == 2 and all(b.startswith(b"\xff\xd8") for b in files.values()),
             "expected two distinct JPEG panoramas")
     print("PASS separate light and dark Chirp Tide assets")
-    sounds = ROOT / "Client/apple/Shared/Resources/Sounds"
-    cues = {}
-    for local, original in (("join_the_room.mp3", "JoinTheRoom.mp3"),
-                            ("left_the_room.mp3", "LeftTheRoom.mp3"),
-                            ("verification_needed.m4a", "VerificationNeeded.m4a")):
-        cue = (sounds / original).read_bytes()
-        require(cue and cue == (RES / "raw" / local).read_bytes(), f"room cue mismatch {local}")
-        cues[local] = cue
-    print("PASS three original room cues")
+    cues = room_sounds()
+    print("PASS eight original CN/EN room sounds and the verification invitation")
+    notices = license_sources()
+    print(f"PASS {len(notices)} third-party license notice sources")
     for package in packages:
         with ZipFile(package) as archive:
             items = [i for i in archive.infolist() if i.filename.startswith("assets/artwork/") and not i.is_dir()]
@@ -333,25 +552,25 @@ def shared_media(packages):
                 source = files[item.filename]
                 require(item.file_size == len(source) and archive.read(item) == source,
                         f"{package.name} differs from Apple artwork {item.filename}")
-            # R8 shortens resource paths. MediaPlayer opens each clip by file
-            # descriptor, which requires an uncompressed entry in the APK.
-            for name, cue in cues.items():
-                require(any(i.filename.startswith("res/") and i.compress_type == ZIP_STORED
-                            and i.file_size == len(cue) and archive.read(i) == cue for i in archive.infolist()),
-                        f"{package.name} is missing the uncompressed room cue {name}")
-        print(f"PASS {package.name} contains the original panoramas and uncompressed room cues")
+            packaged_sounds(archive, cues)
+            packaged_licenses(archive, notices)
+            packaged_native(archive)
+        print(f"PASS {package.name} contains the original panoramas, uncompressed room cues and bundled licenses")
 
 
 def main():
     options = argparse.ArgumentParser(description=__doc__)
     options.add_argument("--icons", type=Path, help="Check original Chirp Android Icon Pack v1.0.0 without extracting it")
     options.add_argument("--apk", action="append", default=[], type=Path,
-                         help="Compare packaged artwork and room cues with the Apple originals. May be repeated.")
+                         help="Check packaged artwork, sounds, licenses, native libraries and ELF alignment. May be repeated.")
     args = options.parse_args()
     resources()
     manifest()
     native()
     routes()
+    friend_entry_points()
+    onboarding_safety()
+    mobile_privacy()
     dependencies()
     shared_media(args.apk)
     if args.icons:

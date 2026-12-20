@@ -38,16 +38,15 @@ func lockStore(dir string) (windows.Handle, error) {
 	return h, nil
 }
 
-func profilePaths(dir, logs string) bool {
-	return localPath(dir) && logs == dir && filepath.Base(dir) == "RoomSecurityV1" && filepath.Base(filepath.Dir(dir)) == "Windows"
+func profilePath(dir string) bool {
+	return localPath(dir) && filepath.Base(dir) == "RoomSecurityV1" && filepath.Base(filepath.Dir(dir)) == "Windows"
 }
 
 func main() {
 	debug.SetTraceback("none")
 	dir := flags.String("data", "", "private data directory")
-	logs := flags.String("log-cache", "", "private diagnostic cache")
 	flags.Parse()
-	if flags.NArg() != 0 || !profilePaths(*dir, *logs) {
+	if flags.NArg() != 0 || !profilePath(*dir) {
 		os.Exit(2)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -66,7 +65,7 @@ func main() {
 	app := newApplication(*dir, protect, output.event)
 	version := windows.RtlGetVersion()
 	systemVersion = fmt.Sprintf("%d.%d.%d", version.MajorVersion, version.MinorVersion, version.BuildNumber)
-	app.log = openClientLog(*dir, *logs, time.Now)
+	app.log = openClientLog(*dir, time.Now)
 	defer app.log.shutdown()
 	go app.clock.monitor(ctx, output.event)
 	app.serve(ctx, os.Stdin, output)

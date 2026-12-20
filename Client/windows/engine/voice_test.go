@@ -36,7 +36,8 @@ func TestVoiceAdmission(t *testing.T) {
 		return x.sealVoice(group, opus, func(b []byte) { encrypted = bytes.Clone(b) })
 	}
 	receive := func(packet []byte, bound bool) bool {
-		return y.openVoice(x.entry, webrtc.MimeTypeOpus, packet, func() bool { return bound }, func(group string, plain []byte, until int64) {
+		return y.openVoice(x.entry, webrtc.MimeTypeOpus, packet, func() bool { return bound }, func(d voiceDelivery, plain []byte) {
+			group, until := d.source, d.until
 			if group != second || !bytes.Equal(plain, opus) || until <= ticks() {
 				t.Fatal("plaintext delivery")
 			}
@@ -69,7 +70,24 @@ func TestVoiceAdmission(t *testing.T) {
 	if receive(bad, true) || receive(opus, true) || receive(encrypted, false) || !receive(encrypted, true) || receive(encrypted, true) {
 		t.Fatal("frame authentication, binding or replay")
 	}
+	if !send(second) {
+		t.Fatal("missing source test frame")
+	}
+	y.gate.Lock()
+	rx := y.rx[x.entry]
+	_, token, status := abiFrame(rx, nil, encrypted, make([]byte, len(opus)))
+	source, ms, rc := abiValidSource(rx, token)
+	y.gate.Unlock()
+	if status != frameOK || rc != frameOK || hx(source[:]) != second || ms == 0 || ms > 3000 {
+		t.Fatal("checked native source")
+	}
 	check(t, y.intent(second, "listening", false))
+	y.gate.Lock()
+	source, ms, rc = abiValidSource(rx, token)
+	y.gate.Unlock()
+	if rc != 2 || ms != 0 || source != [32]byte{} {
+		t.Fatal("receipt survived stopped listening")
+	}
 	if !send(second) || receive(encrypted, true) {
 		t.Fatal("listening disabled")
 	}
@@ -134,6 +152,65 @@ type microphoneMedia struct {
 
 func (m *microphoneMedia) start(context.Context, *admission) error { return nil }
 func (m *microphoneMedia) available() bool                         { return !m.offline.Load() }
+
+type publishedMedia struct{ *microphoneMedia }
+
+func (*publishedMedia) trackID(string, string) uint64 { return 2 }
+
+func TestDesktopDeliveryOrder(t *testing.T) {
+	f := gateway(t)
+	a, _ := f.register(t, "Blue", nil)
+	b, _ := f.register(t, "Green", a)
+	x := enterWithMedia(t, a, "friends", "", &publishedMedia{&microphoneMedia{rtc: newRTC()}})
+	x.liveRound(t, 1)
+	y := enterTest(t, b)
+	y.liveRound(t, 2)
+	x.liveRound(t, 2)
+	// This mock does not signal to the SFU. Issue real admission aliases
+	// as the signalling endpoint would and wait for the ordered view.
+	members, err := f.db.Places(t.Context(), x.room)
+	check(t, err)
+	for _, member := range members {
+		owner, err := f.db.Current(t.Context(), member.Login)
+		check(t, err)
+		_, err = f.db.MediaAlias(t.Context(), owner, x.room, member.Entry)
+		check(t, err)
+	}
+	x.wait(t, func(view obj) bool {
+		for _, p := range view["peers"].([]obj) {
+			if p["id"] == y.entry && p["trackGeneration"] == uint64(2) {
+				return true
+			}
+		}
+		return false
+	})
+	x.render.Lock()
+	x.gate.Lock()
+	d := voiceDelivery{generation: x.delivery, revision: x.revision, until: ticks() + 160}
+	x.gate.Unlock()
+	x.publishedRevision = d.revision - 1
+	x.publishedTracks = nil
+	x.render.Unlock()
+	sent := 0
+	deliver := func() {
+		if x.publishedRevision != d.revision || x.publishedTracks[y.entry] != 2 {
+			t.Fatal("frame overtook its room or track")
+		}
+		sent++
+	}
+	current := func() bool { return true }
+	x.deliverAudio(y.entry, 2, d, current, deliver)
+	x.deliverAudio(y.entry, 1, d, current, deliver)
+	x.deliverAudio(y.entry, 2, d, func() bool { return false }, deliver)
+	d.until = ticks()
+	x.deliverAudio(y.entry, 2, d, current, deliver)
+	d.until = ticks() + 160
+	d.revision--
+	x.deliverAudio(y.entry, 2, d, current, deliver)
+	if sent != 1 {
+		t.Fatal("expected one delivery", sent)
+	}
+}
 
 // Hold the real rebuild on either side of switch. The desktop can mute
 // immediately in both gaps, even if the actor is waiting for HTTP.
@@ -261,7 +338,7 @@ func TestMicrophoneRebuild(t *testing.T) {
 				"audio/opus",
 				late,
 				func() bool { return true },
-				func(string, []byte, int64) { t.Error("old receiver survived removal") },
+				func(voiceDelivery, []byte) { t.Error("old receiver survived removal") },
 			) {
 				t.Fatal("old packet delivered")
 			}

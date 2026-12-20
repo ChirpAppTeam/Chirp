@@ -127,8 +127,8 @@
 +            check(rtcTrack.setEnabled(false))
 +            val transceiver = addTransceiver(rtcTrack, transInit) ?: return@withPeerConnection null
 +            try {
-+                bridge.installSender(transceiver.sender, alias)
-+                if (enabled) check(rtcTrack.setEnabled(true))
++                val installed = bridge.installSender(transceiver.sender, alias)
++                if (installed && enabled) check(rtcTrack.setEnabled(true))
 +                transceiver
 +            } catch (failure: Throwable) {
 +                transceiver.stop()

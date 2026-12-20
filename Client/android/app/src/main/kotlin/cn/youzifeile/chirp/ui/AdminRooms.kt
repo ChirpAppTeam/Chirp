@@ -39,7 +39,7 @@ internal fun RoomEditor(room: LobbyRoom?, state: MainState, model: MainViewModel
                 }, Modifier.fillMaxWidth(), singleLine = true, isError = nameError, enabled = state.idle,
                     label = { Text(stringResource(if (room == null) R.string.new_room_name else R.string.room_name)) })
                 if (nameError) Detail(stringResource(R.string.room_name_hint), error = true)
-                Button({ nextName?.let { prepare(op, it) } }, Modifier.align(Alignment.End),
+                Button({ nextName?.let { prepare(op, it) } }, Modifier.align(Alignment.End).heightIn(min = 48.dp),
                     enabled = enabled && nextName != null && room?.name != nextName) { Text(op.title()) }
             }
             if (room != null) {
@@ -52,7 +52,7 @@ internal fun RoomEditor(room: LobbyRoom?, state: MainState, model: MainViewModel
                         label = { Text(stringResource(R.string.room_description)) }, minLines = 2, maxLines = 6)
                     if (next == null) Detail(errorMessage(ClientFailure("INVALID_DESCRIPTION")), error = true)
                     else if (next.isEmpty()) Detail(stringResource(R.string.default_description))
-                    OutlinedButton({ next?.let { prepare(RoomOp.Describe, it) } }, Modifier.align(Alignment.End),
+                    OutlinedButton({ next?.let { prepare(RoomOp.Describe, it) } }, Modifier.align(Alignment.End).heightIn(min = 48.dp),
                         enabled = enabled && next != null && next != room.description) { Text(RoomOp.Describe.title()) }
                 }
                 HorizontalDivider()
@@ -72,11 +72,12 @@ internal fun RoomEditor(room: LobbyRoom?, state: MainState, model: MainViewModel
                             Detail(person.entry.shortID())
                         }
                         TextButton({ model.prepareAdmin(AdminAction.Kick(room.id, person.entry, person)) },
+                            Modifier.heightIn(min = 48.dp),
                             enabled = enabled) { Text(stringResource(R.string.kick), color = MaterialTheme.colorScheme.error) }
                     }
                 }
                 CopyValue(stringResource(R.string.room_id), room.id, false)
-                if (!room.isDefault) TextButton({ prepare(RoomOp.Delete) }, enabled = enabled) {
+                if (!room.isDefault) TextButton({ prepare(RoomOp.Delete) }, Modifier.heightIn(min = 48.dp), enabled = enabled) {
                     Text(RoomOp.Delete.title(), color = MaterialTheme.colorScheme.error)
                 }
             }
@@ -107,10 +108,11 @@ private fun RoomPassword(room: LobbyRoom, changed: RoomPasswordChange?, enabled:
         Detail(stringResource(R.string.room_password_rules), error = password.text.isNotEmpty() && !valid)
         if (!match && repeat.text.isNotEmpty()) Detail(stringResource(R.string.different_passwords), error = true)
         Actions {
-            if (room.passwordRequired) TextButton({ prepare(RoomOp.Clear, "") }, enabled = enabled) {
+            if (room.passwordRequired) TextButton({ prepare(RoomOp.Clear, "") }, Modifier.heightIn(min = 48.dp), enabled = enabled) {
                 Text(RoomOp.Clear.title(), color = MaterialTheme.colorScheme.error)
             }
             FilledTonalButton({ prepare(RoomOp.Password, password.text.toString()) },
+                Modifier.heightIn(min = 48.dp),
                 enabled = enabled && valid && match) { Text(RoomOp.Password.title()) }
         }
     }

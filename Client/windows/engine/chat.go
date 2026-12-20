@@ -164,7 +164,7 @@ func (r *admission) sendMessage(ctx context.Context, round string, kind uint32, 
 	if e != nil {
 		r.gate.Lock()
 		if r.live == a && !r.suspended && r.ctx.Err() == nil {
-			if err := r.suspendSending(r.replacing != nil); err != nil {
+			if err := r.suspendSending(r.replacing != nil && r.replacing.sent.Load()); err != nil {
 				r.stop(err)
 			} else {
 				r.gate.Unlock()
@@ -215,7 +215,7 @@ func (r *admission) requireReplacement(a *activeRound, allow bool) {
 		r.deniedAt = ticks()
 		return
 	}
-	if expected := r.replacing; allow && expected != nil && expected.round == state.Active && bytes.Equal(expected.hash, state.Hash) &&
+	if expected := r.replacing; allow && expected != nil && expected.sent.Load() && expected.round == state.Active && bytes.Equal(expected.hash, state.Hash) &&
 		sameRoster(expected.roster, state.Members) && r.trustsRoster(expected.roster, expected.peers) {
 		return
 	}

@@ -22,14 +22,14 @@ internal suspend fun verifyGatewayDevicePairing(
         pins.remember(site, api.generation)
         // Cancel after the QR was scanned but before either person confirms. Reuse both
         // live tunnels immediately so reconnecting cannot hide an occupied exchange.
-        val cancelled = DevicePairing.request(api, SystemClock::elapsedRealtime).use { request ->
+        val cancelled = DevicePairing.request(api, SystemClock::elapsedRealtime) { check(it.root == parent.root) }.use { request ->
             authorize(request).use { approval ->
                 check(approval.session == request.session)
                 request.cancel()
                 request.session to checkNotNull(request.newId)
             }
         }
-        DevicePairing.request(api, SystemClock::elapsedRealtime).use { request ->
+        DevicePairing.request(api, SystemClock::elapsedRealtime) { check(it.root == parent.root) }.use { request ->
             check(request.session != cancelled.first && request.newId != cancelled.second)
             authorize(request).use { approval ->
                 withIssuedDevice(issuer, request, approval, pins, ::ready) { child ->
@@ -37,6 +37,9 @@ internal suspend fun verifyGatewayDevicePairing(
                     check(devices.size == 2)
                     devices.requireOwnDevice(parent)
                     devices.requireOwnDevice(child.ref)
+                    val busy = runCatching { api.login(child, LoginMode.OnlyIfIdle, clockCheck = ::ready) }.exceptionOrNull()
+                    check(busy is ChirpException && busy.status == 403 && busy.code == "DENIED")
+                    check(issuer.api.currentIdentity(parent).name == issuer.name)
                     issuer.api.post("/logout")
                     verifyPairedLogin(api, child, pins, ::ready, issuer.name, friend)
                 }
@@ -89,8 +92,9 @@ private suspend fun verifyPairedLogin(
         check(session.load().ref == child.ref)
         val signed = session.snapshot()
         check(!signed.admin && signed.me.name == name && signed.lobby.rooms.any { it.id == "friends" })
-        // Only the sync key delivered to the new device can open the earlier encrypted friend list.
-        check(signed.friends.entries.single() == friend && signed.trusted(friend))
+        // Only the sync key delivered to the new device can open the shared trust store.
+        val known = checkNotNull(signed.friends.known(friend.ref))
+        check(known.label == friend.label && signed.trusted(known))
         api.post("/logout")
     } finally {
         session.retire(retainDevice = false)

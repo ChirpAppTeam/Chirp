@@ -424,7 +424,8 @@ func TestAdmittedWebRTC(t *testing.T) {
 			}
 			heard = true
 		case data := <-m.uplink:
-			if len(data) != 33 || !other.openVoice(entry, webrtc.MimeTypeOpus, data, func() bool { return true }, func(round string, plain []byte, until int64) {
+			if len(data) != 33 || !other.openVoice(entry, webrtc.MimeTypeOpus, data, func() bool { return true }, func(d voiceDelivery, plain []byte) {
+				round, until := d.source, d.until
 				verified = bytes.Equal(plain, opus) && round == group && until > ticks()
 			}) || !verified {
 				t.Fatal("uplink wasn't bound to the verified group")

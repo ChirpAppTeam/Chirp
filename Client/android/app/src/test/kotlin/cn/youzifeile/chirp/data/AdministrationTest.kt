@@ -187,7 +187,8 @@ class AdministrationTest {
         val room = fields("room_id" to "study", "display_name" to "自习", "description" to "", "is_default" to false,
             "password_required" to false, "members" to listOf(member), "waiting_count" to 9L, "max_members" to 10L,
             "has_place" to true)
-        val invitation = fields("id" to hexId(3).unhex(), "account" to bob.account.unhex(), "device" to bob.id.unhex(),
+        val target = RoomVerification(fixture, "study", hexId(40), hexId(50), hexId(51), alice, bob, VerificationLogin())
+        val invitation = fields("room_context" to target.incoming.wire(), "id" to hexId(3).unhex(), "account" to bob.account.unhex(), "device" to bob.id.unhex(),
             "fingerprint" to bob.fingerprint.unhex(48))
         val window = fields("revision" to 0L, "active" to false, "started_at" to 0L, "deadline_at" to 0L)
         val state = fields("profile" to profile, "rooms" to listOf(room), "maintenance" to window,
@@ -195,7 +196,8 @@ class AdministrationTest {
         val snapshot = Lobby.parse(state, alice.account)
         assertTrue(snapshot.rooms.single().full)
         assertTrue(snapshot.rooms.single().canRequestPlace)
-        assertTrue(PeerTarget.from(snapshot.invitations.single()).matches(bob))
+        assertTrue(target.matches(snapshot.invitations.single()))
+        rejects { Lobby.parse(state + ("invitations" to listOf(invitation - "room_context")), alice.account) }
         rejects { Lobby.parse(state, bob.account) }
         rejects { Lobby.parse(state + ("rooms" to listOf(room, room)), alice.account) }
         rejects { Lobby.parse(state + ("invitations" to listOf(invitation, invitation)), alice.account) }
@@ -267,5 +269,32 @@ class AdministrationTest {
         assertTrue(ticket.wire.all { it == 0.toByte() })
         rejects("INTENT_EXPIRED") { admin.confirm(ticket) }
         assertEquals(1, sent)
+    }
+
+    @Test fun revokedDevicesStillAllowAccountBanAndDefaultRoomCannotBeDeleted() {
+        val profile = Profile(alice.account, "A", 1, null)
+        val active = RegisteredDevice(bob.account, "Bob", bob.id, bob.fingerprint, banned = false, revoked = false)
+        val revoked = active.copy(id = hexId(41), revoked = true)
+        val banned = active.copy(id = hexId(42), banned = true)
+        val defaultRoom = LobbyRoom("lobby", "Lobby", "", false, true, emptyList(), 0, false)
+        val twinA = LobbyRoom("room-a", "Studio", "", false, false, emptyList(), 0, false)
+        val twinB = LobbyRoom("room-b", "Studio", "", false, false, emptyList(), 0, false)
+        val lobby = Lobby(profile, listOf(defaultRoom, twinA, twinB), emptyList(), Maintenance.Off)
+        val data = AdminData(true, Maintenance.Off, emptyList(), listOf(active, revoked, banned), listOf(defaultRoom, twinA, twinB))
+
+        assertTrue(data.matches(AdminAction.Member(revoked, AdminAction.Member.Operation.Reset), lobby))
+        assertTrue(data.matches(AdminAction.Member(revoked, AdminAction.Member.Operation.Ban), lobby))
+        assertFalse(data.matches(AdminAction.Member(revoked, AdminAction.Member.Operation.BanDevice), lobby))
+
+        assertTrue(data.matches(AdminAction.Member(banned, AdminAction.Member.Operation.Reset), lobby))
+        assertFalse(data.matches(AdminAction.Member(banned, AdminAction.Member.Operation.Ban), lobby))
+        assertFalse(data.matches(AdminAction.Member(banned, AdminAction.Member.Operation.BanDevice), lobby))
+
+        rejects { AdminAction.Room(defaultRoom, AdminAction.Room.Operation.Delete).body() }
+        assertEquals(fields("room" to twinA.id), AdminAction.Room(twinA, AdminAction.Room.Operation.Delete).body())
+        assertFalse(twinA.sameSettings(twinB))
+        assertTrue(data.matches(AdminAction.Room(twinA, AdminAction.Room.Operation.Delete), lobby))
+        assertFalse(data.matches(AdminAction.Room(twinA, AdminAction.Room.Operation.Delete),
+            lobby.copy(rooms = listOf(defaultRoom, twinB))))
     }
 }

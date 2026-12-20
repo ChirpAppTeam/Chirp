@@ -62,7 +62,7 @@ func (r *admission) viewLocked() obj {
 	out := obj{
 		"sampledAt": now, "room": r.room, "entry": r.entry, "ready": false, "status": "reserving",
 		"muted": !r.wantMic, "listening": r.listen, "interrupted": r.interrupted,
-		"leaseRevision": r.revision, "deadline": r.grant,
+		"leaseRevision": r.revision, "deliveryGeneration": r.delivery, "deadline": int64(0),
 	}
 	if s == nil {
 		return out
@@ -72,12 +72,25 @@ func (r *admission) viewLocked() obj {
 	out["ready"] = ok
 	available := r.media != nil && r.media.available()
 	out["mediaReady"] = ok && available && (!r.wantMic || r.mic)
-	if available && r.live != nil && r.live.name == s.Active {
-		out["playbackDeadline"] = r.playbackDeadline()
-		out["canPrepareMic"] = r.canPrepareMic()
-	}
-	if !ok {
-		out["deadline"] = int64(0)
+	var previous int64
+	if r.live != nil && r.live.name == s.Active {
+		current, old := r.receiveDeadlines()
+		if ok {
+			out["deadline"] = current
+		}
+		if available {
+			out["canPrepareMic"] = r.canPrepareMic()
+			if r.listen && !r.interrupted {
+				previous = old
+				out["playbackDeadline"] = current
+				out["previousPlaybackDeadline"] = previous
+			}
+		}
+		out["scope"] = r.l.t.site.scope()
+		out["rosterHash"] = hx(r.live.scopeHash)
+		out["roundDeadline"] = r.live.deadline
+		out["authorizationDeadline"] = now + r.l.auth.Load().remaining()
+		out["continuous"] = ok && r.live.continuous
 	}
 	out["exhausted"] = r.txExhausted
 	out["formal"] = find(s.Members, r.entry) != nil
@@ -93,7 +106,7 @@ func (r *admission) viewLocked() obj {
 		r.rotation.display(out, s, now, ok, available && !r.interrupted && r.authorizedRound())
 	}
 	d := r.l.auth.Load()
-	row := func(p store.Place) obj {
+	row := func(i int, p store.Place) obj {
 		own := p.Entry == r.entry
 		profile := r.l.profile(p.Account)
 		u, state := d.eligibility(p.Account, p.Device)
@@ -111,6 +124,24 @@ func (r *admission) viewLocked() obj {
 			"fingerprint": hx(u.Hash), "trust": state, "formal": p.Admitted}
 		if confirmed {
 			v["platform"] = group.DevicePlatform(p.Platform)
+			if p.Alias != "" {
+				v["alias"] = p.Alias
+				if r.media != nil && !own {
+					v["trackGeneration"] = r.media.trackID(p.Entry, p.Alias)
+				}
+			}
+			if previous > now && r.previousDirection(p.Entry) {
+				v["previousPlaybackDeadline"] = previous
+			}
+			if !own && !r.suspended && r.live.rosterRevision == s.Revision && i < len(r.security.rows) {
+				row := r.security.rows[i]
+				if end := r.security.sampled + row.Remaining; row.Status == "fresh" && end > now {
+					if r.grant > 0 {
+						end = min(end, r.grant)
+					}
+					v["verificationDeadline"] = min(end, r.live.deadline, out["authorizationDeadline"].(int64))
+				}
+			}
 		}
 		if own {
 			v["mic"] = r.mic
@@ -121,7 +152,8 @@ func (r *admission) viewLocked() obj {
 					v["verification"] = target.token
 				}
 			}
-			if a := r.audio[p.Entry]; ok && a.until > ticks() && a.code > 0 {
+			if a := r.audio[p.Entry]; confirmed && ok && a.until > ticks() && a.code > 0 {
+				v["audioDeadline"] = min(a.until, out["deadline"].(int64))
 				v["mic"] = a.code%2 == 0
 				v["listening"] = a.code >= 3
 			}
@@ -133,11 +165,11 @@ func (r *admission) viewLocked() obj {
 	}
 	members := []obj{}
 	waiting := []obj{}
-	for _, p := range s.Members {
+	for i, p := range s.Members {
 		if r.withdrawn(p.Entry) {
 			continue
 		}
-		members = append(members, row(p))
+		members = append(members, row(i, p))
 	}
 	for _, w := range s.Waiting {
 		if r.deniedAt != 0 || r.withdrawn(w.Entry) || w.ExpiresInMS <= now-s.received {
@@ -182,6 +214,10 @@ func (r *admission) publishUpdates() {
 func (r *admission) publish() {
 	r.render.Lock()
 	defer r.render.Unlock()
+	r.publishLocked()
+}
+
+func (r *admission) publishLocked() {
 	if r.ctx.Err() == nil {
 		r.gate.Lock()
 		view := r.viewLocked()
@@ -189,6 +225,14 @@ func (r *admission) publish() {
 		r.security.changes = nil
 		r.gate.Unlock()
 		r.notify("room", view)
+		r.publishedRevision = view["leaseRevision"].(uint64)
+		r.publishedTracks = make(map[string]uint64)
+		peers, _ := view["peers"].([]obj)
+		for _, peer := range peers {
+			if track, ok := peer["trackGeneration"].(uint64); ok && track != 0 {
+				r.publishedTracks[peer["id"].(string)] = track
+			}
+		}
 		for _, event := range changes {
 			// Block from activation, start the bounded playback wait at
 			// dispatch. Never hold the admission gate while writing IPC.
@@ -203,5 +247,36 @@ func (r *admission) publish() {
 			r.gate.Unlock()
 			r.notify("securityChanged", event)
 		}
+	}
+}
+
+// A renewal or first packet on a new track can beat publishUpdates. Publish
+// the pending snapshot first, without retaining any packet past this single
+// synchronous delivery. A later publication or left must not pass this write.
+func (r *admission) deliverAudio(peer string, track uint64, d voiceDelivery, current func() bool, send func()) {
+	r.render.RLock()
+	behind := func() bool {
+		return r.publishedRevision < d.revision ||
+			r.publishedRevision == d.revision && r.publishedTracks[peer] < track
+	}
+	if behind() {
+		r.render.RUnlock()
+		r.render.Lock()
+		defer r.render.Unlock()
+		if behind() && current() && ticks() < d.until {
+			r.publishLocked()
+		}
+	} else {
+		defer r.render.RUnlock()
+	}
+	if r.ctx.Err() != nil || track == 0 || r.publishedRevision != d.revision || r.publishedTracks[peer] != track ||
+		!current() || ticks() >= d.until {
+		return
+	}
+	r.gate.Lock()
+	valid := r.delivery == d.generation && r.revision == d.revision && r.listen && !r.interrupted
+	r.gate.Unlock()
+	if valid && ticks() < d.until {
+		send()
 	}
 }

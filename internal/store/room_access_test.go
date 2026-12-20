@@ -10,22 +10,6 @@ import (
 	"time"
 )
 
-func registerRoomMember(t *testing.T, s *Store, admin accountFixture, name string) Member {
-	t.Helper()
-	ctx := t.Context()
-	other := newAccount(t, admin.site)
-	request, err := s.Apply(ctx, admin.site, "register", other.application(name))
-	requireOK(t, err)
-	requireOK(t, s.Decide(ctx, admin.site, "original", request.ID, request.Fingerprint, true))
-	p, mac := other.proof(t, s, true)
-	requireOK(t, s.Finish(ctx, "activation", p, mac, true))
-	p, mac = other.proof(t, s, false)
-	requireOK(t, s.Finish(ctx, name, p, mac, false))
-	peer, err := s.Current(ctx, name)
-	requireOK(t, err)
-	return peer
-}
-
 func roomMembers(t *testing.T, s *Store, n int) []Member {
 	t.Helper()
 	admin := registered(t, s)
@@ -33,7 +17,8 @@ func roomMembers(t *testing.T, s *Store, n int) []Member {
 	requireOK(t, err)
 	people := []Member{m}
 	for i := 1; i < n; i++ {
-		people = append(people, registerRoomMember(t, s, admin, fmt.Sprintf("peer%d", i)))
+		name := fmt.Sprintf("peer%d", i)
+		people = append(people, registerPeer(t, s, admin, name, name))
 	}
 	return people
 }
@@ -663,7 +648,7 @@ func checkAttachmentMembership(t *testing.T, change string) {
 	admin := registered(t, s)
 	m, err := s.Current(ctx, "original")
 	requireOK(t, err)
-	peer := registerRoomMember(t, s, admin, "peer")
+	peer := registerPeer(t, s, admin, "peer", "peer")
 	if change == "takeover" {
 		// The pairing fixture adds a second device to the original account.
 		m, peer = peer, m
@@ -730,8 +715,7 @@ func checkAttachmentMembership(t *testing.T, change string) {
 		requireOK(t, s.Ban(ctx, m.LoginID, peer.ID, nil))
 	case "takeover":
 		next := pairSecond(t, s, admin)
-		proof, response := next.proof(t, s, false)
-		requireOK(t, s.Finish(ctx, "new-device", proof, response, false))
+		next.signIn(t, s, "new-device")
 		check(false)
 		wire, err := next.device.Revoke(next.signing, admin.device)
 		requireOK(t, err)
@@ -789,17 +773,23 @@ func TestRoomQueriesRejectStaleAdmissionAndReservation(t *testing.T) {
 			requireOK(t, err)
 			checkView := func(allowed bool) {
 				t.Helper()
-				people, err := s.ActiveRoomMembers(ctx)
-				requireOK(t, err)
+				want := 0
+				if allowed {
+					want = 1
+				}
 				rooms, err := s.LobbyRooms(ctx, m.LoginID)
 				requireOK(t, err)
-				if r := rooms[0]; len(r.Members) != len(people) || r.WaitingCount != len(people) || r.HasPlace != allowed {
+				r := rooms[0]
+				if len(r.Members) != want || r.WaitingCount != want || r.HasPlace != allowed {
 					t.Fatal("lobby retained a stale place or hid a live one")
+				}
+				if allowed && r.Members[0].EntryID != entry {
+					t.Fatal("lobby exposed the reservation instead of the admitted entry")
 				}
 				roster, err := s.Places(ctx, "friends")
 				requireOK(t, err)
-				if (len(people) == 1) != allowed || (len(roster) == 2) != allowed || (!allowed && (len(people) != 0 || len(roster) != 0)) {
-					t.Fatalf("visible members %d, places %d", len(people), len(roster))
+				if len(roster) != 2*want {
+					t.Fatalf("visible places %d, want %d", len(roster), 2*want)
 				}
 				ok, err := s.AttachmentDownloadAllowed(ctx, m, "friends", entry, id)
 				requireOK(t, err)
@@ -932,4 +922,67 @@ func TestAdmitRoundDeadlineAfterWriterWait(t *testing.T) {
 	}
 	requireChange(t, changed, false)
 	requireOccupancy(t, s, 1, 1)
+}
+
+func TestAdmitRoundRotationRechecksAfterWait(t *testing.T) {
+	for _, mode := range []string{"unchanged", "deadline", "fingerprint", "revocation", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			s := openTestStore(t)
+			people := roomMembers(t, s, 3)
+			for _, p := range people[:2] {
+				reservePlace(t, s, p)
+				requireOK(t, s.AdmitRound(ctx, DefaultRoomID, roomPlaces(t, s), time.Now().Add(time.Minute)))
+			}
+			target := roomPlaces(t, s)
+			reservePlace(t, s, people[2])
+			changed := s.Changes().Admissions()
+			// Hold the sole connection and change SQL authority before the
+			// rotation transaction can inspect the frozen all-formal roster.
+			s.db.SetMaxOpenConns(1)
+			tx, err := s.beginWrite(ctx)
+			requireOK(t, err)
+			defer tx.Rollback()
+			waits := s.db.Stats().WaitCount
+			before := time.Now().Add(time.Minute)
+			if mode == "deadline" {
+				before = time.Now().Add(150 * time.Millisecond)
+			}
+			result := make(chan error, 1)
+			go func() { result <- s.AdmitRound(ctx, DefaultRoomID, target, before) }()
+			limit := time.Now().Add(2 * time.Second)
+			for s.db.Stats().WaitCount == waits {
+				if !time.Now().Before(limit) {
+					t.Fatal("did not wait for transaction")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			switch mode {
+			case "deadline":
+				time.Sleep(time.Until(before))
+			case "fingerprint":
+				_, err = tx.ExecContext(ctx, "UPDATE devices SET cert=randomblob(48) WHERE member_id=? AND id=?", target[0].Account, target[0].Device)
+			case "revocation":
+				_, err = tx.ExecContext(ctx, "INSERT INTO revocations(member_id,device,revision) VALUES(?,?,100)", target[0].Account, target[0].Device)
+			case "expired":
+				_, err = tx.ExecContext(ctx, "UPDATE room_admissions SET expires_at=unixepoch() WHERE entry_id=?", target[0].Entry)
+			}
+			requireOK(t, err)
+			requireOK(t, tx.Commit())
+			want := ErrAdmissionChanged
+			if mode == "unchanged" {
+				want = nil
+			}
+			if err := <-result; !errors.Is(err, want) {
+				t.Fatal("rotation transaction", err)
+			}
+			requireChange(t, changed, false)
+			// Even a successful rotation never promotes an unrelated reservation.
+			var formal, pending int
+			requireOK(t, s.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM room_admissions),(SELECT count(*) FROM room_join_reservations)").Scan(&formal, &pending))
+			if formal != 2 || pending != 1 {
+				t.Fatal("rotation changed places")
+			}
+		})
+	}
 }

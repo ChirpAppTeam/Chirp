@@ -14,7 +14,7 @@ mod tests;
 const MS: u64 = 1_000_000;
 const SECOND: u64 = 1000 * MS;
 const END: u32 = 65536;
-const PROFILE: &str = "chirp-voice-tree-v1";
+const PROFILE: &str = "chirp-voice-tree-v2";
 pub(crate) type Roster = std::collections::BTreeMap<Id, (Id, Hash)>;
 pub(crate) fn join_bytes(
     site: &identity::Site,

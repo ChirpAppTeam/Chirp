@@ -14,12 +14,18 @@ func (s *rotationSeries) switched(previous, current *active) {
 	switch {
 	case s.number == 0:
 		s.established = current.switched
-	case previous == nil || !current.start.Before(previous.start.Add(recoverAfter)):
+	case !current.scheduledAfter(previous):
 		s.reason = "recovery"
 	default:
 		s.reason = "scheduled_rotation"
 	}
 	s.number++
+}
+
+// The scheduler discards preparation and starts a fresh candidate at
+// recovery. Use its creation time, never the display reason, for grants.
+func (a *active) scheduledAfter(previous *active) bool {
+	return previous != nil && a.start.Before(previous.start.Add(recoverAfter))
 }
 
 // Only returned with a successful permit for the exact active round. The
@@ -59,7 +65,7 @@ func (r *room) rotationInfo(a *active, now time.Time) rotationInfo {
 	if c := r.next; c != nil && c.base == a.id && (c.kind == "rotate" || c.kind == "add") {
 		info.RotationProgress = &RotationProgress{
 			Candidate: c.id, CandidateKind: c.kind, Base: c.base, TargetCount: len(c.members),
-			Ready: c.readyCount, Accepted: c.accepted, VerifyReady: c.verifyReady,
+			Ready: c.readyCount, Accepted: len(c.accepts), VerifyReady: c.verifyReady,
 		}
 	}
 	return info

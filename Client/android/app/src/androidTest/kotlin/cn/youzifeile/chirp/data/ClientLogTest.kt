@@ -1,9 +1,11 @@
 package cn.youzifeile.chirp.data
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.database.DatabaseUtils
 import android.database.sqlite.SQLiteDatabase
 import androidx.test.platform.app.InstrumentationRegistry
+import cn.youzifeile.chirp.BuildConfig
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
@@ -52,6 +54,35 @@ class ClientLogTest {
     private fun SQLiteDatabase.number(sql: String) = DatabaseUtils.longForQuery(this, sql, null)
     private fun SQLiteDatabase.text(sql: String) = DatabaseUtils.stringForQuery(this, sql, null)
 
+    @Test fun oldConsentAndLogShardsStayOutsideStartupExportAndClear() = runBlocking {
+        val root = File(context.cacheDir, "log-isolation-$id").apply { check(mkdir()) }
+        val scope = object : ContextWrapper(context) {
+            override fun getNoBackupFilesDir() = root
+            override fun getSharedPreferences(name: String, mode: Int) = context.getSharedPreferences("$id-$name", mode)
+        }
+        val oldPrefs = scope.getSharedPreferences("client-log", Context.MODE_PRIVATE)
+        val oldLog = File(root, "ClientLogs/1.chirplog").apply { parentFile!!.mkdir(); writeText("old log") }
+        check(oldPrefs.edit().putBoolean("enabled", true).commit())
+        val current = ClientLog.create(scope)
+        try {
+            current.start()
+            assertFalse(current.enabled.value)
+            assertNull(current.prepareExport())
+            current.setEnabled(true)
+            current.setEnabled(false)
+            assertNotNull(current.prepareExport())
+            current.clear()
+            assertNull(current.prepareExport())
+            assertEquals("old log", oldLog.readText())
+            assertTrue(oldPrefs.getBoolean("enabled", false))
+        } finally {
+            current.close()
+            context.deleteSharedPreferences("$id-client-log")
+            context.deleteSharedPreferences("$id-${LocalStorage.LOG_PREFS}")
+            check(root.deleteRecursively())
+        }
+    }
+
     @Test fun networkObserverRetainsOnlyFixedOperationsAndCurrentGeneration() = runBlocking {
         assertNull(log.begin("/room/signal"))
         log.setEnabled(true)
@@ -87,6 +118,13 @@ class ClientLogTest {
             assertEquals("ok", db.text("PRAGMA integrity_check"))
             assertEquals(ChirpLogStore.APPLICATION_ID.toLong(), db.number("PRAGMA application_id"))
             assertEquals(1L, db.number("PRAGMA user_version"))
+            assertEquals(6L, db.number("SELECT json_extract(details,'$.protocol') FROM settings WHERE event='recordingEnabled'"))
+            assertEquals("chirp-room-security-v1",
+                db.text("SELECT json_extract(details,'$.profile') FROM settings WHERE event='recordingEnabled'"))
+            assertEquals(BuildConfig.VERSION_NAME,
+                db.text("SELECT json_extract(details,'$.app_version') FROM settings WHERE event='recordingEnabled'"))
+            assertEquals(BuildConfig.CLIENT_BUILD.toLong(),
+                db.number("SELECT json_extract(details,'$.app_build') FROM settings WHERE event='recordingEnabled'"))
             val tables = db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null).use { c ->
                 buildSet { while (c.moveToNext()) add(c.getString(0)) }
             }

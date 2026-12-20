@@ -137,11 +137,9 @@ var vaultDecoder = mustMode(cbor.DecOptions{DupMapKey: cbor.DupMapKeyEnforcedAPF
 
 func readDB(b []byte) (*database, error) {
 	var d database
-	if vaultDecoder.Unmarshal(b, &d) != nil || d.Pins == nil || d.Accounts == nil || d.History == nil || d.Pickup == nil {
+	if vaultDecoder.Unmarshal(b, &d) != nil || d.Sites == nil || d.Pins == nil || d.Accounts == nil ||
+		d.History == nil || d.Pickup == nil || d.Attempts == nil {
 		return nil, storeError
-	}
-	if d.Attempts == nil {
-		d.Attempts = map[string]pairingAttempt{}
 	}
 	for scope, attempt := range d.Attempts {
 		if len(attempt.Account) != 32 || len(attempt.Device) != 32 || d.Sites[scope].scope() != scope {
@@ -372,9 +370,6 @@ func (v *vault) remember(s site, g uint64) error {
 			return unchanged
 		}
 		d.Pins[s.Authority] = pinRecord{s.SID, s.Pin, g}
-		if d.Sites == nil {
-			d.Sites = map[string]site{}
-		}
 		d.Sites[s.scope()] = s
 		d.Last = &s
 		return nil
@@ -400,16 +395,4 @@ func (v *vault) wipe() {
 	v.secret = nil
 	v.trialKey = nil
 	v.db = nil
-}
-func (v *vault) erase() error {
-	v.wipe()
-	if e := os.Remove(v.path); e != nil && !os.IsNotExist(e) {
-		return storeError
-	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.wrapped = nil
-	v.locked = nil
-	v.db = emptyDB()
-	return nil
 }

@@ -100,7 +100,7 @@ func reportCorpus() reportVectors {
 			kind = "first"
 		}
 		target := []any{kind, nil, n + 1}
-		j := identity.Hash(pack("chirp-voice-tree-v1", sid, origin, room, session, round, voice))
+		j := identity.Hash(pack("chirp-voice-tree-v2", sid, origin, room, session, round, voice))
 		rh := identity.Hash(pack("roster", s, n+1, roster))
 		binding := identity.Hash(pack("round", s, round, target, roster, j))
 		c := reportCase{Name: tc.name, Round: hexstr(round), Roster: hexstr(must(enc.Marshal(roster))), Target: hexstr(pack(target...)),

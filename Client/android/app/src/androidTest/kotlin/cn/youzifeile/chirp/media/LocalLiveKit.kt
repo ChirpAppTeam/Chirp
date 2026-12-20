@@ -38,7 +38,9 @@ private class SilentPeer(private val context: Context, scope: CoroutineScope, pr
     private val audio = AudioControl(context, busy = { true })
     private val monitor = RoomAudioMonitor(context, { failure = "playback interrupted" }, { failure = "audio takeover" })
     private val media = RoomMedia(context, group, scope, audio, monitor,
+        warning = WarningGate(scope, SystemClock::elapsedRealtime, { group.security.scope }) {},
         fault = { failure = it },
+        captureAllowed = { false },
         microphoneChanged = { on, error -> if (on || error != null) failure = error ?: "unexpected microphone" },
         speakers = { if (it.isNotEmpty()) failure = "unexpected speaker" },
         audioReady = {},
@@ -97,7 +99,7 @@ private class SilentPeer(private val context: Context, scope: CoroutineScope, pr
         val recent = sample ?: return false
         if (!recent.current(group.active, SystemClock.elapsedRealtime()) || recent.at < started) return false
         val track = recent.tracks.singleOrNull() ?: return false
-        check(track.identity == other.place.entry && track.encrypted && track.decryptionFailure == null)
+        check(track.identity == other.place.entry && track.encrypted && !track.decryptionFailed)
         return track.subscribed && !track.muted && track.playable && (track.received ?: 0) >= 2 &&
             (track.lastDecryptedAt ?: 0) >= started && media.readyToListen()
     }
@@ -246,15 +248,18 @@ internal suspend fun withLocalLiveKit(
                 }
                 right.verifyFrames(left::receptionProgress, ::verifyBoth, ::received,
                     beforeFirstMute = if (onRotation == null) null else ({ track ->
-                        val original = left.currentTrack()
-                        right.verifyRotation(track, a, checkGroups) { afterGrace ->
-                            if (!received(afterGrace)) false else {
-                                val fresh = left.currentTrack()
-                                check(fresh.trackID == original.trackID)
-                                checkNotNull(fresh.received) > checkNotNull(original.received)
+                        // Keep the same publication across two successive scheduled rotations.
+                        repeat(2) {
+                            val original = left.currentTrack()
+                            right.verifyRotation(track, a, checkGroups) { afterGrace ->
+                                if (!received(afterGrace)) false else {
+                                    val fresh = left.currentTrack()
+                                    check(fresh.trackID == original.trackID)
+                                    checkNotNull(fresh.received) > checkNotNull(original.received)
+                                }
                             }
+                            onRotation()
                         }
-                        onRotation()
                     }), beforeSecondMute = { sender -> left.verifyListening(b, sender, checkGroups) })
                 checkNotNull(onFrames).invoke()
                 if (onPeerExit != null) {

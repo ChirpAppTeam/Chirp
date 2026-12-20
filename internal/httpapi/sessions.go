@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"time"
@@ -170,7 +171,7 @@ func (t *Tunnel) roomEvents(w http.ResponseWriter, r *http.Request, login string
 		return
 	}
 	defer s.groups.Unsubscribe(stream)
-	_, end, err := s.attachments.connect(ctx, store.AdmissionIdentity(m, q.Entry))
+	end, err := s.attachments.connect(ctx, store.AdmissionIdentity(m, q.Entry))
 	if err != nil {
 		w.WriteHeader(500)
 		return
@@ -183,6 +184,22 @@ func (t *Tunnel) roomEvents(w http.ResponseWriter, r *http.Request, login string
 		event, err := s.groups.Next(ctx, stream)
 		if err != nil {
 			return
+		}
+		if event.RotateInit != nil {
+			// Never downgrade a revoked decision to an empty grant. SQL and
+			// lock waits count against both absolute delivery deadlines.
+			owner, err := s.store.Current(ctx, login)
+			if err != nil || owner.ID != m.ID || !bytes.Equal(owner.Device, m.Device) ||
+				s.store.CurrentGeneration(ctx, s.keys.Instance.Generation) != nil {
+				return
+			}
+			t.mu.Lock()
+			valid := !t.closed && t.login == login && t.session == session
+			t.mu.Unlock()
+			if !valid || !s.groups.RecheckRotation(ctx, stream, &event) ||
+				session.Err() != nil || ctx.Err() != nil || !time.Now().Before(s.keys.Certificate.Leaf.NotAfter) {
+				return
+			}
 		}
 		if !writeEvent(w, event) {
 			return

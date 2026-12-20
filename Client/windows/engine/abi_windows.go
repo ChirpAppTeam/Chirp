@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -45,7 +46,7 @@ var loadNative = sync.OnceValue(func() bool {
 	}
 	dll := &windows.DLL{Name: name, Handle: h}
 	methods := map[string]*windows.Proc{}
-	for _, fn := range []string{"chirp_mls_new", "chirp_mls_free", "chirp_mls_call", "chirp_mls_buffer_free", "chirp_voice_acquire", "chirp_voice_binding_release", "chirp_voice_bind", "chirp_voice_unbind", "chirp_voice_permitted", "chirp_voice_intent", "chirp_voice_revoke", "chirp_voice_release", "chirp_voice_frame", "chirp_voice_valid", "chirp_voice_take_switch_drops"} {
+	for _, fn := range []string{"chirp_mls_new", "chirp_mls_free", "chirp_mls_call", "chirp_mls_buffer_free", "chirp_voice_acquire", "chirp_voice_binding_release", "chirp_voice_bind", "chirp_voice_unbind", "chirp_voice_permitted", "chirp_voice_intent", "chirp_voice_revoke", "chirp_voice_release", "chirp_voice_frame", "chirp_voice_valid", "chirp_voice_valid_source", "chirp_voice_take_switch_drops"} {
 		proc, e := dll.FindProc(fn)
 		if e != nil {
 			dll.Release()
@@ -136,6 +137,14 @@ func abiValid(b handle, token receipt) bool {
 	r, _, _ := api["chirp_voice_valid"].Call(b.addr, uintptr(p))
 	return int32(r) == 1
 }
+func abiValidSource(b handle, token receipt) ([32]byte, uint64, int32) {
+	var round [32]byte
+	var ms uint64
+	p := new(temporary).aligned()
+	*(*receipt)(p) = token
+	rc, _, _ := api["chirp_voice_valid_source"].Call(b.addr, uintptr(p), uintptr(unsafe.Pointer(&round)), uintptr(unsafe.Pointer(&ms)))
+	return round, ms, int32(rc)
+}
 func abiFrame(b handle, round, input, output []byte) (int, receipt, int32) {
 	var n uintptr
 	var token receipt
@@ -149,4 +158,13 @@ func abiDrops(v handle, on bool) uint64 {
 	r, _, _ := api["chirp_voice_take_switch_drops"].Call(v.addr, uintptr(flag(on)))
 	return uint64(r)
 }
-func ticks() int64 { return windows.DurationSinceBoot().Milliseconds() }
+
+// Same sleep-inclusive clock as Rust and the desktop. GetTickCount64 can
+// stand still for an entire scheduler tick across a short exchange.
+var interruptTime = windows.NewLazySystemDLL("api-ms-win-core-realtime-l1-1-1.dll").NewProc("QueryInterruptTimePrecise")
+
+func continuousTime() time.Duration {
+	var units uint64
+	interruptTime.Call(uintptr(unsafe.Pointer(&units)))
+	return time.Duration(units * 100)
+}

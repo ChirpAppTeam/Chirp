@@ -3,11 +3,88 @@ package testv6
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/group"
+	"gitlab.youzifeile.cn/chirp/chirp-go/internal/httprequest"
 	"gitlab.youzifeile.cn/chirp/chirp-go/internal/identity"
 )
+
+// Cross the HTTP/ABI boundary using the same ordered decoder, init builder
+// and return type as the live fixture. Only the independent vectors have
+// fixed Qs. Never add a deterministic key or random source to the C bridge.
+func TestRotationBridgeVectors(t *testing.T) {
+	var corpus struct {
+		Cases []struct {
+			N, Me int
+			HTTP  map[string]string
+			ABI   struct {
+				Op74, Op75, Op76    []string
+				Out74, Out75, Out76 string
+				Null                string `json:"init_null"`
+				Empty               string `json:"out76_null"`
+			}
+		}
+	}
+	check(t, json.Unmarshal(must(os.ReadFile(vectorDir+"rotation.json")), &corpus))
+	for _, tc := range corpus.Cases {
+		t.Run(fmt.Sprint(tc.N), func(t *testing.T) {
+			abi := tc.ABI
+			http := func(name string) []byte { return must(hex.DecodeString(tc.HTTP[name])) }
+			match := func(want []string, args ...[]byte) {
+				t.Helper()
+				if len(want) != len(args) {
+					t.Fatal("wrong rotation arity")
+				}
+				for i, v := range args {
+					equal(t, v, must(hex.DecodeString(want[i])))
+				}
+			}
+			var req, accept group.Request
+			var snapshot group.Event
+			var m confirmationMember
+			check(t, httprequest.Decode(http("readies"), &req))
+			check(t, httprequest.Decode(http("state"), &snapshot))
+			check(t, httprequest.Decode(http("reply"), &m.readies))
+			check(t, httprequest.Decode(http("accept"), &accept))
+			raw := must(hex.DecodeString(req.Round))
+			match(abi.Op74, raw)
+			equal(t, req.Challenge, must(hex.DecodeString(abi.Out74)))
+			equal(t, req.Challenge, snapshot.State.RotateChallenges[tc.Me])
+			match(abi.Op75, raw, must(enc.Marshal(snapshot.State.RotateChallenges)), []byte{byte(4 - tc.Me%5)})
+			equal(t, must(enc.Marshal(accept.RotateBoxes)), must(hex.DecodeString(abi.Out75)))
+			h := time.Now()
+			m.q, m.a = h.Add(-600*time.Millisecond), h.Add(-300*time.Millisecond)
+			for _, name := range []string{"switch", "switch_null"} {
+				if name == "switch_null" && tc.N == 10 {
+					continue
+				}
+				ev := receivedEvent{at: h.Add(-10 * time.Millisecond)}
+				check(t, httprequest.Decode(http(name), &ev.Event))
+				args := m.rotationArgs(ev, h, 990, 3000)
+				out := abi.Out76
+				if name == "switch" {
+					match(abi.Op76, args...)
+				} else {
+					equal(t, args[4], must(hex.DecodeString(abi.Null)))
+					out = abi.Empty
+				}
+				var result rotationResult
+				check(t, httprequest.Decode(must(hex.DecodeString(out)), &result))
+				if len(result.Audio) != tc.N-1 || (result.Grant > 0) != (name == "switch") ||
+					(result.Proof > 0) != (tc.N > 1 && name == "switch") {
+					t.Fatal("wrong 76 output")
+				}
+			}
+		})
+	}
+}
 
 // Drive the public C entry point directly, with no gateway and no way for
 // the harness to install a key, choose a nonce, or inject a decoded row.
@@ -30,6 +107,10 @@ func TestReportBridge(t *testing.T) {
 		c.OK(67, scalar(60000))
 	}
 	a, z := clients[0], clients[1]
+	for _, op := range []uint32{74, 75, 76} {
+		a.Reject(op)
+		a.Reject(op, round)
+	}
 	wire := must(enc.Marshal(roster))
 	a.Reject(63, round, wire)
 	a.Reject(63, round, pack(roster[1], roster[0]), target)
@@ -131,7 +212,6 @@ func TestReportBridge(t *testing.T) {
 		c.OK(72, round)
 		c.OK(68, round)
 		c.OK(53, round, other[1], other[2], scalar(0))
-		c.Reject(53, round, other[1], other[2], scalar(0))
 		var view [3]cbor.RawMessage
 		unpackInto(t, c.OK(73, round), &view)
 		equal(t, view[0], []byte{3})
@@ -230,19 +310,94 @@ func TestReportBridge(t *testing.T) {
 		finish(a, begin(a), null, null)
 		finish(z, begin(z), null, null)
 	}
-	// After the ordered decision even a wrong confirmation must stop the
-	// obsolete sender. A separate peer withdrawal clears a verified candidate.
-	next := pattern(0x69, 32)
-	for _, c := range clients {
-		c.OK(63, next, wire, rotate)
+	// Exercise the same public arities as the vector buffers with real
+	// random challenges. A failed seal consumes only this candidate.
+	prepare := func(next []byte) ([2][3][]byte, [][]byte) {
+		for _, c := range clients {
+			c.OK(63, next, wire, pack("rotate", round, 3))
+		}
+		staged, trust := buildRound(next)
+		qs := make([][]byte, 2)
+		for i, c := range clients {
+			qs[i] = c.OK(74, next)
+			equal(t, qs[i], c.OK(74, next))
+			c.OK(60, next, staged[1-i][1], staged[1-i][2], trust[1-i])
+			c.OK(72, next)
+			c.Reject(68, next) // No frozen row yet.
+		}
+		return staged, qs
 	}
-	staged, trust := buildRound(next)
+	for j, invalid := range []string{"arity74", "arity75", "duplicate", "swapped", "changed"} {
+		next := pattern(0x60+j, 32)
+		_, qs := prepare(next)
+		state := []byte{2}
+		switch invalid {
+		case "arity74":
+			a.Reject(74, next, nil)
+		case "arity75":
+			a.Reject(75, next, pack(qs[0], qs[1]))
+		case "duplicate":
+			a.Reject(75, next, pack(qs[0], qs[0]), state)
+		case "swapped":
+			a.Reject(75, next, pack(qs[1], qs[0]), state)
+		case "changed":
+			a.OK(75, next, pack(qs[0], qs[1]), state)
+			a.Reject(75, next, pack(qs[0], corrupt(qs[1])), state)
+		}
+		a.Reject(74, next)
+		z.OK(54, next)
+		z.Reject(74, next)
+		for _, c := range clients {
+			finish(c, begin(c), null, null)
+		}
+	}
 	for i, c := range clients {
-		c.OK(60, next, staged[1-i][1], staged[1-i][2], trust[1-i])
-		c.OK(72, next)
+		other := result[1-i]
+		c.Reject(53, round, other[1], other[2], scalar(0))
+		c.OK(73, round)
 	}
+	freeze := func(next []byte) ([2][3][]byte, [2][]byte) {
+		staged, qs := prepare(next)
+		all := must(enc.Marshal(qs))
+		var rows, init [2][]byte
+		for i, c := range clients {
+			rows[i] = c.OK(75, next, all, []byte{2})
+			equal(t, rows[i], c.OK(75, next, all, []byte{3}))
+			if len(rows[i]) != 38 {
+				t.Fatal("wrong 75 envelope")
+			}
+		}
+		for i := range clients {
+			init[i] = pack(roster[i][0], qs[i], cbor.RawMessage(rows[1-i]), nil, 0, 0, 0, 3000, 1)
+		}
+		return staged, init
+	}
+	next := pattern(0x67, 32)
+	staged, init := freeze(next)
+	for i, c := range clients {
+		c.OK(68, next)
+		out := c.OK(76, next, staged[1-i][1], staged[1-i][2], scalar(0), init[i])
+		equal(t, out, pack(0, 0, []any{nil}))
+		c.Reject(101, roster[i][0], []byte{248, 1})
+		c.Reject(73, round)
+	}
+	round = next
+	for _, c := range clients {
+		r := begin(c)
+		if r.audio[0] != nil {
+			t.Fatal("null grant authorized audio")
+		}
+		finish(c, r, null, null)
+	}
+	frame = a.OK(101, roster[0][0], []byte{248, 1, 2})
+	equal(t, z.openVoice(roster[0][0], frame, round, 3000), []byte{248, 1, 2})
+	// After an ordered decision a bad confirmation must stop the sender.
+	// Withdrawal separately erases both the verified row and the old ticket.
+	next = pattern(0x69, 32)
+	staged, init = freeze(next)
 	z.OK(68, next)
-	z.Reject(53, next, result[0][1], staged[0][2], scalar(0))
+	z.Reject(76, next, result[0][1], staged[0][2], scalar(0), init[1])
+	z.Reject(101, roster[1][0], []byte{248, 1})
 	z.Reject(73, round)
 	z.Reject(64, round, []byte{0})
 	z.Reject(73, next)
@@ -251,7 +406,7 @@ func TestReportBridge(t *testing.T) {
 	a.OK(44, roster[1][0])
 	a.Reject(72, next)
 	a.Reject(68, next)
-	a.Reject(53, next, staged[1][1], staged[1][2], scalar(0))
+	a.Reject(76, next, staged[1][1], staged[1][2], scalar(0), init[0])
 	a.Reject(65, round, q.ticket, scalar(3000), scalar(1000), null, null)
 	a.Reject(73, round)
 	a.Reject(101, roster[0][0], []byte{248, 1})

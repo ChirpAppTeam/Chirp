@@ -51,7 +51,8 @@ internal data class RemoteFile(
 internal data class FileCatalog(val revision: Long, val files: List<RemoteFile>)
 
 /** Per-file ordering. Catalog/detail reads can overlap a write or lose visibility without a new file revision. */
-internal class FileReports(private val info: AttachmentInfo, private val outgoing: Boolean) {
+internal class FileReports(private val info: AttachmentInfo, private val recipientCount: Int?) {
+    private val outgoing get() = recipientCount != null
     data class Read(val order: Long, val known: Long?)
     private var sequence = 0L
     private var appliedRead = 0L
@@ -92,6 +93,10 @@ internal class FileReports(private val info: AttachmentInfo, private val outgoin
             if (old.completed > 0) verify(next.completed == old.completed, "ATTACHMENT_INVALID")
         }
         next.check(info)
+        // Only the original sender can see aggregate receipts. The current roster
+        // may have changed since publication, including an entry for the same account.
+        if (next.delivery != null) verify(outgoing && next.delivery.total == recipientCount, "ATTACHMENT_INVALID")
+        else verify(read == null || !outgoing, "ATTACHMENT_INVALID")
         if (read != null) {
             appliedRead = read.order
             delivery = if (outgoing) next.delivery else null

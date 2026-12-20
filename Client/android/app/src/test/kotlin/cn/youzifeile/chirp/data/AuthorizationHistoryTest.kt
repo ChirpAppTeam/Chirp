@@ -7,6 +7,80 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AuthorizationHistoryTest {
+    private fun pending(until: Long = 60_000, wall: Long = System.currentTimeMillis() + 60_000): PendingDirectory {
+        val devices = listOf(alice, bob).associate { ref ->
+            ref.id to Authorized(ref, DeviceBundle(ref.account, ref.root, emptyList()))
+        }
+        return PendingDirectory(alice, devices, mapOf(alice.account to 5L, bob.account to 6L), until, wall)
+    }
+
+    @Test fun aLateRevocationWinsWithoutLosingTheVerifiedFingerprintOrRenewingTheGrant() = runTest {
+        val storage = MemoryRecords()
+        val pins = Pins(storage)
+        val api = TestGateway()
+        pins.remember(fixture, api.generation)
+        val authority = Authority(api, pins, { 1 })
+        val late = pending()
+        authority.denied(bob.account, bob.id)
+        val result = authority.commit(late)
+        assertEquals(setOf(alice.id), result.allowed.keys)
+        assertEquals(BlockedDevice(bob, false, true), result.blocked[bob.id])
+        assertEquals(History(6L, false, setOf(bob.id)), Pins(storage).history(fixture, bob.account))
+        val banned = result.restrict(setOf(bob.account), emptySet())
+        assertEquals(BlockedDevice(bob, true, true), banned.blocked[bob.id])
+        assertEquals(result.until, banned.until)
+        assertEquals(result.wallUntilMs, banned.wallUntilMs)
+        rejects("AUTHORIZATION_STALE") { pins.record(api, alice.account, alice.id, 4, false, false) }
+        authority.denied(alice.account, null)
+        rejects("IDENTITY_BLACKLISTED") { authority.commit(pending()) }
+    }
+
+    @Test fun aNewerFloorInTheLastAccountOrAWriteFailureLeavesNoPartialCommit() = runTest {
+        val storage = MemoryRecords()
+        val pins = Pins(storage)
+        val api = TestGateway()
+        pins.remember(fixture, api.generation)
+        val late = pending()
+        pins.record(api, bob.account, bob.id, 7, false, false)
+        rejects("AUTHORIZATION_STALE") { Authority(api, pins, { 0 }).commit(late) }
+        assertEquals(History(), Pins(storage).history(fixture, alice.account))
+        assertEquals(History(7), Pins(storage).history(fixture, bob.account))
+
+        val fresh = MemoryRecords()
+        Pins(fresh).remember(fixture, api.generation)
+        var writes = 0
+        val broken = object : Records by fresh {
+            override suspend fun set(key: String, value: ByteArray?) {
+                writes++
+                invalid("VAULT_UNAVAILABLE")
+            }
+        }
+        rejects("VAULT_UNAVAILABLE") { Authority(api, Pins(broken), { 0 }).commit(late) }
+        assertEquals(1, writes)
+        for (ref in listOf(alice, bob)) assertEquals(History(), Pins(fresh).history(fixture, ref.account))
+    }
+
+    @Test fun oldAndNewDeadlinesAreBothRequiredBeforeHistoryOrPublication() = runTest {
+        val api = TestGateway()
+        val pins = Pins(MemoryRecords())
+        pins.remember(fixture, api.generation)
+        val authority = Authority(api, pins, { 2000 })
+        val old = Directory(emptyMap(), 2000)
+        rejects("AUTHORIZATION_STALE") { authority.commit(pending()) { old.checkDeadline(2000, 0) } }
+        rejects("AUTHORIZATION_STALE") { authority.commit(pending(until = 2000)) }
+        rejects("AUTHORIZATION_STALE") { authority.commit(pending(wall = System.currentTimeMillis())) }
+        assertEquals(History(), pins.history(fixture, alice.account))
+        assertEquals(History(), pins.history(fixture, bob.account))
+    }
+
+    @Test fun allRevocationsFitOneVaultRecordWithoutIncreasingTheCborLimit() {
+        val revoked = (1L..8192L).map { (ByteArray(24) + it.be()).hex() }.toSet()
+        val history = History(8193, false, revoked)
+        val encoded = history.encode()
+        assertTrue(encoded.size <= Cbor.LIMIT)
+        assertEquals(history, History.read(encoded))
+    }
+
     @Test fun generationCannotDecreaseOrCrossAnAuthorityChange() = runTest {
         val records = MemoryRecords()
         val pins = Pins(records)
@@ -100,36 +174,22 @@ class AuthorizationHistoryTest {
         assertFalse(continued)
     }
 
-    @Test fun rejectsTruncatedHistoryAndAmbiguousFriendChanges() {
+    @Test fun rejectsTruncatedHistoryAndInvalidLabels() {
         rejects { History.read(Cbor.encode(listOf(1, false))) }
-        rejects { History.read(Cbor.encode(listOf(1, false, listOf(alice.id.unhex(), alice.id.unhex())))) }
+        rejects { History.read(Cbor.encode(listOf(1, false, ByteArray(31)))) }
+        rejects { History.read(Cbor.encode(listOf(1, false, alice.id.unhex() + alice.id.unhex()))) }
+        rejects { History.read(Cbor.encode(listOf(1, false, bob.id.unhex() + alice.id.unhex()))) }
         val friend = Friend(bob, "小山")
         val list = FriendList(3, listOf(friend))
         assertEquals(friend, list.known(bob))
         val changed = bob.copy(fingerprint = alice.fingerprint)
         assertNull(list.known(changed))
-        rejects("IDENTITY_CHANGED") { list.adding(Friend(changed, "小山")) }
-        rejects("IDENTITY_CHANGED") { list.adding(Friend(bob.copy(id = alice.id, root = alice.root), "小山")) }
-        rejects("IDENTITY_CHANGED") { list.editing(friend.copy(label = "old"), "new") }
-        rejects("IDENTITY_CHANGED") { list.editing(friend.copy(ref = changed), null) }
-        val removed = list.editing(friend.copy(label = "old"), null)
-        assertTrue(removed.entries.isEmpty())
-        assertEquals(removed, removed.editing(friend, null))
-        assertEquals("小海", list.editing(friend, " 小海 ").entries.single().label)
-        assertTrue(list.editing(friend, null).entries.isEmpty())
-        for (name in listOf("", "\ud800", "\u200d", "明\u202e录", "山".repeat(22), "a\nb", "   ", "\ufe0f",
+        for (name in listOf("", "\ud800", "\u200d", "明\u202e录", "山".repeat(81), "\u0600", " x", "x\u00a0", "x\u2029y", "a\nb", "   ", "\ufe0f",
             "\u3164", "\u17b4\u17b5", "\uffa0", "\u180b", "\udb40\udc66", "\u034f\u00a0\u034f")) {
             rejects("INVALID_LABEL") { Friend(bob, name) }
         }
-        assertTrue(Friend.validLabel("🌈".repeat(16)))
+        assertTrue(Friend.validLabel("🌈".repeat(80)))
         assertTrue(Friend.validLabel("A\u200dB"))
-    }
-
-    @Test fun friendListReportsCapacityBeforeExceedingTheWireLimit() {
-        val peers = (1..100).map { Friend(bob.copy(id = hexId(it)), "小山") }
-        val encoded = FriendList(3, peers.take(90)).encode()
-        assertEquals(90, Cbor.decode(encoded).array().size)
-        rejects("FRIEND_LIST_FULL") { FriendList(3, peers).encode() }
     }
 
     @Test fun candidateConsentRejectsKnownRevocationsAndIdentityReuse() {

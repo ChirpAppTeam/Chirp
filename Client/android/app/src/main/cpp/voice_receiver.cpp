@@ -13,6 +13,14 @@
 
 static_assert(CHIRP_FRAME_ABI == 2);
 
+#ifdef CHIRP_HOST_FRAME_TEST
+void BeforeReceipt();
+#endif
+
+#if defined(CHIRP_HOST_FRAME_TEST) || !defined(NDEBUG)
+#define CHIRP_FRAME_PROBE
+#endif
+
 namespace {
 using Id = std::array<uint8_t, 32>;
 
@@ -59,6 +67,32 @@ class Callback : public Interface {
   void Unbind() {
     if (active_.exchange(false)) chirp_voice_unbind(binding_);
   }
+#ifdef CHIRP_FRAME_PROBE
+  // Armed only by the isolated receiver. Readers see immutable, published
+  // entries. A delayed base packet must never count as a new source.
+  // Never expose a receipt or round identifier, even to instrumentation.
+  int64_t Observe(const Id& round, bool previous = false) {
+    if (!watching_.load()) {
+      base_ = round;
+      watching_.store(true);
+      return 0;
+    }
+    const auto count = published_.load();
+    for (size_t i = 0; i < count; ++i)
+      if (observed_[i].source == round) return previous ? observed_[i].previous : observed_[i].first;
+    return 0;
+  }
+#endif
+  // Only the installing thread updates a sender. A callback overlapping either
+  // edge drops its output, including a complete pause/resume during encryption.
+  void Warning(int64_t until) {
+    const auto changing = fence_.fetch_add(1) + 1;
+    warning_until_.store(until);
+    // Distinct empty slots prevent an old callback from overwriting the first
+    // post-warning timestamp just after its last validity check.
+    if (until) first_.store(-static_cast<int64_t>(changing));
+    fence_.fetch_add(1);
+  }
   void Inspect(JNIEnv* env, jlongArray stats) const {
     const jlong values[5] = {first_.load(), last_.load(), error_.load(), failed_.load() ? 1 : 0, error_at_.load()};
     env->SetLongArrayRegion(stats, 0, 5, values);
@@ -90,6 +124,11 @@ class Callback : public Interface {
   }
   size_t Process(const uint8_t* captured, std::span<const uint8_t> input,
                  std::span<uint8_t> output, size_t expected) {
+    const auto fence = captured ? fence_.load() : 0;
+    if (captured) {
+      const auto until = warning_until_.load();
+      if ((fence & 1) || (until && elapsed_ms() < until)) return 0;
+    }
     if (!active_.load() || output.size() < expected || !chirp_voice_permitted(binding_)) return 0;
     const auto epoch = captured ? 0 : generation_.load();
     const auto start = epoch ? monotonic_ns() : 0;
@@ -103,8 +142,19 @@ class Callback : public Interface {
       error_.store(result);
       return 0;
     }
-    const int64_t now = elapsed_ms();
-    if (!active_.load() || !chirp_voice_valid(binding_, receipt)) {
+#ifdef CHIRP_HOST_FRAME_TEST
+    if (captured) BeforeReceipt();
+#endif
+    auto first = first_.load();
+    bool valid = true;
+#ifdef CHIRP_FRAME_PROBE
+    Id source{};
+    uint64_t remaining = 0;
+    const bool observe = !captured && watching_.load() && published_.load() < observed_.size();
+    if (observe)
+      valid = chirp_voice_valid_source(binding_, receipt, source.data(), &remaining) == CHIRP_FRAME_OK && remaining > 0;
+#endif
+    if (!valid || !active_.load() || !chirp_voice_valid(binding_, receipt) || (captured && fence != fence_.load())) {
       volatile uint8_t* p = output.data();
       for (size_t i = 0; i < written; ++i) p[i] = 0;
       return 0;
@@ -118,8 +168,18 @@ class Callback : public Interface {
       }
       busy_.clear(std::memory_order_release);
     }
-    int64_t zero = 0;
-    first_.compare_exchange_strong(zero, now);
+    const int64_t now = elapsed_ms();
+#ifdef CHIRP_FRAME_PROBE
+    if (observe && source != base_ && !observing_.test_and_set()) {
+      const auto count = published_.load();
+      if (count < observed_.size() && !Observe(source)) {
+        observed_[count] = {source, now, last_.load()};
+        published_.store(count + 1);
+      }
+      observing_.clear();
+    }
+#endif
+    if (first <= 0) first_.compare_exchange_strong(first, now);
     last_.store(now);
     error_.store(0);
     return written;
@@ -131,10 +191,23 @@ class Callback : public Interface {
   mutable std::atomic<int> refs_{1};
   ChirpVoiceBinding* const binding_;
   std::atomic<bool> active_{true}, failed_{false};
+  std::atomic<int64_t> warning_until_{0};
+  std::atomic<uint64_t> fence_{0};
   std::atomic<int64_t> first_{0}, last_{0};
   std::atomic<int> error_{0};
   std::atomic<int64_t> error_at_{0};
   std::atomic<int64_t> generation_{0};
+#ifdef CHIRP_FRAME_PROBE
+  std::atomic<bool> watching_{false};
+  struct Observation { Id source; int64_t first, previous; };
+  std::atomic_flag observing_ = ATOMIC_FLAG_INIT;
+  std::atomic<size_t> published_{0};
+  Id base_{};
+  // One slot for every scheduled round in the six-phase mixed call.
+  // A muted phase can still contribute a source when it is unmuted before
+  // the following switch, even if no packet arrived in its cutover window.
+  std::array<Observation, 6> observed_{};
+#endif
   std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
   int64_t frames_ = 0, total_ = 0, max_ = 0, oversize_ = 0;
 };
@@ -155,7 +228,9 @@ class Receiver final : public Callback<webrtc::FrameDecryptorInterface> {
 
 class Sender final : public Callback<webrtc::FrameEncryptorInterface> {
  public:
-  Sender(ChirpVoiceBinding* binding, const Id& round) : Callback(binding), round_(round) {}
+  Sender(ChirpVoiceBinding* binding, const Id& round, bool ready = true)
+      : Callback(binding), round_(round), ready_(ready) {}
+  void CaptureReady() { ready_.store(true); }
   size_t GetMaxCiphertextByteSize(webrtc::MediaType, size_t size) override {
     return size <= 1070 ? size + 30 : 1100;
   }
@@ -163,7 +238,7 @@ class Sender final : public Callback<webrtc::FrameEncryptorInterface> {
               std::span<const uint8_t> frame, std::span<uint8_t> output, size_t* written) override {
     if (!written) return -1;
     *written = 0;
-    if (type != webrtc::MediaType::AUDIO || frame.empty()) return -1;
+    if (!ready_.load() || type != webrtc::MediaType::AUDIO || frame.empty()) return -1;
     if (frame.size() > 1070) {
       Oversize();
       return -1;
@@ -174,6 +249,9 @@ class Sender final : public Callback<webrtc::FrameEncryptorInterface> {
 
  private:
   const Id round_;
+  // A one-shot gate on this immutable binding only. This can never grant
+  // mic intent, revive a retired binding or bypass the Rust receipt check.
+  std::atomic<bool> ready_;
 };
 
 bool ReadId(JNIEnv* env, jbyteArray raw, Id& id) {
@@ -185,16 +263,38 @@ bool ReadId(JNIEnv* env, jbyteArray raw, Id& id) {
 
 #define JNI_VOICE(name) Java_cn_youzifeile_chirp_media_NativeVoice_##name
 
+#ifdef CHIRP_FRAME_PROBE
+extern "C" JNIEXPORT jlong JNICALL
+Java_cn_youzifeile_chirp_data_FrameProbe_firstReceived(JNIEnv* env, jobject, jlong handle, jbyteArray source) {
+  Id round{};
+  if (!handle || !ReadId(env, source, round)) return 0;
+  return reinterpret_cast<Receiver*>(handle)->Observe(round);
+}
+extern "C" JNIEXPORT jlong JNICALL
+Java_cn_youzifeile_chirp_data_FrameProbe_previousReceived(JNIEnv* env, jobject, jlong handle, jbyteArray source) {
+  Id round{};
+  if (!handle || !ReadId(env, source, round)) return 0;
+  return reinterpret_cast<Receiver*>(handle)->Observe(round, true);
+}
+#endif
+
 extern "C" JNIEXPORT jboolean JNICALL JNI_VOICE(setIntent)(JNIEnv*, jobject, jlong voice, jboolean mic, jboolean listen) {
   return chirp_voice_intent(reinterpret_cast<ChirpVoiceSession*>(voice), mic, listen) == 0;
 }
-extern "C" JNIEXPORT jlong JNICALL JNI_VOICE(create)(JNIEnv* env, jobject, jlong voice, jbyteArray member, jbyteArray capture) {
+extern "C" JNIEXPORT void JNICALL JNI_VOICE(setWarning)(JNIEnv*, jobject, jlong frame, jlong until) {
+  reinterpret_cast<Sender*>(frame)->Warning(until);
+}
+extern "C" JNIEXPORT void JNICALL JNI_VOICE(captureReady)(JNIEnv*, jobject, jlong frame) {
+  reinterpret_cast<Sender*>(frame)->CaptureReady();
+}
+extern "C" JNIEXPORT jlong JNICALL JNI_VOICE(create)(JNIEnv* env, jobject, jlong voice, jbyteArray member, jbyteArray capture,
+                                                  jboolean pending) {
   Id entry{}, round{};
   if (!voice || !ReadId(env, member, entry) || (capture && !ReadId(env, capture, round))) return 0;
   auto* binding = chirp_voice_bind(reinterpret_cast<ChirpVoiceSession*>(voice), entry.data(), capture != nullptr);
   if (!binding) return 0;
   const jlong frame = capture
-      ? reinterpret_cast<jlong>(new (std::nothrow) Sender(binding, round))
+      ? reinterpret_cast<jlong>(new (std::nothrow) Sender(binding, round, !pending))
       : reinterpret_cast<jlong>(new (std::nothrow) Receiver(binding));
   if (!frame) {
     chirp_voice_unbind(binding);

@@ -29,16 +29,17 @@ import org.junit.Test
 class ChatInteractionTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
-    private val call = previewCall().second
+    private val sample = previewCall(verified = false)
+    private val call = sample.second
+    private val roster = sample.previewRoster()
     private val entry = checkNotNull(call.entryID)
-    private val peer = call.chat.messages.first().author
-    private val me = call.chat.messages.first { it.own }.author
+    private val peer = call.chat.messages.first().author.entry
 
     @Test fun aCoveredConversationFollowsTheEndButReadsOnlyOnceUncovered() {
         var visible by mutableStateOf(false)
         var height by mutableStateOf(260.dp)
         var state by mutableStateOf(ChatState())
-        val transcript = RoomChat(me) { state = it }
+        val transcript = RoomChat(roster.place, roster.local, { roster }) { state = it }
         val read = mutableListOf<String>()
         repeat(24) { transcript.receive(peer, "Message $it") }
         compose.setContent {
@@ -89,7 +90,7 @@ class ChatInteractionTest {
     @Test fun aSliverOfTheBubbleWaitsForMoreSpaceAndBottomPaddingDoesNotBreakFollowing() {
         var height by mutableStateOf(30.dp)
         var state by mutableStateOf(ChatState())
-        val transcript = RoomChat(me) { state = it }
+        val transcript = RoomChat(roster.place, roster.local, { roster }) { state = it }
         repeat(18) { transcript.receive(peer, "Message $it") }
         val read = mutableListOf<String>()
         compose.setContent {
@@ -122,11 +123,44 @@ class ChatInteractionTest {
         compose.onNodeWithText("Still at the end").assertIsDisplayed()
     }
 
+    @Test fun clippingHistoryAndRejectingOneExtraByteKeepTheRecoverableDraft() {
+        var current by mutableStateOf(call.copy(chat = ChatState()))
+        val transcript = RoomChat(roster.place, roster.local, { roster }) { current = current.copy(chat = it) }
+        repeat(1001) { transcript.receive(peer, "Message $it") }
+        val limit = "海".repeat(1365) + "!"
+        transcript.edit(limit, call.audience)
+        val outgoing = transcript.start(checkNotNull(call.audience))
+        transcript.finish(outgoing, sent = false)
+        assertEquals("Message 2", current.chat.messages.first().text)
+        assertEquals(1000, current.chat.messages.size)
+        assertTrue(current.chat.trimmed)
+        transcript.restore(outgoing.id)
+        compose.setContent {
+            ChirpTheme {
+                ChatEditor(entry, current.chat, Modifier, { transcript.edit(it, current.audience) }) {}
+            }
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performTextReplacement(limit + "!")
+        compose.runOnIdle {
+            assertEquals(limit, current.chat.draft)
+            assertFalse(current.canSendChat)
+            assertTrue(current.chat.rejected)
+        }
+        field.performTextReplacement(limit.dropLast(1))
+        field.performTextReplacement(limit)
+        compose.runOnIdle {
+            assertTrue(current.canSendChat)
+            assertEquals(limit, current.chat.draft)
+        }
+    }
+
     @Test fun composingTextAndTheInputConnectionSurviveKeyRotation() {
         var current by mutableStateOf(call.copy(chat = ChatState()))
-        val transcript = RoomChat(me) { current = current.copy(chat = it) }
+        val transcript = RoomChat(roster.place, roster.local, { roster }) { current = current.copy(chat = it) }
         transcript.edit("等你", call.audience)
         var requests = 0
+        var composing = false
         // Use the actual field's single input connection. Creating a second connection
         // next to a running keyboard lets that keyboard finish our composition.
         var input: InputConnection? = null
@@ -144,7 +178,8 @@ class ChatInteractionTest {
             ChirpTheme {
                 InterceptPlatformTextInput(ime) {
                     val sample = current
-                    ChatEditor(entry, sample.chat, Modifier, { transcript.edit(it, sample.audience) }) {
+                    ChatEditor(entry, sample.chat, Modifier, { transcript.edit(it, sample.audience) },
+                        composition = { composing = it }) {
                         if (sample.canSendChat) requests++
                     }
                 }
@@ -165,6 +200,7 @@ class ChatInteractionTest {
             field.assertTextContains("等你lai")
         }
         compose.runOnIdle {
+            assertTrue(composing)
             assertEquals(0, requests)
             current = current.copy(phase = CallPhase.Securing, audience = null)
         }
@@ -176,6 +212,7 @@ class ChatInteractionTest {
         }
         field.assertTextContains("等你来")
         compose.runOnIdle {
+            assertFalse(composing)
             assertEquals(call.audience, current.chat.draftFor)
             current = current.copy(phase = CallPhase.Connected, audience = call.audience)
         }

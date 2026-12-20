@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -21,7 +22,7 @@ import (
 
 // Launch this Windows protocol test executable three times. Children run
 // the real control pipe, login, DPAPI vault, room actor, Rust DLL and HTTP/2
-// stack. Only the disposable outer CA, clock sample and absence of an SFU
+// stack. Only the disposable outer CA, clock sample and optional local SFU
 // differ from main_windows.go. No production flag or test command is added.
 func TestWindowsProtocolProcesses(t *testing.T) {
 	if encoded := os.Getenv("CHIRP_TEST_ROOM_CERT"); encoded != "" {
@@ -39,6 +40,26 @@ func TestWindowsProtocolProcesses(t *testing.T) {
 		w := &writer{dst: os.Stdout, stop: cancel}
 		app := newApplication(dir, protect, w.event)
 		app.clock = fixtureClock()
+		if os.Getenv("CHIRP_TEST_SOAK_CHILD") == "1" {
+			// Keep the fixture local beyond clockLifetime. Take fresh samples
+			// at the normal cadence, never pin or extend the initial reading.
+			_, child, _ := soakBudgets()
+			checkSoakDeadline(t, child)
+			go func() {
+				tick := time.NewTicker(time.Second)
+				defer tick.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-tick.C:
+						if now := ticks(); app.clock.begin(now, false) {
+							app.clock.finish([]timeSample{{time.Now().UTC(), now, 0}}, now)
+						}
+					}
+				}
+			}()
+		}
 		app.transport = func() *http.Transport {
 			tr := outerTransport()
 			tr.Proxy = nil
@@ -163,6 +184,23 @@ type roomProcess struct {
 	onLeave                       func(obj)
 }
 
+func soakBudgets() (process, child, parent time.Duration) {
+	if os.Getenv("CHIRP_TEST_SOAK_ROUNDS") == "100" {
+		return 120 * time.Minute, 125 * time.Minute, 130 * time.Minute
+	}
+	return 15 * time.Minute, 17 * time.Minute, 20 * time.Minute
+}
+
+func checkSoakDeadline(t *testing.T, budget time.Duration) {
+	t.Helper()
+	deadline, ok := t.Deadline()
+	if !ok || time.Until(deadline) < budget-time.Minute || time.Until(deadline) > budget {
+		t.Fatal("wrong soak test deadline")
+	}
+	// stdout is the control pipe in a child.
+	fmt.Fprintf(os.Stderr, "%s test remaining=%s\n", t.Name(), time.Until(deadline).Round(time.Second))
+}
+
 func startRoomProcess(t *testing.T, f *fixture, index int, observe func(int, obj) bool) *roomProcess {
 	t.Helper()
 	exe, err := os.Executable()
@@ -174,12 +212,24 @@ func startRoomProcess(t *testing.T, f *fixture, index int, observe func(int, obj
 			exe = filepath.Join(filepath.Dir(exe), "P11.protocol.race.test.exe")
 		}
 	}
+	args := []string{"-test.run=^TestWindowsProtocolProcesses$"}
+	soak := observe != nil && t.Name() == "TestLiveKitSoak"
+	if soak {
+		process, child, _ := soakBudgets()
+		timeout = process
+		args = append(args, "-test.timeout="+child.String())
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestWindowsProtocolProcesses$")
+	cmd := exec.CommandContext(ctx, exe, args...)
 	// Parent cleanup covers a child killed before its own TempDir cleanup.
 	tmp := t.TempDir()
 	cmd.Env = append(os.Environ(), "CHIRP_TEST_ROOM_CERT="+hx(f.server.Certificate().Raw), "CHIRP_TEST_ROOM_MEDIA="+media,
 		"TMP="+tmp, "TEMP="+tmp)
+	if soak {
+		deadline, _ := ctx.Deadline()
+		t.Logf("endpoint %d context remaining=%s", index, time.Until(deadline).Round(time.Second))
+		cmd.Env = append(cmd.Env, "CHIRP_TEST_SOAK_CHILD=1")
+	}
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	check(t, err)

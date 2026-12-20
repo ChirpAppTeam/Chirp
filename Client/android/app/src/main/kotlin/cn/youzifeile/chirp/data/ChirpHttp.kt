@@ -5,6 +5,8 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CompletableDeferred
@@ -110,8 +112,9 @@ internal class ChirpHttp(
     suspend fun connect(site: Site, floor: Long): Tunnel = trace.traced("/v6/tunnel") {
         val core = NativeCore(site)
         val transport = TlsSocket(core)
+        var session: TunnelHttp2? = null
         try {
-            withTimeout(30_000) {
+            withTimeoutOrNull(30_000) {
                 val query = Request.Builder().url(site.origin + "/.well-known/chirp/v6").build()
                 val discovery = outer.fetch(query) { response ->
                     verify(response.code == 200 && response.request.url == query.url &&
@@ -125,27 +128,29 @@ internal class ChirpHttp(
                 }
                 verify(generation > 0 && generation >= floor, "AUTHORIZATION_STALE")
                 withTimeout(15_000) { transport.connect(outer) }
-                withContext(Dispatchers.IO) {
-                    val expiry = core.call(Op.TLS_ONLINE_EXPIRY).readLong()
-                    Tunnel(core, outer, transport, generation, expiry, trace)
-                }
-            }
+                val expiry = withContext(Dispatchers.IO) { core.call(Op.TLS_ONLINE_EXPIRY).readLong() }
+                val ready = TunnelHttp2.connect(transport, site.authority, trace)
+                session = ready
+                currentCoroutineContext().ensureActive()
+                verify(ready.isOpen, "TUNNEL_CLOSED")
+                Tunnel(core, outer, generation, expiry, ready)
+            } ?: invalid("CLIENT_NETWORK_TIMEOUT")
         } catch (e: Throwable) {
-            transport.cancel()
-            core.close()
+            // Cancellation can also win while returning from the dial timeout.
+            try { session?.close() ?: transport.cancel() } finally { core.close() }
             throw e
         }
     }
 }
 
 /** A single ordered TLS byte stream. The pipe is bounded and never backed by an IP socket. */
-internal class TlsSocket(private val core: NativeCore) : WebSocketListener(), BufferedSocket {
+private class TlsSocket(private val core: NativeCore) : WebSocketListener(), TunnelSocket {
     private val incoming = Pipe(1024L * 1024)
     private val opened = CompletableDeferred<Unit>()
     private val socket = AtomicReference<WebSocket?>()
     private val tls = Any()
     private val stopped = AtomicBoolean()
-    val disconnected = CompletableDeferred<Unit>()
+    override val isOpen get() = !stopped.get()
     override val source = incoming.source.buffer()
     override val sink = object : Sink {
         override fun timeout() = Timeout.NONE
@@ -224,7 +229,6 @@ internal class TlsSocket(private val core: NativeCore) : WebSocketListener(), Bu
         // pass exception messages or arbitrary WebSocket response text to UI.
         val reason = if (error is Exception && !error.interruption) error.clientFailure().code else "TUNNEL_CLOSED"
         opened.completeExceptionally(ChirpException(reason))
-        disconnected.complete(Unit)
     }
 }
 
@@ -241,8 +245,9 @@ internal data class Reply(val status: Int, val body: Any?) {
             400 -> code == "INVALID" || code == "RESERVED_NICKNAME"
             403 -> code == "DENIED"
             404 -> code == "NOT_FOUND"
-            409 -> code == "CONFLICT" || code == "LOGIN_EXPIRED" || code == "ROOM_FULL" || code == "SAS_PEER_BUSY"
-            413 -> code == "ATTACHMENT_QUOTA"
+            409 -> code == "CONFLICT" || code == "LOGIN_EXPIRED" || code == "ROOM_FULL" || code == "SAS_PEER_BUSY" ||
+                code == "PROFILE_REQUIRED" || code == "PROFILE_MISMATCH"
+            413 -> code == "ATTACHMENT_QUOTA" || code == "DIRECTORY_LIMIT"
             429 -> code == "BUSY"
             500 -> code == "INTERNAL"
             503 -> code == "BUSY" || code == "MAINTENANCE"
@@ -252,13 +257,27 @@ internal data class Reply(val status: Int, val body: Any?) {
     }
 }
 
-internal interface Gateway {
+/** Private to one POST. Acquiring a stream slot does not mean a confirmation was sent. */
+internal class RequestWritten(
+    private val path: String, private val body: ByteArray, private val notify: () -> Unit,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<RequestWritten>
+    fun submitted(operation: String, wire: ByteArray) {
+        if (operation == path && body.contentEquals(wire)) notify()
+    }
+}
+
+internal interface Gateway : TunnelRequests {
     val site: Site
     val core: NativeCore
     val generation: Long
     val onlineExpiry: Long
     val outer: OkHttpClient
+}
+
+internal interface TunnelRequests {
     val isOpen: Boolean
+    suspend fun statusTargets(own: DeviceRef): List<StatusAccount>
     suspend fun request(path: String, wire: ByteArray, intent: String? = null): Reply
     suspend fun post(path: String, body: Fields = emptyMap()): Any? {
         val wire = Cbor.encode(body)
@@ -269,34 +288,71 @@ internal interface Gateway {
                        receive: (ByteArray) -> Unit)
 }
 
+internal interface TunnelSocket : BufferedSocket {
+    val isOpen: Boolean
+}
+
+internal class Tunnel(
+    override val core: NativeCore,
+    override val outer: OkHttpClient,
+    override val generation: Long,
+    override val onlineExpiry: Long,
+    private val session: TunnelHttp2,
+) : Gateway, TunnelRequests by session, Closeable {
+    override val site get() = core.site
+
+    override fun close() {
+        try { session.close() } finally { core.close() }
+    }
+}
+
 /**
  * The pinned OkHttp codec handles HPACK, framing, cancellation and connection/stream windows.
  * Keep its internal-package API confined here. An ordinary OkHttp call would open another TLS
  * connection and lose the exporter and login. No inner authority or path is ever dialled.
  */
-internal class Tunnel(
-    override val core: NativeCore,
-    override val outer: OkHttpClient,
-    private val socket: TlsSocket,
-    override val generation: Long,
-    override val onlineExpiry: Long,
+internal class TunnelHttp2 private constructor(
+    private val socket: TunnelSocket,
+    private val authority: String,
     private val trace: RequestTrace?,
-) : Gateway, Closeable {
-    override val site get() = core.site
-    val disconnected get() = socket.disconnected
-    override val isOpen get() = !disconnected.isCompleted
+) : TunnelRequests, Closeable {
+    companion object {
+        private const val DIRECTORY_TIMEOUT_MS = 12_000L
+
+        // No reference usable for application requests escapes before END_STREAM.
+        suspend fun connect(socket: TunnelSocket, authority: String, trace: RequestTrace?): TunnelHttp2 {
+            val session = TunnelHttp2(socket, authority, trace)
+            try {
+                trace.traced("/session/profile") {
+                    withTimeoutOrNull(10_000) {
+                        streamIO {
+                            session.h2.start()
+                            session.declareProfile()
+                        }
+                    } ?: invalid("CLIENT_NETWORK_TIMEOUT")
+                }
+                currentCoroutineContext().ensureActive()
+                verify(session.isOpen, "TUNNEL_CLOSED")
+                return session
+            } catch (e: Throwable) {
+                session.close()
+                throw e
+            }
+        }
+    }
+
+    override val isOpen get() = socket.isOpen
     private val slots = Semaphore(32)
     private val h2 = Http2Connection.Builder(true, TaskRunner.INSTANCE).socket(socket, "chirp").build().apply {
         okHttpSettings[Settings.ENABLE_PUSH] = 0
         okHttpSettings[Settings.INITIAL_WINDOW_SIZE] = 512 * 1024
         okHttpSettings[Settings.MAX_HEADER_LIST_SIZE] = 16384
-        start()
     }
 
     private fun open(path: String, headers: List<Header>): Http2Stream {
         verify(isOpen && path.matches(Regex("/[a-z/-]+")), "TUNNEL_CLOSED")
         return h2.newStream(listOf(Header(":method", "POST"), Header(":scheme", "https"),
-            Header(":authority", site.authority), Header(":path", path)) + headers, true)
+            Header(":authority", authority), Header(":path", path)) + headers, true)
             .apply {
                 readTimeout().timeout(30, TimeUnit.SECONDS)
                 writeTimeout().timeout(15, TimeUnit.SECONDS)
@@ -323,20 +379,109 @@ internal class Tunnel(
             add(Header("chirp-intent", intent))
         }
     }
+
+    private fun declareProfile(): Reply {
+        val wire = Cbor.encode(fields("profile" to APPLICATION_PROFILE))
+        check(wire.size == 32)
+        val stream = open("/session/profile", cborHeaders(wire.size, null))
+        try {
+            stream.submit(wire)
+            val headers = stream.takeHeaders(callerIsIdle = true)
+            val status = headers.values(":status").singleOrNull()
+                ?.takeIf { it.matches(Regex("[1-5][0-9]{2}")) }?.toInt() ?: invalid("PROFILE_MISMATCH")
+            val cbor = headers.values("content-type").singleOrNull() == "application/cbor"
+            fun mismatch(): Nothing = throw ChirpException("PROFILE_MISMATCH", status)
+            when (status) {
+                200 -> if (!cbor) mismatch()
+                408 -> throw ChirpException("CLIENT_NETWORK_TIMEOUT", status)
+                429 -> throw ChirpException("CLIENT_RATE_LIMITED", status)
+                501 -> mismatch()
+                in 500..599 -> {
+                    // Only accept known status/code pairs. A proxy may return HTML.
+                    val code = if (cbor) stream.source.buffer().use {
+                        if (it.request(33)) null else try { Cbor.decode(it.readByteArray()) }
+                        catch (_: ChirpException) { null }
+                    } else null
+                    throw Reply(status, code).failure()
+                }
+                else -> mismatch() // Includes old gateways returning 403 or 404 before login.
+            }
+            val lengths = headers.values("content-length")
+            if (lengths.isNotEmpty() && lengths.singleOrNull() != wire.size.toString()) mismatch()
+            stream.source.buffer().use { input ->
+                // A matching prefix is insufficient. Bound the read and wait for a clean EOF.
+                if (input.request(wire.size + 1L) || !input.readByteArray().contentEquals(wire) ||
+                    stream.peekTrailers()?.size != 0) mismatch()
+            }
+            return Reply(status, null)
+        } finally { stream.closeLater(ErrorCode.CANCEL) }
+    }
+
     override suspend fun request(path: String, wire: ByteArray, intent: String?): Reply = withTimeoutOrNull(30_000) {
         trace.traced(path) { exchange(path, wire, intent) }
     } ?: invalid("CLIENT_NETWORK_TIMEOUT")
 
     private suspend fun exchange(path: String, wire: ByteArray, intent: String?): Reply = slots.withPermit {
+        val receipt = currentCoroutineContext()[RequestWritten]
         streamIO {
             verify(wire.size in 1..Cbor.LIMIT)
             val stream = open(path, cborHeaders(wire.size, intent))
             try {
                 stream.submit(wire)
+                receipt?.submitted(path, wire)
                 val status = stream.status("application/cbor")
                 val body = stream.source.buffer().use { it.limited(Cbor.LIMIT) }
                 try { Reply(status, Cbor.decode(body)) } finally { body.fill(0) }
             } finally { stream.closeLater(ErrorCode.CANCEL) }
+        }
+    }
+
+    override suspend fun statusTargets(own: DeviceRef): List<StatusAccount> = trace.traced("/status/targets") {
+        // Queueing, upload, headers, every item and the final END_STREAM share one deadline.
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DIRECTORY_TIMEOUT_MS)
+        withTimeoutOrNull(DIRECTORY_TIMEOUT_MS) {
+            slots.withPermit {
+                val context = currentCoroutineContext()
+                fun checkActive() {
+                    context.ensureActive()
+                    verify(System.nanoTime() - deadline < 0, "CLIENT_NETWORK_TIMEOUT")
+                }
+                streamIO {
+                    checkActive()
+                    val wire = Cbor.encode(fields())
+                    val stream = open("/status/targets", cborHeaders(wire.size, null))
+                    try {
+                        stream.readTimeout().deadlineNanoTime(deadline)
+                        stream.writeTimeout().deadlineNanoTime(deadline)
+                        stream.submit(wire)
+                        stream.directory(own, ::checkActive)
+                    } finally { stream.closeLater(ErrorCode.CANCEL) }
+                }
+            }
+        } ?: invalid("CLIENT_NETWORK_TIMEOUT")
+    }
+
+    private fun Http2Stream.directory(own: DeviceRef, checkActive: () -> Unit): List<StatusAccount> {
+        val headers = takeHeaders(callerIsIdle = true)
+        val status = headers.values(":status").singleOrNull()
+            ?.takeIf { it.matches(Regex("[2-5][0-9]{2}")) }?.toInt() ?: invalid("DIRECTORY_INVALID")
+        val type = headers.values("content-type").singleOrNull()
+        return source.buffer().use { input ->
+            if (status != 200) {
+                val code = if (type == "application/cbor") Cbor.decode(input.limited(Cbor.LIMIT)).str() else null
+                throw Reply(status, code).failure()
+            }
+            verify(type == "application/cbor-seq", "DIRECTORY_INVALID")
+            val lengths = headers.values("content-length")
+            val length = if (lengths.isEmpty()) null else {
+                val digits = lengths.singleOrNull() ?: invalid("DIRECTORY_INVALID")
+                verify(digits.matches(Regex("[0-9]+")), "DIRECTORY_INVALID")
+                digits.toLongOrNull() ?: invalid("DIRECTORY_LIMIT")
+            }
+            verify(length == null || length <= DIRECTORY_BYTES, "DIRECTORY_LIMIT")
+            val targets = readDirectory(input.inputStream(), own, length, checkActive)
+            verify(peekTrailers()?.size == 0, "DIRECTORY_INVALID")
+            targets
         }
     }
 
@@ -354,16 +499,18 @@ internal class Tunnel(
                         verify(stream.status("application/cbor-seq") == 200)
                     }
                     if (path != "/events") stream.readTimeout().clearTimeout()
-                    val input = stream.source.buffer().inputStream()
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        receive(streamIO { Cbor.read(input).obj() })
-                    }
-                    @Suppress("UNREACHABLE_CODE")
-                    throw IOException()
+                    stream.consumeEvents(receive)
                 } finally { stream.closeLater(ErrorCode.CANCEL) }
             }
         }
+
+    private suspend fun Http2Stream.consumeEvents(receive: suspend (Fields) -> Unit): Nothing {
+        val input = source.buffer().inputStream()
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            receive(streamIO { Cbor.read(input).obj() })
+        }
+    }
 
     override suspend fun signal(room: String, entry: String, offer: ByteArray?, outgoing: ReceiveChannel<ByteArray>,
                                 receive: (ByteArray) -> Unit) = trace.traced("/room/signal") {
@@ -418,6 +565,5 @@ internal class Tunnel(
     override fun close() {
         socket.cancel()
         runCatching { h2.close() }
-        core.close()
     }
 }

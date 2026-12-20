@@ -38,7 +38,7 @@ internal sealed class AudioReadiness
         if (!Started || routeSuspended || call.Bool("interrupted") || call.Bool("exhausted") ||
             !call.Bool("canPrepareMic") || call.Str("group") == "") return false;
         if (call.Bool("ready")) return call.Bool("mediaReady") && call.Num("deadline") > now;
-        return call.Str("previousGroup") != "" && call.Num("playbackDeadline") > now;
+        return call.Str("previousGroup") != "" && call.Num("previousPlaybackDeadline") > now;
     }
 
     internal void Observe(long now, bool permitted, bool playable, bool interrupted)

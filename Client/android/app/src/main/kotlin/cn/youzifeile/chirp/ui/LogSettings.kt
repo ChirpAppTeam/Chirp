@@ -25,8 +25,8 @@ import java.io.IOException
 import kotlinx.coroutines.*
 
 @Composable
-internal fun LogScreen(event: LogEvent, key: Any? = Unit) {
-    DisposableEffect(event, key) {
+internal fun LogScreen(event: LogEvent) {
+    DisposableEffect(event) {
         val log = ClientLog.current
         val generation = log?.generation ?: 0
         if (generation != 0L) log?.record(event, details = LogDetails.Screen(true), expected = generation)

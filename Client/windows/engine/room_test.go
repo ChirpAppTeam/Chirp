@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,8 @@ import (
 type roomTest struct {
 	*admission
 	chat, changes chan obj
+	mu            sync.Mutex
+	snapshots     []obj
 }
 
 func enterTest(t *testing.T, l *login) *roomTest {
@@ -45,6 +48,11 @@ func enterWithMedia(t *testing.T, l *login, room, password string, media roomMed
 	check(t, e)
 	out := &roomTest{chat: make(chan obj, 20), changes: make(chan obj, 20)}
 	out.admission = l.admission(room, entry, media, func(kind string, v any) {
+		if kind == "room" {
+			out.mu.Lock()
+			out.snapshots = append(out.snapshots, v.(obj))
+			out.mu.Unlock()
+		}
 		if kind == "securityChanged" {
 			out.changes <- v.(obj)
 		}
@@ -239,6 +247,7 @@ func TestGroupBoundaries(t *testing.T) {
 		func(v *group.State) { v.Members = append(v.Members, self) },
 		func(v *group.State) { v.Base = v.Active },
 		func(v *group.State) { v.Hash = bytes.Repeat([]byte{1}, 47) },
+		func(v *group.State) { v.VoiceProfile = "chirp-voice-tree-v1" },
 		func(v *group.State) { v.VoiceProfile = "" }} {
 		x := s
 		change(&x)

@@ -5,28 +5,34 @@ import (
 	"context"
 	"fmt"
 	"runtime"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
+func (p *occupant) switches() byte {
+	if p.audio != 0 {
+		return p.audio
+	}
+	return 4 // The protocol probe sends and listens.
+}
+
 // Like independent clients, do not serialize the first media permits of
 // continuous senders behind a different endpoint's HTTP round trip.
-func grantVoiceRound(ctx context.Context, callers []*occupant, round string) []error {
-	errs := make([]error, len(callers))
-	var wg sync.WaitGroup
+func grantVoiceRound(ctx context.Context, callers []*occupant, round string) []<-chan error {
+	results := make([]<-chan error, len(callers))
 	for i, p := range callers {
-		wg.Go(func() {
+		done := make(chan error, 1)
+		results[i] = done
+		go func() {
 			start, _, lease, _, err := p.renew(ctx, round)
 			if err == nil && (!lease.valid(p, round) || time.Since(start) >= time.Duration(lease.TTL)*time.Millisecond) {
 				err = fmt.Errorf("invalid or expired first voice permit for caller %d", i)
 			}
-			errs[i] = err
-		})
+			done <- err
+		}()
 	}
-	wg.Wait()
-	return errs
+	return results
 }
 
 // Pausing one local caller must not prevent another from obtaining its
@@ -39,33 +45,43 @@ func TestIndependentVoicePermits(t *testing.T) {
 	round, _ := admitInTurn(t, ps)
 	first, second := ps[0], ps[1]
 	before := second.permitUntil
-	first.permitMu.Lock()
-	done := make(chan []error, 1)
-	go func() { done <- grantVoiceRound(t.Context(), ps, round) }()
-	var renewed bool
-	for until := time.Now().Add(time.Second); time.Now().Before(until); {
-		second.permitMu.Lock()
-		renewed = second.permitUntil.After(before)
-		second.permitMu.Unlock()
-		if renewed {
-			break
-		}
+	// Separate the two starts even on hosts where multiple local round
+	// trips can complete within the same monotonic clock tick.
+	for !time.Now().After(before.Add(-3 * time.Second)) {
 		time.Sleep(time.Millisecond)
 	}
-	first.permitMu.Unlock()
-	for _, err := range <-done {
+	first.permitMu.Lock()
+	done := grantVoiceRound(t.Context(), ps, round)
+	select {
+	case err := <-done[1]:
+		first.permitMu.Unlock()
+		check(t, <-done[0])
 		check(t, err)
-	}
-	if !renewed {
+	case <-time.After(time.Second):
+		first.permitMu.Unlock()
+		<-done[0]
+		<-done[1]
 		t.Fatal("first caller stalled another caller's grant")
+	}
+	if !second.permitUntil.After(before) {
+		t.Fatal("independent renewal did not advance the deadline")
 	}
 }
 
 type waitingVoice struct {
 	// Even between rotations, odd from the last confirmation until all
-	// endpoints have activated and obtained their first new permit.
+	// endpoints have activated. Ordinary HTTP renewals are steady voice.
 	switching atomic.Int32
 	stop      func()
+}
+
+func (v *waitingVoice) switchRound(x *confirmation, stop func()) {
+	x.confirm(func() {
+		stop()
+		v.switching.Add(1)
+	})
+	x.rotate(nil, false, func() { v.switching.Add(1) })
+	x.probe()
 }
 
 // Open the test codecs before the first three-second grants. Each decoder
@@ -217,7 +233,7 @@ func startWaitingVoice(t *testing.T, abc []*occupant) *waitingVoice {
 					i, j, decode, p.frames, p.send, p.receive, p.maxGap, p.gapEnd, p.gapPhase, p.gaps, tail)
 				// Include both edges. This local loop also measures driver
 				// scheduling and cannot certify a WebRTC playout interval.
-				if complete && (p.frames[0] == 0 || p.frames[1] == 0 || p.frames[2] == 0 ||
+				if complete && (p.send != 0 || p.frames[0] == 0 || p.frames[1] == 0 || p.frames[2] == 0 ||
 					p.gaps != 0 || tail >= 100*time.Millisecond) {
 					t.Errorf("missing or interrupted voice on %d→%d", i, j)
 				}

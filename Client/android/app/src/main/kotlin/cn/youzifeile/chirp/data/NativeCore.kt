@@ -17,6 +17,8 @@ internal enum class Op(val id: Int) {
     PREPARE(50), CONSENT(51), BUILD(52), ACTIVATE(53), DISCARD(54),
     CHAT_TEXT(57), CHAT_FILE(58), CHAT_OPEN(59), VERIFY_READY(60), ROUND_START(63),
     PERMIT_BEGIN(64), PERMIT_FINISH(65), AUTH_BEGIN(66), AUTH_FINISH(67), SWITCH_BEGIN(68), SUSPEND(69),
+    TRUST_SET(70), TRUST_READY(71), TRUST_CHECK(72), TRUST_VIEW(73),
+    ROTATE_CHALLENGE(74), ROTATE_REPORT(75), ROTATE_ACTIVATE(76),
 }
 
 /** Native preparation may run concurrently with permits, chat and transport. Only free needs exclusion. */
@@ -30,20 +32,33 @@ internal class NativeCore(val site: Site) : Closeable {
     private external fun acquireVoice(handle: Long): Long
     private external fun destroy(handle: Long)
 
-    fun call(operation: Op, vararg args: ByteArray): ByteArray = lifetime.read {
-        verify(!failed && pointer != 0L, "NATIVE_CLOSED")
-        verify(args.size <= 6 && args.all { it.size <= 256 * 1024 })
-        try {
-            invokeNative(pointer, operation.id, args) ?: invalid("NATIVE_REJECTED")
-        } catch (_: IllegalStateException) {
-            failed = true
-            invalid("NATIVE_FAILURE")
+    private inline fun <T> live(work: (Long) -> T): T = try {
+        lifetime.read {
+            verify(!failed && pointer != 0L, "NATIVE_CLOSED")
+            try {
+                work(pointer)
+            } catch (_: IllegalStateException) {
+                // JNI signals -2 after releasing its output. Stop admitting new readers immediately.
+                failed = true
+                invalid("NATIVE_FAILURE")
+            }
         }
+    } finally {
+        // Never upgrade an outstanding read lock. Drain concurrent callers before freeing once.
+        if (failed) close()
     }
 
-    fun voiceHandle(): Long = lifetime.read {
-        verify(!failed && pointer != 0L, "NATIVE_CLOSED")
-        acquireVoice(pointer).also { verify(it != 0L, "NATIVE_FAILURE") }
+    fun call(operation: Op, vararg args: ByteArray): ByteArray = live { handle ->
+        verify(args.size <= 6 && args.all { it.size <= 256 * 1024 })
+        invokeNative(handle, operation.id, args) ?: invalid("NATIVE_REJECTED")
+    }
+
+    fun callEmpty(operation: Op, vararg args: ByteArray) {
+        call(operation, *args).using { verify(it.isEmpty()) }
+    }
+
+    fun voiceHandle(): Long = live { handle ->
+        acquireVoice(handle).also { check(it != 0L) }
     }
 
     override fun close() = lifetime.write {

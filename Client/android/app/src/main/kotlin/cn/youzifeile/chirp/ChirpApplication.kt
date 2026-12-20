@@ -28,7 +28,7 @@ class ChirpApplication : Application() {
     internal val settings by lazy { LocalSettings(this) }
     internal val identities by lazy { IdentityVault(this) }
     internal val pins by lazy { Pins(identities) }
-    internal val calls by lazy { CallController(this) }
+    internal val calls by lazy { CallController(this, settings) }
     // registerAppWithTelecom first unregisters this package's existing phone
     // account. Do not tear it down while Telecom is retiring the previous call.
     internal val telecom by lazy {

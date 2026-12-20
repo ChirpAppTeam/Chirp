@@ -2,6 +2,7 @@
 package testv6
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -116,6 +117,32 @@ func (c *Bridge) Call(op uint32, args ...[]byte) ([]byte, bool) {
 }
 
 func (c *Bridge) exchange(op uint32, args ...[]byte) ([]byte, bool, error) {
+	out, ok, err := c.callRaw(op, args...)
+	if op == 102 && ok {
+		// The local adapter prefixes only authenticated inbound frames.
+		// This metadata is never sent to another client.
+		if len(out) <= 40 || binary.BigEndian.Uint64(out[32:40]) == 0 {
+			return nil, false, errors.New("missing native voice source")
+		}
+		out = out[40:]
+	}
+	return out, ok, err
+}
+
+func (c *Bridge) openVoice(from, wire, round []byte, limit uint64) []byte {
+	c.t.Helper()
+	out, ok, err := c.callRaw(102, from, wire)
+	check(c.t, err)
+	if !ok || len(out) <= 40 || !bytes.Equal(out[:32], round) {
+		c.t.Fatal("wrong authenticated voice source")
+	}
+	if ms := binary.BigEndian.Uint64(out[32:40]); ms == 0 || ms > limit {
+		c.t.Fatalf("invalid voice source lifetime %d ms", ms)
+	}
+	return out[40:]
+}
+
+func (c *Bridge) callRaw(op uint32, args ...[]byte) ([]byte, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {

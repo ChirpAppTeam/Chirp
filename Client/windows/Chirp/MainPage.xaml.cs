@@ -69,11 +69,7 @@ public sealed partial class MainPage : Page
         Invitation.CloseButtonClick += (_, _) => DispatcherQueue.TryEnqueue(() => UpdateInvitations());
         ReturnCall.Click += (_, _) => Navigate("stage");
         clock.Tick += (_, _) => Tick();
-        activityClock.Tick += (_, _) =>
-        {
-            if (roomDialog == null) RefreshRotation(AudioService.Now);
-            foreach (var seat in seats.Values) ShowActivity(seat, false);
-        };
+        activityClock.Tick += (_, _) => ActivityTick();
     }
 
     private void FitWindow()
@@ -190,7 +186,7 @@ public sealed partial class MainPage : Page
         {
             DesktopStorage.CheckPath(starting: true);
             Directory.CreateDirectory(Storage);
-            App.Protocol = new ProtocolClient(Storage, Storage, OnNotification, action => DispatcherQueue.TryEnqueue(() => action()));
+            App.Protocol = new ProtocolClient(Storage, OnNotification, action => DispatcherQueue.TryEnqueue(() => action()), audio.BeforeDispatch);
             ConfigureAudio();
             clock.Start();
             AcceptState(await Rpc("state"));

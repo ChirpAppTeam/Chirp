@@ -19,9 +19,9 @@ class ProtocolTest {
         }
     }
 
-    private fun connect(site: Site) = site.code("connect", "v" to "6", "root" to site.pin.unhex(48).url64())
+    private fun connect(site: Site) = site.connectionCode()
 
-    @Test fun connectAndVerificationCodesBindEveryFieldAndPurpose() {
+    @Test fun connectAndPairingCodesBindEveryFieldAndPurpose() {
         val code = connect(fixture)
         assertEquals(fixture, Site.parse(code))
         assertTrue(code.contains("root=" + fixture.rootFingerprint))
@@ -30,11 +30,11 @@ class ProtocolTest {
         assertEquals(43, fixture.invitationID.length)
         assertEquals(fixture.copy(origin = "https://[::1]:8443"),
             Site.parse(connect(fixture.copy(origin = "https://[::1]:8443"))))
-        val verify = alice.code(fixture)
-        assertTrue(PeerTarget.parse(fixture, verify).matches(alice))
-        assertFalse(PeerTarget.parse(fixture, verify).matches(alice.copy(fingerprint = bob.fingerprint)))
-        rejects("WRONG_SITE") { PeerTarget.parse(fixture.copy(sid = hexId(2)), verify) }
-        for (invalid in listOf(verify, "$code#fragment", "$code&v=6", "$code&x=1", code.replace("connect?", "connect/?"),
+        val pair = fixture.pairingCode(alice.id.unhex(), bob.fingerprint.unhex(48))
+        assertEquals(alice.id, fixture.readPairingCode(pair).id.hex())
+        rejects("WRONG_SITE") { fixture.copy(sid = hexId(2)).readPairingCode(pair) }
+        rejects("INVALID_CODE") { fixture.readPairingCode(pair.replace("pair?", "verify?")) }
+        for (invalid in listOf(pair, "$code#fragment", "$code&v=6", "$code&x=1", code.replace("connect?", "connect/?"),
             code.replace("v=6", "sid=6"), code.replace("origin", "orig%00in"), code.replace("v=6", "v=%"))) {
             rejects("INVALID_CODE") { Site.parse(invalid) }
         }
@@ -107,10 +107,12 @@ class ProtocolTest {
         rejects("CLIENT_HTTP_FAILURE") { Reply(500, "X".repeat(81)).checked() }
         rejects("DENIED") { Reply(403, "DENIED").checked() }
         for (code in listOf("REUNLOCK_IDLE", "APPLICATION_NOT_RECEIVED", "UNLOCK_CANCELLED",
-            "AUTHORIZATION_STALE", "LOGIN_EXPIRED", "INVALID", "RESERVED_NICKNAME")) {
+            "AUTHORIZATION_STALE", "LOGIN_EXPIRED", "INVALID", "RESERVED_NICKNAME", "PROFILE_MISMATCH", "PROFILE_REQUIRED",
+            "DIRECTORY_INVALID", "DIRECTORY_LIMIT")) {
             rejects("CLIENT_HTTP_FAILURE") { Reply(403, code).checked() }
         }
         for ((status, code) in listOf(400 to "RESERVED_NICKNAME", 409 to "LOGIN_EXPIRED",
+            409 to "PROFILE_REQUIRED", 409 to "PROFILE_MISMATCH", 413 to "DIRECTORY_LIMIT",
             429 to "BUSY", 503 to "BUSY", 503 to "MAINTENANCE", 413 to "ATTACHMENT_QUOTA")) {
             rejects(code) { Reply(status, code).checked() }
         }

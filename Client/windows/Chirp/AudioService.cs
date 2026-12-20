@@ -8,9 +8,9 @@ using Windows.Devices.Enumeration;
 
 namespace Chirp;
 
-internal sealed class AudioService : IDisposable
+internal sealed partial class AudioService : IDisposable
 {
-    [DllImport("kernel32.dll")] private static extern ulong GetTickCount64();
+    [DllImport("api-ms-win-core-realtime-l1-1-1.dll")] private static extern void QueryInterruptTimePrecise(out ulong time);
     [DllImport("Chirp.RNNoise.dll", CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr rnnoise_create(IntPtr model);
     [DllImport("Chirp.RNNoise.dll", CallingConvention = CallingConvention.Cdecl)] private static extern void rnnoise_destroy(IntPtr state);
     [DllImport("Chirp.RNNoise.dll", CallingConvention = CallingConvention.Cdecl)] private static extern float rnnoise_process_frame(IntPtr state, [Out] float[] output, float[] input);
@@ -22,14 +22,19 @@ internal sealed class AudioService : IDisposable
     [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool chirp_aec_frame(IntPtr state, short[] render, short[] microphone, [Out] short[] output, int delayMs);
     [DllImport("chirp_windows_audio.dll", CallingConvention = CallingConvention.Cdecl)] private static extern void chirp_aec_free(IntPtr state);
-    internal static long Now => (long)GetTickCount64();
+    internal static long Now { get { QueryInterruptTimePrecise(out var time); return (long)(time / 10000); } }
     private static readonly WaveFormat Format = RoomSounds.Format;
     internal sealed record Endpoint(string Id, string Name);
     private readonly object sync = new();
     private readonly Mixer mixer;
     private readonly RoomSounds sounds = new();
     internal AudioService() : this(new Mixer()) { }
-    internal AudioService(Mixer mixer) => this.mixer = mixer;
+    internal AudioService(Mixer mixer, Action? prepareOutput = null)
+    {
+        this.mixer = mixer;
+        this.prepareOutput = prepareOutput ?? EnsureOutput;
+    }
+    private readonly Action prepareOutput;
     private readonly Dictionary<string, IOpusDecoder> decoders = new();
     private readonly short[] frame = new short[960];
     private readonly byte[] compressed = new byte[1070];
@@ -42,9 +47,13 @@ internal sealed class AudioService : IDisposable
     private IntPtr noise, echo;
     private readonly VoiceGate gate = new();
     private int filled;
-    private long lease, playbackLease, leaseRevision, captureVersion, testUntil;
+    private long lease, captureVersion, testUntil;
     private string entry = "", group = "", captureGroup = "";
-    private long captureAfterQpc;
+    private long captureAfterQpc, groupAfterQpc, lastPacketQpc;
+    private int lookahead, capturePreset;
+    private string captureRoute = "";
+    private bool silentInput;
+    private static long CaptureTime => System.Diagnostics.Stopwatch.GetElapsedTime(0).Ticks;
     private MicrophoneClip? test;
     private bool testing, inputFaulted;
     private Guid? testOwner;
@@ -73,26 +82,24 @@ internal sealed class AudioService : IDisposable
     internal volatile int Threshold = -45;
     internal volatile int InputGain = 100;
     internal int Master { get => mixer.Master; set => mixer.Master = value; }
-    internal bool Listen { get => mixer.Listen; set => mixer.Listen = value; }
+    internal bool Listen
+    {
+        get => mixer.Listen;
+        set
+        {
+            lock (sync)
+            {
+                mixer.Listen = value;
+                if (!value) ClearReception();
+            }
+        }
+    }
     internal double Level { get { lock (sync) return gate.Level; } }
     internal bool PeerSpeaking(string peer) => mixer.Speaking(peer);
     internal int RestoreVolume(string peer) => mixer.RestoreVolume(peer);
     internal bool Speaking { get { lock (sync) return Activation ? gate.Open : gate.Level >= -45; } }
     internal double PeerVolume(string peer) => mixer.GetVolume(peer);
     internal void SetPeerVolume(string peer, double volume) => mixer.Volume(peer, (int)volume);
-    internal void RetainPeers(IEnumerable<string> members)
-    {
-        var peers = members.ToHashSet(StringComparer.Ordinal);
-        lock (sync)
-        {
-            mixer.RetainPeers(peers);
-            foreach (var id in decoders.Keys.Where(id => !peers.Contains(id)).ToArray())
-            {
-                decoders[id].Dispose();
-                decoders.Remove(id);
-            }
-        }
-    }
     internal static List<Endpoint> Endpoints(bool capture)
     {
         using var all = new MMDeviceEnumerator();
@@ -164,6 +171,10 @@ internal sealed class AudioService : IDisposable
     }
     internal bool InputFaulted { get { lock (sync) return inputFaulted; } }
     internal bool Capturing(string id) { lock (sync) return input is not null && !testing && !inputFaulted && captureGroup == id; }
+    internal bool Live(string identity)
+    {
+        lock (sync) return identity == entry && CanTransmit(group);
+    }
     internal bool CanTransmit(string id)
     {
         lock (sync) return input != null && !testing && !inputFaulted && entry != "" &&
@@ -220,93 +231,11 @@ internal sealed class AudioService : IDisposable
     {
         if (OwnsTest(owner) && (IsTesting(owner) ? Now >= testUntil : !mixer.HasLocalPlayback)) CancelTest();
     }
-    internal bool Renew(string identity, string id, long deadline, long revision, string previousGroup = "", long? playbackDeadline = null)
-    {
-        lock (sync)
-        {
-            if (identity == "" || identity != entry || revision < leaseRevision) return false;
-            long now = Now;
-            var receive = playbackDeadline ?? deadline;
-            if (input != null && !testing && captureGroup == group && CaptureTransition.CanKeep(
-                group, id, previousGroup, Math.Max(lease, playbackLease), Math.Max(deadline, receive), now))
-            {
-                // A receive-only grace can retain the device, never the
-                // recording grant. Restart processing *at* the new grant,
-                // dropping WASAPI packets captured during the entire gap.
-                if (group != id || lease <= now && deadline > now)
-                {
-                    captureGroup = "";
-                    filled = 0;
-                    Array.Clear(frame);
-                    gate.Reset();
-                    observedPreset = -1;
-                    if (deadline > now)
-                    {
-                        ResetCaptureProcessors(false);
-                        captureAfterQpc = System.Diagnostics.Stopwatch.GetElapsedTime(0).Ticks;
-                    }
-                    captureGroup = id;
-                }
-            }
-            else if (input != null && !testing)
-            {
-                // No continuous binding, even if the same ID reappears.
-                captureGroup = "";
-                filled = 0;
-            }
-            // A verified replacement may keep the previous receive key briefly.
-            // Never let that window authorize capture or extend queued playback.
-            InstallLease(Math.Max(deadline, receive) > Now ? id : "", deadline, revision, receive);
-            return true;
-        }
-    }
-    internal bool Permitted(string identity, string id)
-    {
-        lock (sync) return identity != "" && identity == entry && id != "" && id == group && Now < lease;
-    }
-    internal void RevokeCapture()
-    {
-        // Do not wait for a room snapshot, or affect the playback grant.
-        lock (sync) lease = 0;
-        StopCapture();
-    }
-    // A failure racing with a pause must revoke the choice even if the UI
-    // hasn't dispatched the recording-stopped callback yet.
-    internal void PauseCapture() => StopCapture(reportFailure: true);
-    internal bool CanPlay(string identity, string id)
-    {
-        lock (sync) return identity != "" && identity == entry && id != "" && id == group && Now < playbackLease;
-    }
-    internal void BeginEntry(string identity)
-    {
-        lock (sync)
-        {
-            if (entry != identity) { mixer.Clear(); mixer.ResetVolumes(); }
-            entry = identity; InstallLease("", 0, 0);
-        }
-    }
-    private void InstallLease(string value, long deadline, long revision, long receive = 0)
-    {
-        var changed = group != value;
-        var expired = playbackLease > 0 && playbackLease <= Now;
-        leaseRevision = revision;
-        playbackLease = value == "" ? 0 : receive;
-        // Renew can retain the recorder across adjacent groups. Retire the
-        // old receive queue before making the new deadline visible to Read.
-        if (changed || expired)
-        {
-            mixer.ClearRemote();
-            foreach (var decoder in decoders.Values) decoder.Dispose();
-            decoders.Clear();
-        }
-        mixer.SetDeadline(playbackLease);
-        lease = deadline;
-        group = value;
-        if (changed && captureGroup != value) { captureGroup = ""; filled = 0; }
-    }
     internal void StartCapture(string id, string? expected = null) => StartInput(id, false, expected);
     private void StartInput(string id, bool probe, string? expected = null)
     {
+        lock (sync)
+            if (!probe && (id == "" || id != group || Now >= lease)) return;
         StopCapture(reportFailure: !probe);
         try
         {
@@ -317,6 +246,7 @@ internal sealed class AudioService : IDisposable
                 captureGroup = id; testing = probe;
                 if (probe) { test = new MicrophoneClip(); testUntil = Now + 10_000; }
                 ResetCaptureProcessors(probe);
+                captureAfterQpc = groupAfterQpc = CaptureTime;
                 captureDevice = Device(true, InputId);
                 if (expected != null && captureDevice.ID != expected) throw new IOException("AUDIO_INPUT_FAILED");
                 var builder = new WasapiRecorderBuilder().WithDevice(captureDevice).WithSharedMode().WithEventSync().WithBufferLength(20).WithFormat(Format);
@@ -337,11 +267,7 @@ internal sealed class AudioService : IDisposable
     // AEC, denoiser and encoder retain samples from preceding frames.
     private void ResetCaptureProcessors(bool probe)
     {
-        observedPreset = -1;
-        if (echo != IntPtr.Zero) { chirp_aec_free(echo); echo = IntPtr.Zero; }
-        if (noise != IntPtr.Zero) { rnnoise_destroy(noise); noise = IntPtr.Zero; }
-        encoder?.Dispose();
-        encoder = null;
+        DiscardCapture();
         if (!Communications)
         {
             echo = CreateEchoProcessor();
@@ -352,7 +278,36 @@ internal sealed class AudioService : IDisposable
             noise = rnnoise_create(IntPtr.Zero);
             if (noise == IntPtr.Zero) throw new IOException("RNNOISE_UNAVAILABLE");
         }
-        if (!probe) encoder = OpusCodecFactory.CreateEncoder(48000, 1, OpusApplication.OPUS_APPLICATION_VOIP);
+        if (probe) return;
+        encoder = OpusCodecFactory.CreateEncoder(48000, 1, OpusApplication.OPUS_APPLICATION_VOIP);
+        encoder.UseInbandFEC = false;
+        encoder.PacketLossPercent = 0;
+        lookahead = encoder.Lookahead;
+        capturePreset = Preset;
+        captureRoute = InputId;
+    }
+
+    // All codec input since construction, including lookahead and the
+    // unfinished frame, belongs to this uninterrupted admission and route.
+    // No packet redundancy may be carried across the boundary.
+    private bool CanCarryCapture() => encoder != null && lookahead is >= 0 and < 960 &&
+        encoder.Lookahead == lookahead && !encoder.UseInbandFEC && encoder.PacketLossPercent == 0 &&
+        capturePreset == Preset && captureRoute == InputId;
+
+    private void DiscardCapture()
+    {
+        observedPreset = -1;
+        filled = lookahead = 0;
+        lastPacketQpc = 0;
+        silentInput = false;
+        gate.Reset();
+        Array.Clear(frame);
+        Array.Clear(noiseIn); Array.Clear(noiseOut); Array.Clear(compressed);
+        Array.Clear(speaker); Array.Clear(microphone); Array.Clear(processed);
+        mixer.EnableReference(false);
+        if (echo != IntPtr.Zero) { chirp_aec_free(echo); echo = IntPtr.Zero; }
+        encoder?.Dispose(); encoder = null;
+        if (noise != IntPtr.Zero) { rnnoise_destroy(noise); noise = IntPtr.Zero; }
     }
     private void Capture(WasapiRecorder sender, ReadOnlySpan<byte> buffer, AudioClientBufferFlags flags, long packetQpc)
     {
@@ -360,20 +315,41 @@ internal sealed class AudioService : IDisposable
         {
             lock (sync)
             {
-                if (input != sender || inputFaulted || (testing ? Now >= testUntil : captureGroup == "" || captureGroup != group || Now >= lease)) { filled = 0; return; }
-                if (captureAfterQpc != 0)
+                // A retired recorder must not even clear the new recorder's half-frame.
+                if (input != sender || inputFaulted) return;
+                if (testing ? Now >= testUntil : captureGroup == "" || captureGroup != group || Now >= lease)
                 {
-                    if (flags.HasFlag(AudioClientBufferFlags.TimestampError) || packetQpc < captureAfterQpc) return;
-                    captureAfterQpc = 0;
+                    if (encoder != null || filled != 0) DiscardCapture();
+                    return;
                 }
-                // WASAPI marks a silent buffer independently of its contents.
-                if (flags.HasFlag(AudioClientBufferFlags.DataDiscontinuity)) filled = 0;
-                bool silent = flags.HasFlag(AudioClientBufferFlags.Silent);
-                foreach (var sample in MemoryMarshal.Cast<byte, short>(buffer))
+                if (flags.HasFlag(AudioClientBufferFlags.TimestampError) || packetQpc <= 0)
                 {
-                    frame[filled++] = silent ? (short)0 : sample;
+                    ResetCaptureProcessors(testing);
+                    captureAfterQpc = CaptureTime;
+                    return;
+                }
+                if (packetQpc < captureAfterQpc || packetQpc <= lastPacketQpc) return;
+                // A flagged silent packet may contain arbitrary bytes. Do not
+                // leak codec history or a partial frame into or out of silence.
+                bool silent = flags.HasFlag(AudioClientBufferFlags.Silent) || InputGain == 0;
+                if (flags.HasFlag(AudioClientBufferFlags.DataDiscontinuity) || silent != silentInput)
+                    ResetCaptureProcessors(testing);
+                lastPacketQpc = packetQpc;
+                silentInput = silent;
+                var samples = MemoryMarshal.Cast<byte, short>(buffer);
+                for (int index = 0; index < samples.Length; index++)
+                {
+                    frame[filled++] = silent ? (short)0 : samples[index];
                     if (filled != frame.Length) continue;
                     filled = 0;
+                    // The last captured sample commits a complete frame. A
+                    // delayed WASAPI callback cannot relabel an old frame.
+                    if (!testing && (packetQpc + index * TimeSpan.TicksPerSecond / 48000 < groupAfterQpc || Now >= lease))
+                    {
+                        ResetCaptureProcessors(false);
+                        continue;
+                    }
+                    string owner = captureGroup;
                     for (int offset = 0; offset < frame.Length; offset += 480)
                     {
                         if (echo != IntPtr.Zero)
@@ -399,10 +375,10 @@ internal sealed class AudioService : IDisposable
                     {
                         if (Now < testUntil) test.Append(frame);
                     }
-                    else if (encoder is not null && captureGroup == group && Now < lease)
+                    else if (encoder is not null && owner == group && Now < lease)
                     {
                         var length = encoder.Encode(frame, frame.Length, compressed, compressed.Length);
-                        if (length > 0) Encoded?.Invoke(group, compressed[..length], audioLevel);
+                        if (length > 0 && owner == group && Now < lease) Encoded?.Invoke(owner, compressed[..length], audioLevel);
                     }
                 }
             }
@@ -417,27 +393,26 @@ internal sealed class AudioService : IDisposable
             // Seal this recorder before the UI callback is queued. Renewal
             // or a new group must never revive a failed input.
             inputFaulted = true;
+            captureEpoch++;
+            DiscardCapture();
             lease = 0;
             Failed?.Invoke(captureVersion, message);
         }
     }
-    private void StopCapture(bool reportFailure = false)
+    private void StopCapture(bool reportFailure = false, bool revoke = false)
     {
         WasapiRecorder? rec; MMDevice? device;
         bool failed;
         lock (sync)
         {
+            // Retire both the caller's ticket and the physical callback
+            // owner before StopRecording can block or invoke RecordingStopped.
+            if (revoke) { captureEpoch++; lease = 0; }
             rec = input; input = null; captureVersion++; device = captureDevice; captureDevice = null;
             failed = inputFaulted;
             inputFaulted = false;
-            observedPreset = -1;
-            testing = false; captureAfterQpc = 0; filled = 0; captureGroup = ""; gate.Reset(); Array.Clear(frame);
-            Array.Clear(noiseIn); Array.Clear(noiseOut); Array.Clear(compressed);
-            Array.Clear(speaker); Array.Clear(microphone); Array.Clear(processed);
-            mixer.EnableReference(false);
-            if (echo != IntPtr.Zero) { chirp_aec_free(echo); echo = IntPtr.Zero; }
-            encoder?.Dispose(); encoder = null;
-            if (noise != IntPtr.Zero) { rnnoise_destroy(noise); noise = IntPtr.Zero; }
+            testing = false; captureAfterQpc = groupAfterQpc = 0; captureGroup = "";
+            DiscardCapture();
         }
         try
         {
@@ -524,17 +499,6 @@ internal sealed class AudioService : IDisposable
         }
         catch { player?.Dispose(); renderDevice.Dispose(); renderDevice = null; throw; }
     }
-    internal void Play(string identity, string id, string peer, byte[] packet, long deadline)
-    {
-        lock (sync)
-        {
-            if (identity == "" || identity != entry || id == "" || id != group || Now >= Math.Min(playbackLease, deadline) || packet.Length is < 1 or > 1275 || !Listen) return;
-            EnsureOutput();
-            if (!decoders.TryGetValue(peer, out var decoder)) decoders[peer] = decoder = OpusCodecFactory.CreateDecoder(48000, 1);
-            var pcm = DecodePacket(decoder, packet);
-            if (pcm.Length > 0) mixer.Add(peer, pcm, Math.Min(deadline, playbackLease));
-        }
-    }
     internal static short[] DecodePacket(IOpusDecoder decoder, ReadOnlySpan<byte> packet)
     {
         int samples = OpusPacketInfo.GetNumSamples(packet, Format.SampleRate);
@@ -550,7 +514,7 @@ internal sealed class AudioService : IDisposable
     internal void StopOutput()
     {
         WasapiPlayer? player; MMDevice? device;
-        lock (sync) { mixer.Clear(); player = output; output = null; device = renderDevice; renderDevice = null; }
+        lock (sync) { ClearReception(); mixer.Clear(); player = output; output = null; device = renderDevice; renderDevice = null; }
         try { player?.Dispose(); } finally { device?.Dispose(); }
     }
     internal void Reset()

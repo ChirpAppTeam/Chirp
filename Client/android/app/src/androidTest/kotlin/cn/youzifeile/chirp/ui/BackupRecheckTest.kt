@@ -1,5 +1,6 @@
 package cn.youzifeile.chirp.ui
 
+import android.net.Uri
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.youzifeile.chirp.data.*
 import kotlinx.coroutines.runBlocking
@@ -7,56 +8,146 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BackupRecheckTest {
-    @Test fun theSameScreenStillHasToReopenAndDecryptTheExactExport() = runBlocking {
+    @Test fun registrationReadsBackBothSavedFilesAndHandlesMismatchAndLostTempPassword() = runBlocking {
         val site = Site("https://voice.example.org", "12".repeat(32), "13".repeat(48))
         val resolver = InstrumentationRegistry.getInstrumentation().targetContext.contentResolver
         val recheck = BackupRecheck()
         try {
             NativeCore(site).use { core ->
-                val input = "一次性测试口令 · local sample".utf8()
-                Enrollment.register(core, "云", input).use { enrollment ->
+                val generated = generateRecoveryPassword()
+                assertTrue(isGeneratedPasswordBytes(generated))
+                Enrollment.register(core, "云", generated).use { enrollment ->
                     val device = enrollment.device
-                    val form = SetupState(device.ref, checkNotNull(device.application), false, false, null)
-                    recheck.bind(form, input)
-                    input.fill(0)
-                    val exported = form.copy(exported = true)
-                    val other = exported.copy(request = form.request.copy(id = "eb".repeat(32)))
-                    assertTrue(recheck.matches(exported))
-                    for (invalid in listOf(form, other, exported.copy(checked = true))) {
-                        assertThrows(ChirpException::class.java) { recheck.copyFor(invalid) }
-                    }
+                    val form = SetupState(device.ref, checkNotNull(device.application))
+                    assertFalse(form.exported)
+                    assertFalse(form.anySaved)
+                    recheck.bind(form, generated)
+                    generated.fill(0)
+                    assertTrue(recheck.matches(form))
+                    val other = form.copy(request = form.request.copy(id = "eb".repeat(32)))
+                    assertThrows(ChirpException::class.java) { recheck.copyForPasswordExport(other) }
+                    assertThrows(ChirpException::class.java) { recheck.copyForVerify(form) }
+
                     val original = checkNotNull(enrollment.backup)
-                    fixtureFile(".chirpkey") { document, uri ->
-                        original.copyOf().using { changed ->
-                            changed[0] = (changed[0].toInt() xor 1).toByte()
-                            resolver.saveDocument(uri, changed)
-                        }
-                        resolver.readBackup(uri).using { file ->
-                            recheck.copyFor(exported).using { pass ->
-                                val rejected = assertThrows(ChirpException::class.java) { enrollment.readBack(core, file, pass) }
-                                assertEquals("BACKUP_MISMATCH", rejected.code)
+                    fixtureFile(".chirpkey") { keyDoc, keyUri ->
+                        fixtureFile(".txt") { passDoc, passUri ->
+                            // Only saving one file keeps exported = false and blocks verify.
+                            val onlyKey = form.copy(keyFile = SavedBackupFile(keyUri, "云_Android.chirpkey"))
+                            assertTrue(onlyKey.anySaved)
+                            assertFalse(onlyKey.exported)
+                            assertThrows(ChirpException::class.java) { recheck.copyForVerify(onlyKey) }
+
+                            val exported = onlyKey.copy(passwordFile = SavedBackupFile(passUri, "云_Android.txt"))
+                            assertTrue(exported.exported)
+                            for (invalid in listOf(form, other, exported.copy(checked = true))) {
+                                assertThrows(ChirpException::class.java) { recheck.copyForVerify(invalid) }
                             }
-                        }
-                        assertFalse(enrollment.checked)
-                        // Re-export must replace the entire file, including stale trailing bytes.
-                        document.appendBytes(ByteArray(4097))
-                        resolver.saveDocument(uri, original)
-                        assertEquals(original.size.toLong(), document.length())
-                        resolver.readBackup(uri).using { file ->
-                            recheck.copyFor(exported).using { pass -> enrollment.readBack(core, file, pass) }
+
+                            // Save valid 20-byte plain-text password (no BOM, no trailing newline).
+                            recheck.copyForPasswordExport(form).using { pass ->
+                                resolver.saveDocument(passUri, pass)
+                            }
+                            assertEquals(GENERATED_PASSWORD_LENGTH.toLong(), passDoc.length())
+
+                            // Corrupted .chirpkey must fail with BACKUP_MISMATCH.
+                            original.copyOf().using { changed ->
+                                changed[0] = (changed[0].toInt() xor 1).toByte()
+                                resolver.saveDocument(keyUri, changed)
+                            }
+                            resolver.readPasswordFile(passUri).using { pass ->
+                                resolver.readBackup(keyUri).using { file ->
+                                    val rejected = assertThrows(ChirpException::class.java) {
+                                        enrollment.readBack(core, file, pass)
+                                    }
+                                    assertEquals("BACKUP_MISMATCH", rejected.code)
+                                }
+                            }
+                            assertFalse(enrollment.checked)
+
+                            // Re-exporting .chirpkey must replace stale trailing bytes completely.
+                            keyDoc.appendBytes(ByteArray(4097))
+                            resolver.saveDocument(keyUri, original)
+                            assertEquals(original.size.toLong(), keyDoc.length())
+
+                            // Password file with newline or wrong content must be rejected.
+                            val savedPass = resolver.readPasswordFile(passUri)
+                            savedPass.using { validPass ->
+                                (validPass + "\n".utf8()).using { withNewline ->
+                                    resolver.saveDocument(passUri, withNewline)
+                                }
+                                val badNewline = assertThrows(ChirpException::class.java) {
+                                    runBlocking { resolver.readPasswordFile(passUri) }
+                                }
+                                assertEquals("BACKUP_PASSWORD_MISMATCH", badNewline.code)
+
+                                // Restore exact 20-byte password file.
+                                resolver.saveDocument(passUri, validPass)
+                            }
+
+                            // Non-content URI (no provider read-back) reports DOCUMENT_UNAVAILABLE.
+                            val badUri = assertThrows(ChirpException::class.java) {
+                                runBlocking { resolver.readPasswordFile(Uri.parse("file:///nonexistent.txt")) }
+                            }
+                            assertEquals("DOCUMENT_UNAVAILABLE", badUri.code)
+
+                            // Reading back both actual saved files verifies the exact identity.
+                            resolver.readPasswordFile(passUri).using { pass ->
+                                recheck.copyForVerify(exported).using { known ->
+                                    assertArrayEquals(known, pass)
+                                }
+                                resolver.readBackup(keyUri).using { file ->
+                                    enrollment.readBack(core, file, pass)
+                                }
+                            }
+                            assertTrue(enrollment.checked)
+
+                            // Activity recreation clears transient password; exporting password again
+                            // fails with BACKUP_PASSWORD_LOST, while both saved files remain recoverable.
+                            recheck.clear()
+                            assertFalse(recheck.matches(exported))
+                            val lost = assertThrows(ChirpException::class.java) { recheck.copyForPasswordExport(form) }
+                            assertEquals("BACKUP_PASSWORD_LOST", lost.code)
+                            resolver.readPasswordFile(passUri).using { pass ->
+                                resolver.readBackup(keyUri).using { file ->
+                                    Enrollment.recover(core, file, pass).use { recovered ->
+                                        assertEquals(device.account, recovered.device.account)
+                                    }
+                                }
+                            }
+
+                            recheck.close()
+                            // A late callback must not restore a closed recheck holder.
+                            generateRecoveryPassword().using { late -> recheck.bind(form, late) }
+                            assertFalse(recheck.matches(exported))
                         }
                     }
-                    assertTrue(enrollment.checked)
-                    recheck.clear()
-                    assertFalse(recheck.matches(exported))
-                    recheck.close()
-                    // A late registration callback must not restore a discarded credential.
-                    recheck.bind(form, ByteArray(32))
-                    assertFalse(recheck.matches(exported))
                 }
             }
         } finally {
             recheck.close()
+        }
+    }
+
+    @Test fun recoveryStillSupportsArbitrarySiteProtocolPassphrases() = runBlocking {
+        val site = Site("https://voice.example.org", "12".repeat(32), "13".repeat(48))
+        val resolver = InstrumentationRegistry.getInstrumentation().targetContext.contentResolver
+        NativeCore(site).use { core ->
+            // Non-generated passphrase with leading/trailing spaces and Unicode (16..1024 UTF-8 bytes).
+            val legacy = "  一次性测试口令 · legacy passphrase 2026  ".utf8()
+            assertFalse(isGeneratedPasswordBytes(legacy))
+            Enrollment.register(core, "旧账号", legacy).use { created ->
+                val backup = checkNotNull(created.backup)
+                fixtureFile(".chirpkey") { _, uri ->
+                    resolver.saveDocument(uri, backup)
+                    resolver.readBackup(uri).using { file ->
+                        Enrollment.recover(core, file, legacy).use { restored ->
+                            assertEquals(created.device.account, restored.device.account)
+                            assertTrue(restored.checked)
+                        }
+                    }
+                }
+            }
+            legacy.fill(0)
         }
     }
 }

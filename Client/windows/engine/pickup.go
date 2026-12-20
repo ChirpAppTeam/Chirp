@@ -61,17 +61,17 @@ type pickup struct {
 }
 
 func (p *pickup) wipe() { clear(p.Key); clear(p.Secret); clear(p.Claim) }
-func (t *tunnel) collect(ctx context.Context, v *vault) (*device, error) {
+func (t *tunnel) collect(ctx context.Context, v *vault) error {
 	if err := t.clock.require(); err != nil {
-		return nil, err
+		return err
 	}
 	p := v.snapshot().Pickup[t.site.scope()]
 	if p == nil || len(p.Claim) != 32 || len(p.Key) != 32 || len(p.Secret) != 160 || len(p.ID) != 32 {
-		return nil, invalid
+		return invalid
 	}
 	issuer, err := t.core.verify(p.Issuer)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	approved := identityReplacement{p.Replacing, p.ReplacingPending}
 	checkTarget := func(db *database) error {
@@ -90,28 +90,28 @@ func (t *tunnel) collect(ctx context.Context, v *vault) (*device, error) {
 		return nil
 	}
 	if err = checkTarget(v.snapshot()); err != nil {
-		return nil, err
+		return err
 	}
 	var box store.Pairing
 	if e := t.post(ctx, "/pair/pickup", obj{"claim": p.Claim}, &box); e != nil {
-		return nil, e
+		return e
 	}
 	var account, root []byte
 	var chain [][]byte
 	if fields(p.Issuer, &account, &root, &chain) != nil || !bytes.Equal(account, box.Account) || !bytes.Equal(root, box.Root) || len(box.Chain) != len(chain)+1 ||
 		!slices.EqualFunc(chain, box.Chain[:len(chain)], bytes.Equal) || len(box.Box) != 60 {
-		return nil, changed
+		return changed
 	}
 	secret, e := cryptBox(p.Key, box.Box, p.ID, false)
 	if e != nil {
-		return nil, e
+		return e
 	}
 	d := &device{Account: box.Account, ID: p.ID, Root: box.Root, Chain: box.Chain, Secret: bytes.Clone(p.Secret), Sync: secret, Confirmed: true, Kind: "pair"}
+	defer d.wipe()
 	if e = t.core.verifyLocal(d); e != nil {
-		d.wipe()
-		return nil, e
+		return e
 	}
-	e = v.update(func(db *database) error {
+	return v.update(func(db *database) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -125,9 +125,4 @@ func (t *tunnel) collect(ctx context.Context, v *vault) (*device, error) {
 		delete(db.Pickup, t.site.scope())
 		return nil
 	})
-	if e != nil {
-		d.wipe()
-		return nil, e
-	}
-	return d, nil
 }

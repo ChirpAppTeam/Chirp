@@ -20,6 +20,8 @@ import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
 import cn.youzifeile.chirp.data.AdminAction.Member.Operation as MemberOp
 import cn.youzifeile.chirp.media.*
+import java.text.DateFormat
+import java.util.Date
 
 internal enum class AdminPage(val label: Int) {
     Requests(R.string.admin_requests), Members(R.string.admin_members), Rooms(R.string.admin_rooms), Site(R.string.admin_site)
@@ -28,14 +30,16 @@ internal enum class AdminPage(val label: Int) {
 @Composable
 internal fun AdministrationScreen(state: MainState, model: MainViewModel, selected: AdminPage, choose: (AdminPage) -> Unit) {
     val user = state.signed?.takeIf { it.admin } ?: return
-    var filter by remember { mutableStateOf("") }
+    var filter by remember(selected) { mutableStateOf("") }
     val data = state.adminData
     val refresh = PageRefresh(state, !state.blocking && state.failure == null, model::loadAdmin)
     RefreshOnEntry(state.sessionId, refresh)
     FormPane {
         Scaffold(topBar = {
             ScreenBar(stringResource(R.string.administration), actions = {
-                TextButton(refresh.action, enabled = refresh.enabled) { Text(stringResource(R.string.refresh)) }
+                TextButton(refresh.action, Modifier.heightIn(min = 48.dp), enabled = refresh.enabled) {
+                    Text(stringResource(R.string.refresh))
+                }
             })
         }) { padding ->
             PageContent(padding, refresh) {
@@ -70,7 +74,9 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                             val staleWindow = data.maintenance != state.maintenance
                             if (state.adminNeedsRefresh || selected == AdminPage.Site && staleWindow) item("stale") {
                                 Banner(stringResource(R.string.refresh_required), stringResource(R.string.refresh_detail), warning = true) {
-                                    TextButton(model::loadAdmin, enabled = !state.blocking) { Text(stringResource(R.string.refresh)) }
+                                    TextButton(model::loadAdmin, Modifier.heightIn(min = 48.dp), enabled = !state.blocking) {
+                                        Text(stringResource(R.string.refresh))
+                                    }
                                 }
                             }
                             if (state.maintenance.active && (selected != AdminPage.Site || staleWindow))
@@ -80,19 +86,46 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                 AdminPage.Requests -> {
                                     item("gate") {
                                         SettingsCard {
-                                            ItemHeading(if (data.open) stringResource(R.string.registration_open) else stringResource(R.string.registration_closed), stringResource(R.string.registration_effect))
-                                            OutlinedButton({ model.prepareAdmin(AdminAction.Registration(!data.open)) }, enabled = state.canManage) {
+                                            ItemHeading(
+                                                if (data.open) stringResource(R.string.registration_open) else stringResource(R.string.registration_closed),
+                                                stringResource(R.string.registration_effect),
+                                            )
+                                            OutlinedButton(
+                                                { model.prepareAdmin(AdminAction.Registration(!data.open)) },
+                                                Modifier.heightIn(min = 48.dp),
+                                                enabled = state.canManage,
+                                            ) {
                                                 Text(if (data.open) stringResource(R.string.close_registration) else stringResource(R.string.open_registration))
                                             }
                                         }
                                     }
                                     if (data.requests.isEmpty()) item("empty") {
                                         EmptyState(R.drawable.ic_check, stringResource(R.string.no_requests), stringResource(R.string.approval_hint))
+                                    } else {
+                                        item("search") { SearchField(filter, stringResource(R.string.search_admin_requests)) { filter = it } }
+                                        val query = DirectorySearch(filter)
+                                        val matches = data.requests.filter { row ->
+                                            query.label(row.name) || query.identifier(row.account) ||
+                                                query.identifier(row.id) || query.identifier(row.fingerprint)
+                                        }
+                                        if (matches.isEmpty()) item("no-match") {
+                                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                EmptyState(R.drawable.ic_search, stringResource(R.string.no_match),
+                                                    stringResource(R.string.change_search))
+                                                if (filter.isNotEmpty()) TextButton({ filter = "" }, Modifier.heightIn(min = 48.dp)) {
+                                                    Text(stringResource(R.string.clear_search))
+                                                }
+                                            }
+                                        }
+                                        items(matches, key = { it.id }) { row -> RequestCard(row, model, state.canManage) }
                                     }
-                                    items(data.requests, key = { it.id }) { row -> RequestCard(row, model, state.canManage) }
                                 }
                                 AdminPage.Members -> {
                                     item("search") { SearchField(filter, stringResource(R.string.search_devices)) { filter = it } }
+                                    item("ban-note") {
+                                        Note(R.drawable.ic_notice, stringResource(R.string.admin_bans_permanent),
+                                            color = MaterialTheme.colorScheme.tertiary)
+                                    }
                                     val query = DirectorySearch(filter)
                                     val matches = data.devices.filter { row ->
                                         query.label(row.name) || query.identifier(row.account) || query.identifier(row.id) ||
@@ -102,7 +135,7 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                             EmptyState(R.drawable.ic_search, stringResource(R.string.no_match),
                                                 stringResource(R.string.change_search))
-                                            if (filter.isNotEmpty()) TextButton({ filter = "" }) {
+                                            if (filter.isNotEmpty()) TextButton({ filter = "" }, Modifier.heightIn(min = 48.dp)) {
                                                 Text(stringResource(R.string.clear_search))
                                             }
                                         }
@@ -111,12 +144,36 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                 }
                                 AdminPage.Rooms -> {
                                     item("create") { RoomEditor(null, state, model) }
-                                    items(data.rooms, key = { it.id }) { room -> RoomEditor(room, state, model) }
+                                    if (data.rooms.isNotEmpty()) {
+                                        item("search") { SearchField(filter, stringResource(R.string.search_admin_rooms)) { filter = it } }
+                                    }
+                                    val query = DirectorySearch(filter)
+                                    val matches = data.rooms.filter { room ->
+                                        query.label(room.name) || query.label(room.description) || query.identifier(room.id)
+                                    }
+                                    if (data.rooms.isNotEmpty() && matches.isEmpty()) item("no-match") {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            EmptyState(R.drawable.ic_search, stringResource(R.string.no_match),
+                                                stringResource(R.string.change_search))
+                                            if (filter.isNotEmpty()) TextButton({ filter = "" }, Modifier.heightIn(min = 48.dp)) {
+                                                Text(stringResource(R.string.clear_search))
+                                            }
+                                        }
+                                    }
+                                    items(matches, key = { it.id }) { room -> RoomEditor(room, state, model) }
                                 }
                                 AdminPage.Site -> item("site") {
                                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                         CertificateNotice(user)
                                         if (!staleWindow) WindowEditor(data.maintenance, state, model)
+                                        user.certificateExpiry?.let { expiry ->
+                                            val formatted = DateFormat.getDateTimeInstance(DateFormat.LONG, DateFormat.FULL)
+                                                .format(Date(expiry * 1000))
+                                            SettingsCard(title = stringResource(R.string.admin_certificate)) {
+                                                Note(R.drawable.ic_key, stringResource(R.string.admin_certificate_valid_until, formatted))
+                                                Detail(stringResource(R.string.admin_certificate_operator))
+                                            }
+                                        }
                                         SettingsCard(title = stringResource(R.string.server_details)) { state.site?.let { SiteDetails(it) } }
                                     }
                                 }
@@ -140,10 +197,12 @@ private fun RequestCard(row: Receipt, model: MainViewModel, enabled: Boolean) {
         CopyValue(stringResource(R.string.device_fingerprint), row.fingerprint)
         Detail(stringResource(R.string.approval_hint))
         Actions {
-            TextButton({ model.prepareAdmin(AdminAction.Decision(row, false)) }, enabled = enabled) {
+            TextButton({ model.prepareAdmin(AdminAction.Decision(row, false)) }, Modifier.heightIn(min = 48.dp), enabled = enabled) {
                 Text(stringResource(R.string.reject), color = MaterialTheme.colorScheme.error)
             }
-            Button({ model.prepareAdmin(AdminAction.Decision(row, true)) }, enabled = enabled) { Text(stringResource(R.string.approve)) }
+            Button({ model.prepareAdmin(AdminAction.Decision(row, true)) }, Modifier.heightIn(min = 48.dp), enabled = enabled) {
+                Text(stringResource(R.string.approve))
+            }
         }
     }
 }
@@ -168,11 +227,31 @@ private fun AdminDevice(row: RegisteredDevice, state: MainState, model: MainView
             CopyValue(stringResource(R.string.device_id), row.id)
             CopyValue(stringResource(R.string.device_fingerprint), row.fingerprint)
             Actions {
-                for (value in MemberOp.entries) {
-                    if ((row.banned || row.revoked) && value != MemberOp.Reset) continue
-                    TextButton({ model.prepareAdmin(AdminAction.Member(row, value)) }, enabled = state.canManage,
-                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
-                        Text(value.title())
+                OutlinedButton(
+                    { model.prepareAdmin(AdminAction.Member(row, MemberOp.Reset)) },
+                    Modifier.heightIn(min = 48.dp),
+                    enabled = state.canManage,
+                ) {
+                    Text(MemberOp.Reset.title())
+                }
+                if (!row.banned && !row.revoked) {
+                    TextButton(
+                        { model.prepareAdmin(AdminAction.Member(row, MemberOp.BanDevice)) },
+                        Modifier.heightIn(min = 48.dp),
+                        enabled = state.canManage,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) {
+                        Text(MemberOp.BanDevice.title())
+                    }
+                }
+                if (!row.banned) {
+                    TextButton(
+                        { model.prepareAdmin(AdminAction.Member(row, MemberOp.Ban)) },
+                        Modifier.heightIn(min = 48.dp),
+                        enabled = state.canManage,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) {
+                        Text(MemberOp.Ban.title())
                     }
                 }
             }
@@ -199,11 +278,15 @@ private fun WindowEditor(window: Maintenance, state: MainState, model: MainViewM
             fun schedule() { minutes?.let { model.prepareAdmin(AdminAction.Window(window.revision, it)) } }
             Actions {
                 if (window.active) {
-                    OutlinedButton(::schedule, enabled = valid) { Text(stringResource(R.string.maintenance_update)) }
-                    Button({ model.prepareAdmin(AdminAction.Window(window.revision, 0)) },
+                    OutlinedButton(::schedule, Modifier.heightIn(min = 48.dp), enabled = valid) {
+                        Text(stringResource(R.string.maintenance_update))
+                    }
+                    Button({ model.prepareAdmin(AdminAction.Window(window.revision, 0)) }, Modifier.heightIn(min = 48.dp),
                         enabled = state.canManage) { Text(stringResource(R.string.maintenance_end)) }
                 } else {
-                    Button(::schedule, enabled = valid) { Text(stringResource(R.string.maintenance_start)) }
+                    Button(::schedule, Modifier.heightIn(min = 48.dp), enabled = valid) {
+                        Text(stringResource(R.string.maintenance_start))
+                    }
                 }
             }
         }

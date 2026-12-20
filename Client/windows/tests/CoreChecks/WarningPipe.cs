@@ -5,12 +5,13 @@ using Chirp;
 // over redirected streams. Only the WASAPI pull is replaced with a 10 ms read.
 internal static class WarningPipe
 {
-    [DllImport("kernel32.dll")] private static extern long GetTickCount64();
+    [DllImport("api-ms-win-core-realtime-l1-1-1.dll")] private static extern void QueryInterruptTimePrecise(out ulong time);
+    private static long Now() { QueryInterruptTimePrecise(out var time); return (long)(time / 10000); }
 
     internal static async Task Run(bool english)
     {
         var sounds = new RoomSounds();
-        var mixer = new AudioMix(GetTickCount64);
+        var mixer = new AudioMix(Now);
         var history = new RoomHistory();
         var presence = new RoomPresence();
         using var input = Console.OpenStandardInput();
@@ -31,8 +32,8 @@ internal static class WarningPipe
             {
                 var initial = room == null;
                 room = data;
-                history.Observe(1, room, RoomSecurity.Read(room, GetTickCount64()));
-                if (presence.Confirm(room, history, GetTickCount64()).Count() != (initial ? 1 : 0))
+                history.Observe(1, room, RoomSecurity.Read(room, Now()));
+                if (presence.Confirm(room, history, Now()).Count() != (initial ? 1 : 0))
                     throw new InvalidDataException("Unexpected join sound");
                 if (initial) Console.WriteLine("ready");
             }
@@ -45,7 +46,7 @@ internal static class WarningPipe
                 if (started.IsCompleted) throw new InvalidDataException("Acknowledged enqueue");
                 byte[] block = new byte[960];
                 mixer.Read(block);
-                long first = GetTickCount64();
+                long first = Now();
                 if (!block.Any(b => b != 0) || await started != "started") throw new InvalidDataException("No PCM");
                 Console.Error.WriteLine(first);
                 reply = pipe.Send("securityAudioAck", change.Ack(await started));

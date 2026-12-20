@@ -6,14 +6,55 @@ import java.nio.file.Files
 import kotlin.coroutines.ContinuationInterceptor
 import kotlinx.coroutines.*
 
+/** Distinct caches and receipts for every recipient of one authenticated descriptor. */
+internal suspend fun groupFile(from: GroupSession, to: List<GroupSession>, audience: RoomAudience) {
+    val dir = Files.createTempDirectory("chirp-trio-").toFile()
+    val stores = (to + from).associateWith { AttachmentLease(dir.resolve(it.place.entry).apply { check(mkdir()) }) }
+    val callbacks = to.associateWith { it.received }
+    try {
+        val sender = stores.getValue(from)
+        val data = randomBytes(RECORD_SIZE + 7)
+        val draft = AttachmentInfo(audience, randomBytes(16).hex(), from.place.room, from.place.entry,
+            "group.bin", "application/octet-stream", data.size.toLong(), "0".repeat(96), false)
+        randomBytes().using { sender.register(AttachmentDescriptor(draft, it, null), false) }
+        val info = AttachmentCrypto.encrypt(draft, sender, data.inputStream()) {}
+        val upload = AttachmentTransport(from.api, from.place)
+        check(upload.reserve(info, checkNotNull(from.active)).delivery?.pending == to.size)
+        for (peer in to) peer.received = { author, file, bytes ->
+            check(file && author.entry == from.place.entry)
+            AttachmentDescriptor.open(bytes, checkNotNull(peer.audience), peer.place.room, author.entry).use {
+                check(it.info == info)
+                stores.getValue(peer).register(it, true)
+            }
+        }
+        sender.descriptor(info).use { it.packet().using { packet -> from.send(audience, packet, true) } }
+        withTimeout(5000) { while (to.any { !stores.getValue(it).contains(info.id) }) delay(10) }
+        upload.upload(info, sender, {}) {}
+        for (peer in to) {
+            val download = AttachmentTransport(peer.api, peer.place)
+            val receiver = stores.getValue(peer)
+            download.download(info, receiver, {}) {}
+            val plain = ByteArrayOutputStream()
+            AttachmentCrypto.decrypt(info, receiver, consume = { plain.write(it) })
+            check(plain.toByteArray().contentEquals(data))
+            check(download.received(info).state.uploaded)
+        }
+        check(upload.state(info).delivery == DeliveryCount(0, to.size, 0))
+    } finally {
+        callbacks.forEach { (peer, callback) -> peer.received = callback }
+        stores.values.forEach { it.close() }
+        check(dir.deleteRecursively())
+    }
+}
+
 /** Same publication queue and catalog callbacks as the Android UI. Only the file picker is synthetic. */
 internal suspend fun transferQueue(a: GroupSession, b: GroupSession, shared: RoomAudience) = coroutineScope {
     val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
     val dir = Files.createTempDirectory("chirp-queue-").toFile()
     val cache = AttachmentCache(dir)
     val failures = mutableListOf<String>()
-    val chatA = RoomChat(a.author(a.activeMembers.single { it.entry == a.place.entry })) {}
-    val chatB = RoomChat(b.author(b.activeMembers.single { it.entry == b.place.entry })) {}
+    val chatA = a.transcript {}
+    val chatB = b.transcript {}
     var sent = FilePanel()
     var got = FilePanel()
     var policy = AttachmentPolicy.Paused
@@ -43,7 +84,6 @@ internal suspend fun transferQueue(a: GroupSession, b: GroupSession, shared: Roo
         check(file && peer.entry == a.place.entry)
         AttachmentDescriptor.open(payload, shared, b.place.room, peer.entry).use {
             check(receiver.receive(it))
-            chatB.receive(b.author(peer), info = it.info)
         }
     }
     try {

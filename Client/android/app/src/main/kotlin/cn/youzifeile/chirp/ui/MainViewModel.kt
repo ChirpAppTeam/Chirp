@@ -55,14 +55,30 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
     private var monitors: Job? = null
     private var command: Job? = null
     private var completedJoin: String? = null
-    private var checkingSwitch: RoomSwitch? = null
+    private var selectedRoom: String? = null
+    private var joining: RoomAttempt? = null
+    private var joinExpiry: Job? = null
     private var wake: Job? = null
     private var adminExpiry: Job? = null
     private var enrollment: Enrollment? = null
     private var pendingRecovery: Recovery? = null
     private var awaitingAdminReply: ActiveAccount? = null
-    private var resumeOnLaunch = true
-    private var launchAccount: String? = null
+    private val launchGate = LaunchLoginGate()
+    // Keep sensitive transient UI routing and SAF picker tokens process-local, never in savedInstanceState.
+    internal var audioPageEntry: String? = null
+    internal class SetupUiState {
+        var staged: List<String>? = null
+        var exportingKey: String? = null
+        var exportingPassword: String? = null
+        var pickingKind: String? = null
+        fun clear() {
+            staged = null
+            exportingKey = null
+            exportingPassword = null
+            pickingKind = null
+        }
+    }
+    internal val setupUi = SetupUiState()
 
     internal class Recovery(
         val site: Site, val ref: DeviceRef, val previous: ByteArray?, private val checkLastChange: Boolean,
@@ -82,14 +98,23 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
 
     init {
         perform(Operation.Loading) {
-            vault.lastSite()?.let { site ->
-                accounts(site)
-                launchAccount = vault.get("launch/${site.key}")?.bytes(32)?.hex()
+            val savedSites = vault.sites()
+            val lastSite = savedSites.firstOrNull()
+            if (lastSite != null) accounts(lastSite)
+            val saved = vault.lastLogin(app.pins, ::isValidStoredAvatar)
+            mutable.update {
+                it.copy(sites = savedSites, lastLogin = saved, choosingSite = saved == null,
+                    autoSignIn = saved?.autoSignIn ?: false)
             }
         }
         viewModelScope.launch {
             app.settings.dynamicColorFlow.catch { report("SETTINGS_FAILED") }.collect { enable ->
                 mutable.update { it.copy(dynamicColor = enable) }
+            }
+        }
+        viewModelScope.launch {
+            app.settings.themeModeFlow.catch { report("SETTINGS_FAILED") }.collect { mode ->
+                mutable.update { it.copy(themeMode = mode) }
             }
         }
         viewModelScope.launch {
@@ -105,18 +130,17 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             }
         }
         viewModelScope.launch {
+            // Either the directory or the ordered room can deliver the second half of an invitation.
+            combine(state, calls.state) { main, call -> call to main.roomChoices(call) }
+                .collect { (call, choices) -> calls.invitations(call, choices) }
+        }
+        viewModelScope.launch {
             calls.state.collect { call ->
+                checkRoomVerification(call)
                 // A system or notification hangup bypasses the in-app leave
                 // button. Stop both kinds of preflight while still in flight.
-                if (checkingSwitch?.stillInSource(call) == false) cancelOperation(current.ticket)
-                if (current.switching?.stillInSource(call) == false) cancelSwitch()
-                val original = current.conflict?.request?.room
-                if (original != null && original !in call.targets) dismissInvitation()
-                val comparison = current.comparison
-                if (comparison?.room != null && comparison.room !in call.targets) {
-                    cancelComparison()
-                    if (call.verificationEnded(comparison.room)) report("VERIFICATION_ENDED")
-                }
+                val plan = joining
+                if (plan != null && !plan.releasing && plan.preview?.stillInSource(call) == false) abort(plan)
             }
         }
     }
@@ -157,11 +181,17 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         if (ticket !== current.ticket || current.cancellingJoin) return
         // The admission may have arrived between composition and this tap.
         if (current.busy == null) {
-            if (current.switching != null) cancelSwitch() else calls.leaveEntry(completedJoin)
+            val pending = current.switching
+            if (pending != null) cancelSwitch(pending)
+            else completedJoin?.let { leave(it, confirmed = false) }
             return
         }
         if (current.busy == Operation.Recovering) clearRecovery()
-        if (current.busy?.joining == true) mutable.update { it.copy(cancellingJoin = true) }
+        if (current.busy?.joining == true) {
+            joining?.microphone?.stop()
+            joining?.close()
+            mutable.update { it.copy(cancellingJoin = true) }
+        }
         if (current.busy?.joining == true || current.busy in setOf(
                 Operation.OpeningSavedSite, Operation.Connecting, Operation.Recovering, Operation.Unlocking)) command?.cancel()
     }
@@ -200,23 +230,23 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
     private suspend fun refreshClock(manual: Boolean) = clockLock.withLock {
         clock.check(manual) { reading -> mutable.update { it.copy(clock = reading) } }
     }
+    private fun tryLaunchLogin() {
+        val snapshot = current
+        val saved = snapshot.lastLogin?.takeIf { it.autoSignIn } ?: return
+        if (saved.site.needsLocalAccess && !app.hasLocalAccess()) {
+            launchGate.disarm()
+            return
+        }
+        val ready = prompt != null && snapshot.idle && !snapshot.connected && account == null &&
+            snapshot.proposed == null && !snapshot.choosingSite && snapshot.siteInput.isBlank() &&
+            snapshot.failure == null && snapshot.clock.ready
+        if (launchGate.take(elapsed(), ready)) continueSaved(saved, automatic = true)
+    }
     suspend fun checkClock(manual: Boolean = false) {
         refreshClock(manual)
-        if (prompt != null && current.idle && current.proposed == null && resumeOnLaunch) {
-            resumeOnLaunch = false
-            val slot = current.choice?.active
-            val site = current.site
-            if (site != null && !current.connected && (!site.needsLocalAccess || app.hasLocalAccess())) {
-                perform(Operation.OpeningSavedSite) {
-                    mutable.update { it.copy(proposed = site, siteInput = null) }
-                    connect(site)
-                    // The server may retain a login after process death. The continuity proof stays
-                    // in memory only. A fresh process asks before displacing any other device.
-                    if (current.clock.ready && slot != null && slot.account == launchAccount && current.choice?.active == slot &&
-                        current.choice?.pending == null) mutable.update { it.copy(launchConfirmation = slot) }
-                }
-            }
-        }
+        val status = current.clock.status
+        launchGate.onClock(status == ClockStatus.OutOfSync || status == ClockStatus.Unavailable)
+        tryLaunchLogin()
     }
     fun retryClock() { viewModelScope.launch { checkClock(true) } }
     fun enterForeground(authenticate: Authenticate) {
@@ -224,8 +254,13 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         recovery.resume()
         // Handler delays do not include deep sleep. Check the elapsed-time deadline
         // before either an unsigned pairing or a signed-in comparison can continue.
+        calls.group?.checkOnWake()
         exchange?.let { if (elapsed() >= it.deadline) { cancelComparison(); report("VERIFICATION_ENDED") } }
-        val live = account ?: return
+        val live = account
+        if (live == null) {
+            tryLaunchLogin()
+            return
+        }
         live.administration?.expire()
         wake?.cancel()
         wake = viewModelScope.launch {
@@ -256,10 +291,39 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         if (!threshold.isFinite()) return
         audioChanges.trySend(Triple(preset, activation, threshold))
     }
+    fun setInputVolume(value: Int) = calls.setInputVolume(value)
+    fun setPlaybackVolume(value: Int) = calls.setPlaybackVolume(value)
+    fun membershipSounds(enable: Boolean) {
+        viewModelScope.launch {
+            try { app.settings.saveMembershipSounds(enable) }
+            catch (e: Exception) { ensureActive(); calls.audio.reportError("SETTINGS_FAILED") }
+        }
+    }
     fun dynamicColor(enable: Boolean) {
         viewModelScope.launch {
             try { app.settings.saveDynamicColor(enable) }
             catch (e: Exception) { ensureActive(); report("SETTINGS_FAILED") }
+        }
+    }
+    fun themeMode(mode: ThemeMode) {
+        if (current.themeMode == mode) return
+        LogEvent.changeTheme.record()
+        viewModelScope.launch {
+            try { app.settings.saveThemeMode(mode) }
+            catch (e: Exception) { ensureActive(); report("SETTINGS_FAILED") }
+        }
+    }
+
+    private suspend fun refreshSavedOverview() {
+        val savedSites = vault.sites()
+        val saved = vault.lastLogin(app.pins, ::isValidStoredAvatar)
+        mutable.update { state ->
+            state.copy(
+                sites = savedSites,
+                lastLogin = saved,
+                choosingSite = if (saved == null) true else state.choosingSite,
+                autoSignIn = if (state.signed != null) (saved?.autoSignIn ?: state.autoSignIn) else (saved?.autoSignIn ?: false),
+            )
         }
     }
 
@@ -282,7 +346,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                 draft.close()
                 // If only the envelope made it to disk, retain the actual account
                 // selection. The picker can perform the missing selection explicitly.
-                mutable.update { it.copy(setup = null, receipt = null, missing = null) }
+                mutable.update { it.copy(setup = null, missing = null, missingResubmit = null) }
                 return slot
             }
         } catch (_: Exception) {
@@ -302,40 +366,47 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                 throw ApplicationReview(staged, "STAGED_NOT_SELECTED")
         }
     }
-    fun editSite() { resumeOnLaunch = false }
-    fun manualSite(raw: String?) {
+    fun editSite() { launchGate.disarm() }
+    fun showSiteChooser(show: Boolean) {
+        if (!current.idle || current.connected || account != null) return
+        if (!show && current.lastLogin == null) return
+        editSite()
+        mutable.update { it.copy(choosingSite = show, proposed = null, failure = null) }
+    }
+    fun manualSite(raw: String) {
         if (!current.idle || current.connected || current.proposed != null || account != null) return
-        if (raw != null && raw.utf8Length(4096) < 0) return report("INVALID_CODE")
+        if (raw.utf8Length(4096) < 0) return report("INVALID_CODE")
         editSite()
         mutable.update { it.copy(siteInput = raw, failure = null) }
     }
     fun reviewSaved(site: Site) {
-        if (!current.idle || current.connected || current.site != site || current.proposed != null || account != null) return
+        if (!current.idle || current.connected || (site !in current.sites && current.site != site) ||
+            current.proposed != null || account != null) return
         editSite()
-        mutable.update { it.copy(siteInput = null, proposed = site) }
+        mutable.update { it.copy(proposed = site, failure = null) }
     }
-    fun dismissLaunch() { mutable.update { it.copy(launchConfirmation = null) } }
     fun receiveSiteLink(raw: String) {
+        val launching = launchGate.isArmed
+        launchGate.disarm()
         if (account != null || tunnel != null || enrollment != null || pendingRecovery != null || exchange != null) return
-        val site = current.incomingSite(raw, launching = resumeOnLaunch) ?: return
-        resumeOnLaunch = false
-        mutable.update { it.copy(proposed = site, siteInput = null) }
+        val site = current.incomingSite(raw, launching = launching) ?: return
+        mutable.update { it.copy(proposed = site) }
     }
     fun offerSite(raw: String) {
-        resumeOnLaunch = false
+        launchGate.disarm()
         if (current.connected || account != null || current.comparison != null || current.setup != null || current.interrupted ||
             current.busy !in listOf(null, Operation.Loading)) return report("FINISH_SESSION_FIRST")
         try {
             val candidate = Site.parse(raw)
-            mutable.update { it.copy(proposed = candidate, siteInput = null, failure = null) }
+            mutable.update { it.copy(proposed = candidate, siteInput = "", failure = null) }
         } catch (_: Exception) { report("INVALID_CODE") }
     }
     fun cancelSite() {
-        if (current.idle && !current.connected) mutable.update { it.copy(proposed = null, siteInput = null) }
+        if (current.idle && !current.connected) mutable.update { it.copy(proposed = null) }
     }
     fun useSite(site: Site) {
         if (site != current.proposed || current.connected || !current.idle) return
-        resumeOnLaunch = false
+        launchGate.disarm()
         perform(Operation.Connecting) {
             verify(account == null && current.comparison == null && enrollment == null && current.proposed == site)
             LogEvent.confirmServer.measure { connect(site) }
@@ -364,14 +435,17 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             verify(tunnel === next && next.isOpen, "TUNNEL_CLOSED")
             withContext(NonCancellable) {
                 vault.selectSite(site)
+                val savedSites = vault.sites()
+                val saved = vault.lastLogin(app.pins, ::isValidStoredAvatar)
                 if (tunnel === next) {
                     clearRecovery()
                     publishAccounts(site, index, resetForm = true)
+                    mutable.update { it.copy(sites = savedSites, lastLogin = saved) }
                 }
             }
             currentCoroutineContext().ensureActive()
             verify(tunnel === next && next.isOpen, "TUNNEL_CLOSED")
-            mutable.update { it.copy(connected = true, proposed = null, siteInput = null) }
+            mutable.update { it.copy(connected = true, proposed = null, siteInput = "", choosingSite = false) }
         } catch (e: Throwable) {
             detach(next)
             mutable.update { it.copy(connected = false) }
@@ -392,23 +466,24 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
     }
     fun disconnect() {
         if (!current.idle || account != null || current.setup != null || current.comparison != null) return
-        resumeOnLaunch = false
+        launchGate.disarm()
+        setupUi.clear()
         clearRecovery()
         tunnel?.close()
         tunnel = null
-        mutable.update { it.copy(connected = false, receipt = null, missing = null, launchConfirmation = null) }
+        mutable.update {
+            it.copy(connected = false, choosingSite = it.lastLogin == null, receipts = emptyMap(),
+                receiptNotice = null, missing = null, missingResubmit = null, discardReview = null)
+        }
     }
-    fun selectAccount(id: String) = selectAccount(id, null)
     fun reviewApplication(site: Site, target: IdentitySlot) {
         if (current.site != site || current.reviewTarget != target || current.blocking) return
-        selectAccount(target.account, target)
-    }
-    private fun selectAccount(id: String, pending: IdentitySlot?) = perform(Operation.Loading) {
-        verify(account == null && current.comparison == null && enrollment == null)
-        val site = current.site ?: invalid()
-        vault.select(site, id, pending)
-        clearRecovery()
-        mutable.update { it.copy(selected = id, receipt = null, missing = null, launchConfirmation = null) }
+        perform(Operation.Loading) {
+            verify(current.site == site && account == null && current.comparison == null && enrollment == null)
+            vault.selectPending(site, target)
+            clearRecovery()
+            mutable.update { it.copy(selected = target.account, missing = null, missingResubmit = null, discardReview = null) }
+        }
     }
     fun clearFiles() = perform(Operation.ClearingFiles) {
         try {
@@ -425,14 +500,15 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         perform(Operation.Clearing) {
             LogEvent.clearLocalData.measure {
                 clearLocalData({ vault.clearAll(auth) }, forgetAccounts = {
-                    resumeOnLaunch = false
-                    launchAccount = null
+                    launchGate.disarm()
+                    audioPageEntry = null
+                    setupUi.clear()
                     clearRecovery()
                     tunnel?.close()
                     tunnel = null
                     mutable.update {
                         MainState(busy = it.busy, ticket = it.ticket, dynamicColor = it.dynamicColor,
-                            clock = it.clock, sessionId = it.sessionId + 1)
+                            themeMode = it.themeMode, clock = it.clock, choosingSite = true, sessionId = it.sessionId + 1)
                     }
                 }, eraseAttachments = { calls.clearCache() })
             }
@@ -445,24 +521,35 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         if (old.application?.registering == true) throw ApplicationReview(old)
         return old
     }
-    private suspend fun createDraft(build: (NativeCore) -> Enrollment): SetupState {
+    private suspend fun createDraft(
+        beforePublish: (SetupState) -> Unit = {},
+        build: (NativeCore) -> Enrollment,
+    ): SetupState {
         val site = unsigned().site
         verify(enrollment == null, "PENDING_IDENTITY")
         var draft: Enrollment? = null
         try {
             val item = withContext(Dispatchers.Default) { NativeCore(site).use { build(it).also { value -> draft = value } } }
-            val old = review(item.device)
-            val form = SetupState(item.device.ref, checkNotNull(item.device.application),
-                exported = false, checked = item.checked, replacing = old)
-            mutable.update { it.copy(setup = form, receipt = null, missing = null) }
+            val oldPending = review(item.device)
+            val oldActive = current.accounts.find { it.id == item.device.account }?.active
+            val form = SetupState(
+                ref = item.device.ref,
+                request = checkNotNull(item.device.application),
+                checked = item.checked,
+                replacing = oldPending,
+                replacingActive = oldActive,
+            )
             enrollment = item
+            beforePublish(form)
+            mutable.update { it.copy(setup = form, missing = null, missingResubmit = null, discardReview = null) }
             return form
         } finally { if (enrollment !== draft) draft?.close() }
     }
-    fun register(name: String, password: String, recheck: BackupRecheck) = perform(Operation.Backup) {
-        password.utf8().using { pass ->
-            val form = LogEvent.createIdentity.measure { createDraft { Enrollment.register(it, name, pass) } }
-            recheck.bind(form, pass)
+    fun register(name: String, recheck: BackupRecheck) = perform(Operation.Backup) {
+        generateRecoveryPassword().using { pass ->
+            LogEvent.createIdentity.measure {
+                createDraft(beforePublish = { form -> recheck.bind(form, pass) }) { Enrollment.register(it, name, pass) }
+            }
         }
     }
     fun recover(uri: Uri, password: String) = perform(Operation.Reading) {
@@ -470,29 +557,91 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             password.utf8().using { pass -> LogEvent.restoreIdentity.measure { createDraft { Enrollment.recover(it, file, pass) } } }
         }
     }
-    fun exportBackup(uri: Uri, ref: DeviceRef) = perform(Operation.Saving) {
+    fun exportKeyBackup(uri: Uri, suggestedName: String, expected: SetupState) = perform(Operation.Saving) {
         val draft = enrollment ?: invalid("BACKUP_INVALID")
-        verify(ref == draft.device.ref)
+        verify(current.setup == expected && expected.request.registering && !expected.checked &&
+            expected.ref == draft.device.ref && expected.request == draft.device.application, "BACKUP_REQUIRED")
+        verify(uri != expected.passwordFile?.uri, "BACKUP_SAME_FILE")
         // The provider can still be writing when the task closes the draft.
         val file = draft.backup?.copyOf() ?: invalid("BACKUP_INVALID")
         file.using { app.contentResolver.saveDocument(uri, it) }
-        mutable.update { it.copy(setup = it.setup?.copy(exported = true)) }
+        val display = app.contentResolver.documentDisplayName(uri, suggestedName)
+        mutable.update {
+            it.copy(setup = it.setup?.takeIf { s -> s == expected }?.copy(
+                keyFile = SavedBackupFile(uri, display), checked = false, needsManualReadBack = false))
+        }
     }
-    fun readBack(uri: Uri, expected: SetupState, password: () -> ByteArray) = perform(Operation.Reading) {
+    fun exportPasswordBackup(uri: Uri, suggestedName: String, expected: SetupState, recheck: BackupRecheck) = perform(Operation.Saving) {
         val draft = enrollment ?: invalid("BACKUP_INVALID")
-        val site = current.site ?: invalid()
-        verify(current.setup == expected && expected.exported && !expected.checked &&
-            draft.device.ref == expected.ref && draft.device.application == expected.request, "BACKUP_REQUIRED")
-        password().using { pass ->
-            app.contentResolver.readBackup(uri).using { file ->
-                LogEvent.verifyBackup.measure {
-                    withContext(Dispatchers.Default) { NativeCore(site).use { draft.readBack(it, file, pass) } }
+        verify(current.setup == expected && expected.request.registering && !expected.checked &&
+            expected.ref == draft.device.ref && expected.request == draft.device.application, "BACKUP_REQUIRED")
+        verify(uri != expected.keyFile?.uri, "BACKUP_SAME_FILE")
+        verify(recheck.matches(expected), "BACKUP_PASSWORD_LOST")
+        recheck.copyForPasswordExport(expected).using { pass -> app.contentResolver.saveDocument(uri, pass) }
+        val display = app.contentResolver.documentDisplayName(uri, suggestedName)
+        mutable.update {
+            it.copy(setup = it.setup?.takeIf { s -> s == expected }?.copy(
+                passwordFile = SavedBackupFile(uri, display), checked = false, needsManualReadBack = false))
+        }
+    }
+    fun verifyBackups(expected: SetupState, recheck: BackupRecheck, keyUri: Uri? = null, passwordUri: Uri? = null) =
+        perform(Operation.Reading) {
+            val draft = enrollment ?: invalid("BACKUP_INVALID")
+            val site = current.site ?: invalid()
+            val actualKey = keyUri ?: expected.keyFile?.uri ?: invalid("BACKUP_REQUIRED")
+            val actualPass = passwordUri ?: expected.passwordFile?.uri ?: invalid("BACKUP_REQUIRED")
+            verify(current.setup == expected && expected.exported && !expected.checked &&
+                draft.device.ref == expected.ref && draft.device.application == expected.request, "BACKUP_REQUIRED")
+            verify(actualKey != actualPass, "BACKUP_SAME_FILE")
+            val automatic = keyUri == null && passwordUri == null
+            try {
+                app.contentResolver.readPasswordFile(actualPass).using { pass ->
+                    if (recheck.matches(expected)) {
+                        recheck.copyForVerify(expected).using { known ->
+                            verify(java.security.MessageDigest.isEqual(known, pass), "BACKUP_PASSWORD_MISMATCH")
+                        }
+                    }
+                    app.contentResolver.readBackup(actualKey).using { file ->
+                        LogEvent.verifyBackup.measure {
+                            withContext(Dispatchers.Default) { NativeCore(site).use { draft.readBack(it, file, pass) } }
+                        }
+                    }
+                }
+            } catch (e: ChirpException) {
+                if (automatic && e.code == "DOCUMENT_UNAVAILABLE") {
+                    mutable.update {
+                        it.copy(setup = it.setup?.takeIf { s -> s == expected }?.copy(needsManualReadBack = true))
+                    }
+                }
+                throw e
+            }
+            verify(enrollment === draft && current.setup == expected && draft.checked, "BACKUP_REQUIRED")
+            recheck.clear()
+            mutable.update { it.copy(setup = expected.copy(checked = true, needsManualReadBack = false)) }
+        }
+    fun verifyBackupsWithTypedPassword(keyUri: Uri, expected: SetupState, typedPassword: String, recheck: BackupRecheck) =
+        perform(Operation.Reading) {
+            val draft = enrollment ?: invalid("BACKUP_INVALID")
+            val site = current.site ?: invalid()
+            verify(current.setup == expected && expected.exported && !expected.checked &&
+                draft.device.ref == expected.ref && draft.device.application == expected.request, "BACKUP_REQUIRED")
+            typedPassword.utf8().using { pass ->
+                verify(isGeneratedPasswordBytes(pass), "BACKUP_PASSWORD_MISMATCH")
+                if (recheck.matches(expected)) {
+                    recheck.copyForVerify(expected).using { known ->
+                        verify(java.security.MessageDigest.isEqual(known, pass), "BACKUP_PASSWORD_MISMATCH")
+                    }
+                }
+                app.contentResolver.readBackup(keyUri).using { file ->
+                    LogEvent.verifyBackup.measure {
+                        withContext(Dispatchers.Default) { NativeCore(site).use { draft.readBack(it, file, pass) } }
+                    }
                 }
             }
+            verify(enrollment === draft && current.setup == expected && draft.checked, "BACKUP_REQUIRED")
+            recheck.clear()
+            mutable.update { it.copy(setup = expected.copy(checked = true, needsManualReadBack = false)) }
         }
-        verify(enrollment === draft && current.setup == expected && draft.checked, "BACKUP_REQUIRED")
-        mutable.update { it.copy(setup = expected.copy(checked = true)) }
-    }
     fun dropDraft() {
         if (!current.idle) return
         enrollment?.close()
@@ -503,30 +652,43 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         val draft = enrollment ?: invalid()
         verify(current.setup == expected && draft.checked && expected.checked && expected.ref == draft.device.ref, "BACKUP_REQUIRED")
         val site = unsigned().site
-        LogEvent.confirmBackup.measure {
+        val stagedSlot = LogEvent.confirmBackup.measure {
             vault.withGrant(auth) { grant ->
                 verify(current.site == site && enrollment === draft && current.setup == expected, "IDENTITY_CHANGED")
                 vault.stage(site, draft.device, grant, expected.replacing)
             }
         }
         enrollment = null
-        mutable.update { it.copy(setup = null, receipt = null, missing = null) }
+        mutable.update { it.copy(setup = null, missing = null, missingResubmit = null, discardReview = null) }
         draft.use {
             accounts(site)
-            sendApplication(draft.device)
+            refreshSavedOverview()
+            sendApplication(draft.device, stagedSlot)
         }
     }
-    private suspend fun sendApplication(device: LocalDevice) {
+    private suspend fun sendApplication(device: LocalDevice, slot: IdentitySlot?) {
         val api = unsigned()
+        val key = slot?.let { ReceiptKey.forSlot(api.site, it) }
         // Once a new submission starts, an earlier 404 no longer proves that it is safe
         // to discard the only registration key. A lost reply needs a new /request check.
-        mutable.update { it.copy(missing = null, receipt = null) }
-        try { receipt(api.application(device, submit = true)) }
-        catch (e: ChirpException) {
+        mutable.update { state ->
+            state.copy(
+                missing = null,
+                missingResubmit = null,
+                receipts = if (key != null) state.receipts - key else state.receipts,
+            )
+        }
+        try {
+            val response = api.application(device, submit = true)
+            recordReceipt(api.site, response, slot, checked = false)
+        } catch (e: ChirpException) {
             val app = device.application
             if (app != null && app.formRejected(e)) {
                 vault.reviseForm(api.site, device, app.copy(correcting = true))
-                mutable.update { it.copy(missing = null, receipt = null) }
+                mutable.update { state ->
+                    state.copy(missing = null, missingResubmit = null,
+                        receipts = if (key != null) state.receipts - key else state.receipts)
+                }
                 accounts(api.site)
                 invalid("INVALID_NAME")
             }
@@ -534,54 +696,204 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         }
     }
     fun correctName(slot: IdentitySlot, input: String) = perform(Operation.Submitting) {
-        verify(slot.pending && slot == current.choice?.pending && account == null, "IDENTITY_CHANGED")
+        verify(slot.pending && current.accounts.any { it.pending?.sameIdentity(slot) == true } && account == null, "IDENTITY_CHANGED")
         val next = (slot.application ?: invalid("IDENTITY_CHANGED")).renamed(input)
         val api = unsigned()
-        vault.unlock(api.core, slot, auth).use { local ->
+        vault.unlock(api.core, slot, auth, requireSelected = false).use { local ->
             vault.reviseForm(api.site, local, next)
             accounts(api.site)
-            sendApplication(local)
+            val updated = current.accounts.find { it.id == slot.account }?.pending
+            sendApplication(local, updated)
         }
     }
-    private fun receipt(response: Receipt) {
-        mutable.update { it.copy(receipt = response, missing = null) }
+    private fun recordReceipt(site: Site, response: Receipt, slot: IdentitySlot?, checked: Boolean, showDialog: Boolean = true) {
+        val key = ReceiptKey.forReceipt(site, response)
+        mutable.update { state ->
+            state.copy(
+                receipts = state.receipts + (key to response),
+                missing = state.missing?.takeUnless { it.account == response.account && it.application?.id == response.id },
+                missingResubmit = null,
+                receiptNotice = if (showDialog) ReceiptNotice(site, response, slot, checked) else state.receiptNotice,
+            )
+        }
     }
-    fun checkRequest(slot: IdentitySlot, retry: Boolean = false) = perform(if (retry) Operation.Submitting else Operation.Checking) {
-        verify(account == null && slot.pending && slot == current.choice?.pending && slot.application?.correcting == false)
-        if (retry) verify(current.missing == slot, "APPLICATION_NOT_RECEIVED")
+    fun dismissReceiptNotice() { mutable.update { it.copy(receiptNotice = null) } }
+    fun dismissDiscardReview() { mutable.update { it.copy(discardReview = null) } }
+    fun dismissMissingResubmit() { mutable.update { it.copy(missingResubmit = null) } }
+
+    fun checkRequest(slot: IdentitySlot) = perform(Operation.Checking) {
+        verify(account == null && slot.pending && current.accounts.any { it.pending?.sameIdentity(slot) == true } &&
+            slot.application?.correcting == false, "IDENTITY_CHANGED")
         val api = unsigned()
-        vault.unlock(api.core, slot, auth).use { local ->
-            try { if (retry) sendApplication(local) else receipt(unsigned().application(local, submit = false)) }
+        try {
+            val response = api.checkApplication(slot)
+            recordReceipt(api.site, response, slot, checked = true)
+        } catch (e: ChirpException) {
+            if (e.code == "APPLICATION_NOT_RECEIVED") {
+                val key = ReceiptKey.forSlot(api.site, slot)
+                mutable.update { state ->
+                    state.copy(
+                        missing = slot,
+                        missingResubmit = slot,
+                        receipts = if (key != null) state.receipts - key else state.receipts,
+                    )
+                }
+                return@perform
+            }
+            throw e
+        }
+    }
+
+    fun resubmitRequest(slot: IdentitySlot) = perform(Operation.Submitting) {
+        verify(account == null && slot.pending && current.accounts.any { it.pending?.sameIdentity(slot) == true } &&
+            current.missing?.sameIdentity(slot) == true && slot.application?.correcting == false, "APPLICATION_NOT_RECEIVED")
+        mutable.update { it.copy(missingResubmit = null) }
+        val api = unsigned()
+        vault.unlock(api.core, slot, auth, requireSelected = false).use { local ->
+            // Recheck the server first; only resend if the application is still missing.
+            val existing = try { unsigned().checkApplication(slot) }
             catch (e: ChirpException) {
-                if (e.code == "APPLICATION_NOT_RECEIVED") mutable.update { it.copy(missing = slot, receipt = null) }
+                if (e.code == "APPLICATION_NOT_RECEIVED") null else throw e
+            }
+            if (existing != null) {
+                recordReceipt(api.site, existing, slot, checked = true)
+                return@perform
+            }
+            sendApplication(local, slot)
+        }
+    }
+
+    fun prepareDiscard(slot: IdentitySlot) = perform(Operation.Checking) {
+        verify(account == null && slot.pending && current.accounts.any { it.pending?.sameIdentity(slot) == true }, "IDENTITY_CHANGED")
+        val api = unsigned()
+        if (slot.application?.registering == true) {
+            val receipt = try { api.checkApplication(slot) }
+            catch (e: ChirpException) {
+                if (e.code == "APPLICATION_NOT_RECEIVED") null else throw e
+            }
+            if (receipt == null) {
+                val key = ReceiptKey.forSlot(api.site, slot)
+                mutable.update { state ->
+                    state.copy(
+                        missing = slot,
+                        receipts = if (key != null) state.receipts - key else state.receipts,
+                        discardReview = DiscardReview(api.site, slot, DiscardStatus.Missing),
+                    )
+                }
+                return@perform
+            }
+            if (receipt.state == "approved") {
+                recordReceipt(api.site, receipt, slot, checked = true)
+                return@perform
+            }
+            recordReceipt(api.site, receipt, slot, checked = true, showDialog = false)
+            val status = if (receipt.state == "rejected") DiscardStatus.Rejected else DiscardStatus.Pending
+            mutable.update { it.copy(discardReview = DiscardReview(api.site, slot, status)) }
+        } else {
+            mutable.update { it.copy(discardReview = DiscardReview(api.site, slot, DiscardStatus.NonRegistration)) }
+        }
+    }
+
+    fun confirmDiscard(review: DiscardReview) = perform(Operation.Clearing) {
+        verify(account == null && current.site == review.site && current.discardReview == review, "IDENTITY_CHANGED")
+        mutable.update { it.copy(discardReview = null) }
+        val slot = review.slot
+        val site = review.site
+        val api = unsigned()
+        val currentPending = vault.accountIndex(site).choices.find { it.id == slot.account }?.pending
+        verify(currentPending != null && currentPending.sameIdentity(slot), "IDENTITY_CHANGED")
+        // Require user presence on the exact staged device before clearing keys.
+        vault.unlock(api.core, slot, auth, requireSelected = false).close()
+        // Recheck after confirmation: approval may have won the race while the dialog was open,
+        // or the server may have become unreachable (unknown status must never clear local keys).
+        if (slot.application?.registering == true) {
+            val latest = try { unsigned().checkApplication(slot) }
+            catch (e: ChirpException) {
+                if (e.code == "APPLICATION_NOT_RECEIVED") null else throw e
+            }
+            if (latest != null) {
+                if (latest.state == "approved") {
+                    recordReceipt(site, latest, slot, checked = true)
+                    return@perform
+                }
+                if (latest.state != "rejected" && !(latest.state == "pending" && review.status == DiscardStatus.Pending)) {
+                    recordReceipt(site, latest, slot, checked = true, showDialog = false)
+                    invalid("ACTIVATION_REQUIRED")
+                }
+            }
+        }
+        val key = ReceiptKey.forSlot(site, slot)
+        vault.forgetPending(site, slot)
+        mutable.update { state ->
+            state.copy(
+                receipts = if (key != null) state.receipts - key else state.receipts,
+                missing = state.missing?.takeUnless { it.sameIdentity(slot) },
+                missingResubmit = null,
+            )
+        }
+        accounts(site)
+        refreshSavedOverview()
+    }
+
+    fun continueSaved(saved: SavedLogin, automatic: Boolean) {
+        launchGate.disarm()
+        if (account != null || current.connected || !current.idle || current.lastLogin != saved) return
+        perform(Operation.OpeningSavedSite) {
+            requireClock()
+            val fresh = vault.lastLogin(app.pins, ::isValidStoredAvatar)
+            verify(fresh == saved && (!automatic || fresh.autoSignIn), "IDENTITY_CHANGED")
+            verify(!app.pins.history(saved.site, saved.slot.account).denies(saved.slot.device), "IDENTITY_BLACKLISTED")
+            val api = open(saved.site)
+            var local: LocalDevice? = null
+            try {
+                val index = vault.accountIndex(saved.site)
+                verify(index.attempt == null && index.pickup == null &&
+                    index.choices.find { it.id == saved.slot.account }?.let {
+                        it.pending == null && it.active?.sameIdentity(saved.slot) == true
+                    } == true && index.selected == saved.slot.account, "IDENTITY_CHANGED")
+                // Close the full-screen connecting cover before showing the system biometric prompt.
+                mutable.update { it.copy(busy = Operation.Unlocking) }
+                requireClock()
+                val device = vault.unlock(api.core, saved.slot, auth, requireSelected = true)
+                local = device
+                requireClock()
+                val result = try { api.login(device, LoginMode.OnlyIfIdle, ::requireClock) }
+                catch (e: ChirpException) {
+                    if (e.code == "DENIED") invalid("SAVED_LOGIN_DENIED")
+                    throw e
+                }
+                activate(api, device, result, saved.slot, paired = null, rememberAutoSignIn = null)
+            } catch (e: Throwable) {
+                if (account?.local === local) return@perform
+                local?.close()
+                detach(api)
                 throw e
             }
         }
     }
-    fun forget(slot: IdentitySlot) = perform(Operation.Clearing) {
-        val site = current.site ?: invalid()
-        verify(slot.pending && slot == current.choice?.pending && account == null)
-        val rejected = current.receipt?.let { it.id == slot.application?.id && it.state == "rejected" } == true
-        verify(slot.application?.registering != true || rejected || current.missing == slot || slot.application.correcting, "ACTIVATION_REQUIRED")
-        NativeCore(site).use { vault.unlock(it, slot, auth).close() }
-        vault.forgetPending(site, slot)
-        mutable.update { it.copy(receipt = null, missing = null) }
-        accounts(site)
-    }
 
-    fun login(slot: IdentitySlot) = perform(Operation.Unlocking) {
-        resumeOnLaunch = false
+    fun login(slot: IdentitySlot, rememberAutoSignIn: Boolean) = perform(Operation.Unlocking) {
+        launchGate.disarm()
+        setupUi.clear()
         clearRecovery()
-        signIn(slot, LoginMode.Manual)
+        signIn(slot, LoginMode.Manual, rememberAutoSignIn = rememberAutoSignIn)
     }
 
-    fun loginPaired(attempt: PairingAttempt, expected: IdentitySlot) = perform(Operation.Unlocking) {
+    fun loginPaired(attempt: PairingAttempt, expected: IdentitySlot, rememberAutoSignIn: Boolean) = perform(Operation.Unlocking) {
         val site = current.site ?: invalid("IDENTITY_REQUIRED")
-        verify(account == null && current.attempt == attempt && current.comparison == null, "IDENTITY_CHANGED")
+        verify(account == null && current.attempt == attempt && current.pickup == null && current.comparison == null, "IDENTITY_CHANGED")
         val pairing = PairedLogin(site, current.choice, attempt, expected)
         pairing.check(site, vault.accountIndex(site))
-        resumeOnLaunch = false
-        signIn(expected, LoginMode.Manual, paired = pairing)
+        launchGate.disarm()
+        signIn(expected, LoginMode.Manual, paired = pairing, rememberAutoSignIn = rememberAutoSignIn)
+    }
+
+    fun setAutoSignIn(enabled: Boolean) = perform(Operation.Saving) {
+        val s = active()
+        val updated = vault.setLaunchEnabled(s.api.site, s.local.ref, enabled)
+        ensure(s)
+        mutable.update { it.copy(autoSignIn = updated) }
+        refreshSavedOverview()
     }
 
     fun resumeLogin() = perform(Operation.Unlocking) {
@@ -593,23 +905,35 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         pendingRecovery = null
         mutable.update { it.copy(interrupted = false) }
     }
-    private suspend fun signIn(slot: IdentitySlot, mode: LoginMode, restoring: Recovery? = null, paired: PairedLogin? = null) =
-        LogEvent.signIn.measure(started = true) { unlockAndLogin(slot, mode, restoring, paired) }
+    private suspend fun signIn(
+        slot: IdentitySlot,
+        mode: LoginMode,
+        restoring: Recovery? = null,
+        paired: PairedLogin? = null,
+        rememberAutoSignIn: Boolean? = null,
+    ) = LogEvent.signIn.measure(started = true) { unlockAndLogin(slot, mode, restoring, paired, rememberAutoSignIn) }
 
-    private suspend fun unlockAndLogin(slot: IdentitySlot, mode: LoginMode, restoring: Recovery?, paired: PairedLogin?) {
+    private suspend fun unlockAndLogin(
+        slot: IdentitySlot,
+        mode: LoginMode,
+        restoring: Recovery?,
+        paired: PairedLogin?,
+        rememberAutoSignIn: Boolean?,
+    ) {
         verify(account == null && current.comparison == null && enrollment == null, "IDENTITY_CHANGED")
         if (paired == null) {
             verify(current.canSignIn(slot), "IDENTITY_CHANGED")
         } else {
-            verify(mode == LoginMode.Manual && restoring == null && current.site == paired.site && slot == paired.slot,
+            verify(mode == LoginMode.Manual && restoring == null && current.site == paired.site && slot.sameIdentity(paired.slot),
                 "IDENTITY_CHANGED")
-            paired.check(paired.site, AccountIndex(current.accounts, current.selected, current.attempt))
+            paired.check(paired.site, AccountIndex(current.accounts, current.selected, current.attempt, current.pickup))
         }
         requireClock()
         val api = unsigned()
         verify(!app.pins.history(api.site, slot.account).denies(slot.device), "IDENTITY_BLACKLISTED")
         requireClock()
-        val local = if (paired == null) vault.unlock(api.core, slot, auth) else vault.unlockPaired(api.core, paired, auth)
+        val local = if (paired == null) vault.unlock(api.core, slot, auth, requireSelected = restoring != null)
+            else vault.unlockPaired(api.core, paired, auth)
         var opened = api
         try {
             suspend fun finish() {
@@ -617,16 +941,24 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                 opened = unsigned()
                 if (restoring != null) {
                     verify(local.ref == restoring.ref && local.application == null && opened.site == restoring.site &&
-                        mode !is LoginMode.Manual && checkedSlot(restoring) == slot, "IDENTITY_CHANGED")
+                        mode !is LoginMode.Manual && checkedSlot(restoring).sameIdentity(slot), "IDENTITY_CHANGED")
                 }
-                val result = try { opened.login(local, mode, ::requireClock, ::receipt) }
-                catch (e: ChirpException) {
-                    if (e.code == "APPLICATION_NOT_RECEIVED") mutable.update { it.copy(missing = slot, receipt = null) }
+                val result = try {
+                    opened.login(local, mode, ::requireClock) { r ->
+                        recordReceipt(opened.site, r, slot, checked = true, showDialog = false)
+                    }
+                } catch (e: ChirpException) {
+                    if (e.code == "APPLICATION_NOT_RECEIVED") {
+                        val key = ReceiptKey.forSlot(opened.site, slot)
+                        mutable.update { state ->
+                            state.copy(missing = slot, receipts = if (key != null) state.receipts - key else state.receipts)
+                        }
+                    }
                     // A lost continuity marker permits this retry only after a new local unlock.
                     if (restoring == null || e.code != "REUNLOCK_IDLE" || mode !is LoginMode.Resume) throw e
                     opened.login(local, LoginMode.OnlyIfIdle, ::requireClock)
                 }
-                activate(opened, local, result, slot, paired)
+                activate(opened, local, result, slot, paired, rememberAutoSignIn)
             }
             if (restoring == null) finish() else recovery.runUnlocked {
                 withTimeout(15_000) { finish() }
@@ -641,7 +973,23 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             throw e
         }
     }
-    private suspend fun activate(api: Tunnel, local: LocalDevice, login: Login, slot: IdentitySlot? = null, paired: PairedLogin? = null) {
+    private fun backfillOwnAvatar(session: ActiveAccount, profile: Profile, png: ByteArray) {
+        viewModelScope.launch {
+            if (account !== session || profile.id != session.local.account || profile.avatarRevision == null) return@launch
+            runCatching {
+                vault.updateSavedProfile(session.api.site, session.local.ref, profile.name, profile.avatarRevision, png)
+                if (account === session) refreshSavedOverview()
+            }
+        }
+    }
+    private suspend fun activate(
+        api: Tunnel,
+        local: LocalDevice,
+        login: Login,
+        slot: IdentitySlot? = null,
+        paired: PairedLogin? = null,
+        rememberAutoSignIn: Boolean? = null,
+    ) {
         val session = ActiveAccount(api, local, login, app.pins, elapsed) { id, device ->
             if (account?.api === api) calls.group?.deny { it.account == id && (device == null || device == it.device) }
         }
@@ -674,21 +1022,46 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                 verify(account == null && tunnel === api, "SESSION_ENDED")
             }
             session.check()
+            val snapshot = session.snapshot()
+            var savedOverview: Pair<List<Site>, SavedLogin?>? = null
             withContext(NonCancellable) {
-                val index = vault.recordLogin(api.site, local.ref)
+                vault.selectSite(api.site)
+                val index = vault.recordLogin(api.site, local.ref, snapshot.me.name, snapshot.me.avatarRevision, rememberAutoSignIn)
+                savedOverview = vault.sites() to vault.lastLogin(app.pins, ::isValidStoredAvatar)
                 if (tunnel === api) publishAccounts(api.site, index)
             }
             val review = issuedReminders(api.site, local.account)
             currentCoroutineContext().ensureActive()
             requireClock()
             verify(account == null && tunnel === api, "SESSION_ENDED")
-            val snapshot = session.snapshot()
-            val images = ProfileImages(viewModelScope, local.account, api::avatar)
+            val images = ProfileImages(viewModelScope, local.account, api::avatar) { profile, png ->
+                backfillOwnAvatar(session, profile, png)
+            }
             clearRecovery()
             account = session
-            mutable.update { it.copy(signed = snapshot, connected = true, checkingOnWake = prompt == null, sessionId = it.sessionId + 1,
-                images = images, receipt = null, missing = null, issued = review.orEmpty(), issuedUnavailable = review == null,
-                launchConfirmation = null, promoted = null) }
+            val (savedSites, savedLogin) = savedOverview ?: (current.sites to current.lastLogin)
+            mutable.update {
+                it.copy(
+                    site = api.site,
+                    sites = savedSites,
+                    lastLogin = savedLogin,
+                    choosingSite = false,
+                    autoSignIn = savedLogin?.autoSignIn ?: (rememberAutoSignIn ?: it.autoSignIn),
+                    signed = snapshot,
+                    connected = true,
+                    checkingOnWake = prompt == null,
+                    sessionId = it.sessionId + 1,
+                    images = images,
+                    receipts = emptyMap(),
+                    receiptNotice = null,
+                    missing = null,
+                    missingResubmit = null,
+                    discardReview = null,
+                    issued = review.orEmpty(),
+                    issuedUnavailable = review == null,
+                    promoted = null,
+                )
+            }
             images.retain(snapshot.profiles.values.toList())
             session.changed = {
                 if (account === session) {
@@ -696,16 +1069,14 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                     if (current.signed?.profiles !== next.profiles) images.retain(next.profiles.values.toList())
                     // A temporary closure or rename invalidates this attempt
                     // even if a later lobby update restores the original values.
-                    val invalidCheck = checkingSwitch?.invalidReason(calls.admission, next.lobby)
-                    if (invalidCheck != null) cancelOperation(current.ticket)
-                    mutable.update { state ->
-                        val reason = invalidCheck ?: state.switching?.invalidReason(calls.admission, next.lobby)
-                        if (reason == null) state.copy(signed = next)
-                        else state.copy(signed = next, switching = null, failure = state.failure ?: ClientFailure(reason))
-                    }
+                    val plan = joining
+                    if (plan != null && !current.cancellingJoin) plan.invalidReason(next.lobby)?.let { abort(plan, it) }
+                    mutable.update { it.copy(signed = next) }
+                    checkRoomVerification(calls.state.value)
                     calls.setRoomInfo(next.lobby.rooms, next.lobby.maintenance.active)
                 }
             }
+            session.roomDevices = { calls.group?.protectedDevices().orEmpty() }
             session.trustChanged = { value -> if (account === session) calls.group?.updateTrust(value) }
             monitors = session.monitor(viewModelScope) { error -> ended(session, error) }
             LogEvent.loginAccepted.record()
@@ -729,7 +1100,9 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         adminExpiry = null
         cancelComparison()
         closingExchange = null
-        checkingSwitch = null
+        joining?.let(::forgetAttempt)
+        selectedRoom = null
+        completedJoin = null
         account?.let { calls.endSession(it.api) }
         calls.audio.stopTest()
         account?.retire(keep)
@@ -738,11 +1111,15 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         clearRecovery()
         enrollment?.close()
         enrollment = null
+        audioPageEntry = null
+        setupUi.clear()
         current.images?.close()
         mutable.update {
-            MainState(busy = it.busy, clock = it.clock, dynamicColor = it.dynamicColor, site = it.site,
-                accounts = it.accounts, selected = it.selected, attempt = it.attempt, connected = it.connected,
-                accountsUnavailable = it.accountsUnavailable, promoted = it.promoted,
+            MainState(busy = it.busy, clock = it.clock, dynamicColor = it.dynamicColor, themeMode = it.themeMode, site = it.site,
+                sites = it.sites, lastLogin = it.lastLogin, choosingSite = it.lastLogin == null,
+                autoSignIn = it.lastLogin?.autoSignIn ?: false,
+                accounts = it.accounts, selected = it.selected, attempt = it.attempt, pickup = it.pickup,
+                connected = it.connected, accountsUnavailable = it.accountsUnavailable, promoted = it.promoted,
                 sessionId = it.sessionId + 1)
         }
         return previous
@@ -818,7 +1195,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
     private suspend fun checkedSlot(expected: Recovery): IdentitySlot {
         verify(current.site == expected.site && current.selected == expected.ref.account, "IDENTITY_CHANGED")
         val slot = vault.accountIndex(expected.site).activeForRecovery(expected.ref)
-        verify(slot == current.choice?.active, "IDENTITY_CHANGED")
+        verify(current.choice?.active?.sameIdentity(slot) == true, "IDENTITY_CHANGED")
         verify(!app.pins.history(expected.site, slot.account).denies(slot.device), "IDENTITY_BLACKLISTED")
         return slot
     }
@@ -847,20 +1224,28 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
     }
 
     private fun clearLaunch(site: Site) {
-        app.taskCleanup.launch { runCatching { vault.set("launch/${site.key}", null) } }
+        app.taskCleanup.launch {
+            runCatching {
+                vault.disableLaunch(site)
+                val saved = vault.lastLogin(app.pins, ::isValidStoredAvatar)
+                mutable.update { it.copy(lastLogin = saved, autoSignIn = saved?.autoSignIn ?: false) }
+            }
+        }
     }
     fun logout() {
         if (account == null || current.busy == Operation.SigningOut) return
+        launchGate.disarm()
         val old = command
         val exit = calls.exiting(old?.takeIf { current.busy?.joining == true })
         command = null
         old?.cancel()
         val retiring = reset(false) ?: return
+        mutable.update { it.copy(connected = false) }
         perform(Operation.SigningOut) {
             val failure = withContext(NonCancellable) {
                 // Neither a failed preference write nor a slow room release should skip sign-out.
                 val cleared = async {
-                    runCatching { vault.set("launch/${retiring.site.key}", null) }.isSuccess
+                    runCatching { vault.disableLaunch(retiring.site) }.isSuccess
                 }
                 val confirmed = try {
                     exit.awaitRelease()
@@ -868,9 +1253,11 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                     true
                 } catch (_: Exception) { false }
                 finally { retiring.close() }
+                val launchCleared = cleared.await()
+                runCatching { refreshSavedOverview() }
                 when {
                     !confirmed -> "LOGOUT_UNCONFIRMED"
-                    !cleared.await() -> "LAUNCH_CLEAR_FAILED"
+                    !launchCleared -> "LAUNCH_CLEAR_FAILED"
                     else -> null
                 }
             }
@@ -907,11 +1294,25 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             val saved = s.api.updateName(s.local.account, name)
             ensure(s)
             s.apply(saved)
+            runCatching {
+                val index = vault.updateSavedProfile(s.api.site, s.local.ref, saved.name, saved.avatarRevision, null)
+                if (account === s) {
+                    publishAccounts(s.api.site, index)
+                    refreshSavedOverview()
+                }
+            }
         }, avatar = { png ->
             ensure(s)
             val saved = s.api.updateAvatar(s.local.account, png)
             ensure(s)
             s.apply(saved)
+            runCatching {
+                val index = vault.updateSavedProfile(s.api.site, s.local.ref, saved.name, saved.avatarRevision, png)
+                if (account === s) {
+                    publishAccounts(s.api.site, index)
+                    refreshSavedOverview()
+                }
+            }
         }) { next ->
             ensure(s)
             mutable.update { it.copy(profileDraft = next) }
@@ -929,6 +1330,27 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         ensure(s)
         done(Success.Updated)
     }
+    fun loadTrustUsage(show: (TrustUsage) -> Unit) = perform(Operation.Loading) {
+        val s = active()
+        val usage = s.trustUsage()
+        ensure(s)
+        show(usage)
+    }
+
+    fun previewForget(version: Long, selected: List<SeenDevice>, show: (ForgetPreview) -> Unit) = perform(Operation.Loading) {
+        val s = active()
+        val preview = s.previewForget(version, selected)
+        ensure(s)
+        show(preview)
+    }
+
+    fun forgetSeen(confirmed: ForgetPreview) = perform(Operation.Saving) {
+        val s = active()
+        s.forgetSeen(confirmed)
+        ensure(s)
+        done(Success.Forgotten)
+    }
+
     fun loadDevices() = perform(Operation.Loading) { devices(active()) }
     // A local reminder isn't an authorization record. Its absence or read
     // failure must never suppress a verified server list or a revocation.
@@ -989,13 +1411,46 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
     }
     fun dismissAttempt(site: Site, expected: PairingAttempt, saved: IdentitySlot?) = perform(Operation.Saving) {
         verify(!current.accountsUnavailable && current.site == site && account == null && exchange == null &&
-            current.attempt == expected && expected.savedIn(current.accounts) == saved, "IDENTITY_CHANGED")
+            current.pickup == null && current.attempt == expected &&
+            expected.savedIn(current.accounts)?.let { s -> saved != null && s.sameIdentity(saved) } ?: (saved == null), "IDENTITY_CHANGED")
         withContext(NonCancellable) {
             val index = vault.dismissPairing(site, expected, saved)
             if (current.site == site && account == null && current.attempt == expected) {
                 publishAccounts(site, index)
+                refreshSavedOverview()
             }
         }
+    }
+    fun collectPickup(expected: PairingPickupSummary) = perform(Operation.Confirming) {
+        launchGate.disarm()
+        requireClock()
+        val api = unsigned()
+        verify(account == null && exchange == null && enrollment == null &&
+            current.pickup == expected && current.attempt == PairingAttempt(expected.account, expected.device),
+            "IDENTITY_CHANGED")
+        requireClock()
+        val child = vault.unlockPickup(api.core, expected, auth).use { ticket ->
+            requireClock()
+            ticket.collect(unsigned(), api.core)
+        }
+        child.use { device ->
+            verify(review(device)?.let { old -> expected.replacing != null && old.sameIdentity(expected.replacing) }
+                ?: (expected.replacing == null), "REPLACEMENT_REQUIRED")
+            vault.withGrant(auth) { grant ->
+                verify(current.site == api.site && account == null && current.pickup == expected, "IDENTITY_CHANGED")
+                vault.stageFromPickup(api.site, device, grant, expected)
+            }
+            accounts(api.site)
+            refreshSavedOverview()
+            done(Success.Paired)
+        }
+    }
+    fun discardPickup(expected: PairingPickupSummary) = perform(Operation.Clearing) {
+        val site = current.site ?: invalid("IDENTITY_REQUIRED")
+        verify(account == null && exchange == null && current.pickup == expected, "IDENTITY_CHANGED")
+        val index = vault.discardPickup(site, expected, auth)
+        publishAccounts(site, index)
+        refreshSavedOverview()
     }
     fun loadAdmin() {
         if (current.intent != null) return
@@ -1021,11 +1476,11 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         val s = active()
         val service = s.administration ?: invalid("DENIED")
         verify(current.intent == null && current.comparison == null, "INTENT_EXPIRED")
-        verify(current.currentTarget(action, calls.state.value), "CONFLICT")
+        verify(current.currentTarget(action, calls.state.value, elapsed()), "CONFLICT")
         try {
             val prepared = service.prepare(action)
             ensure(s)
-            verify(current.currentTarget(action, calls.state.value), "CONFLICT")
+            verify(current.currentTarget(action, calls.state.value, elapsed()), "CONFLICT")
             mutable.update { it.copy(intent = prepared) }
             adminExpiry = viewModelScope.launch {
                 delay((prepared.deadline - elapsed()).coerceAtLeast(0))
@@ -1051,7 +1506,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         val service = s.administration ?: invalid("DENIED")
         try {
             val action = intent.action
-            verify(current.currentTarget(action, calls.state.value), "CONFLICT")
+            verify(current.currentTarget(action, calls.state.value, elapsed()), "CONFLICT")
             awaitingAdminReply = s
             val response = try { service.confirm(intent) }
             finally { if (awaitingAdminReply === s) awaitingAdminReply = null }
@@ -1093,150 +1548,223 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         done(Success.Submitted)
     }
 
-    fun enter(room: LobbyRoom, password: String) {
-        if (!current.canJoin) return
+    fun refreshRooms() {
+        if (current.blocking || account == null) return
+        perform(Operation.RefreshingRooms) { active().refreshLobby() }
+    }
+
+    fun roomSelection(session: Long, id: String?) {
+        if (current.sessionId != session) return
+        selectedRoom = id
+        joining?.takeIf { it.target.id != id }?.let { abort(it) }
+    }
+
+    private fun forgetAttempt(plan: RoomAttempt) {
+        calls.forget(plan.microphone)
+        plan.close()
+        if (joining !== plan) return
+        joinExpiry?.cancel()
+        joinExpiry = null
+        joining = null
+        mutable.update { it.copy(switching = null) }
+    }
+
+    private fun abort(plan: RoomAttempt, reason: String? = null) {
+        if (joining !== plan || current.cancellingJoin) return
+        if (current.busy?.joining == true) cancelOperation(current.ticket) else forgetAttempt(plan)
+        if (reason != null) report(reason)
+    }
+
+    fun enter(session: Long, expected: Admission?, room: LobbyRoom, password: String) {
+        if (!current.canJoin || current.sessionId != session || selectedRoom != room.id || joining != null) return
         val source = calls.admission
+        if (source != expected) return
         perform(if (source == null) Operation.Joining else Operation.CheckingRoom, room) {
             val s = active()
-            if (source == null) {
-                verify(room.canRequestPlace, "ROOM_FULL")
-                room.reservationIn(s.snapshot().lobby)
-                val checked = s.api.preflight(room.id, password)
+            if (source != null) verify(calls.state.value.canSwitchRooms, "FINISH_REQUEST_FIRST")
+            val plan = RoomAttempt(s.api, room, source, password, elapsed, lobby = {
                 ensure(s)
-                join(s, room, checked)
-            } else {
-                val next = RoomSwitch(source, room, password)
-                verify(calls.state.value.canSwitchRooms, "FINISH_REQUEST_FIRST")
-                checkSwitch(s, next) ?: return@perform
-                mutable.update { it.copy(switching = next) }
+                verify(selectedRoom == room.id, "GROUP_STATE_CHANGED")
+                s.snapshot().lobby
+            }, current = { calls.admission })
+            joining = plan
+            calls.expect(plan.microphone)
+            joinExpiry = viewModelScope.launch {
+                delay(plan.expires - elapsed())
+                abort(plan, "CONFIRMATION_EXPIRED")
+            }
+            if (source == null) submit(s, plan, null)
+            else try {
+                val preview = plan.inspect()
+                verify(preview.stillInSource(calls.state.value), "GROUP_STATE_CHANGED")
+                mutable.update { it.copy(switching = preview) }
+            } catch (e: Throwable) {
+                forgetAttempt(plan)
+                throw e
             }
         }
     }
 
-    private suspend fun checkSwitch(s: ActiveAccount, next: RoomSwitch): Preflight? {
-        if (!next.stillInSource(calls.state.value)) return null
-        next.validate(calls.admission, s.snapshot().lobby)
-        checkingSwitch = next
-        try {
-            val checked = s.api.preflight(next.target.id, next.password)
-            ensure(s)
-            if (!next.stillInSource(calls.state.value)) return null
-            next.validate(calls.admission, s.snapshot().lobby)
-            return checked
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            if (!next.stillInSource(calls.state.value)) return null
-            throw e
-        } finally {
-            // A deliberate switch now owns the old room's withdrawal. Its
-            // Leaving event must not cancel the new reservation.
-            if (checkingSwitch === next) checkingSwitch = null
+    fun cancelSwitch(next: RoomSwitch) {
+        if (current.switching === next) joining?.let { abort(it) }
+    }
+
+    fun confirmSwitch(next: RoomSwitch) {
+        val plan = joining ?: return
+        if (current.switching !== next || plan.preview !== next || !current.idle) return
+        perform(Operation.Switching, next.target) {
+            mutable.update { it.copy(switching = null) }
+            submit(account ?: invalid("SESSION_ENDED"), plan, next)
         }
     }
-    fun cancelSwitch() { mutable.update { it.copy(switching = null) } }
-    fun confirmSwitch(next: RoomSwitch) = perform(Operation.Switching, next.target) {
-        verify(current.switching === next, "GROUP_STATE_CHANGED")
-        cancelSwitch()
-        val s = active()
-        val checked = checkSwitch(s, next) ?: return@perform
-        // Withdrawal publishes its own failure, even if this waiter is cancelled.
-        // Never reserve a second room without a confirmed release of the first.
-        if (!calls.leaveAndWait(next.source)) return@perform
-        currentCoroutineContext().ensureActive()
-        ensure(s)
-        verify(!current.maintenance.active, "MAINTENANCE")
-        join(s, next.target, checked)
+
+    private suspend fun submit(s: ActiveAccount, plan: RoomAttempt, preview: RoomSwitch?) {
+        try {
+            val place = plan.enter(preview, release = { source ->
+                ensure(s)
+                verify(preview?.stillInSource(calls.state.value) == true, "GROUP_STATE_CHANGED")
+                calls.leaveAndWait(source)
+            }) { checked, destination ->
+                calls.join(s.api, s.local, checked, destination, plan.microphone) {
+                    ensure(s)
+                    s.trust()
+                }
+            } ?: return
+            completedJoin = place.entry
+            calls.setRoomInfo(s.snapshot().lobby.rooms, current.maintenance.active)
+            mutable.update { it.copy(openedEntry = place.entry) }
+        } catch (e: Exception) {
+            if (!plan.released || account !== s) throw e
+            // Even a cancellation during teardown cannot restore the previous call.
+            val failure = if (e is CancellationException) current.failure ?: ClientFailure("JOIN_CANCELLED")
+                else e.clientFailure()
+            mutable.update { it.copy(failure = failure.copy(leftRoom = preview?.source?.room)) }
+            if (failure.code in setOf("AUTHORIZATION_STALE", "SESSION_ENDED")) throw e
+        } finally {
+            forgetAttempt(plan)
+        }
     }
-    private suspend fun join(s: ActiveAccount, room: LobbyRoom, checked: Preflight) {
-        val place = calls.join(s.api, s.local, checked, destination = {
-            ensure(s)
-            room.reservationIn(s.snapshot().lobby)
-        }) {
-            ensure(s)
-            verify(!current.maintenance.active, "MAINTENANCE")
-            s.trust()
-        } ?: return
-        completedJoin = place.entry
-        calls.setRoomInfo(s.snapshot().lobby.rooms, current.maintenance.active)
-        mutable.update { it.copy(openedEntry = place.entry) }
-    }
+
     fun showCall(actionId: String?) {
         if (account == null) return
         val entry = calls.entryForAction(actionId) ?: return
         // A verified return to the original call abandons a preview or a
         // pending recheck. An obsolete notification must not affect a join.
-        if (checkingSwitch?.source?.entry == entry) cancelOperation(current.ticket)
+        joining?.takeIf { it.preview?.source?.entry == entry && !it.releasing }?.let { abort(it) }
         mutable.update { it.copy(openedEntry = entry, switching = null) }
     }
     fun entryShown() { mutable.update { it.copy(openedEntry = null) } }
-    fun leave() {
-        if (current.busy?.joining == true) cancelOperation(current.ticket)
-        cancelSwitch()
-        calls.leave()
+    fun leave(entry: String, confirmed: Boolean) {
+        if (calls.admission?.entry != entry) return
+        // A tap on Cancel joining may race the ordered switch. It still
+        // cancels opening, but never leaves a formal call without confirmation.
+        if (!confirmed && calls.state.value.admitted) return calls.mute(entry)
+        joining?.let { abort(it) }
+        calls.leaveEntry(entry)
     }
 
     private var exchange: DevicePairing? = null
     private var handshake: Job? = null
     private var expiry: Job? = null
 
-    fun openFriend(target: PeerTarget, room: RoomVerification? = null, decline: Boolean = false) =
-        perform(if (decline) Operation.Saving else Operation.Preparing) { openVerification(target, room, decline) }
-
-    private suspend fun openVerification(target: PeerTarget, room: RoomVerification?, decline: Boolean) {
-        awaitExchangeClose()
-        val s = active()
-        verify(exchange == null, "VERIFICATION_BUSY")
-        dismissInvitation()
-        val request = VerificationRequest.bind(target, room, calls.group?.targets.orEmpty())
-        fun checkRequest() {
-            ensure(s)
-            verify(exchange == null, "VERIFICATION_BUSY")
-            request.requireCurrent(calls.group?.targets.orEmpty())
+    private fun checkRoomVerification(call: CallState) {
+        current.roomReview?.let { review ->
+            if (review !in current.roomChoices(call)) mutable.update { it.copy(roomReview = null) }
         }
-        if (target.invitation != null) {
-            val fresh = s.freshInvitations()
-            checkRequest()
-            val exact = fresh.singleOrNull { request.accepting(it) == request } ?: invalid("VERIFICATION_ENDED")
-            if (decline) {
-                DevicePairing.decline(s.api, exact)
-                ensure(s)
-                s.removeInvitation(exact.id)
-                return
-            }
-        } else verify(!decline, "VERIFICATION_ENDED")
-        val pairing = try { DevicePairing.friend(s.api, s.local, request.target, s.authority, elapsed) }
-        catch (e: ChirpException) {
-            if (e.code != "SAS_PEER_BUSY" || e.status != 409 || target.invitation != null) throw e
-            val matches = s.freshInvitations().filter { request.accepting(it) != null }
-            checkRequest()
-            mutable.update { it.copy(conflict = InvitationConflict(request, matches)) }
+        val pairing = exchange ?: return
+        val target = pairing.target ?: return
+        if (call.entryID != target.localEntry || calls.group == null) {
+            cancelComparison()
             return
         }
-        try {
-            currentCoroutineContext().ensureActive()
-            checkRequest()
-            target.invitation?.let { s.removeInvitation(it) }
-            start(pairing, if (request.room != null) ComparisonKind.Room else ComparisonKind.Friend, request.room)
-        } catch (e: Exception) {
-            closeExchange(pairing)
-            throw e
+        try { pairing.recheckFriend() }
+        catch (e: ChirpException) {
+            cancelComparison()
+            if (e.code == "TRUST_CHANGED") fail(e)
         }
     }
-    fun accept(invitation: Invitation, room: RoomVerification? = null) = openFriend(PeerTarget.from(invitation), room)
-    fun dismissInvitation() { mutable.update { it.copy(conflict = null) } }
-    fun decline(invitation: Invitation, room: RoomVerification? = null) =
-        openFriend(PeerTarget.from(invitation), room, decline = true)
-    fun friendCode(raw: String) {
-        val site = current.site ?: return
-        try { openFriend(PeerTarget.parse(site, raw.trim())) }
-        catch (_: Exception) { report("INVALID_FRIEND_CODE") }
+
+    fun reviewVerification(choice: VerificationChoice?) {
+        if (choice != null && (current.blocking || choice !in current.roomChoices(calls.state.value))) return
+        val id = choice?.invitation?.id
+        mutable.update { it.copy(roomReview = choice,
+            reviewedInvitations = if (id == null) it.reviewedInvitations else it.reviewedInvitations + id) }
     }
+
+    fun startVerification(shown: VerificationChoice, decline: Boolean = false) = perform(Operation.Preparing) {
+        awaitExchangeClose()
+        val session = active()
+        val group = calls.group ?: invalid("VERIFICATION_ENDED")
+        verify(exchange == null && current.roomReview == shown && shown in current.roomChoices(calls.state.value),
+            "VERIFICATION_ENDED")
+        mutable.update { it.copy(roomReview = null) }
+        val invitation = shown.invitation
+        if (decline) {
+            DevicePairing.decline(session, group, shown.target, invitation ?: invalid("VERIFICATION_ENDED"))
+            return@perform
+        }
+        val opened = try {
+            if (invitation != null) DevicePairing.joinFriend(session, group, shown.target, invitation, elapsed)
+            else DevicePairing.openFriend(session, group, shown.target, elapsed)
+        } catch (e: CrossedInvitation) {
+            val reverse = current.roomChoices(calls.state.value).singleOrNull {
+                it.target == shown.target && it.invitation == e.offer
+            } ?: invalid("VERIFICATION_ENDED")
+            // A crossed open is never consent to join.
+            mutable.update { it.copy(roomReview = reverse, reviewedInvitations = it.reviewedInvitations + e.offer.id) }
+            return@perform
+        }
+        if (account !== session || calls.group !== group || exchange != null) {
+            closeExchange(opened)
+            invalid("VERIFICATION_ENDED")
+        }
+        start(opened, ComparisonKind.Friend, shown)
+    }
+
+    fun editComparison(shown: Comparison, note: String = shown.note, minimized: Boolean = shown.minimized) {
+        if (shown.room == null || current.comparison != shown || note.length > NOTE_DRAFT_LIMIT) return
+        mutable.update { it.copy(comparison = shown.copy(note = note, minimized = minimized)) }
+    }
+
+    fun mismatch(shown: Comparison) {
+        val p = exchange ?: return
+        if (shown.room == null || current.comparison != shown || shown.step != ComparisonStep.Compare ||
+            p.target != shown.room.target || !p.rejectFriend(shown.id, shown.code ?: return)) return
+        cancelComparison()
+        report("SAS_MISMATCH")
+    }
+
+    // Waiting for a peer's tag must not own the global command slot or block
+    // chat, mute or hangup. The same exchange remains reserved until cleanup.
+    fun confirmFriend(shown: Comparison) {
+        val p = exchange ?: return
+        val target = shown.room?.target ?: return
+        val code = shown.code ?: return
+        if (current.comparison != shown || shown.step != ComparisonStep.Compare || p.target != target ||
+            p.peer != target.peer || p.session != shown.id || !Friend.validLabel(shown.note.trim()) ||
+            calls.group?.verificationState(target) != VerificationState.Ready || elapsed() >= p.deadline) return
+        val watch = handshake
+        mutable.update { it.copy(comparison = shown.copy(step = ComparisonStep.Confirming)) }
+        handshake = viewModelScope.launch {
+            try {
+                watch?.cancelAndJoin()
+                p.confirmFriend(code, shown.note) {
+                    verify(exchange === p && account?.verificationLogin === target.login && calls.group != null,
+                        "VERIFICATION_ENDED")
+                }
+                if (exchange === p) done(Success.VerifiedLocally)
+            } catch (e: Exception) {
+                if (isActive && exchange === p) fail(e)
+            } finally { if (exchange === p) stopComparison() }
+        }
+    }
+
     fun requestDevice() = perform(Operation.Preparing) {
-        verify(exchange == null && enrollment == null && current.attempt == null, "PENDING_PAIRING")
+        verify(exchange == null && enrollment == null && current.attempt == null && current.pickup == null, "PENDING_PAIRING")
         requireClock()
         val api = unsigned()
         requireClock()
-        val candidate = try { DevicePairing.request(api, elapsed) }
+        val candidate = try { DevicePairing.request(api, elapsed) { vault.checkIssuer(api.site, it) } }
         catch (e: Throwable) {
             // An anonymous open may have reached the relay without returning its
             // ID. Only this pre-login connection can own that reservation.
@@ -1252,45 +1780,41 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         verify(exchange == null, "VERIFICATION_BUSY")
         start(DevicePairing.authorize(s.api, s.local, raw.trim(), s.authority, elapsed), ComparisonKind.Authorize)
     }
-    private fun start(p: DevicePairing, kind: ComparisonKind, room: RoomVerification? = null) {
+    private fun start(p: DevicePairing, kind: ComparisonKind, room: VerificationChoice? = null) {
         exchange = p
-        mutable.update { it.copy(comparison = Comparison(p.session, kind, p.deadline, p.target, room, p.qr)) }
+        val note = room?.let { choice ->
+            val target = choice.target
+            val signed = checkNotNull(current.signed)
+            signed.verificationLabel(target.peer).ifEmpty {
+                signed.lobby.rooms.singleOrNull { it.id == target.room }?.members?.singleOrNull {
+                    it.entry == target.peerEntry && it.account == target.peer.account
+                }?.name ?: choice.author.nickname
+            }
+        }
+        mutable.update { it.copy(comparison = Comparison(p.session, kind, p.deadline, p.qr, room = room, note = note.orEmpty())) }
         expiry = viewModelScope.launch {
             delay((p.deadline - elapsed()).coerceAtLeast(1))
             if (p === exchange) { cancelComparison(); report("VERIFICATION_ENDED") }
         }
         handshake = viewModelScope.launch {
             try {
-                checkTarget(room)
                 val digits = p.compare()
                 verify(p === exchange, "VERIFICATION_ENDED")
-                val boundRoom = room ?: if (kind == ComparisonKind.Friend)
-                    calls.group?.targets?.singleOrNull { it.peer == p.peer } else null
-                checkTarget(boundRoom)
                 val old = if (kind == ComparisonKind.Request) current.accounts.find { it.id == p.peer?.account }?.pending else null
                 if (old?.application?.registering == true) throw ApplicationReview(old)
                 mutable.update { it.copy(comparison = it.comparison?.copy(step = ComparisonStep.Compare, code = digits,
-                    peer = p.peer, room = boundRoom, replacing = old)) }
+                    peer = p.peer, replacing = old)) }
                 p.watch()
             } catch (e: Exception) {
                 if (isActive && p === exchange) { cancelComparison(); fail(e) }
             }
         }
     }
-    private fun checkTarget(target: RoomVerification?) {
-        if (target != null) verify(calls.group?.targets?.contains(target) == true, "GROUP_STATE_CHANGED")
-    }
-    fun editComparisonLabel(id: String, label: String) {
-        val shown = current.comparison ?: return
-        if (shown.id == id && shown.step == ComparisonStep.Compare && label.length <= NOTE_DRAFT_LIMIT) {
-            mutable.update { it.copy(comparison = shown.copy(labelDraft = label)) }
-        }
-    }
     fun cancelComparison(id: String) {
         if (current.comparison?.id == id && exchange?.session == id) cancelComparison()
     }
     private fun cancelComparison() {
-        if (current.comparison?.step == ComparisonStep.Confirming) command?.cancel()
+        if (exchange?.target == null && current.comparison?.step == ComparisonStep.Confirming) command?.cancel()
         stopComparison()
     }
     private fun stopComparison() {
@@ -1320,28 +1844,21 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         if (!released && account == null) tunnel?.let(::detach)
     }
 
-    fun confirmComparison(shown: Comparison, label: String) = perform(Operation.Confirming) {
+    fun confirmComparison(shown: Comparison) = perform(Operation.Confirming) {
         val p = exchange ?: invalid("VERIFICATION_ENDED")
+        verify(p.target == null && shown.kind != ComparisonKind.Friend, "VERIFICATION_ENDED")
         verify(current.comparison == shown && shown.id == p.session && shown.step == ComparisonStep.Compare, "VERIFICATION_ENDED")
         val digits = shown.code ?: invalid()
-        val bound = shown.room ?: if (shown.kind == ComparisonKind.Friend)
-            calls.group?.targets?.singleOrNull { it.peer == shown.peer } else null
-        val nickname = label.trim()
-        if (shown.kind in setOf(ComparisonKind.Friend, ComparisonKind.Room)) verify(Friend.validLabel(nickname), "INVALID_LABEL")
-        // Only personal device pairing uses a network time sample. Every SAS flow
-        // still checks the live session, elapsed deadline and any bound room.
         fun checkPairingClock() { if (shown.kind.needsNetworkClock) requireClock() }
         checkPairingClock()
-        checkTarget(bound)
         val site = current.site ?: invalid()
         val api = tunnel ?: invalid("TUNNEL_CLOSED")
         val s = account
-        mutable.update { it.copy(comparison = shown.copy(step = ComparisonStep.Confirming, room = bound)) }
+        mutable.update { it.copy(comparison = shown.copy(step = ComparisonStep.Confirming)) }
         fun sameSession() = account === s && tunnel === api && current.site == site
         fun currentExchange() {
             verify(exchange === p && sameSession() && elapsed() < p.deadline, "VERIFICATION_ENDED")
             if (s != null) ensure(s)
-            checkTarget(bound)
         }
         // Cancellation can race with an AtomicFile rename. Publish a committed
         // reminder or saved child even if the comparison closed during disk I/O,
@@ -1378,10 +1895,6 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             val result = p.confirm(digits,
                 beforeTag = {
                     currentExchange()
-                    if (bound != null) {
-                        verify(bound.peer == p.peer, "IDENTITY_CHANGED")
-                        (calls.group ?: invalid("GROUP_STATE_CHANGED")).requireSave(bound, p.session)
-                    }
                     checkPairingClock()
                     currentExchange()
                 },
@@ -1397,17 +1910,21 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                         mutable.update { it.copy(issued = updated, issuedUnavailable = false, devices = null) }
                     }
                 },
-                checkIssuer = { currentExchange(); requireClock() })
+                checkIssuer = { currentExchange(); requireClock() },
+                deferPickup = if (shown.kind == ComparisonKind.Request) ({ ticket ->
+                    val authorized = checkNotNull(grant)
+                    if (!authorized.stored) {
+                        val saved = vault.savePickup(site, ticket, authorized, shown.replacing)
+                        val index = vault.accountIndex(site)
+                        if (sameSession()) {
+                            publishAccounts(site, index, resetForm = true)
+                            mutable.update { it.copy(pickup = saved) }
+                            refreshSavedOverview()
+                        }
+                    }
+                }) else null)
             when (result) {
-                is SasResult.Trusted -> {
-                    currentExchange()
-                    verify(result.peer == shown.peer, "IDENTITY_CHANGED")
-                    checkNotNull(s).save(result.peer, nickname, ::currentExchange)
-                    currentExchange()
-                    if (bound != null) (calls.group ?: invalid("GROUP_STATE_CHANGED")).saved(bound, p.session)
-                    LogEvent.addFriend.record()
-                    done(Success.FriendSaved)
-                }
+                is SasResult.Trusted -> invalid("VERIFICATION_ENDED")
                 SasResult.Issued -> {
                     currentExchange()
                     stopComparison()
@@ -1416,11 +1933,15 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                 }
                 is SasResult.Paired -> result.child.use { child ->
                     currentExchange()
-                    verify(review(child) == shown.replacing && child.account == shown.peer?.account, "IDENTITY_CHANGED")
+                    val old = review(child)
+                    val sameOld = (old == null && shown.replacing == null) ||
+                        (old != null && shown.replacing != null && old.sameIdentity(shown.replacing))
+                    verify(sameOld && child.account == shown.peer?.account, "IDENTITY_CHANGED")
                     persist({
                         vault.stage(site, child, checkNotNull(grant), shown.replacing)
                         vault.accountIndex(site)
                     }) { index -> publishAccounts(site, index, resetForm = true) }
+                    refreshSavedOverview()
                     done(Success.Paired)
                 }
             }

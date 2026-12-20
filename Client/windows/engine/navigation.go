@@ -211,8 +211,7 @@ func (e *application) callCommand(ctx context.Context, op string, a arguments) (
 		name, err := files.save(ctx, a.ID, a.Path)
 		return obj{"name": name}, err
 	case "delivery":
-		_, err := files.catalog(ctx, a.ID)
-		if err != nil {
+		if err := files.refreshCatalog(ctx, a.ID); err != nil {
 			return nil, err
 		}
 		files.mu.Lock()

@@ -9,14 +9,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 internal enum class CallStage {
-    authorizationStarted, authorizationCancelled, authorizationRejected, admissionAccepted, groupStarted,
-    mediaConnectStarted, mediaConnected, keysInstalled, mediaLeaseGranted, activated, recoveryStarted,
-    verificationPending, decryptionRecovery, firstRemoteDecryption, microphoneRequested, microphoneChanged,
+    admissionAccepted, groupStarted, mediaConnectStarted, mediaConnected, keysInstalled, activated,
+    decryptionRecovery, firstRemoteDecryption, microphoneRequested, microphoneChanged,
     listeningChanged, memberVolumeChanged, audioRouteChanged, audioInterrupted, audioResumed, leaving, cleanedUp, failed
 }
-internal enum class DiagnosticPhase { idle, authorizing, connecting, securing, verifying, active, recovering, leaving }
+internal enum class DiagnosticPhase { idle, connecting, securing, active, recovering, leaving }
 internal enum class DiagnosticRoute { unknown, speaker, earpiece, wired, bluetooth, streaming }
-internal enum class TrackEncryption { waiting, verified, missingKey, decryptionFailed, failed }
+internal enum class TrackEncryption { waiting, verified, decryptionFailed, failed }
 internal enum class TrackQuality { unknown, excellent, good, poor, lost }
 
 internal data class DiagnosticAudio(val muted: Boolean, val listening: Boolean, val preset: AudioPreset, val route: DiagnosticRoute)
@@ -31,6 +30,8 @@ internal sealed interface LogDetails {
     data object Version : LogDetails {
         override fun json(errorCode: String?) = buildJsonObject {
             put("platform", "android")
+            put("protocol", 6)
+            put("profile", APPLICATION_PROFILE)
             if (validDiagnosticVersion(BuildConfig.VERSION_NAME, BuildConfig.CLIENT_BUILD)) {
                 put("app_version", BuildConfig.VERSION_NAME)
                 put("app_build", BuildConfig.CLIENT_BUILD)

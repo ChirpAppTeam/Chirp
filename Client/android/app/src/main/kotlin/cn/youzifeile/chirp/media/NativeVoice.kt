@@ -8,16 +8,27 @@ import java.io.Closeable
 /** One strong reference to an admission. Only opaque WebRTC interface pointers cross this boundary. */
 internal class NativeVoice(core: NativeCore) : Closeable {
     private var pointer = core.voiceHandle()
+    private var sender: Frame? = null
+    private var warningUntil = 0L
     private external fun setIntent(voice: Long, mic: Boolean, listen: Boolean): Boolean
-    private external fun create(voice: Long, entry: ByteArray, round: ByteArray?): Long
+    private external fun setWarning(frame: Long, until: Long)
+    private external fun create(voice: Long, entry: ByteArray, round: ByteArray?, pending: Boolean): Long
+    private external fun captureReady(frame: Long)
     private external fun inspect(frame: Long, tx: Boolean, stats: LongArray)
     private external fun take(frame: Long, tx: Boolean, generation: Long, stats: LongArray)
     private external fun detach(frame: Long, tx: Boolean)
     private external fun release(voice: Long)
     private external fun drain(voice: Long, enable: Boolean): Long
 
-    @Synchronized fun intent(mic: Boolean, listen: Boolean) {
-        verify(pointer != 0L && setIntent(pointer, mic, listen), "AUDIO_ENCRYPTION_FAILED")
+    // The sender deadline only subtracts from the real intent. Reasserting intent
+    // invalidates Rust receipts already in flight, even on a same-round downgrade.
+    @Synchronized fun intent(mic: Boolean, listen: Boolean) = intent(mic, listen, warningUntil)
+    @Synchronized fun intent(mic: Boolean, listen: Boolean, until: Long) {
+        verify(pointer != 0L, "AUDIO_ENCRYPTION_FAILED")
+        if (until != 0L && until != warningUntil) sender?.warning(until)
+        verify(setIntent(pointer, mic, listen), "AUDIO_ENCRYPTION_FAILED")
+        if (until == 0L && warningUntil != 0L) sender?.warning(0)
+        warningUntil = until
     }
     @Synchronized fun switchDrops(enable: Boolean): Long = if (pointer == 0L) 0 else drain(pointer, enable)
 
@@ -29,6 +40,14 @@ internal class NativeVoice(core: NativeCore) : Closeable {
     data class Timing(val frames: Long, val totalNS: Long, val maximumNS: Long, val oversize: Long)
 
     inner class Frame internal constructor(private var handle: Long, private val tx: Boolean) : Closeable {
+        @Synchronized fun confirmCapture(): Boolean {
+            if (!tx || handle == 0L) return false
+            captureReady(handle)
+            return true
+        }
+        @Synchronized internal fun warning(until: Long) {
+            if (tx && handle != 0L) setWarning(handle, until)
+        }
         @Synchronized fun sample(): Sample? {
             if (handle == 0L) return null
             val stats = LongArray(5)
@@ -49,11 +68,15 @@ internal class NativeVoice(core: NativeCore) : Closeable {
     }
     // For Tx the capture round is immutable. Reinstall only after the capture boundary
     // and WebRTC encoder queue have both drained. Rx never receives a host-supplied round.
-    @Synchronized fun bind(entry: String, captureRound: String?, install: (Long) -> Unit): Frame {
+    @Synchronized fun bind(entry: String, captureRound: String?, pending: Boolean = false, install: (Long) -> Unit): Frame {
         verify(pointer != 0L, "AUDIO_ENCRYPTION_FAILED")
-        val handle = create(pointer, entry.unhex(), captureRound?.unhex())
+        val handle = create(pointer, entry.unhex(), captureRound?.unhex(), pending)
         verify(handle != 0L, "AUDIO_ENCRYPTION_FAILED")
         val frame = Frame(handle, captureRound != null)
+        if (captureRound != null) {
+            sender = frame
+            if (warningUntil != 0L) frame.warning(warningUntil)
+        }
         try { install(handle) } catch (e: Throwable) { frame.close(); throw e }
         return frame
     }

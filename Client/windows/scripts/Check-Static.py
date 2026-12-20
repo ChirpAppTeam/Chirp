@@ -63,7 +63,8 @@ def check_build():
             "identities.room-security-v1" in storage and 'vaultName = "identities.room-security-v1"' in vault and
             "filepath.Join(dir, vaultName)" in vault and "filepath.Join(e.dir, vaultName)" in read(ENGINE / "app.go"),
             "Trust data and preferences must use the isolated profile")
-    require("DesktopStorage.Root" in startup and "ProtocolClient(Storage, Storage," in startup and
+    require("DesktopStorage.Root" in startup and "ProtocolClient(Storage, OnNotification," in startup and
+            "openClientLog(*dir, time.Now)" in read(ENGINE / "main_windows.go") and
             'filepath.Base(dir) == "RoomSecurityV1"' in read(ENGINE / "main_windows.go") and
             'FindOrRegisterForKey("Chirp.RoomSecurityV1")' in read(APP / "App.xaml.cs") and
             "Login-RoomSecurityV1-" in read(APP / "WindowsHelloLoginKey.cs") and
@@ -401,7 +402,9 @@ def check_native():
     for op, code in operations:
         name = aliases.get(op, re.sub(r"([A-Z])", r"_\1", op).upper())
         require(codes.get(int(code)) == name, f"Operation {op}={code} disagrees with the ABI")
-    for code, name in enumerate(("trustSet", "trustReady", "trustCheck", "trustView"), 70):
+    require("chirp_voice_valid_source" in expected and "#define CHIRP_FRAME_ABI 2" in header, "Rx source ABI")
+    for code, name in enumerate(("trustSet", "trustReady", "trustCheck", "trustView",
+                                 "rotateChallenge", "rotateReport", "rotateActivate"), 70):
         require((name, str(code)) in operations, f"Missing report operation {name}={code}")
     require(("roundStart", "63") in operations and "T = [kind, base, roster_revision]" in header and
             "core.run(roundStart, c.round, pack(roster), array(c.kind, base, revision))" in read(ENGINE / "round.go"),

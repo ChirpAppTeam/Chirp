@@ -142,8 +142,6 @@ internal fun SettingsDisclosure(
     @DrawableRes icon: Int,
     title: String,
     summary: String?,
-    summaryColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
-    logEvent: LogEvent = LogEvent.disclosure,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -153,10 +151,9 @@ internal fun SettingsDisclosure(
         summary,
         onClick = {
             expanded = !expanded
-            ClientLog.current?.screen(logEvent, expanded)
+            ClientLog.current?.screen(LogEvent.disclosure, expanded)
         },
         expanded = expanded,
-        supportingColor = summaryColor,
     )
     AnimatedVisibility(visible = expanded) {
         Column(
