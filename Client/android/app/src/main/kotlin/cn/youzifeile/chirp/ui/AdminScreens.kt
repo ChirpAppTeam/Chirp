@@ -2,6 +2,14 @@
 
 package cn.youzifeile.chirp.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -38,6 +46,8 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
         Scaffold(topBar = {
             ScreenBar(stringResource(R.string.administration), actions = {
                 TextButton(refresh.action, Modifier.heightIn(min = 48.dp), enabled = refresh.enabled) {
+                    Glyph(R.drawable.ic_refresh, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text(stringResource(R.string.refresh))
                 }
             })
@@ -67,22 +77,26 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                         if (state.idle) EmptyState(R.drawable.ic_notice, stringResource(R.string.refresh_required), stringResource(R.string.refresh_detail))
                         return@Column
                     }
-                    key(selected) {
+                    AnimatedContent(
+                        targetState = selected,
+                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                        label = "Admin tab",
+                    ) { activeAdminTab ->
                         // Keep partially scrolled rows and their touch targets below the fixed tabs.
                         LazyColumn(Modifier.fillMaxWidth().clipToBounds(), contentPadding = PaddingValues(18.dp, 10.dp, 18.dp, 32.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             val staleWindow = data.maintenance != state.maintenance
-                            if (state.adminNeedsRefresh || selected == AdminPage.Site && staleWindow) item("stale") {
+                            if (state.adminNeedsRefresh || activeAdminTab == AdminPage.Site && staleWindow) item("stale") {
                                 Banner(stringResource(R.string.refresh_required), stringResource(R.string.refresh_detail), warning = true) {
                                     TextButton(model::loadAdmin, Modifier.heightIn(min = 48.dp), enabled = !state.blocking) {
                                         Text(stringResource(R.string.refresh))
                                     }
                                 }
                             }
-                            if (state.maintenance.active && (selected != AdminPage.Site || staleWindow))
+                            if (state.maintenance.active && (activeAdminTab != AdminPage.Site || staleWindow))
                                 item("maintenance") { MaintenanceNotice(state.maintenance) }
-                            if (selected != AdminPage.Site) item("site-notices") { CertificateNotice(user) }
-                            when (selected) {
+                            if (activeAdminTab != AdminPage.Site) item("site-notices") { CertificateNotice(user) }
+                            when (activeAdminTab) {
                                 AdminPage.Requests -> {
                                     item("gate") {
                                         SettingsCard {
@@ -189,9 +203,17 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
 @Composable
 private fun RequestCard(row: Receipt, model: MainViewModel, enabled: Boolean) {
     SettingsCard {
-        Text(row.name, style = MaterialTheme.typography.titleLarge)
-        Text(if (row.kind == "recover") stringResource(R.string.recovery_request) else stringResource(R.string.registration_request),
-            color = MaterialTheme.colorScheme.primary)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(row.name, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            StatusPill(
+                if (row.kind == "recover") stringResource(R.string.recovery_request) else stringResource(R.string.registration_request),
+                if (row.kind == "recover") ChirpTone.Amber else ChirpTone.Blue,
+            )
+        }
         CopyValue(stringResource(R.string.account_id), row.account)
         CopyValue(stringResource(R.string.request_id), row.id)
         CopyValue(stringResource(R.string.device_fingerprint), row.fingerprint)
@@ -220,38 +242,40 @@ private fun AdminDevice(row: RegisteredDevice, state: MainState, model: MainView
     SettingsGroup {
         SettingRow(R.drawable.ic_account, row.name, listOfNotNull(owner, status, row.fingerprint.shortID()).joinToString(" · "),
             onClick = { expanded = !expanded }, expanded = expanded, avatar = { UserAvatar(state, row.account) })
-        if (expanded) Column(Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            SettingsDivider()
-            CopyValue(stringResource(R.string.account_id), row.account)
-            CopyValue(stringResource(R.string.device_id), row.id)
-            CopyValue(stringResource(R.string.device_fingerprint), row.fingerprint)
-            Actions {
-                OutlinedButton(
-                    { model.prepareAdmin(AdminAction.Member(row, MemberOp.Reset)) },
-                    Modifier.heightIn(min = 48.dp),
-                    enabled = state.canManage,
-                ) {
-                    Text(MemberOp.Reset.title())
-                }
-                if (!row.banned && !row.revoked) {
-                    TextButton(
-                        { model.prepareAdmin(AdminAction.Member(row, MemberOp.BanDevice)) },
+        AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Column(Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))
+                CopyValue(stringResource(R.string.account_id), row.account)
+                CopyValue(stringResource(R.string.device_id), row.id)
+                CopyValue(stringResource(R.string.device_fingerprint), row.fingerprint)
+                Actions {
+                    OutlinedButton(
+                        { model.prepareAdmin(AdminAction.Member(row, MemberOp.Reset)) },
                         Modifier.heightIn(min = 48.dp),
                         enabled = state.canManage,
-                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                     ) {
-                        Text(MemberOp.BanDevice.title())
+                        Text(MemberOp.Reset.title())
                     }
-                }
-                if (!row.banned) {
-                    TextButton(
-                        { model.prepareAdmin(AdminAction.Member(row, MemberOp.Ban)) },
-                        Modifier.heightIn(min = 48.dp),
-                        enabled = state.canManage,
-                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    ) {
-                        Text(MemberOp.Ban.title())
+                    if (!row.banned && !row.revoked) {
+                        TextButton(
+                            { model.prepareAdmin(AdminAction.Member(row, MemberOp.BanDevice)) },
+                            Modifier.heightIn(min = 48.dp),
+                            enabled = state.canManage,
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        ) {
+                            Text(MemberOp.BanDevice.title())
+                        }
+                    }
+                    if (!row.banned) {
+                        TextButton(
+                            { model.prepareAdmin(AdminAction.Member(row, MemberOp.Ban)) },
+                            Modifier.heightIn(min = 48.dp),
+                            enabled = state.canManage,
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        ) {
+                            Text(MemberOp.Ban.title())
+                        }
                     }
                 }
             }

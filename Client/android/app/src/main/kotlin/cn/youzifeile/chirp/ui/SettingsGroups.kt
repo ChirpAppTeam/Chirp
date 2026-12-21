@@ -4,6 +4,11 @@ import cn.youzifeile.chirp.data.ClientLog
 import cn.youzifeile.chirp.data.LogEvent
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -16,6 +21,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.semantics.heading
@@ -28,7 +34,7 @@ private const val SegmentBreakId = "chirp_settings_segment_break"
 private fun SettingsHeading(title: String?) {
     if (title != null) Text(
         title,
-        Modifier.padding(start = 14.dp, top = 10.dp, bottom = 2.dp).semantics { heading() },
+        Modifier.padding(start = 12.dp, top = 8.dp, bottom = 2.dp).semantics { heading() },
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
     )
@@ -39,6 +45,9 @@ internal fun SettingsCard(
     modifier: Modifier = Modifier,
     title: String? = null,
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+    border: BorderStroke? = if (containerColor == MaterialTheme.colorScheme.surfaceContainerLow) {
+        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .65f))
+    } else null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     SettingsHeading(title)
@@ -47,6 +56,7 @@ internal fun SettingsCard(
         shape = MaterialTheme.shapes.large,
         color = containerColor,
         contentColor = contentColorFor(containerColor),
+        border = border,
     ) {
         Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ProvideTextStyle(MaterialTheme.typography.bodyMedium) { content() }
@@ -58,9 +68,10 @@ internal fun SettingsCard(
 internal fun SettingsGroup(title: String? = null, content: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val containerColor = colors.surfaceContainerLow
+    val borderColor = colors.outlineVariant.copy(alpha = .58f)
     SettingsHeading(title)
     var segments by remember { mutableStateOf<List<IntRange>>(emptyList()) }
-    val outerShape = RoundedCornerShape(24.dp)
+    val outerShape = RoundedCornerShape(22.dp)
     CompositionLocalProvider(LocalContentColor provides colors.onSurface) {
         ProvideTextStyle(MaterialTheme.typography.bodyMedium) {
             Layout(
@@ -70,9 +81,11 @@ internal fun SettingsGroup(title: String? = null, content: @Composable () -> Uni
                     .clip(outerShape)
                     .drawBehind {
                         if (segments.isEmpty()) return@drawBehind
-                        val outerRadius = CornerRadius(24.dp.toPx())
+                        val outerRadius = CornerRadius(22.dp.toPx())
                         val innerRadius = CornerRadius(6.dp.toPx())
-                        val seamInset = 0.85.dp.toPx()
+                        val seamInset = 1.dp.toPx()
+                        val strokePx = 1.dp.toPx()
+                        val halfStroke = strokePx * .5f
                         val path = Path()
                         segments.forEachIndexed { index, range ->
                             val isFirst = index == 0
@@ -83,10 +96,10 @@ internal fun SettingsGroup(title: String? = null, content: @Composable () -> Uni
                             path.reset()
                             path.addRoundRect(
                                 RoundRect(
-                                    left = 0f,
-                                    top = top,
-                                    right = size.width,
-                                    bottom = bottom,
+                                    left = halfStroke,
+                                    top = top + halfStroke,
+                                    right = size.width - halfStroke,
+                                    bottom = bottom - halfStroke,
                                     topLeftCornerRadius = if (isFirst) outerRadius else innerRadius,
                                     topRightCornerRadius = if (isFirst) outerRadius else innerRadius,
                                     bottomRightCornerRadius = if (isLast) outerRadius else innerRadius,
@@ -94,6 +107,7 @@ internal fun SettingsGroup(title: String? = null, content: @Composable () -> Uni
                                 ),
                             )
                             drawPath(path, containerColor)
+                            drawPath(path, borderColor, style = Stroke(width = strokePx))
                         }
                     },
             ) { measurables, constraints ->
@@ -129,7 +143,7 @@ internal fun SettingsGroup(title: String? = null, content: @Composable () -> Uni
 
 @Composable
 internal fun SettingsDivider() {
-    Spacer(Modifier.layoutId(SegmentBreakId).fillMaxWidth().height(1.dp))
+    Spacer(Modifier.layoutId(SegmentBreakId).fillMaxWidth().height(2.dp))
 }
 
 @Composable
@@ -142,6 +156,7 @@ internal fun SettingsDisclosure(
     @DrawableRes icon: Int,
     title: String,
     summary: String?,
+    tone: ChirpTone = ChirpTone.Blue,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -154,8 +169,13 @@ internal fun SettingsDisclosure(
             ClientLog.current?.screen(LogEvent.disclosure, expanded)
         },
         expanded = expanded,
+        tone = tone,
     )
-    AnimatedVisibility(visible = expanded) {
+    AnimatedVisibility(
+        visible = expanded,
+        enter = expandVertically() + fadeIn(),
+        exit = shrinkVertically() + fadeOut(),
+    ) {
         Column(
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),

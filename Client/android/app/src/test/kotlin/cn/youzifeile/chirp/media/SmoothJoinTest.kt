@@ -15,20 +15,11 @@ class SmoothJoinTest {
     private val room = LobbyRoom("day", "晨光", "露台", true, false, emptyList(), 0, false)
     private val lobby = Lobby(Profile(alice.account, "Alice", 1, null), listOf(room), emptyList(), Maintenance.Off)
 
-    @Test fun directoryKeepsSiteOrderAndFoldsDisplayNamesButNeverIdentityText() {
-        val tea = room.copy(name = "Tea", description = "Reading", members = listOf(RoomPerson(hexId(2), alice.account, "Élodie")))
-        val book = room.copy(id = "novel", name = "Book café", description = "Reading",
-            members = listOf(RoomPerson(hexId(3), bob.account, "小雨")))
-        val space = room.copy(id = "space", name = "公开大厅", isDefault = true)
-        val rooms = listOf(tea, book, space)
-        fun search(q: String) = DirectorySearch(q).rooms(rooms, "Public lobby")
-        assertEquals(listOf(tea), search("  elodie　"))
-        assertEquals(listOf(book), search("小雨"))
-        assertEquals(listOf(book), search("CAFE\u0301"))
-        assertEquals(listOf(tea, book), search("readING"))
-        assertEquals(listOf(space), search("lobby"))
-        assertSame(rooms, search(" "))
-        assertTrue(search("\u0301").isEmpty())
+    @Test fun adminSearchFoldsDisplayNamesButNeverIdentityText() {
+        assertTrue(DirectorySearch("  elodie　").label("Élodie"))
+        assertTrue(DirectorySearch("CAFE\u0301").label("Book café"))
+        assertTrue(DirectorySearch("readING").label("Reading"))
+        assertFalse(DirectorySearch("\u0301").label("Tea"))
         assertFalse(DirectorySearch("a").identifier("á"))
         assertTrue(DirectorySearch("a").identifier("A"))
     }
@@ -222,20 +213,11 @@ class SmoothJoinTest {
         assertEquals(1, denied)
     }
 
-    @Test fun filtersCountReservationsKeepHeldSeatsAndMatchDuplicateNamesById() {
+    @Test fun aHeldPlaceOnlyAppliesToTheSameRoomEvenWithDuplicateNames() {
         val full = room.copy(id = "Day-1", waiting = 10)
         val held = full.copy(id = "Day-2", hasPlace = true)
-        val open = room.copy(id = "Day-3", passwordRequired = false)
-        val busy = open.copy(id = "Day-4", members = listOf(RoomPerson(hexId(8), bob.account, "Sky")))
-        val rooms = listOf(full, open, held, busy)
-        fun results(filter: RoomFilter, query: String = "") = DirectorySearch(query).rooms(rooms, "", filter)
-        assertEquals(rooms, results(RoomFilter.All, room.name))
-        assertEquals(listOf(full, held, busy), results(RoomFilter.Occupied))
-        assertEquals(listOf(open, held, busy), results(RoomFilter.Available))
-        assertEquals(listOf(open, busy), results(RoomFilter.Open))
-        assertEquals(listOf(held), results(RoomFilter.Available, "day-2"))
-        assertEquals(listOf(busy), results(RoomFilter.Occupied, "sky"))
-        assertTrue(results(RoomFilter.Open, "day-2").isEmpty())
+        assertFalse(full.canRequestPlace)
+        assertTrue(held.canRequestPlace)
         rejects("GROUP_STATE_CHANGED") { full.reservationIn(lobby.copy(rooms = listOf(held))) }
     }
 

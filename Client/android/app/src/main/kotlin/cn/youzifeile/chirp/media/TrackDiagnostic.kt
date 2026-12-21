@@ -41,10 +41,10 @@ internal fun memberAudioStatus(present: Boolean, tracks: List<TrackDiagnostic>):
 /** The first usable media path admits the call screen. A later short gap must not dismiss it. */
 internal data class EntryReadiness(
     val entered: Boolean, val permitted: Boolean, val connected: Boolean, val held: Boolean,
-    val listening: Boolean, val playable: Boolean,
+    val playable: Boolean,
 ) {
-    val awaitingAudio get() = !entered && permitted && connected && !held && listening && !playable
-    val ready get() = permitted && connected && (entered || !held && (!listening || playable))
+    val awaitingAudio get() = !entered && permitted && connected && !held && !playable
+    val ready get() = permitted && connected && (entered || !held && playable)
 }
 
 internal data class ReceptionSample(

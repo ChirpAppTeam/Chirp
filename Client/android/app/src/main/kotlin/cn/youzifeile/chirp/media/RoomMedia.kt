@@ -26,11 +26,14 @@ import io.livekit.android.room.track.Track
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import livekit.LivekitModels.Encryption
 import livekit.org.webrtc.AudioTrackSink
 import livekit.org.webrtc.FrameDecryptor
 import livekit.org.webrtc.FrameEncryptor
 import livekit.org.webrtc.RtpSender
+import livekit.org.webrtc.audio.ChirpAudioDeviceRoutes
 import livekit.org.webrtc.audio.JavaAudioDeviceModule
 
 /** Only the original, still audible subscriber may turn a retry timeout into an interruption. */
@@ -46,7 +49,7 @@ internal suspend fun retryPlayout(restore: suspend () -> Unit, failed: () -> Uni
 internal class RoomMedia(
     private val context: Context, private val group: GroupSession, parent: CoroutineScope, private val audio: AudioControl,
     private val audioMonitor: RoomAudioMonitor, private val warning: WarningGate, private val fault: (String) -> Unit,
-    private val captureAllowed: () -> Boolean,
+    captureAllowed: (() -> Boolean)?,
     private val microphoneChanged: (Boolean, String?) -> Unit, private val speakers: (Set<String>) -> Unit,
     private val audioReady: () -> Unit, private val diagnostics: (ReceptionSample, Long) -> Unit,
     playbackObserver: ((silent: Boolean) -> Unit)? = null,
@@ -54,6 +57,10 @@ internal class RoomMedia(
     private val deviceSafe: () -> Boolean = { false },
 ) : ChirpTransport {
     private val place = group.place
+    // A null policy is a permanently receive-only endpoint. A temporary mute
+    // on a normal call keeps its external capture processor and all its gates.
+    private val receiveOnly = captureAllowed == null
+    private val captureAllowed = captureAllowed ?: { false }
     private val gate = MediaGate()
     private val capture = CaptureHandoff()
     private val denoiser = RNNoiseProcessor(gate, audio.settings)
@@ -115,10 +122,11 @@ internal class RoomMedia(
     @Volatile private var retired = false
     @Volatile private var transportClosed = false
     private val request = MicrophoneRequest()
-    private var listening = true
+    private var output = RoomOutput.forDevice(audio.state.value.actualOutput?.type)
+    private var switchingOutput = false
+    private var routing = false
     private var held = false
     private var volumes: Map<String, Float> = emptyMap()
-    private var playbackVolume: Int = DEFAULT_AUDIO_VOLUME
     private class ReceptionWindow(val round: String, val since: Long = SystemClock.elapsedRealtime()) {
         var outputRetry: Job? = null
     }
@@ -163,8 +171,10 @@ internal class RoomMedia(
                         audioHandler = NoAudioHandler(),
                         disableAudioPrewarming = true,
                         disableCommunicationModeWorkaround = true,
-                        audioProcessorOptions = AudioProcessorOptions(capturePostProcessor = denoiser),
+                        audioProcessorOptions = if (receiveOnly) AudioProcessorOptions(isolatedPlayback = true)
+                            else AudioProcessorOptions(capturePostProcessor = denoiser),
                         javaAudioDeviceModuleCustomizer = { builder ->
+                            builder.setAudioAttributes(output.attributes())
                             builder.setUseLowLatency(true)
                             builder.setUseHardwareNoiseSuppressor(false)
                             builder.setUseHardwareAcousticEchoCanceler(false)
@@ -243,7 +253,10 @@ internal class RoomMedia(
         guarded {
             if (retired) return@guarded
             playoutRunning = running
-            if (running) outputFailed = false
+            if (running) {
+                outputFailed = false
+                ChirpAudioDeviceRoutes.playoutTarget(module)?.let(audio::followSpeaker)
+            }
             if (connected) refreshTracks()
         }
     }
@@ -259,7 +272,7 @@ internal class RoomMedia(
         if (!connected || retired || playoutRunning && !outputFailed) return
         val needed = receivers.values.any { !it.publication.muted && it.publication.subscribed }
         if (!outputFailed && !needed) return
-        room.restartChirpPlayout()
+        room.restartChirpPlayout(output.attributes())
         while (!retired && !playoutRunning && receivers.values.any { !it.publication.muted && it.publication.subscribed }) delay(25)
         currentCoroutineContext().ensureActive()
         verify(!retired, "MEDIA_DISCONNECTED")
@@ -290,6 +303,7 @@ internal class RoomMedia(
 
     private fun bindSender(sender: RtpSender, identity: String, replacing: Boolean,
                            pending: MicrophoneRequest.Attempt? = null) = synchronized(txLock) {
+        if (receiveOnly) return@synchronized false
         // ADD_TRACK may be in flight. Finish the negotiation disabled instead
         // of abandoning the server's pending publication for this track ID.
         val attempt = publishing ?: return@synchronized false
@@ -361,6 +375,26 @@ internal class RoomMedia(
         }
         localAlias = alias
         connected = true
+        guarded {
+            // A Telecom route can also change without a tap (headset, system picker).
+            // Serialize restarts and keep the old output quiet during the handoff.
+            audio.state.map { RoomOutput.forDevice(it.actualOutput?.type) }.distinctUntilChanged().collect { next ->
+                if (next == output || retired) return@collect
+                switchingOutput = true
+                room.setSpeakerMute(true)
+                output = next
+                try {
+                    room.restartChirpPlayout(next.attributes())
+                } catch (e: Exception) {
+                    ensureActive()
+                    outputFailed = true
+                    audioMonitor.playoutFailed()
+                } finally {
+                    switchingOutput = false
+                    if (!retired) room.setSpeakerMute(held || routing || outputFailed)
+                }
+            }
+        }
         guarded { for (update in micUpdates) { rotationJob?.join(); applyMic() } }
         guarded {
             while (isActive) {
@@ -427,25 +461,24 @@ internal class RoomMedia(
         if (count > 0) log.record(LogEvent.voiceDecrypt, details = LogDetails.Voice(count, total, longest), expected = epoch)
     }
 
-    fun update(mic: Boolean, listen: Boolean, onHold: Boolean, systemMute: Boolean, volume: Map<String, Float>,
-               playback: Int = DEFAULT_AUDIO_VOLUME, keepTrack: Boolean = false) {
+    fun update(mic: Boolean, onHold: Boolean, systemMute: Boolean, volume: Map<String, Float>,
+               keepTrack: Boolean = false, routeChanging: Boolean = false) {
         if (retired || transportClosed) return
-        val outputChanged = listening != listen || held != onHold
-        listening = listen
+        val outputChanged = routing != routeChanging || held != onHold
+        routing = routeChanging
         held = onHold
         volumes = volume
-        playbackVolume = audioVolumePercent(playback)
         gate.systemMuted = systemMute
         val round = group.active
         val valid = available && group.permitted
         val previous = request.current
         val kept = keepPublication
         keepPublication = keepTrack && !onHold && !systemMute
-        request.update(mic && !onHold && !systemMute, round, valid)
+        request.update(!receiveOnly && mic && !onHold && !systemMute, round, valid)
         val changed = previous !== request.current
         if (changed && previous != null) stopRecording()
         gate.until = if (valid && !onHold) group.lease ?: 0 else 0
-        val listeningRound = round?.takeIf { valid && !group.awaitingSwitch && !onHold && listen }
+        val listeningRound = round?.takeIf { valid && !group.awaitingSwitch && !onHold }
         if (listeningRound != reception?.round) {
             val old = reception
             old?.outputRetry?.cancel()
@@ -457,7 +490,7 @@ internal class RoomMedia(
                 failures.clear()
             }
         }
-        if (outputChanged) room.setSpeakerMute(!listen || onHold)
+        if (outputChanged) room.setSpeakerMute(onHold || routing || switchingOutput)
         if (connected) {
             val me = group.activeMembers.firstOrNull { it.entry == place.entry }
             if (me != null) verify(me.alias == localAlias, "INVALID_MEDIA_IDENTITY")
@@ -480,7 +513,7 @@ internal class RoomMedia(
         val carry = request.handingOff && appliedIntent?.microphone == true && handingOff
         val transmit = (micOn || carry) && available && !held && request.current?.round == group.active &&
             publishing === request.current && group.permitted && microphonePermitted && captureAllowed() && inputMatches()
-        val value = RoomAudioStatus(transmit, !transportClosed && listening && !held && group.active != null)
+        val value = RoomAudioStatus(transmit, !transportClosed && !held && group.active != null)
         if (appliedIntent != value || warningUntil != until) {
             voice.intent(value.microphone, value.listening, until)
             warningUntil = until
@@ -551,7 +584,9 @@ internal class RoomMedia(
         val input = inputId ?: return null
         val session = capture.sessionId ?: return null
         val alias = localAlias ?: return null
-        val proof = capture.prepare() ?: return null
+        // Only current reports affect pacing. They never grant access to audio.
+        val hasListener = group.memberAudio.values.any { it.listening && !it.microphone }
+        val proof = capture.prepare(hasListener) ?: return null
         // The notification precedes native delivery of the last old read.
         // Let its encoder callback finish before 68 retires its receipt.
         // No waiting on the reader and no dependency on a packet during DTX.
@@ -739,7 +774,7 @@ internal class RoomMedia(
     fun matchesReceiver(sample: TrackDiagnostic): Boolean {
         val rx = receivers[sample.trackID] ?: return false
         val peer = room.remoteParticipants.entries.singleOrNull { it.key.value == rx.alias }?.value ?: return false
-        return available && listening && !held && sample.receiver === rx.token &&
+        return available && !held && sample.receiver === rx.token &&
             peer.trackPublications[sample.trackID] === rx.publication && rx.publication.subscriptionAllowed &&
             (sample.lastDecryptedAt ?: 0L) > rx.since && !rx.publication.muted && playable(sample.identity, rx.publication) &&
             group.activeMembers.any { it.entry == rx.entry && it.alias == rx.alias }
@@ -805,7 +840,8 @@ internal class RoomMedia(
                     }
                 }
                 installed.add(pub.sid)
-                receivers.getValue(pub.sid).play(listening && !held, callVolumeGain(playbackVolume, volumes[entry] ?: 1f))
+                val level = volumes[entry]?.takeIf { it.isFinite() }?.coerceIn(0f, 2f) ?: 1f
+                receivers.getValue(pub.sid).play(!held, level)
             }
         }
         for ((sid, rx) in receivers.toMap()) if (sid !in installed) {
@@ -832,7 +868,7 @@ internal class RoomMedia(
             // capture, real mute or expired sample immediately replaces it.
             if (lastSpeech?.let { CaptureMeter.fresh(it, System.nanoTime() / 1_000_000) } == true) add(place.entry)
             val window = reception
-            if (listening && window != null && window.round == group.active) for (rx in receivers.values) {
+            if (window != null && window.round == group.active) for (rx in receivers.values) {
                 val pub = rx.publication
                 if (pub.muted || !playable(rx.entry, pub)) continue
                 val since = maxOf(rx.since, window.since)
@@ -845,7 +881,7 @@ internal class RoomMedia(
     fun retryReception(entry: String, repairDecryption: Boolean = false) {
         val window = reception ?: return
         if (!connected || retired || transportClosed || !group.permitted || group.awaitingSwitch ||
-            window.round != group.active || held || !listening || entry == place.entry) return
+            window.round != group.active || held || entry == place.entry) return
         val alias = group.activeMembers.firstOrNull { it.entry == entry }?.alias ?: return
         val participant = room.remoteParticipants.entries.firstOrNull { it.key.value == alias }?.value ?: return
         for (pub in participant.trackPublications.values.filterIsInstance<RemoteTrackPublication>()) {
@@ -856,7 +892,7 @@ internal class RoomMedia(
             if (!playoutRunning && pub.subscribed && receiver != null && receiver.track === pub.track && !repairDecryption) {
                 if (window.outputRetry?.isActive != true) window.outputRetry = guarded {
                     retryPlayout(restore = ::restoreOutput, failed = audioMonitor::playoutFailed) {
-                        window === reception && !retired && !transportClosed && connected && listening && !held &&
+                        window === reception && !retired && !transportClosed && connected && !held &&
                             !playoutRunning && group.permitted && !group.awaitingSwitch && group.active == window.round &&
                             receivers[pub.sid] === receiver && receiver.publication === pub &&
                             receiver.track === pub.track && !pub.muted && pub.subscribed

@@ -40,6 +40,20 @@ private class Timeline {
     }
     fun quietestMs(center: Long) = (0 until size).filter { times[it] in center - 250_000 until center + 250_000 }
         .minBy { values[it] }.let { (times[it] - center) / 1000 }
+    // Compare equal half-second windows, including all twenty controls.
+    // Report the longest run separately: one quiet block isn't a 500 ms dropout.
+    fun lowWindows(center: Long) = (-10 until 10).count { i ->
+        minimum(center + i * 500_000L, 0, 500_000) <= 32
+    }
+    fun lowRun(center: Long): Int {
+        var current = 0
+        var longest = 0
+        for (i in 0 until size) if (times[i] in center - 250_000 until center + 250_000) {
+            current = if (values[i] <= 32) current + 1 else 0
+            longest = maxOf(longest, current)
+        }
+        return longest
+    }
     fun after(ms: Long) = if (ms == 0L) 0L else times.take(size).firstOrNull { it / 1000 > ms }?.div(1000) ?: 0L
     fun gaps(center: Long): LongArray {
         val slice = times.take(size).filter { it in center - 5_000_000 until center + 5_000_000 }
@@ -108,13 +122,22 @@ private class Switches(
     private val group: GroupSession, private val base: String, private val local: RoomAudioStatus,
     private val remote: RoomAudioStatus, private val state: () -> Boolean,
 ) {
+    var arrivedMs = 0L
+    var entered = 0L
     var installed = 0L
+    var firstView = 0L
     var firstPermit = -1
     var views = 0
     var errors = 0
     val evidence = RotationEvidence(group, SystemClock::elapsedRealtime)
     private val changed = group.changed
     fun watch() {
+        group.onSwitchDispatch = { arrived ->
+            if (installed == 0L) {
+                arrivedMs = arrived
+                entered = clockUs()
+            }
+        }
         group.afterRotationInstall = { installed = clockUs() }
         group.permitSampled = { if (group.active != base && firstPermit < 0) firstPermit = it }
         group.changed = {
@@ -122,6 +145,7 @@ private class Switches(
             if (!group.permitted || group.memberAudio.values.singleOrNull() != remote ||
                 group.localAudio() != local || !state()) errors++
             if (group.active != base) {
+                if (firstView == 0L) firstView = clockUs()
                 views++
                 evidence.observe(installed / 1000)
             }
@@ -129,6 +153,7 @@ private class Switches(
     }
     fun close() {
         group.changed = changed
+        group.onSwitchDispatch = null
         group.afterRotationInstall = {}
         group.permitSampled = null
     }
@@ -166,17 +191,16 @@ internal suspend fun mixedRecording(
         }
         link.expect("phase$phase")
         val level = if (phase == 1) SecurityLevel.Limited else SecurityLevel.Verified
-        val local = RoomAudioStatus(phase != 6, phase != 5)
+        val local = RoomAudioStatus(phase != 6, true)
         val remote = RoomAudioStatus(phase != 4, phase != 3)
         val receiving = local.listening && remote.microphone
         if (!local.microphone) calls.mute(entry)
-        calls.listen(local.listening)
         fun valid(): Boolean {
             val s = calls.state.value
             return room.permitted && room.audience == audience && room.security.level == level &&
                 room.security.done == (if (phase == 1) 0 else 1) && room.security.total == 1 &&
                 room.memberAudio[peer] == remote && room.localAudio() == local && s.live &&
-                s.micOn == local.microphone && s.listening == local.listening &&
+                s.micOn == local.microphone &&
                 s.members.singleOrNull { it.author.remote }?.audio == remote
         }
         until {
@@ -248,13 +272,14 @@ internal suspend fun verifyRecordingRotation(
     var sample: ReceptionSample? = null
     val listener = RoomMedia(app, b, this, audio, monitor,
         WarningGate(this, SystemClock::elapsedRealtime, { b.security.scope }) {}, fault = { failure = it },
-        captureAllowed = { false }, microphoneChanged = { _, _ -> failure = "LISTENER_CAPTURE" }, speakers = {}, audioReady = {},
+        captureAllowed = null, microphoneChanged = { _, _ -> failure = "LISTENER_CAPTURE" }, speakers = {}, audioReady = {},
         diagnostics = { value, _ -> sample = value }, playbackObserver = { output.tick(if (it) 1 else 0) })
     var watched: List<Switches> = emptyList()
     var source: RoomMedia? = null
     val module = checkNotNull(monitor.captureModule)
-    fun sync() = listener.update(false, true, false, true,
-        b.activeMembers.associate { it.entry to 0.65f }, playback = 80)
+    val memberVolume = 0.65f
+    fun sync() = listener.update(false, false, true,
+        b.activeMembers.associate { it.entry to memberVolume })
     val signal = androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("chirpSignal")
     val sink = AudioTrackSink { data, bits, _, channels, frames, _ ->
         // Record only per-block energy for the generated signal. Never keep the PCM.
@@ -280,14 +305,14 @@ internal suspend fun verifyRecordingRotation(
         b.localAudio = { off.takeIf { b.permitted && listener.available && !listener.micOn } }
         listener.connect()
         sync()
-        // M150's external processing callbacks are process-wide. Construct the real
-        // call last so the listen-only module cannot replace its capture processor.
+        // Construct the receiver first. Its independent render path must not
+        // feed this same signal back to the real call's echo canceller.
         val sender = publish().also { source = it }
         val a = checkNotNull(calls.group)
         val base = checkNotNull(a.active)
         val txViews = Switches(a, base, on, off) {
             val s = calls.state.value
-            s.live && s.micOn && !s.micChanging && s.listening && s.members.singleOrNull { it.author.remote }?.audio == off
+            s.live && s.micOn && !s.micChanging && s.members.singleOrNull { it.author.remote }?.audio == off
         }
         val rxViews = Switches(b, base, off, on) { !listener.micOn && listener.readyToListen() }
         fun healthy() {
@@ -333,16 +358,21 @@ internal suspend fun verifyRecordingRotation(
         val track = remote.track as RemoteAudioTrack
         val binding = listener.receiver()
         val receiver = binding.field("frame") as NativeVoice.Frame
-        val gain = callVolumeGain(80, 0.65f).toDouble()
+        val gain = memberVolume.toDouble()
         check(binding.field("gain") == gain)
         fun firstReceived(id: String) = synchronized(receiver) {
             FrameProbe.firstReceived(receiver.field("handle") as Long, id.unhex())
         }
         check(firstReceived(base) == 0L)
         val player = module.audioOutput.field("audioTrack") as AudioTrack
-        suspend fun concealed() = (track.getRTCStats()?.statsMap?.values?.firstOrNull {
+        suspend fun reception() = track.getRTCStats()?.statsMap?.values?.firstOrNull {
             it.type == "inbound-rtp" && it.members["kind"] == "audio"
-        }?.members?.get("concealedSamples") as? Number)?.toLong()
+        }?.members
+        fun Map<String, *>?.counter(name: String) = (this?.get(name) as? Number)?.toLong()
+        fun Map<String, *>?.since(start: Map<String, *>?, name: String = "concealedSamples"): Long {
+            val from = start.counter(name) ?: return -1L
+            return (counter(name) ?: return -1L) - from
+        }
         val initial = checkNotNull(a.keySchedule(true)).sample
         check(a.active == base && b.active == base && initial.members == 2)
         check(initial.target - SystemClock.elapsedRealtime() > 21_000)
@@ -354,33 +384,36 @@ internal suspend fun verifyRecordingRotation(
         rxViews.watch()
         report("recording-pair")
         delay((initial.target - SystemClock.elapsedRealtime() - 20_200).coerceAtLeast(0))
-        val startPlc = concealed()
+        val baseStart = reception()
         val startUnderruns = player.underrunCount
         delay((initial.target - SystemClock.elapsedRealtime() - 9_800).coerceAtLeast(0))
-        val basePlc = concealed()?.let { end -> startPlc?.let { end - it } } ?: -1L
+        val baseEnd = reception()
+        val basePlc = baseEnd.since(baseStart)
         val baseUnderruns = player.underrunCount - startUnderruns
         delay((initial.target - SystemClock.elapsedRealtime() - 5_200).coerceAtLeast(0))
-        val previousPlc = concealed()
+        val cutStart = reception()
         val underruns = player.underrunCount
         val head = player.playbackHeadPosition
         // Separately bracket the handoff. A ten-second window can include
         // unrelated emulator scheduling stalls. Keep both measurements.
         delay((initial.target - SystemClock.elapsedRealtime() - 500).coerceAtLeast(0))
-        val before = concealed()
+        val before = reception()
         val began = clockUs()
-        var edgePlc = -1L
+        var after: Map<String, *>? = null
         withTimeout(25_000) {
             while (txViews.installed == 0L || rxViews.installed == 0L ||
                 clockUs() - maxOf(txViews.installed, rxViews.installed) < 5_200_000) {
                 healthy()
-                if (before != null && edgePlc == -1L && txViews.installed != 0L && rxViews.installed != 0L &&
+                if (before != null && after == null && txViews.installed != 0L && rxViews.installed != 0L &&
                     clockUs() - maxOf(txViews.installed, rxViews.installed) >= 500_000) {
-                    edgePlc = checkNotNull(concealed()) - before
+                    after = reception()
                 }
                 delay(40)
             }
         }
-        val plc = concealed()?.let { end -> previousPlc?.let { end - it } } ?: -1L
+        val cutEnd = reception()
+        val plc = cutEnd.since(cutStart)
+        val edgePlc = after.since(before)
         val round = checkNotNull(a.active)
         check(round != base && b.active == round && a.continuousFrom == base && b.continuousFrom == base)
         for (group in listOf(a, b)) {
@@ -423,6 +456,17 @@ internal suspend fun verifyRecordingRotation(
         // Frames rendered before installation cannot have been affected by
         // replacement of the sender. Keep the wider quality check as well.
         val afterRms = decoded.minimum(cut, 0, 250_000)
+        if (tone != null) {
+            report("capture-quality vowels=${if (signal == "vowels") 1 else 0} signalMinRms=${tone.minimumRms} baseInputDb=${capture.unfiltered.minimum(steady)} " +
+                "preInputDb=${capture.unfiltered.minimum(cut, -250_000, 0)} postInputDb=${capture.unfiltered.minimum(cut, 0, 250_000)} " +
+                "baseLowWindows=${decoded.lowWindows(steady)} cutLowWindows=${decoded.lowWindows(cut)} " +
+                "baseLowRun=${decoded.lowRun(steady)} cutLowRun=${decoded.lowRun(cut)} minDecodedMs=${decoded.quietestMs(cut)} " +
+                "edgeLost=${after.since(before, "packetsLost")} edgeDiscarded=${after.since(before, "packetsDiscarded")} " +
+                "edgeEvents=${after.since(before, "concealmentEvents")} prePlc=${before.since(cutStart)} postPlc=${cutEnd.since(after)} " +
+                "cutLost=${cutEnd.since(cutStart, "packetsLost")} cutDiscarded=${cutEnd.since(cutStart, "packetsDiscarded")} " +
+                "cutEvents=${cutEnd.since(cutStart, "concealmentEvents")} baseLost=${baseEnd.since(baseStart, "packetsLost")} " +
+                "baseDiscarded=${baseEnd.since(baseStart, "packetsDiscarded")} baseEvents=${baseEnd.since(baseStart, "concealmentEvents")}")
+        }
         report("capture-output baseP50=${control[control.size / 2]} baseP95=${control[control.size * 95 / 100]} " +
             "baseMax=${control.last()} cutP50=${window[window.size / 2]} cutP95=${window[window.size * 95 / 100]} " +
             "cutMax=${window.last()} baseZeros=${output.zeros(steady)} cutZeros=${output.zeros(cut)} " +
@@ -433,7 +477,11 @@ internal suspend fun verifyRecordingRotation(
             "steadyMinRms=${decoded.minimum(steady, -5_000_000, 5_000_000)} edgePlc=$edgePlc " +
             "baseUnderruns=$baseUnderruns underruns=${player.underrunCount - underruns} basePlc=$basePlc plc=$plc")
         report("capture-switches txViews=${txViews.views} rxViews=${rxViews.views} txFirstPermit=${txViews.firstPermit} " +
-            "rxFirstPermit=${rxViews.firstPermit} skewMs=${(rxViews.installed - cut) / 1000}")
+            "rxFirstPermit=${rxViews.firstPermit} skewMs=${(rxViews.installed - cut) / 1000} " +
+            "arriveSkewMs=${rxViews.arrivedMs - txViews.arrivedMs} " +
+            "txQueueMs=${txViews.entered / 1000 - txViews.arrivedMs} rxQueueMs=${rxViews.entered / 1000 - rxViews.arrivedMs} " +
+            "txInstallUs=${cut - txViews.entered} rxInstallUs=${rxViews.installed - rxViews.entered} " +
+            "txViewUs=${txViews.firstView - cut} rxViewUs=${rxViews.firstView - rxViews.installed}")
         check(txViews.errors == 0 && rxViews.errors == 0 && txViews.views > 0 && rxViews.views > 0)
         watched.forEach { it.evidence.verify() }
         check(txViews.firstPermit == on.code && rxViews.firstPermit == off.code)
@@ -458,7 +506,7 @@ internal suspend fun verifyRecordingRotation(
         check(restart == 0 && capture.resets.get() == 0)
         check(player.underrunCount == underruns)
         if (tone != null) {
-            check(tone.frames >= device.sampleRate * 20)
+            check(tone.frames >= device.sampleRate * 20 && tone.minimumRms in 33..32768)
             check(began < minOf(txViews.installed, rxViews.installed) && edgePlc == 0L)
             check(txGap <= 40 && rxGap <= 40 && plc == 0L)
             check(output.zeros(cut) == 0 && output.zeros(steady) == 0)

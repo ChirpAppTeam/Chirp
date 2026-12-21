@@ -114,8 +114,7 @@ internal suspend fun verifyGatewayRecording(
                 val place = join()
                 val room = checkNotNull(calls.state.value.room)
                 check(calls.state.value.members.single().author.own)
-                calls.listen(false)
-                check(calls.state.value.microphoneNotice == R.string.mic_still_on && transmitting())
+                check(calls.state.value.microphoneNotice == null && transmitting())
                 val initial = checkNotNull(calls.group?.active)
                 peer().use { b ->
                     b.start()
@@ -123,7 +122,7 @@ internal suspend fun verifyGatewayRecording(
                     b.withdraw()
                 }
                 await("rebuild") { calls.group?.activeMembers?.size == 1 && calls.group?.active != initial && transmitting() }
-                check(calls.state.value.entryID == place.entry && !calls.state.value.listening)
+                check(calls.state.value.entryID == place.entry && calls.state.value.live)
                 report("recording-rebuild")
                 val action = app.getSystemService(NotificationManager::class.java).activeNotifications
                     .single { it.id == CALL_NOTICE }.notification.actions.single { it.title == app.getString(R.string.mute) }

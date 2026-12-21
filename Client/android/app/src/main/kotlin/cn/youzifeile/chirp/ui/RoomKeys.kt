@@ -3,61 +3,51 @@
 package cn.youzifeile.chirp.ui
 
 import android.os.SystemClock
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import cn.youzifeile.chirp.R
-import cn.youzifeile.chirp.data.LobbyRoom
 import cn.youzifeile.chirp.media.*
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.delay
 
 @Composable
-internal fun CallInformation(room: LobbyRoom, call: CallState, state: MainState, close: () -> Unit) {
+internal fun CallInformation(call: CallState, close: () -> Unit) {
+    RoomDetailSheet(stringResource(R.string.key_details), close) { KeyStatusPanel(call) }
+}
+
+@Composable
+internal fun RoomDetailSheet(title: String, close: () -> Unit, body: @Composable ColumnScope.() -> Unit) {
     val sheet = rememberBottomSheetState(initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
-    ModalBottomSheet(onDismissRequest = close, sheetState = sheet, sheetMaxWidth = 560.dp) {
+    ModalBottomSheet(
+        onDismissRequest = close,
+        sheetState = sheet,
+        sheetMaxWidth = 560.dp,
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.room_details), Modifier.weight(1f).semantics { heading() },
+            Text(title, Modifier.weight(1f).semantics { heading() },
                 style = MaterialTheme.typography.titleLarge)
-            MuteCallButton()
             IconButton(close) { Glyph(R.drawable.ic_close, label = stringResource(R.string.close)) }
         }
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            SelectionContainer {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(room.title(), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-                    state.site?.let { site -> Note(R.drawable.ic_link, site.authority) }
-                }
-            }
-            val current = state.signed?.lobby?.rooms?.firstOrNull { it.id == room.id }
-            current?.let { RoomOccupancy(it) }
-            KeyStatusPanel(call)
-            if (room.description.isNotBlank()) {
-                SectionHeading(stringResource(R.string.room_description))
-                SelectionContainer { Text(room.description) }
-            }
-            SettingsGroup {
-                SettingsDisclosure(R.drawable.ic_notice, stringResource(R.string.call_tips), null) {
-                    Note(R.drawable.ic_waveform, stringResource(R.string.call_tip_background))
-                    Note(R.drawable.ic_chat, stringResource(R.string.call_tip_history))
-                    Note(R.drawable.ic_fingerprint, stringResource(R.string.call_tip_identity))
-                }
-            }
-            CopyValue(stringResource(R.string.room_id), room.id, false)
-        }
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp), content = body)
     }
 }
 
@@ -94,109 +84,140 @@ internal fun KeyStatusPanel(call: CallState) {
     val sample = schedule?.sample
     val now = rotationTime(sample)
     if (schedule == null || sample == null || sample.remainingSeconds(now, call.members.size) == null) {
-        val detail = when {
-            !call.chatVisible && call.phase in setOf(CallPhase.Joining, CallPhase.Securing) -> R.string.keys_establishing
-            else -> R.string.keys_unavailable
+        val connecting = !call.chatVisible && call.phase in setOf(CallPhase.Joining, CallPhase.Securing)
+        KeyBanner(stringResource(R.string.keys_current),
+            stringResource(if (connecting) R.string.keys_connecting else R.string.keys_not_current)) {
+            Detail(stringResource(if (connecting) R.string.keys_establishing else R.string.keys_unavailable))
         }
-        val status = when (detail) {
-            R.string.keys_establishing -> R.string.keys_connecting
-            else -> R.string.keys_not_current
-        }
-        KeyBanner(stringResource(R.string.key_details), stringResource(status)) {
-            Detail(stringResource(detail))
-        }
-    } else {
-        SectionHeading(stringResource(R.string.key_details))
-        val seconds = schedule.countdown(now)
-        KeyBanner(stringResource(if (schedule.previous) R.string.keys_previous else R.string.keys_current),
-            pluralStringResource(R.plurals.round_members, sample.members, sample.number, sample.members)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                schedule.ringFraction(now, call.members.size)?.let { fraction ->
-                    CircularProgressIndicator({ fraction }, Modifier.size(36.dp).clearAndSetSemantics {},
-                        strokeWidth = 4.dp, trackColor = MaterialTheme.colorScheme.outlineVariant)
-                }
-                Text(when {
-                    seconds == null -> stringResource(R.string.switching_keys)
-                    seconds == 0L -> stringResource(R.string.keys_waiting)
-                    else -> stringResource(R.string.keys_estimate, seconds)
-                }, style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"))
-            }
-            Detail(pluralStringResource(R.plurals.keys_interval, (sample.interval / 1000).toInt(), sample.interval / 1000))
-        }
-        if (sample.kind == RoundKind.add) Detail(stringResource(R.string.someone_joining))
-        else if (sample.candidate != null || schedule.mode != ScheduleMode.Confirmed) ReportProgress(schedule)
-        val reason = stringResource(when (sample.reason) {
-            "members_changed" -> R.string.member_change
-            "scheduled_rotation" -> R.string.scheduled_rotation
-            "recovery" -> R.string.key_recovery
-            else -> R.string.first_connection
-        })
-        if (sample.number > 1) KeyEvent(R.drawable.ic_key, stringResource(R.string.keys_last), reason, sample.switched)
-        KeyEvent(R.drawable.ic_link, stringResource(R.string.keys_joined),
-            if (sample.number > 1) stringResource(R.string.keys_reset) else reason, sample.established)
-        if (!schedule.previous) Detail(stringResource(R.string.renewing_lease, remainingTime(sample.expires)))
+        return
     }
-    SettingsCard(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
-        SectionHeading(stringResource(R.string.keys_coverage))
-        Text(stringResource(R.string.keys_contents))
-        Detail(stringResource(R.string.keys_authentication))
-        Detail(stringResource(R.string.lease_help))
+
+    KeyBanner(stringResource(if (schedule.previous) R.string.keys_previous else R.string.keys_current),
+        stringResource(R.string.key_round, sample.number)) {
+        val seconds = schedule.countdown(now)
+        val fraction = schedule.ringFraction(now, call.members.size)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+            if (seconds != null && fraction != null) {
+                val estimate = stringResource(R.string.keys_estimate, seconds)
+                Box(Modifier.size(88.dp).clearAndSetSemantics { contentDescription = estimate },
+                    contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator({ fraction }, Modifier.fillMaxSize(), strokeWidth = 5.dp,
+                        trackColor = MaterialTheme.colorScheme.primaryContainer)
+                    Text(stringResource(R.string.key_seconds, seconds), Modifier.padding(10.dp),
+                        color = MaterialTheme.colorScheme.primary, maxLines = 1,
+                        autoSize = TextAutoSize.StepBased(10.sp, 22.sp),
+                        style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.SemiBold)
+                }
+            } else SettingIcon(R.drawable.ic_key, tone = ChirpTone.Blue)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(stringResource(when {
+                    schedule.previous -> R.string.switching_keys
+                    seconds == 0L -> R.string.keys_waiting
+                    else -> R.string.next_rotation
+                }), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                val interval = (sample.interval / 1000).toInt()
+                Detail(pluralStringResource(R.plurals.keys_interval, interval, interval))
+            }
+        }
+        if (sample.candidate != null || schedule.mode == ScheduleMode.UpdatingReports) {
+            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+            KeyReports(schedule)
+        }
+    }
+    KeyHistory(sample)
+}
+
+@Composable
+private fun KeyReports(schedule: KeySchedule) {
+    val sample = schedule.sample
+    val progress = schedule.progress
+    val stage = when (progress) {
+        KeyProgress.Preparing -> if (sample.kind == RoundKind.add) R.string.keys_adding else R.string.keys_preparing
+        KeyProgress.Ready -> R.string.keys_ready
+        KeyProgress.Confirming -> R.string.keys_confirming
+        KeyProgress.Waiting -> R.string.keys_confirmed
+        null -> R.string.keys_updating
+    }
+    val tones = LocalChirpTones.current
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(stringResource(stage), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+        // A joining member also reports readiness. The current roster can be
+        // smaller than the next key's target. Stale samples have no live counts.
+        KeyReport(stringResource(R.string.keys_ready_reports), sample.ready.takeIf { progress != null }, sample.count, tones.blue)
+        KeyReport(stringResource(R.string.keys_accept_reports), sample.accepted.takeIf { progress != null }, sample.count, tones.mint)
+    }
+}
+
+@Composable
+private fun KeyReport(label: String, count: Int?, total: Int, tone: ToneSwatch) {
+    Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Text(if (count == null) "—" else stringResource(R.string.keys_report_count, count, total),
+                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), color = tone.ink)
+        }
+        val bar = Modifier.fillMaxWidth().height(5.dp).clearAndSetSemantics {}
+        if (count == null) LinearProgressIndicator(modifier = bar, color = tone.ink, trackColor = tone.container)
+        else LinearProgressIndicator(progress = { count.toFloat() / total }, modifier = bar,
+            color = tone.ink, trackColor = tone.container, gapSize = 0.dp, drawStopIndicator = {})
+    }
+}
+
+@Composable
+private fun KeyHistory(sample: Rotation) {
+    val reason = stringResource(when (sample.reason) {
+        "initial_connection" -> R.string.first_connection
+        "members_changed" -> R.string.member_change
+        "scheduled_rotation" -> R.string.scheduled_rotation
+        "recovery" -> R.string.key_recovery
+        else -> R.string.unknown
+    })
+    SettingsCard {
+        if (sample.number > 1) {
+            KeyEvent(R.drawable.ic_refresh, ChirpTone.Iris, stringResource(R.string.keys_last), sample.switched, reason)
+            HorizontalDivider(Modifier.padding(vertical = 2.dp), color = MaterialTheme.colorScheme.outlineVariant)
+        }
+        KeyEvent(R.drawable.ic_link, ChirpTone.Mint, stringResource(R.string.keys_joined), sample.established,
+            reason.takeIf { sample.number == 1L })
+    }
+}
+
+@Composable
+private fun KeyEvent(icon: Int, tone: ChirpTone, title: String, epochMS: Long, reason: String?) {
+    val locale = LocalConfiguration.current.locales[0]
+    val time = remember(epochMS, locale) {
+        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM, locale).format(Date(epochMS))
+    }
+    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        SettingIcon(icon, tone = tone)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Detail(time)
+        }
+        if (reason != null) StatusPill(reason, tone)
     }
 }
 
 @Composable
 private fun KeyBanner(label: String, title: String, detail: @Composable ColumnScope.() -> Unit) {
-    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+    Surface(
+        Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.extraLarge,
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .65f)),
+    ) {
         Column {
             TideBanner(TidePlacement.Keys) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Glyph(R.drawable.ic_key, Modifier.size(18.dp))
+                    Glyph(R.drawable.ic_key, Modifier.size(16.dp))
                     Text(label, style = MaterialTheme.typography.labelLarge)
                 }
                 Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             }
             Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp), content = detail)
-        }
-    }
-}
-
-@Composable
-private fun ReportProgress(schedule: KeySchedule) {
-    val sample = schedule.sample
-    val progress = schedule.progress
-    Text(stringResource(when (progress) {
-        KeyProgress.Preparing -> R.string.keys_preparing
-        KeyProgress.Ready -> R.string.keys_ready
-        KeyProgress.Confirming -> R.string.keys_confirming
-        KeyProgress.Waiting -> R.string.keys_confirmed
-        null -> R.string.keys_updating
-    }), style = MaterialTheme.typography.titleSmall)
-    ReportBar(stringResource(R.string.keys_ready_reports), sample.ready.takeIf { progress != null }, sample.count)
-    ReportBar(stringResource(R.string.keys_accept_reports), sample.accepted.takeIf { progress != null }, sample.count)
-    Detail(stringResource(R.string.keys_reports_note))
-}
-
-@Composable
-private fun ReportBar(label: String, count: Int?, total: Int) {
-    Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-            Text(if (count == null) "—" else "$count / $total", style = MaterialTheme.typography.labelLarge)
-        }
-        if (count == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-        else LinearProgressIndicator({ count.toFloat() / total }, Modifier.fillMaxWidth())
-    }
-}
-
-@Composable
-private fun KeyEvent(icon: Int, label: String, reason: String, epochMS: Long) {
-    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Glyph(icon, tint = MaterialTheme.colorScheme.primary)
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(label, style = MaterialTheme.typography.titleSmall)
-            Text(reason, style = MaterialTheme.typography.bodyMedium)
-            Detail(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM).format(Date(epochMS)))
         }
     }
 }

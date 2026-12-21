@@ -24,65 +24,20 @@ internal fun activationThreshold(value: Float): Float =
 internal fun voiceLevelFraction(db: Float): Float =
     if (db.isFinite()) ((db + 80f) / 80f).coerceIn(0f, 1f) else 0f
 
-internal const val DEFAULT_AUDIO_VOLUME = 100
-internal const val MAX_AUDIO_VOLUME = 200
-
-internal fun audioVolumePercent(value: Int): Int = value.coerceIn(0, MAX_AUDIO_VOLUME)
-
-/** Room alerts never boost above 100% and never modify Android system volume. */
-internal fun cueVolumeGain(playbackVolume: Int): Float =
-    min(audioVolumePercent(playbackVolume), DEFAULT_AUDIO_VOLUME) / 100f
-
-internal fun callVolumeGain(playbackVolume: Int, memberVolume: Float): Float {
-    val master = audioVolumePercent(playbackVolume) / 100f
-    val peer = if (memberVolume.isFinite()) memberVolume.coerceIn(0f, 2f) else 1f
-    return master * peer
-}
-
-internal fun scaleCaptureBuffer(buffer: ByteBuffer, frames: Int, volumePercent: Int): Boolean {
-    if (frames !in 1..buffer.limit() / Float.SIZE_BYTES) return false
-    val percent = audioVolumePercent(volumePercent)
-    if (percent == DEFAULT_AUDIO_VOLUME) return true
-    val gain = percent / 100f
-    for (i in 0 until frames) {
-        val value = buffer.getFloat(i * 4)
-        if (!value.isFinite()) return false
-        buffer.putFloat(i * 4, (value * gain).coerceIn(-32768f, 32767f))
-    }
-    return true
-}
-
-internal fun scalePcm16(source: ShortArray, volumePercent: Int): ShortArray {
-    val percent = audioVolumePercent(volumePercent)
-    if (percent == DEFAULT_AUDIO_VOLUME) return source.copyOf()
-    if (percent == 0) return ShortArray(source.size)
-    val gain = percent / 100f
-    return ShortArray(source.size) { index ->
-        (source[index].toFloat() * gain).roundToInt()
-            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-    }
-}
-
 /** Publish a single immutable configuration so the capture thread never mixes two UI changes. */
 internal class CaptureSettings {
     data class Selection(
         val preset: AudioPreset,
         val activation: Boolean,
         val threshold: Float,
-        val inputGain: Int = DEFAULT_AUDIO_VOLUME,
     )
-    @Volatile var selected = Selection(AudioPreset.RNNoise, false, -45f, DEFAULT_AUDIO_VOLUME)
+    @Volatile var selected = Selection(AudioPreset.RNNoise, false, -45f)
         private set
     val preset get() = selected.preset
     val activation get() = selected.activation
     val threshold get() = selected.threshold
-    val inputGain get() = selected.inputGain
-    fun update(preset: AudioPreset, activation: Boolean, threshold: Float, inputGain: Int = selected.inputGain) {
-        selected = Selection(preset, activation, activationThreshold(threshold), audioVolumePercent(inputGain))
-    }
-    fun updateInputGain(inputGain: Int) {
-        val current = selected
-        selected = current.copy(inputGain = audioVolumePercent(inputGain))
+    fun update(preset: AudioPreset, activation: Boolean, threshold: Float) {
+        selected = Selection(preset, activation, activationThreshold(threshold))
     }
 }
 
@@ -127,6 +82,12 @@ internal class CaptureCursor {
         consumed += frames
         return first
     }
+
+    // A listener without a sender can install immediately on its ordered event.
+    // Leave two 20 ms packet periods for delivery skew inside the existing
+    // preparation deadline. The recorder continues delivering each old read.
+    fun readyForRotation(position: Long, elapsedNs: Long, hasListener: Boolean): Boolean =
+        position > 0 && consumed >= position && elapsedNs >= (if (hasListener) 40_000_000L else 0L)
 
     fun fence(cut: Long, time: Long, now: Long, position: Long): Boolean {
         if (time !in cut..now || time < stamp || position <= 0 || position < head) return false

@@ -80,7 +80,7 @@ internal suspend fun verifyGatewayTelecom(
         val service = calls.javaClass.getDeclaredField("service").apply { isAccessible = true }.get(calls) as android.app.Service
         check(service.foregroundServiceType == android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
         check(state.permission == null)
-        check(state.live && state.chatVisible && state.failure == null && state.listening && !state.wantsMic) {
+        check(state.live && state.chatVisible && state.failure == null && !state.wantsMic) {
             "Call did not start: ${state.phase} / ${state.failure?.code}, held=${state.held}, " +
                 "chat=${state.chatVisible}, media=${state.connectingMedia}, delayed=${state.audioStartDelayed}"
         }
@@ -101,7 +101,7 @@ internal suspend fun verifyGatewayTelecom(
             calls.state.first { !it.routeChanging }
         }
         check(changed.endpoint?.identifier == target.identifier && changed.live && !changed.wantsMic &&
-            changed.failure == null && changed.listening == from.listening && changed.entryID == from.entryID)
+            changed.failure == null && from.live && changed.entryID == from.entryID)
         changed
     }
 
@@ -141,22 +141,18 @@ internal suspend fun verifyGatewayTelecom(
                 val speaker = first.endpoints.single()
                 check(speaker.type == CallEndpointCompat.TYPE_SPEAKER && first.alternateBuiltInOutput() == null)
                 withContext(main) {
-                    calls.listen(false)
                     calls.route(speaker, speaker)
-                    val paused = calls.state.value
-                    check(!paused.routeChanging && !paused.listening && paused.endpoint == first.endpoint && !paused.wantsMic)
+                    val unchanged = calls.state.value
+                    check(!unchanged.routeChanging && unchanged.live && unchanged.endpoint == first.endpoint && !unchanged.wantsMic)
                 }
                 report("telecom-routes speaker-only")
             } else {
                 val changed = toggle(first)
-                withContext(main) { calls.listen(false) }
                 val back = toggle(calls.state.value)
-                check(!back.listening && back.endpoint?.identifier == first.endpoint?.identifier &&
+                check(back.live && back.endpoint?.identifier == first.endpoint?.identifier &&
                     changed.endpoint?.identifier != back.endpoint?.identifier)
                 report("telecom-routes switched")
             }
-            check(hangupAction(R.string.listening_paused) == previous)
-            withContext(main) { calls.listen(true) }
             check(hangupAction() == previous)
             host.moveToState(Lifecycle.State.CREATED)
             try {

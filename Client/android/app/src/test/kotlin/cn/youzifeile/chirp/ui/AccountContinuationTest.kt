@@ -19,6 +19,22 @@ class AccountContinuationTest {
     private val request = ApplicationRecord(hexId(7), "Alice")
     private val pending = IdentitySlot(alice.account, alice.id, alice.fingerprint, request, true)
 
+    @Test fun onlyTheDeniedSavedIdentityCanOfferManualSignInOnTheOpenSite() {
+        val slot = pending.copy(pending = false)
+        val saved = SavedLogin(site, slot, autoSignIn = true)
+        val denied = active.copy(signed = null, failure = ClientFailure("SAVED_LOGIN_DENIED"),
+            accounts = listOf(AccountChoice(alice.account, slot, null)), selected = alice.account, lastLogin = saved)
+        assertEquals(saved, denied.savedSignInTarget)
+        for (changed in listOf(
+            denied.copy(connected = false), denied.copy(site = site.copy(pin = hexId(8, 48))),
+            denied.copy(failure = null), denied.copy(failure = ClientFailure("DENIED")),
+            denied.copy(selected = bob.account), denied.copy(accountsUnavailable = true),
+            denied.copy(signed = signed), denied.copy(attempt = PairingAttempt(alice.account, bob.id)),
+            denied.copy(lastLogin = saved.copy(slot = slot.copy(fingerprint = bob.fingerprint))),
+            denied.copy(accounts = listOf(AccountChoice(alice.account, slot, pending.copy(device = bob.id)))),
+        )) assertNull(changed.savedSignInTarget)
+    }
+
     @Test fun aDeniedPasswordOnlyBelongsToTheSameAvailableRoomAndCommand() {
         val room = LobbyRoom("studio", "Studio", "", true, false, emptyList(), 0, false)
         val error = ClientFailure("CLIENT_ROOM_ENTRY_DENIED")
@@ -183,7 +199,8 @@ class AccountContinuationTest {
         for (state in listOf(
             active, active.copy(signed = null), review, review.copy(connected = false), empty.copy(checkingOnWake = true),
             empty.copy(interrupted = true), empty.copy(setup = SetupState(alice, request, checked = true, replacing = null)),
-            empty.copy(proposed = prior), empty.copy(siteInput = "partial"), empty.copy(busy = Operation.Connecting),
+            empty.copy(proposed = prior), empty.copy(siteInput = ""), empty.copy(siteInput = "partial"),
+            empty.copy(busy = Operation.Connecting),
             empty.copy(comparison = Comparison(hexId(1), ComparisonKind.Request, 30_000)),
         )) assertNull(state.incomingSite(invite, launching = true))
         assertEquals(pending, review.reviewTarget)

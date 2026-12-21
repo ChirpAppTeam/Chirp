@@ -10,7 +10,7 @@ class CallStateTest {
     @Test fun leavingDropsTheRoomSecuritySnapshot() {
         val state = CallState(phase = CallPhase.Connected, entryID = hexId(1), admitted = true,
             security = RoomSecurity.Pending)
-        assertSame(RoomSecurity.Pending, state.copy(listening = false).security)
+        assertSame(RoomSecurity.Pending, state.interrupted().security)
         assertEquals(RoomSecurity.Connecting, state.leaving().security)
         assertFalse(state.leaving().security.allMine)
     }
@@ -83,22 +83,16 @@ class CallStateTest {
         }
     }
 
-    @Test fun changingTheListeningPreferenceDuringAHoldCannotPlayOrUnmuteAnything() {
+    @Test fun aSystemHoldStopsBothDirectionsAndResumeOnlyRestoresPlayback() {
         val call = CallState(phase = CallPhase.Connected, entryID = "mine", micOn = true, micRequested = true)
-        for (listen in listOf(false, true)) {
-            val held = call.copy(listening = !listen).interrupted()
-            assertTrue(held.canChangePreset)
-            assertFalse(held.canChangeOutput)
-            val paused = held.chooseListening(listen)
-            assertEquals(listen, paused.listening)
-            assertTrue(paused.held)
-            assertFalse(paused.wantsMic)
-            assertEquals(RoomAudioStatus(false, false), paused.reportedAudio(capturing = true))
-            assertEquals(RoomAudioStatus(false, listen), paused.copy(held = false).reportedAudio(capturing = true))
-            val leaving = paused.copy(phase = CallPhase.Leaving)
-            assertSame(leaving, leaving.chooseListening(!listen))
-            assertFalse(leaving.canChangePreset)
-        }
+        val held = call.interrupted()
+        assertTrue(held.canChangePreset)
+        assertFalse(held.canChangeOutput)
+        assertTrue(held.held)
+        assertFalse(held.wantsMic)
+        assertEquals(RoomAudioStatus(false, false), held.reportedAudio(capturing = true))
+        assertEquals(RoomAudioStatus(false, true), held.copy(held = false).reportedAudio(capturing = true))
+        assertFalse(held.copy(phase = CallPhase.Leaving).canChangePreset)
         assertFalse(call.copy(phase = CallPhase.Securing).canChangePreset)
         assertFalse(call.copy(micChanging = true).canChangePreset)
         assertFalse(call.copy(routeChanging = true).canChangePreset)
@@ -148,17 +142,16 @@ class CallStateTest {
     }
 
     @Test fun losingOnlyCaptureClearsCurrentAndPendingMicIntentWithoutChangingPlayback() {
-        for (play in listOf(true, false)) for (on in listOf(true, false)) {
+        for (on in listOf(true, false)) {
             val initial = CallState(phase = CallPhase.Connected, micRequested = true,
-                micOn = on, micChanging = !on, chatVisible = true, listening = play)
+                micOn = on, micChanging = !on, chatVisible = true)
             val stopped = initial.captureSilenced()
             assertEquals(CAPTURE_SILENCED, stopped.failure?.code)
             assertTrue(stopped.live && stopped.chatVisible)
-            assertEquals(play, stopped.listening)
             assertFalse(stopped.wantsMic || stopped.canToggleMic || stopped.systemMuted)
             assertSame(stopped, stopped.captureSilenced())
             val idle = stopped.copy(micChanging = false)
-            assertEquals(RoomAudioStatus(false, play), idle.reportedAudio(capturing = true))
+            assertEquals(RoomAudioStatus(false, true), idle.reportedAudio(capturing = true))
             assertFalse(idle.canOpenMicrophone(initial.microphoneRevision))
             assertTrue(idle.canOpenMicrophone(idle.microphoneRevision))
         }
@@ -184,7 +177,7 @@ class CallStateTest {
 
     @Test fun aSystemInterruptionRequiresManualResumeAndNeverReopensTheMicrophone() {
         val original = CallState(phase = CallPhase.Connected, micOn = true, micRequested = true, micChanging = true,
-            chatVisible = true, listening = false, speaking = setOf("me"), resumingAudio = true)
+            chatVisible = true, speaking = setOf("me"), resumingAudio = true)
         val held = original.interrupted()
         assertTrue(held.held)
         assertTrue(held.chatVisible)
@@ -192,7 +185,7 @@ class CallStateTest {
         assertTrue(held.speaking.isEmpty())
         val resumed = held.copy(held = false)
         assertTrue(resumed.live)
-        assertFalse(resumed.listening || resumed.micOn || resumed.wantsMic)
+        assertFalse(resumed.micOn || resumed.wantsMic)
         assertFalse(held.copy(phase = CallPhase.Securing, held = false).live)
     }
 
@@ -234,7 +227,7 @@ class CallStateTest {
     }
 
     @Test fun audioReportsDescribeActualCaptureAndListeningNotPendingUserChoices() {
-        val call = CallState(phase = CallPhase.Connected, micRequested = true, micOn = true, listening = true)
+        val call = CallState(phase = CallPhase.Connected, micRequested = true, micOn = true)
         assertEquals(RoomAudioStatus(true, true), call.reportedAudio(true))
         assertNull(call.reportedAudio(false))
         assertNull(call.copy(micChanging = true).reportedAudio(true))
@@ -243,9 +236,7 @@ class CallStateTest {
         assertNull(call.copy(routeChanging = true).reportedAudio(true, handingOff = true))
         assertEquals(RoomAudioStatus(false, true), call.copy(micRequested = false).reportedAudio(false, handingOff = true))
         assertEquals(RoomAudioStatus(false, true), call.copy(systemMuted = true).reportedAudio(true))
-        assertEquals(RoomAudioStatus(true, false), call.copy(listening = false).reportedAudio(true))
         val held = call.interrupted()
-        assertTrue(held.listening)
         assertEquals(RoomAudioStatus(false, false), held.reportedAudio(true))
         assertEquals(RoomAudioStatus(false, true), held.copy(held = false).reportedAudio(true))
         assertNull(call.copy(phase = CallPhase.Securing).reportedAudio(true))
@@ -259,7 +250,7 @@ class CallStateTest {
         assertEquals(setOf(peer.entry), state.delayedAudio)
         val starting = state.copy(phase = CallPhase.Securing)
         assertEquals(setOf(peer.entry), starting.copy(audioStartDelayed = true).delayedAudio)
-        for (quiet in listOf(starting, state.copy(held = true), state.copy(listening = false),
+        for (quiet in listOf(starting, state.copy(held = true),
             state.copy(members = listOf(member.copy(author = RoomAuthor.unavailable(peer)))), state.withMemberVolume(peer.entry, 0f))) {
             assertTrue(quiet.delayedAudio.isEmpty())
         }

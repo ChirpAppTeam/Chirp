@@ -117,7 +117,18 @@ class GatewayIntegrationTest {
                         account(http, site, clock, "Cumulus", admin) second@{ bob ->
                             report("accounts")
                             if (recording) {
-                                verifyGatewayRecording(context, alice, bob, ::report, captureRotation) { reserve(bob) }
+                                val late = args.getString("chirpLateListener") == "1"
+                                check(!late || captureRotation && args.getString("chirpSignal") != null)
+                                val endpoint = if (!late) bob.api else object : Gateway by bob.api {
+                                    override suspend fun events(path: String, body: Fields, receive: suspend (Fields) -> Unit): Nothing =
+                                        bob.api.events(path, body) { event ->
+                                            // Two packet periods of ordered delivery skew, never a change to the grant.
+                                            if (path == "/room/events" && event["kind"] == "switch" && event["rotate_init"] != null)
+                                                delay(40)
+                                            receive(event)
+                                        }
+                                }
+                                verifyGatewayRecording(context, alice, bob, ::report, captureRotation) { reserve(bob, endpoint) }
                                 return@second
                             }
                             profile(alice, bob)
@@ -172,7 +183,7 @@ class GatewayIntegrationTest {
                     .toInstant().toEpochMilli()
             }
             val rtt = SystemClock.elapsedRealtime() - before
-            listOf(NetworkTimeSample(utc + 500, before + rtt / 2, rtt))
+            NetworkTimeSample(utc + 500, before + rtt / 2, rtt)
         }
         clock.check(manual = false) {}
         check(clock.read().ready) { "Check emulator time against the local fixture" }

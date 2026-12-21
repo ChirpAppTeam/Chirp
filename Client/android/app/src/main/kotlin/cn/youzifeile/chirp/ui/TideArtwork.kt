@@ -2,6 +2,9 @@ package cn.youzifeile.chirp.ui
 
 import android.content.res.AssetManager
 import android.graphics.ImageDecoder
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.LocalContentColor
@@ -15,6 +18,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -29,9 +33,9 @@ import kotlinx.coroutines.withContext
 
 /** One shared decode per appearance. The bitmap leaves composition with the theme. */
 internal class TidePainting(private val night: Boolean) {
-    val sky = Color(if (night) 0xFF112C3D else 0xFFDBEEF5)
-    val sea = Color(if (night) 0xFF052739 else 0xFF084D69)
-    val ink = Color(if (night) 0xFFE7F5FC else 0xFF0A334A)
+    val sky = Color(if (night) 0xFF102A3D else 0xFFD9EEFA)
+    val sea = Color(if (night) 0xFF06253A else 0xFF0A4972)
+    val ink = Color(if (night) 0xFFE8F4FC else 0xFF0A324D)
     private val name = if (night) "ChirpTidePanorama-dark.jpg" else "ChirpTidePanorama.jpg"
     private val lock = Mutex()
     var image by mutableStateOf<ImageBitmap?>(null)
@@ -78,28 +82,42 @@ internal fun TideArtwork(placement: TidePlacement, modifier: Modifier = Modifier
     val assets = LocalContext.current.assets
     LaunchedEffect(painting, assets) { painting.load(assets) }
     val base = if (placement == TidePlacement.Room) painting.sea else painting.sky
-    Spacer(modifier.background(base).drawWithCache {
-        val frame = placement.frame(size.width, size.height)
-        val shade = when (placement) {
-            TidePlacement.Welcome -> Brush.verticalGradient(
-                0f to base, .08f to base.copy(alpha = .76f), .22f to base.copy(alpha = .22f),
-                .36f to base.copy(alpha = 0f),
-            )
-            TidePlacement.Room, TidePlacement.Keys -> Brush.horizontalGradient(
-                0f to base.copy(alpha = .98f), .36f to base.copy(alpha = .91f),
-                .51f to base.copy(alpha = .85f), .58f to base.copy(alpha = .74f),
-                .68f to base.copy(alpha = .16f), .75f to base.copy(alpha = 0f),
-            )
+    val settle = remember(placement) { Animatable(if (placement == TidePlacement.Welcome) 1.035f else 1f) }
+    LaunchedEffect(placement, painting.image != null) {
+        if (placement == TidePlacement.Welcome && painting.image != null) {
+            settle.animateTo(1f, tween(520, easing = FastOutSlowInEasing))
         }
-        onDrawBehind {
-            painting.image?.let { bitmap ->
-                clipRect {
-                    drawImage(bitmap, dstOffset = frame.topLeft, dstSize = frame.size, filterQuality = FilterQuality.Low)
-                    drawRect(shade)
-                }
+    }
+    Spacer(modifier
+        .background(base)
+        .graphicsLayer {
+            if (placement == TidePlacement.Welcome) {
+                scaleX = settle.value
+                scaleY = settle.value
             }
         }
-    })
+        .drawWithCache {
+            val frame = placement.frame(size.width, size.height)
+            val shade = when (placement) {
+                TidePlacement.Welcome -> Brush.verticalGradient(
+                    0f to base, .08f to base.copy(alpha = .76f), .22f to base.copy(alpha = .22f),
+                    .36f to base.copy(alpha = 0f),
+                )
+                TidePlacement.Room, TidePlacement.Keys -> Brush.horizontalGradient(
+                    0f to base.copy(alpha = .98f), .36f to base.copy(alpha = .91f),
+                    .51f to base.copy(alpha = .85f), .58f to base.copy(alpha = .74f),
+                    .68f to base.copy(alpha = .16f), .75f to base.copy(alpha = 0f),
+                )
+            }
+            onDrawBehind {
+                painting.image?.let { bitmap ->
+                    clipRect {
+                        drawImage(bitmap, dstOffset = frame.topLeft, dstSize = frame.size, filterQuality = FilterQuality.Low)
+                        drawRect(shade)
+                    }
+                }
+            }
+        })
 }
 
 internal const val TideTextFraction = .58f

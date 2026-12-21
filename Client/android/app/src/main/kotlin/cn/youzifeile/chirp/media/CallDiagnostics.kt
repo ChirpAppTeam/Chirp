@@ -104,7 +104,7 @@ internal fun CallState.diagnosticPhase() = when (phase) {
     CallPhase.Leaving -> DiagnosticPhase.leaving
 }
 
-private fun CallState.audio(preset: AudioPreset) = DiagnosticAudio(!micOn, listening, preset, when (endpoint?.type) {
+private fun CallState.audio(preset: AudioPreset) = DiagnosticAudio(!micOn, !held, preset, when (endpoint?.type) {
     CallEndpointCompat.TYPE_SPEAKER -> DiagnosticRoute.speaker
     CallEndpointCompat.TYPE_EARPIECE -> DiagnosticRoute.earpiece
     CallEndpointCompat.TYPE_BLUETOOTH -> DiagnosticRoute.bluetooth

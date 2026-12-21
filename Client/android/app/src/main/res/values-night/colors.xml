@@ -1,4 +1,4 @@
 <resources>
-    <color name="chirp_welcome_sky">#15394B</color>
+    <color name="chirp_welcome_sky">#133550</color>
     <color name="chirp_welcome_surface">@color/chirp_canvas_dark</color>
 </resources>

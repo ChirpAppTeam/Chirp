@@ -3,7 +3,6 @@ package cn.youzifeile.chirp.media
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -46,15 +45,14 @@ internal data class AudioState(
     val preset: AudioPreset = AudioPreset.RNNoise,
     val activation: Boolean = false,
     val threshold: Float = -45f,
-    val inputVolume: Int = DEFAULT_AUDIO_VOLUME,
-    val playbackVolume: Int = DEFAULT_AUDIO_VOLUME,
     val reading: CaptureReading = CaptureReading(),
     val inputs: List<AudioDevice> = emptyList(),
     val input: Int = 0,
     val actualInput: AudioDevice? = null,
     val outputs: List<AudioDevice> = emptyList(),
     val output: Int = 0,
-    val preferredOutput: Int = output,
+    // Null follows Chirp's initial speaker preference. Zero explicitly follows Android.
+    val preferredOutput: Int? = null,
     val test: MicrophoneTestPhase = MicrophoneTestPhase.Idle,
     val progress: Float = 0f,
     val error: String? = null,
@@ -67,6 +65,15 @@ internal data class AudioState(
     val actualOutput: AudioDevice?
         get() = outputs.singleOrNull { it.id == output && output != 0 }
 
+    val selectedOutput: AudioDevice?
+        get() = when (preferredOutput) {
+            null -> if (outputs.all { it.builtInOutput }) outputs.singleOrNull {
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            } else null
+            0 -> null
+            else -> outputs.singleOrNull { it.id == preferredOutput }
+        }
+
     fun acceptsInput(id: Int, previous: Int?): Boolean {
         if (id <= 0 || previous != null && previous != id || input != 0 && input != id) return false
         val source = inputs.singleOrNull { it.id == id } ?: return false
@@ -76,7 +83,7 @@ internal data class AudioState(
 
     fun observedDevices(inputs: List<AudioDevice>, outputs: List<AudioDevice>, actualOutput: Int): AudioState {
         val lostInput = input != 0 && inputs.none { it.id == input }
-        val lostOutput = preferredOutput != 0 && outputs.none { it.id == preferredOutput }
+        val lostOutput = preferredOutput != null && preferredOutput != 0 && outputs.none { it.id == preferredOutput }
         return copy(inputs = inputs, outputs = outputs, output = actualOutput,
             input = if (lostInput) 0 else input, preferredOutput = if (lostOutput) 0 else preferredOutput,
             fellBack = lostInput || lostOutput || fellBack)
@@ -85,10 +92,10 @@ internal data class AudioState(
     // AudioManager IDs cannot be compared with Telecom's endpoint UUIDs.
     // Carry a built-in choice into the call only if there is no headset.
     fun initialEndpoint(current: Int, available: List<Int>): Int? {
-        if (preferredOutput == 0 || current !in available ||
+        if (current !in available ||
             outputs.any { !it.builtInOutput } ||
             available.any { it != CallEndpointCompat.TYPE_SPEAKER && it != CallEndpointCompat.TYPE_EARPIECE }) return null
-        val target = when (outputs.singleOrNull { it.id == preferredOutput }?.type) {
+        val target = when (selectedOutput?.type) {
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> CallEndpointCompat.TYPE_SPEAKER
             AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> CallEndpointCompat.TYPE_EARPIECE
             else -> return null
@@ -135,7 +142,6 @@ internal class AudioControl(
     private var presetTarget: ((AudioPreset) -> Unit)? = null
     private var settingsOwner: String? = null
     private var modeBefore: Int? = null
-    private var defaultTestSpeaker = true
     private var testJob: Job? = null
     private var testOwner: String? = null
     private var sampleDeadline = 0L
@@ -159,17 +165,6 @@ internal class AudioControl(
     }
 
     fun reportError(code: String) = mutable.update { it.copy(error = code) }
-
-    fun setInputVolume(value: Int) {
-        val level = audioVolumePercent(value)
-        settings.updateInputGain(level)
-        mutable.update { it.copy(inputVolume = level) }
-    }
-
-    fun setPlaybackVolume(value: Int) {
-        val level = audioVolumePercent(value)
-        mutable.update { it.copy(playbackVolume = level) }
-    }
 
     fun retryPreset() {
         if (!state.value.unconfirmed || state.value.changingPreset) return
@@ -303,24 +298,14 @@ internal class AudioControl(
     fun openSettings(owner: String) {
         settingsOwner?.takeIf { it != owner }?.let { stopTest(owner = it) }
         settingsOwner = owner
-        if (!busy() && modeBefore == null && manager.mode == AudioManager.MODE_NORMAL) {
+        val opening = !busy() && modeBefore == null && manager.mode == AudioManager.MODE_NORMAL
+        if (opening) {
             modeBefore = manager.mode
             manager.mode = AudioManager.MODE_IN_COMMUNICATION
             manager.addOnCommunicationDeviceChangedListener(context.mainExecutor, outputChanged)
             manager.addOnModeChangedListener(context.mainExecutor, modeChanged)
-            // An explicit system choice cancels the initial speaker default for local tests.
-            // Opening settings must never move a headset user's playback to the speaker.
-            val devices = manager.availableCommunicationDevices
-            val preferred = devices.singleOrNull { it.id == state.value.preferredOutput }
-            fun builtIn(device: AudioDeviceInfo) = device.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ||
-                device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-            if (preferred != null && (!builtIn(preferred) || devices.all(::builtIn))) {
-                if (!setIdleOutput(preferred)) reportError("AUDIO_ROUTE_UNAVAILABLE")
-            } else if (defaultTestSpeaker && devices.all(::builtIn)) {
-                devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }?.let(::setIdleOutput)
-            }
         }
-        refreshDevices()
+        refreshDevices(opening)
     }
 
     fun closeSettings(owner: String) {
@@ -346,6 +331,14 @@ internal class AudioControl(
         state.value.actualOutput
     } catch (_: IllegalStateException) {
         state.value.actualOutput
+    }
+
+    // The user may explicitly select the phone speaker with a headset still
+    // connected. A media AudioTrack would otherwise follow the music player.
+    fun followSpeaker(track: AudioTrack) {
+        if (track.streamType != RoomOutput.Speaker.stream) return
+        val device = manager.communicationDevice ?: return
+        if (device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) track.setPreferredDevice(device)
     }
 
     // The system can already be playing audio while Telecom is still missing its
@@ -422,27 +415,38 @@ internal class AudioControl(
             else manager.availableCommunicationDevices.find { it.id == id }?.let(::setIdleOutput) == true
         LogEvent.preferOutput.record(if (ok) LogOutcome.succeeded else LogOutcome.failed, if (ok) null else "AUDIO_ROUTE_UNAVAILABLE")
         if (ok) {
-            defaultTestSpeaker = false
             mutable.update { it.copy(preferredOutput = id, fellBack = false, error = null) }
         } else reportError("AUDIO_ROUTE_UNAVAILABLE")
         refreshDevices()
     }
 
-    private fun refreshDevices() {
+    private fun refreshDevices(opening: Boolean = false) {
         val inputTypes = setOf(
             AudioDeviceInfo.TYPE_BUILTIN_MIC, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
             AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_ACCESSORY, AudioDeviceInfo.TYPE_USB_HEADSET,
             AudioDeviceInfo.TYPE_BLE_HEADSET)
         val inputs = manager.getDevices(AudioManager.GET_DEVICES_INPUTS).filter { it.type in inputTypes }.map { it.display() }
-        val outputs = manager.availableCommunicationDevices.map { it.display() }
+        val available = manager.availableCommunicationDevices
+        val outputs = available.map { it.display() }
         val previous = state.value
         val output = manager.communicationDevice?.id ?: 0
         if (previous.inputs.map { it.id to it.type }.toSet() != inputs.map { it.id to it.type }.toSet()) inputChanged()
         mutable.update { it.observedDevices(inputs, outputs, output) }
-        if (previous.input != state.value.input)
+        val audio = state.value
+        if (previous.input != audio.input)
             runCatching { inputTarget?.invoke(null) }.onFailure { reportError("AUDIO_ROUTE_UNAVAILABLE") }
-        if (previous.preferredOutput != state.value.preferredOutput && modeBefore != null && !busy())
+        if (modeBefore == null || busy()) return
+        // Let Android take over when a headset arrives. Only apply the initial
+        // speaker preference while the handset is the sole available route.
+        val selected = audio.selectedOutput
+        val defaultChanged = audio.preferredOutput == null && previous.selectedOutput?.id != selected?.id
+        if (previous.preferredOutput != audio.preferredOutput || defaultChanged && selected == null) {
             manager.clearCommunicationDevice()
+        } else if ((opening || defaultChanged) && selected != null &&
+            (!selected.builtInOutput || outputs.all { it.builtInOutput })) {
+            val device = available.singleOrNull { it.id == selected.id }
+            if (device == null || !setIdleOutput(device)) reportError("AUDIO_ROUTE_UNAVAILABLE")
+        }
     }
 
     fun startTest(owner: String) {
@@ -567,7 +571,6 @@ internal class AudioControl(
         previous?.cancel()
         playback = jobs.launch(start = CoroutineStart.UNDISPATCHED) {
             var output: AudioTrack? = null
-            var scaled: ShortArray? = null
             try {
                 previous?.join()
                 pending?.join()
@@ -577,12 +580,9 @@ internal class AudioControl(
                     mutable.update { it.copy(error = "MICROPHONE_NO_SAMPLE") }
                     return@launch
                 }
-                val (rate, pcm) = sample
-                val initialPlayback = state.value.playbackVolume
-                val rendered = scalePcm16(pcm, initialPlayback)
-                scaled = rendered
+                val (rate, rendered) = sample
                 verify(!busy(), "AUDIO_TEST_BUSY")
-                val player = AudioTrack.Builder().setAudioAttributes(voiceAttributes()).setAudioFormat(AudioFormat.Builder()
+                val player = AudioTrack.Builder().setAudioAttributes(RoomOutput.Communication.attributes()).setAudioFormat(AudioFormat.Builder()
                     .setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
                     .setBufferSizeInBytes(rendered.size * 2).setTransferMode(AudioTrack.MODE_STATIC).build()
                 output = player
@@ -591,7 +591,6 @@ internal class AudioControl(
                 mutable.update { it.copy(test = MicrophoneTestPhase.Playing, progress = 0f) }
                 withTimeout(5000) {
                     while (player.playbackHeadPosition < rendered.size) {
-                        if (state.value.playbackVolume == 0) player.setVolume(0f)
                         mutable.update { it.copy(progress = player.playbackHeadPosition.toFloat() / rendered.size) }; delay(50)
                     }
                 }
@@ -601,7 +600,6 @@ internal class AudioControl(
             finally {
                 try { output?.stop() } catch (_: IllegalStateException) { }
                 try { output?.release() } finally {
-                    scaled?.fill(0)
                     sample?.second?.fill(0)
                     mutable.update { it.copy(test = MicrophoneTestPhase.Idle, progress = 0f) }
                 }
@@ -609,9 +607,6 @@ internal class AudioControl(
         }
     }
 }
-
-internal fun voiceAttributes(): AudioAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
 
 internal open class LocalPeerObserver : PeerConnection.Observer {
     override fun onSignalingChange(value: PeerConnection.SignalingState?) {}

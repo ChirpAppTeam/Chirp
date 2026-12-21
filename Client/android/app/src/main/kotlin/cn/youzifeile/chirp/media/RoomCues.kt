@@ -61,6 +61,7 @@ internal class RoomCues(
     ) {
         val sound get() = clip.sound
         var started = false
+        var retryUntil = deadline
     }
     private val queue = ArrayDeque<Pending>()
     private var presence = RoomPresenceTracker()
@@ -125,7 +126,7 @@ internal class RoomCues(
             if (sound == RoomSound.Joined) heldJoin = item else ordinary(item)
         }
         val join = heldJoin ?: return
-        if (replacing || now() >= join.deadline || failure() != null) heldJoin = null
+        if (replacing || now() >= join.deadline) heldJoin = null
         else if (view.level != SecurityLevel.Pending || stable != SecurityLevel.Verified) {
             heldJoin = null
             ordinary(join)
@@ -148,7 +149,9 @@ internal class RoomCues(
             }
         }
         val clip = clip(sound)
-        val unavailable = failure()
+        // The last peer can confirm while Telecom is still selecting the output.
+        // A recovery can wait briefly for that route. A warning must acknowledge immediately.
+        val unavailable = failure().takeUnless { sound == RoomSound.Restored && it == CueResult.Unavailable }
         if (unavailable != null || clip == null) {
             if (sound == RoomSound.Warning) warning.acknowledge(event, unavailable ?: CueResult.Failed)
             if (unavailable != null) silence(unavailable)
@@ -163,9 +166,9 @@ internal class RoomCues(
     fun invitations(current: Set<String>) {
         cancel(CueResult.Unavailable) { it.invitation != null && it.invitation !in current }
         for (id in current) {
-            if (invitations.add(id) && failure() == null) {
-                queue.addLast(Pending(RoomClip(RoomSound.Invitation, false), Long.MAX_VALUE, invitation = id))
-            }
+            if (!invitations.add(id)) continue
+            if (failure() != CueResult.Muted) queue.addLast(Pending(RoomClip(RoomSound.Invitation, false),
+                Long.MAX_VALUE, invitation = id))
         }
         runQueue()
     }
@@ -176,12 +179,31 @@ internal class RoomCues(
         try { outputFailure() } catch (_: Exception) { CueResult.Failed }
 
     private fun ordinary(item: Pending) {
-        if (failure() != null) return
+        if (failure() == CueResult.Muted) return
         queue.removeAll { it.deadline <= now() }
         if (queue.lastOrNull()?.sound == item.sound) queue.removeLast()
         if (queue.count { it.sound.ordinary } >= 4) queue.removeAt(queue.indexOfFirst { it.sound.ordinary })
         queue.addLast(item)
         runQueue()
+    }
+
+    // Retry only before the first audible write. The downgrade gate has its own deadline.
+    private suspend fun play(item: Pending): CueResult {
+        // Restarting an unopened track on a new route must not extend the retry window.
+        item.retryUntil = minOf(item.retryUntil, now() + 3_000)
+        while (true) {
+            if (now() >= item.retryUntil) return CueResult.Unavailable
+            val result = failure() ?: player.play(item.clip, item.deadline) { at ->
+                currentCoroutineContext().ensureActive()
+                if (!item.started) {
+                    item.started = true
+                    item.ack(CueResult.Started, at)
+                }
+            }
+            if (result != CueResult.Unavailable || item.started || item.sound == RoomSound.Warning)
+                return result
+            delay(50)
+        }
     }
 
     private fun runQueue() {
@@ -194,19 +216,16 @@ internal class RoomCues(
                 // Serialize cancellation and AudioTrack release before opening the next output.
                 val child = launch(start = CoroutineStart.LAZY) {
                     val result = try {
-                        failure() ?: player.play(item.clip, item.deadline) { at ->
-                            ensureActive()
-                            if (!item.started) {
-                                item.started = true
-                                item.ack(CueResult.Started, at)
-                            }
-                        }
+                        play(item)
                     } catch (_: Exception) {
                         ensureActive()
                         CueResult.Failed
                     }
                     if (!item.started) item.ack(if (result == CueResult.Started) CueResult.Failed else result)
-                    if (result == CueResult.Muted || result == CueResult.Unavailable) silence(result)
+                    if (result == CueResult.Muted) silence(result)
+                    else if (result == CueResult.Unavailable && !item.started) {
+                        item.invitation?.let { invitations.remove(it) }
+                    }
                 }
                 playback = child
                 child.start()
@@ -237,5 +256,15 @@ internal class RoomCues(
     fun silence(reason: CueResult = CueResult.Unavailable) {
         heldJoin = null
         cancel(reason) { true }
+    }
+
+    fun routeChanged() {
+        // Never continue a clip on another device. Cancel an obsolete AudioTrack
+        // even if Telecom notified us before the routing change took effect.
+        playing?.takeIf { !it.started && it.sound != RoomSound.Warning && playback?.isActive == true }?.let {
+            playback?.cancel()
+            queue.addFirst(it)
+        }
+        cancel(CueResult.Unavailable) { it.sound == RoomSound.Warning || it.started }
     }
 }

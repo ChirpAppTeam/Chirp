@@ -1,7 +1,7 @@
 package cn.youzifeile.chirp.media
 
 /** Ordering only. An invitation and an existing exchange may precede the first pair report. */
-internal enum class CheckAction { Accept, Resume, Start, Repeat }
+internal enum class CheckAction { Review, Resume, Start, Repeat }
 
 internal data class VerificationRow(
     val author: RoomAuthor, val status: PairStatus?, val choice: VerificationChoice?, val action: CheckAction,
@@ -19,7 +19,7 @@ internal fun RoomSecurity.verificationRows(
         val resume = resuming != null && resuming.target == choice?.target
         val action = when {
             resume -> CheckAction.Resume
-            choice?.invitation != null -> CheckAction.Accept
+            choice?.invitation != null -> CheckAction.Review
             status == PairStatus.CheckDevice -> CheckAction.Start
             status != null || author.identity == RoomIdentity.Verified -> CheckAction.Repeat
             else -> CheckAction.Start

@@ -15,6 +15,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -53,12 +54,11 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.LaunchedEffect
-import androidx.lifecycle.withResumed
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,11 +71,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -92,6 +94,7 @@ import androidx.graphics.shapes.CornerRounding
 import androidx.graphics.shapes.RoundedPolygon
 import androidx.graphics.shapes.star
 import androidx.graphics.shapes.toPath
+import androidx.lifecycle.withResumed
 import androidx.window.core.layout.WindowSizeClass
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.ClientFailure
@@ -110,17 +113,97 @@ internal fun Glyph(@DrawableRes icon: Int, modifier: Modifier = Modifier,
 }
 
 @Composable
+internal fun StatusPill(
+    text: String,
+    tone: ChirpTone = ChirpTone.Neutral,
+    modifier: Modifier = Modifier,
+    @DrawableRes icon: Int? = null,
+) {
+    val swatch = LocalChirpTones.current[tone]
+    Surface(
+        modifier = modifier,
+        shape = CircleShape,
+        color = swatch.container,
+        contentColor = swatch.ink,
+        border = BorderStroke(0.75.dp, swatch.border.copy(alpha = .75f)),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (icon != null) Glyph(icon, Modifier.size(13.dp), tint = swatch.ink)
+            Text(
+                text,
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@DrawableRes
+private fun platformIconRes(platform: String?): Int? = when (platform) {
+    "windows" -> R.drawable.ic_platform_windows
+    "macos" -> R.drawable.ic_platform_desktop
+    "android" -> R.drawable.ic_platform_android
+    "ios" -> R.drawable.ic_platform_ios
+    else -> null
+}
+
+@Composable
+internal fun platformLabel(platform: String?): String = when (platform) {
+    "android" -> "Android"
+    "windows" -> "Windows"
+    "macos" -> "macOS"
+    "ios" -> "iOS"
+    else -> stringResource(R.string.unknown_platform)
+}
+
+@Composable
+internal fun PlatformBadge(
+    platform: String?,
+    modifier: Modifier = Modifier,
+    showText: Boolean = false,
+) {
+    val label = platformLabel(platform)
+    val swatch = LocalChirpTones.current.blue
+    Surface(
+        modifier = modifier,
+        shape = CircleShape,
+        color = swatch.container,
+        contentColor = swatch.ink,
+    ) {
+        Row(
+            Modifier.padding(horizontal = if (showText) 8.dp else 4.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val mark = platformIconRes(platform)
+            if (mark != null) {
+                Glyph(mark, Modifier.size(if (showText) 16.dp else 20.dp), label = if (showText) null else label, tint = swatch.ink)
+            } else if (!showText) {
+                Box(Modifier.size(20.dp).clearAndSetSemantics { contentDescription = label }, contentAlignment = Alignment.Center) {
+                    Text("?", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                }
+            }
+            if (showText) {
+                Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
 internal fun SectionHeading(title: String, modifier: Modifier = Modifier, trailing: String? = null) {
-    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+    Row(modifier.fillMaxWidth().padding(horizontal = 2.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold)
         if (trailing != null) {
-            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
-                Text(trailing, Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    color = MaterialTheme.colorScheme.onSecondaryContainer)
-            }
+            StatusPill(trailing, ChirpTone.Neutral)
         }
     }
 }
@@ -139,24 +222,41 @@ internal fun Note(@DrawableRes icon: Int, text: String, modifier: Modifier = Mod
 internal fun Notice(text: String, modifier: Modifier = Modifier, @DrawableRes icon: Int = R.drawable.ic_notice,
     isError: Boolean = false) {
     val scheme = MaterialTheme.colorScheme
-    Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
-        color = if (isError) scheme.errorContainer else scheme.tertiaryContainer) {
-        Note(icon, text, Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+    val tones = LocalChirpTones.current
+    val border = if (isError) tones.rose.border else tones.amber.border
+    Surface(
+        modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = if (isError) scheme.errorContainer else scheme.tertiaryContainer,
+        border = BorderStroke(1.dp, border.copy(alpha = .7f)),
+    ) {
+        Note(icon, text, Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
             color = if (isError) scheme.onErrorContainer else scheme.onTertiaryContainer)
     }
 }
 
 @Composable
 internal fun EmptyState(@DrawableRes icon: Int, title: String, detail: String, modifier: Modifier = Modifier) {
-    Column(modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-            Glyph(icon, Modifier.padding(16.dp).size(26.dp), tint = MaterialTheme.colorScheme.primary)
+    val tones = LocalChirpTones.current
+    Column(modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = tones.blue.container,
+            border = BorderStroke(1.dp, tones.blue.border.copy(alpha = .7f)),
+        ) {
+            Glyph(icon, Modifier.padding(18.dp).size(28.dp), tint = tones.blue.ink)
         }
         Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
-        Text(detail, Modifier.widthIn(max = 360.dp), style = MaterialTheme.typography.bodyMedium,
+        Text(detail, Modifier.widthIn(max = 340.dp), style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
     }
+}
+
+private fun avatarSwatchIndex(identity: String, count: Int): Int {
+    val raw = identity.take(2).toIntOrNull(16) ?: identity.hashCode()
+    return Math.floorMod(raw, count.coerceAtLeast(1))
 }
 
 @Composable
@@ -169,10 +269,10 @@ internal fun Avatar(
     speaking: Boolean = false,
     padded: Boolean = true,
 ) {
-    val index = remember(identity) { identity.take(2).toIntOrNull(16)?.and(3) ?: (identity.hashCode() and 3) }
     val palette = LocalChirpAvatarPalette.current
+    val index = remember(identity, palette.size) { avatarSwatchIndex(identity, palette.size) }
     val swatch = palette[index]
-    val colors = MaterialTheme.colorScheme
+    val liveRing = LocalChirpTones.current.mint.ink
     val bitmap = androidx.compose.runtime.key(profile?.id, profile?.avatarRevision) {
         produceState<android.graphics.Bitmap?>(null) {
             if (profile?.avatarRevision != null && load != null) try { value = load(profile) }
@@ -185,7 +285,7 @@ internal fun Avatar(
     }
     val speakingProgress by animateFloatAsState(
         targetValue = if (speaking) 1f else 0f,
-        animationSpec = spring(dampingRatio = .72f, stiffness = Spring.StiffnessMediumLow),
+        animationSpec = spring(dampingRatio = .68f, stiffness = Spring.StiffnessMediumLow),
         label = "Avatar speaking halo",
     )
     val textStyle = when {
@@ -206,13 +306,13 @@ internal fun Avatar(
                 centerY = this.size.height * .5f,
             ).toPath().asComposePath()
             val ringRadius = (radius - 2.dp.toPx()).coerceAtLeast(0f)
-            val ringStroke = Stroke(width = 2.dp.toPx())
+            val ringStroke = Stroke(width = 2.25.dp.toPx())
             onDrawBehind {
                 if (speakingProgress > .01f) {
                     scale(scale = .88f + .12f * speakingProgress) {
-                        drawPath(scallop, colors.primary.copy(alpha = .20f * speakingProgress))
+                        drawPath(scallop, liveRing.copy(alpha = .22f * speakingProgress))
                     }
-                    drawCircle(colors.primary.copy(alpha = speakingProgress), ringRadius, style = ringStroke)
+                    drawCircle(liveRing.copy(alpha = speakingProgress), ringRadius, style = ringStroke)
                 }
             }
         }
@@ -223,7 +323,7 @@ internal fun Avatar(
             .size(size)
             .clip(CircleShape)
             .background(swatch.fill)
-            .border(.75.dp, swatch.ink.copy(alpha = .15f), CircleShape)
+            .border(.75.dp, swatch.ink.copy(alpha = .16f), CircleShape)
             .clearAndSetSemantics {},
         contentAlignment = Alignment.Center,
     ) {
@@ -316,15 +416,21 @@ internal fun compactWindowHeight(): Boolean = !currentWindowAdaptiveInfoV2().win
     .isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
 
 @Composable
-private fun SettingIcon(@DrawableRes icon: Int, destructive: Boolean = false, enabled: Boolean = true) {
+internal fun SettingIcon(
+    @DrawableRes icon: Int,
+    destructive: Boolean = false,
+    enabled: Boolean = true,
+    tone: ChirpTone = ChirpTone.Blue,
+) {
     val colors = MaterialTheme.colorScheme
-    Surface(shape = RoundedCornerShape(12.dp),
-        color = if (destructive) colors.errorContainer else colors.primaryContainer,
-        contentColor = when {
-            !enabled -> colors.onSurface.copy(alpha = .38f)
-            destructive -> colors.onErrorContainer
-            else -> colors.onPrimaryContainer
-        }) {
+    val tones = LocalChirpTones.current
+    val swatch = if (destructive) tones.rose else tones[tone]
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (enabled) swatch.container else colors.surfaceContainer,
+        contentColor = if (enabled) swatch.ink else colors.onSurface.copy(alpha = .38f),
+        border = if (enabled) BorderStroke(0.5.dp, swatch.border.copy(alpha = .6f)) else null,
+    ) {
         Glyph(icon, Modifier.padding(9.dp).size(20.dp))
     }
 }
@@ -336,8 +442,9 @@ internal fun SavedPortrait(
     png: ByteArray?,
     size: Dp,
 ) {
-    val index = remember(identity) { identity.take(2).toIntOrNull(16)?.and(3) ?: (identity.hashCode() and 3) }
-    val swatch = LocalChirpAvatarPalette.current[index]
+    val palette = LocalChirpAvatarPalette.current
+    val index = remember(identity, palette.size) { avatarSwatchIndex(identity, palette.size) }
+    val swatch = palette[index]
     val bitmap = produceState<android.graphics.Bitmap?>(null, identity, png) {
         value = if (png == null) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             cn.youzifeile.chirp.media.PreparedAvatar.decodeStored(png)
@@ -357,7 +464,7 @@ internal fun SavedPortrait(
             .size(size)
             .clip(CircleShape)
             .background(swatch.fill)
-            .border(.75.dp, swatch.ink.copy(alpha = .15f), CircleShape)
+            .border(.75.dp, swatch.ink.copy(alpha = .16f), CircleShape)
             .clearAndSetSemantics {},
         contentAlignment = Alignment.Center,
     ) {
@@ -372,16 +479,21 @@ internal fun SettingSwitchRow(
     title: String,
     checked: Boolean,
     change: (Boolean) -> Unit,
-    supporting: String,
+    supporting: String? = null,
     enabled: Boolean = true,
+    tone: ChirpTone = ChirpTone.Blue,
 ) {
+    val view = LocalView.current
     ListItem(
         content = { Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) },
-        supportingContent = { Text(supporting, Modifier.padding(top = 2.dp)) },
-        leadingContent = { SettingIcon(icon, enabled = enabled) },
+        supportingContent = supporting?.let { { Text(it, Modifier.padding(top = 2.dp)) } },
+        leadingContent = { SettingIcon(icon, enabled = enabled, tone = tone) },
         trailingContent = { Switch(checked = checked, onCheckedChange = null, enabled = enabled) },
-        modifier = Modifier.heightIn(min = 56.dp).clip(RoundedCornerShape(6.dp))
-            .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = change),
+        modifier = Modifier.heightIn(min = 56.dp).clip(RoundedCornerShape(8.dp))
+            .toggleable(checked, enabled = enabled, role = Role.Switch) {
+                view.chirpHaptic()
+                change(it)
+            },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
     )
 }
@@ -392,6 +504,7 @@ internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: Strin
     destructive: Boolean = false, supportingColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     onClickLabel: String? = null, supportingSelectable: Boolean = false, fullColor: Boolean = false,
     supportingStyle: TextStyle = MaterialTheme.typography.bodyMedium,
+    tone: ChirpTone = ChirpTone.Blue,
     avatar: (@Composable () -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     val disabledInk = colors.onSurface.copy(alpha = .38f)
@@ -402,10 +515,10 @@ internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: Strin
     }
     val arrowRotation by animateFloatAsState(
         targetValue = if (expanded == true) 180f else 0f,
-        animationSpec = tween(180),
+        animationSpec = tween(200),
         label = "Disclosure rotation",
     )
-    val base = Modifier.heightIn(min = 56.dp).clip(RoundedCornerShape(6.dp))
+    val base = Modifier.heightIn(min = 56.dp).clip(RoundedCornerShape(8.dp))
     val row = if (onClick == null) base else base.clickable(
         enabled = enabled, role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)
     ListItem(
@@ -419,7 +532,7 @@ internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: Strin
         leadingContent = {
             if (avatar != null) avatar()
             else if (fullColor) Image(painterResource(icon), null, Modifier.size(38.dp))
-            else SettingIcon(icon, destructive, enabled)
+            else SettingIcon(icon, destructive, enabled, tone)
         },
         trailingContent = onClick?.let { {
             if (expanded == null) Glyph(R.drawable.ic_chevron, Modifier.size(18.dp))
@@ -434,7 +547,12 @@ internal fun SettingRow(@DrawableRes icon: Int, title: String, supporting: Strin
 
 @Composable
 internal fun RadioSetting(label: String, selected: Boolean, onSelect: () -> Unit, enabled: Boolean = true) {
-    Row(Modifier.fillMaxWidth().selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = onSelect)
+    val view = LocalView.current
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+        .selectable(selected, enabled = enabled, role = Role.RadioButton) {
+            view.chirpHaptic()
+            onSelect()
+        }
         .heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
         RadioButton(selected, onClick = null, enabled = enabled)

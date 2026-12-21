@@ -48,7 +48,7 @@ class ChatInteractionTest {
                     MessageTranscript(entry, state, visible, {
                         read += it
                         transcript.markRead(it)
-                    }) { message, _ -> Text(message.text) }
+                    }) { message, _, _ -> Text(message.text) }
                 }
             }
         }
@@ -99,7 +99,7 @@ class ChatInteractionTest {
                     MessageTranscript(entry, state, true, {
                         read += it
                         transcript.markRead(it)
-                    }) { message, _ -> Text(message.text, Modifier.height(48.dp)) }
+                    }) { message, _, _ -> Text(message.text, Modifier.height(48.dp)) }
                 }
             }
         }

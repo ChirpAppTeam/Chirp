@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.LocaleList
 import androidx.activity.ComponentActivity
-import androidx.core.content.edit
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.*
@@ -14,7 +13,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.res.stringResource
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.LogEvent
-import cn.youzifeile.chirp.data.LocalStorage
 import java.util.Locale
 
 internal object AppLanguage {
@@ -23,16 +21,6 @@ internal object AppLanguage {
         return if (!locales.isEmpty && locales[0] != base.resources.configuration.locales[0]) {
             base.createConfigurationContext(Configuration().apply { setLocales(locales) })
         } else base
-    }
-
-    fun initialize(context: Context) {
-        val prefs = context.getSharedPreferences(LocalStorage.LANGUAGE, Context.MODE_PRIVATE)
-        if (prefs.contains("initialized")) return
-        val info = context.packageManager.getPackageInfo(context.packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
-        prefs.edit { putBoolean("initialized", true) }
-        if (selected(context).isEmpty() && info.firstInstallTime == info.lastUpdateTime) {
-            context.getSystemService(LocaleManager::class.java).applicationLocales = LocaleList.forLanguageTags("zh-CN")
-        }
     }
 
     fun selected(context: Context): String =
@@ -64,7 +52,7 @@ internal fun LanguageSetting(activity: ComponentActivity) {
     val current = AppLanguage.option(AppLanguage.selected(activity))
     val choices = listOf("" to stringResource(R.string.language_system), "zh-CN" to "简体中文", "en" to "English")
     SettingRow(R.drawable.ic_language, stringResource(R.string.language),
-        supporting = choices.first { it.first == current }.second, onClick = { open = true })
+        supporting = choices.first { it.first == current }.second, onClick = { open = true }, tone = ChirpTone.Iris)
     if (open) ChirpDialog(icon = R.drawable.ic_language, onDismissRequest = { open = false }, title = { Text(stringResource(R.string.language)) },
         text = { Column(Modifier.selectableGroup()) {
             choices.forEach { (tag, label) ->

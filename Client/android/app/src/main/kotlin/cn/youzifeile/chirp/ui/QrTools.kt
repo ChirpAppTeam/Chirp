@@ -13,6 +13,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -113,6 +114,7 @@ internal suspend fun ContentResolver.readQrImage(uri: Uri) =
 internal fun ScanButtons(
     activity: ComponentActivity, purpose: String, enabled: Boolean, result: (String) -> Unit,
     onBegin: () -> Unit = {}, checkingOnWake: Boolean = false,
+    onEnterCode: (() -> Unit)? = null,
 ) {
     var scanning by remember { mutableStateOf(false) }
     var error by remember { mutableIntStateOf(0) }
@@ -168,19 +170,35 @@ internal fun ScanButtons(
     }
     val canStart = enabled && !loading && pending == null && !checkingOnWake
     val startScan = { onBegin(); error = 0; camera() }
+    if (onEnterCode != null) {
+        WideButton(
+            stringResource(R.string.scan_connection_qr), R.drawable.ic_qr, Modifier.heightIn(min = 60.dp),
+            enabled = canStart, labelStyle = MaterialTheme.typography.titleMedium, click = startScan,
+        )
+    }
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val button = Modifier.weight(1f).widthIn(min = 136.dp).heightIn(min = 48.dp)
         val padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-        FilledTonalButton(startScan, button, enabled = canStart, contentPadding = padding) {
-            Glyph(R.drawable.ic_camera, Modifier.size(20.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(stringResource(R.string.scan_qr))
+        val shape = RoundedCornerShape(14.dp)
+        if (onEnterCode == null) {
+            FilledTonalButton(startScan, button, enabled = canStart, shape = shape, contentPadding = padding) {
+                Glyph(R.drawable.ic_camera, Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.scan_qr))
+            }
         }
-        OutlinedButton(choose, button, enabled = canStart, contentPadding = padding) {
+        OutlinedButton(choose, button, enabled = canStart, shape = shape, contentPadding = padding) {
             Glyph(R.drawable.ic_image, Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.pair_choose_image))
+        }
+        if (onEnterCode != null) {
+            OutlinedButton({ error = 0; onEnterCode() }, button, enabled = canStart, shape = shape, contentPadding = padding) {
+                Glyph(R.drawable.ic_link, Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.enter_connection_code))
+            }
         }
     }
     if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())

@@ -22,7 +22,7 @@ class RoomPresentationTest {
     @Test fun incomingAndResumableChecksStayAboveCompletedDevicesEvenWithoutReports() {
         for (security in listOf(view, RoomSecurity.Pending)) {
             val rows = security.verificationRows(people, listOf(offer, choices.first()), choices.first())
-            assertEquals(listOf(CheckAction.Accept, CheckAction.Resume), rows.map { it.action })
+            assertEquals(listOf(CheckAction.Review, CheckAction.Resume), rows.map { it.action })
             assertTrue(rows.none { it.folded })
             assertEquals(offer, rows.first().choice)
         }

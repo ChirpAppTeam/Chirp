@@ -1,8 +1,12 @@
 package cn.youzifeile.chirp.ui
 
 import androidx.activity.ComponentActivity
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -58,23 +62,28 @@ internal fun ResumeContent(slow: Boolean, cancellable: Boolean, openingSite: Boo
     val surface = MaterialTheme.colorScheme.surface
     Surface(Modifier.fillMaxSize()) {
         // Revealing the manual sign-in action must not move the mark under the user's finger.
-        Box(Modifier.fillMaxSize().background(Brush.linearGradient(0f to sky, .5f to surface, 1f to surface))) {
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to sky, .45f to surface, 1f to surface))) {
             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                ChirpAppIcon(84.dp)
+                ChirpAppIcon(88.dp)
                 Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineLarge,
                     fontWeight = FontWeight.Bold)
             }
-            if (slow) Column(Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp,
-                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest)
-                    Text(stringResource(if (openingSite) R.string.connecting_site else R.string.restoring_login),
-                        Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
-                }
-                if (cancellable) FilledTonalButton(manual, Modifier.heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.manual_login))
+            AnimatedVisibility(
+                visible = slow,
+                modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(32.dp),
+                enter = fadeIn() + slideInVertically { it / 3 },
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest)
+                        Text(stringResource(if (openingSite) R.string.connecting_site else R.string.restoring_login),
+                            Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (cancellable) FilledTonalButton(manual, Modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(14.dp)) {
+                        Text(stringResource(R.string.manual_login))
+                    }
                 }
             }
         }

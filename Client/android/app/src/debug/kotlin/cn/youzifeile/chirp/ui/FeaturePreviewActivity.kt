@@ -39,7 +39,7 @@ class FeaturePreviewActivity : ComponentActivity() {
                 when (screen) {
                     "welcome" -> Welcome(this, MainState(busy = null, clock = ClockReading(ClockStatus.Ready)), model) {}
                     "rooms", "empty" -> Rooms(remember { example(screen == "empty") }, CallState(), model) {}
-                    "account" -> Account(this, remember { previewAdmin() }, model, {}, manage = {})
+                    "account" -> Account(this, remember { previewAdmin() }, model, {})
                     "settings" -> LocalPreferences(this, MainState(busy = null, clock = ClockReading(ClockStatus.Ready)), model, {}, ::finish)
                     "profile" -> EditProfile(this, remember { previewCall().first }, model, ::finish)
                     "devices" -> Devices(this, remember { previewAdmin() }, model, ::finish)

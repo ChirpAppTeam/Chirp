@@ -22,6 +22,10 @@ ABI = ROOT / "Client/apple/MLS/native/include/ChirpMLSNative.h"
 PROFILE_PATH = "/session/profile"
 PROFILE = "chirp-room-security-v1"
 ATTR = "{http://schemas.android.com/apk/res/android}"
+RELEASE_MACHINES = {"arm64-v8a": 183}
+DEBUG_MACHINES = {**RELEASE_MACHINES, "x86_64": 62}
+NATIVE_LIBS = {"chirp_audio", "chirp_mls", "androidx.graphics.path", "datastore_shared_counter",
+               "image_processing_util_jni", "jnidispatch", "livekit_ffi", "lkjingle_peerconnection_so", "surface_util_jni"}
 
 
 def require(condition, reason):
@@ -347,8 +351,13 @@ def onboarding_safety():
             "registration and recovery passwords and staged IDs must stay out of saved state and clipboard")
     vm = without_comments((PKG / "ui/MainViewModel.kt").read_text(encoding="utf-8"))
     saved = vm.partition("fun continueSaved(")[2].partition("fun login(")[0]
-    require("LoginMode.OnlyIfIdle" in saved and "LoginMode.Manual" not in saved,
-            "cold-launch saved login must stay conditional (OnlyIfIdle)")
+    setup_login = without_comments((PKG / "data/IdentitySetup.kt").read_text(encoding="utf-8"))
+    resume = setup_login.partition("fun resumeAfterUnlock(")[2].partition("internal class ConditionalLoginDenied")[0]
+    require("vault.savedLoginMarker(saved, device)" in saved
+            and "resumeAfterUnlock(previous) { mode -> api.login(device, mode, ::requireClock) }" in saved
+            and "attempt(LoginMode.Resume(previous))" in resume and 'e.code != "REUNLOCK_IDLE"' in resume
+            and "attempt(LoginMode.OnlyIfIdle)" in resume and "LoginMode.Manual" not in saved + resume,
+            "cold-launch saved login must stay conditional (Resume or OnlyIfIdle)")
     print("PASS onboarding password isolation and conditional saved-login guards")
 
 
@@ -516,17 +525,14 @@ def check_elf(header, machine, name):
     require(loads, f"APK native library has no PT_LOAD: {name}")
 
 
-def packaged_native(archive):
-    machines = {"arm64-v8a": 183, "x86_64": 62}
-    libs = {"chirp_audio", "chirp_mls", "androidx.graphics.path", "datastore_shared_counter",
-            "image_processing_util_jni", "jnidispatch", "livekit_ffi", "lkjingle_peerconnection_so", "surface_util_jni"}
-    expected = {f"lib/{abi}/lib{lib}.so": machine for abi, machine in machines.items() for lib in libs}
+def packaged_native(archive, machines):
+    expected = {f"lib/{abi}/lib{lib}.so": machine for abi, machine in machines.items() for lib in NATIVE_LIBS}
     items = [item for item in archive.infolist() if item.filename.endswith(".so")]
     require(sorted(item.filename for item in items) == sorted(expected), "APK native library list or ABIs changed")
     for item in items:
         require(item.compress_type == ZIP_STORED, f"APK compressed native library: {item.filename}")
         check_elf(archive.read(item), expected[item.filename], item.filename)
-    print(f"PASS {len(items)} native libraries, both 64-bit ABIs and 16 KiB ELF segments")
+    print(f"PASS {len(items)} native libraries for {', '.join(machines)} and 16 KiB ELF segments")
 
 
 def shared_media(packages):
@@ -544,7 +550,7 @@ def shared_media(packages):
     print("PASS eight original CN/EN room sounds and the verification invitation")
     notices = license_sources()
     print(f"PASS {len(notices)} third-party license notice sources")
-    for package in packages:
+    for package, machines in packages:
         with ZipFile(package) as archive:
             items = [i for i in archive.infolist() if i.filename.startswith("assets/artwork/") and not i.is_dir()]
             require(sorted(i.filename for i in items) == sorted(files), f"wrong artwork in {package.name}")
@@ -554,7 +560,7 @@ def shared_media(packages):
                         f"{package.name} differs from Apple artwork {item.filename}")
             packaged_sounds(archive, cues)
             packaged_licenses(archive, notices)
-            packaged_native(archive)
+            packaged_native(archive, machines)
         print(f"PASS {package.name} contains the original panoramas, uncompressed room cues and bundled licenses")
 
 
@@ -562,7 +568,9 @@ def main():
     options = argparse.ArgumentParser(description=__doc__)
     options.add_argument("--icons", type=Path, help="Check original Chirp Android Icon Pack v1.0.0 without extracting it")
     options.add_argument("--apk", action="append", default=[], type=Path,
-                         help="Check packaged artwork, sounds, licenses, native libraries and ELF alignment. May be repeated.")
+                         help="Check a full Debug APK (arm64-v8a and x86_64). May be repeated.")
+    options.add_argument("--release-apk", action="append", default=[], type=Path,
+                         help="Check a Release APK (arm64-v8a only). May be repeated.")
     args = options.parse_args()
     resources()
     manifest()
@@ -572,7 +580,9 @@ def main():
     onboarding_safety()
     mobile_privacy()
     dependencies()
-    shared_media(args.apk)
+    packages = [(path, DEBUG_MACHINES) for path in args.apk]
+    packages.extend((path, RELEASE_MACHINES) for path in args.release_apk)
+    shared_media(packages)
     if args.icons:
         icons(args.icons)
 

@@ -8,6 +8,40 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BackupRecheckTest {
+    @Test fun onlyTheSecondDistinctFileForTheCurrentDraftCanStartAutomaticReadBack() {
+        val site = Site("https://voice.example.org", "12".repeat(32), "13".repeat(48))
+        val recheck = BackupRecheck()
+        try {
+            NativeCore(site).use { core ->
+                generateRecoveryPassword().using { password ->
+                    Enrollment.register(core, "云", password).use { enrollment ->
+                        val device = enrollment.device
+                        val form = SetupState(device.ref, checkNotNull(device.application))
+                        recheck.bind(form, password)
+                        val key = SavedBackupFile(Uri.parse("content://example.org/key"), "key")
+                        val pass = SavedBackupFile(Uri.parse("content://example.org/password"), "password")
+                        val firstKey = form.copy(keyFile = key)
+                        val firstPass = form.copy(passwordFile = pass)
+                        assertFalse(recheck.canReadBackOnSave(firstKey))
+                        assertFalse(recheck.canReadBackOnSave(firstPass))
+                        val both = firstKey.copy(passwordFile = pass)
+                        assertTrue(recheck.canReadBackOnSave(both))
+                        assertTrue(recheck.canReadBackOnSave(firstPass.copy(keyFile = key)))
+                        assertFalse(recheck.canReadBackOnSave(both.copy(passwordFile = key)))
+                        assertFalse(recheck.canReadBackOnSave(both.copy(keyFile = key.copy(uri = null))))
+                        assertFalse(recheck.canReadBackOnSave(both.copy(needsManualReadBack = true)))
+                        assertFalse(recheck.canReadBackOnSave(both.copy(request = form.request.copy(id = "eb".repeat(32)))))
+                        assertFalse(recheck.canReadBackOnSave(both.copy(checked = true)))
+                        recheck.clear()
+                        assertFalse(recheck.canReadBackOnSave(both))
+                    }
+                }
+            }
+        } finally {
+            recheck.close()
+        }
+    }
+
     @Test fun registrationReadsBackBothSavedFilesAndHandlesMismatchAndLostTempPassword() = runBlocking {
         val site = Site("https://voice.example.org", "12".repeat(32), "13".repeat(48))
         val resolver = InstrumentationRegistry.getInstrumentation().targetContext.contentResolver

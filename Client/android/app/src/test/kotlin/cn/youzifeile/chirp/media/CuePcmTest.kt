@@ -7,6 +7,18 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CuePcmTest {
+    @Test fun speakerGainKeepsTheOriginalPrivateAndLeavesHeadroom() {
+        val quiet = shortArrayOf(1100, -1250, 0)
+        assertArrayEquals(shortArrayOf(2200, -2500, 0), speakerCueSamples(quiet))
+        assertArrayEquals(shortArrayOf(1100, -1250, 0), quiet)
+        val peaks = ShortArray(120).also { it[0] = -20000; it[1] = 16000 }
+        val boosted = speakerCueSamples(peaks)
+        assertEquals(-29000, boosted.min().toInt())
+        assertEquals(23200, boosted.max().toInt())
+        val loud = shortArrayOf(Short.MIN_VALUE, Short.MAX_VALUE)
+        assertArrayEquals(loud, speakerCueSamples(loud))
+    }
+
     private class Output : CueOutput {
         var fault: CueResult? = null
         var limit = 960
@@ -28,11 +40,8 @@ class CuePcmTest {
     @Test fun knownMutedOrAbsentOutputCannotClaimPlayback() {
         assertEquals(CueResult.Muted, cueOutputFailure(0, muted = false, connected = true))
         assertEquals(CueResult.Muted, cueOutputFailure(1, muted = true, connected = true))
-        assertEquals(CueResult.Muted, cueOutputFailure(1, muted = false, connected = true, appVolume = 0))
         assertEquals(CueResult.Unavailable, cueOutputFailure(1, muted = false, connected = false))
         assertNull(cueOutputFailure(1, muted = false, connected = true))
-        assertNull(cueOutputFailure(1, muted = false, connected = true, appVolume = 50))
-        assertNull(cueOutputFailure(1, muted = false, connected = true, appVolume = 200))
     }
 
     @Test fun resamplesAndTrimsPaddingAfterDownmix() {

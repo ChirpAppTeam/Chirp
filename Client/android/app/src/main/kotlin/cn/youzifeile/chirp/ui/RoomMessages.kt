@@ -3,6 +3,11 @@
 package cn.youzifeile.chirp.ui
 
 import android.text.format.DateFormat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -11,6 +16,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
@@ -19,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputScope
@@ -27,10 +34,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,13 +62,13 @@ internal fun ChatPanel(
     val chat = call.chat
     val draftBytes = remember(chat.draft) { chat.draft.utf8Length(MAX_CHAT_TEXT) }
     val audience = call.audience
-    var attach by remember(entry) { mutableStateOf(false) }
-    var recipients by remember(audience) { mutableStateOf(false) }
+    var attach by remember(entry, audience) { mutableStateOf(false) }
     var transfers by remember(entry) { mutableStateOf(false) }
     var preview by remember(entry) { mutableStateOf<AttachmentInfo?>(null) }
-    var warning by remember(entry) { mutableStateOf<Pair<RoomAudience, String>?>(null) }
+    var warning by remember(entry, audience) { mutableStateOf<Pair<RoomAudience, String>?>(null) }
     val exporting = call.exporting
     val focus = LocalFocusManager.current
+    val view = LocalView.current
     var editing by remember(entry) { mutableStateOf(false) }
     val keyboardVisible = editing && WindowInsets.isImeVisible
     fun pick(photo: Boolean) {
@@ -70,7 +79,6 @@ internal fun ChatPanel(
     val save = documents.save
     val open: (AttachmentInfo) -> Unit = { preview = it }
     val targets = call.recipients
-    val count = targets?.size ?: 0
     var composing by remember(entry) { mutableStateOf(false) }
     var visible by remember { mutableStateOf(false) }
     LifecycleResumeEffect(key1 = call.entryID) {
@@ -79,10 +87,11 @@ internal fun ChatPanel(
     }
     val blocked = !state.canUseChat(call, obscured) || preview != null || transfers ||
         call.selecting != null || call.exportTarget != null
-    val covered = blocked || attach || recipients || warning != null
+    val covered = blocked || attach || warning != null
     val canSend = call.canSendChat && visible && !covered && !composing
     fun send() {
         if (!canSend || audience == null) return
+        view.chirpHaptic()
         if (chat.draftFor == audience) controller.sendDraft(entry, audience, chat.draft)
         else warning = audience to chat.draft
     }
@@ -92,9 +101,13 @@ internal fun ChatPanel(
             Column(Modifier.fillMaxWidth()) {
                 // Include feedback in the measured composer. An overlay could hide
                 // the newest bubble while the transcript still marks it as read.
-                if (snackbars != null) SnackbarHost(snackbars, Modifier.align(Alignment.CenterHorizontally))
+                if (snackbars != null) {
+                    SnackbarHost(snackbars, Modifier.align(Alignment.CenterHorizontally)) { data ->
+                        Snackbar(data, shape = RoundedCornerShape(16.dp))
+                    }
+                }
                 val upload = call.files.upload
-                if (!compact && (exporting || call.files.senderBusy)) Row(Modifier.padding(horizontal = 14.dp),
+                if (!compact && (exporting || call.files.senderBusy)) Row(Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     val status = when {
                         exporting -> stringResource(R.string.saving)
@@ -102,55 +115,57 @@ internal fun ChatPanel(
                         upload.phase == TransferPhase.Sending -> "${upload.label()} · ${upload.progress}%"
                         else -> upload.label()
                     }
-                    Text(status, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                    Text(status, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     if (!exporting && call.files.preparing) {
                         TextButton({ controller.cancelPreparation(call.files) }) { Text(stringResource(R.string.cancel)) }
-                    } else if (!exporting && upload != null) {
-                        TextButton({ transfers = true }) { Text(stringResource(R.string.transfers)) }
                     }
                 }
-                if (chat.rejected) Detail(stringResource(R.string.message_too_long), Modifier.padding(horizontal = 16.dp), error = true)
-                else if (chat.draft.isNotBlank() && !validChatText(chat.draft))
-                    Detail(stringResource(R.string.invalid_chat_text), Modifier.padding(horizontal = 16.dp), error = true)
-                else if (!compact && draftBytes > 3500) {
+                val warningText = when {
+                    chat.rejected -> R.string.message_too_long
+                    chat.draft.isNotBlank() && !validChatText(chat.draft) -> R.string.invalid_chat_text
+                    chat.draft.isNotEmpty() && call.dataReady && targets != null && chat.draftFor != audience ->
+                        R.string.chat_check_scope
+                    !call.switchingKeys && (!call.dataReady || targets == null) -> R.string.chat_waiting
+                    call.maintenance -> R.string.pause_new_files
+                    else -> null
+                }
+                if (warningText != null) {
+                    Detail(stringResource(warningText), Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                        error = warningText == R.string.message_too_long || warningText == R.string.invalid_chat_text)
+                } else if (!compact && draftBytes > 3500) {
                     Text(stringResource(R.string.chat_bytes, draftBytes, MAX_CHAT_TEXT),
                         Modifier.align(Alignment.End).padding(end = 16.dp), style = MaterialTheme.typography.labelSmall)
                 }
-                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = if (compact) 0.dp else 6.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = if (compact) 2.dp else 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     IconButton({ attach = true }, enabled = call.canSelectFile && visible && !covered) {
                         Glyph(R.drawable.ic_attach, label = stringResource(R.string.attach))
                     }
-                    ChatEditor(entry, chat, Modifier.weight(1f).onFocusChanged { editing = it.isFocused },
-                        { controller.edit(entry, it) }, compact, { composing = it }, ::send)
-                    Spacer(Modifier.width(6.dp))
-                    FilledIconButton(::send, enabled = canSend) { Glyph(R.drawable.ic_send, label = stringResource(R.string.send)) }
-                }
-            }
-        }) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-                if (!compact || !WindowInsets.isImeVisible) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton({ recipients = true }, Modifier.weight(1f)) {
-                            Glyph(R.drawable.ic_group_outlined, Modifier.size(18.dp), label = stringResource(R.string.recipient_list))
-                            Spacer(Modifier.width(6.dp))
-                            Text(when {
-                                call.switchingKeys -> stringResource(R.string.switching_keys)
-                                !call.dataReady || targets == null -> stringResource(R.string.paused_for_keys)
-                                chat.draft.isNotEmpty() && chat.draftFor != audience -> stringResource(R.string.chat_check_scope)
-                                count == 0 -> stringResource(R.string.chat_solo_visibility)
-                                else -> pluralStringResource(R.plurals.send_to_devices, count, count)
-                            }, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, maxLines = 2,
-                                overflow = TextOverflow.Ellipsis)
-                            Glyph(R.drawable.ic_chevron, Modifier.size(16.dp))
-                        }
-                        IconButton({ transfers = true }) {
+                    if (call.files.items.isNotEmpty() || call.files.preparing) {
+                        IconButton({ transfers = true }, enabled = visible && !covered) {
                             BadgedBox(badge = {
                                 if (call.files.items.values.any { it.unpublished || it.phase == TransferPhase.Retryable }) Badge()
                             }) { Glyph(R.drawable.ic_file_document, label = stringResource(R.string.transfers)) }
                         }
                     }
-                    if (call.maintenance) Detail(stringResource(R.string.pause_new_files), Modifier.padding(horizontal = 18.dp))
+                    ChatEditor(entry, chat, Modifier.weight(1f).onFocusChanged { editing = it.isFocused },
+                        { controller.edit(entry, it) }, compact, { composing = it }, ::send)
+                    FilledIconButton(
+                        onClick = ::send,
+                        enabled = canSend,
+                        modifier = Modifier.size(44.dp),
+                        shape = CircleShape,
+                    ) {
+                        Glyph(R.drawable.ic_send, Modifier.size(20.dp), label = stringResource(R.string.send))
+                    }
+                }
+            }
+        }) { padding ->
+            Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+                if (!compact || !WindowInsets.isImeVisible) {
                     if (call.dataReady) TransferPolicyNotice(call.files, Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
                 }
                 // Observe taps on the transcript without taking gestures away from selection or scrolling.
@@ -164,8 +179,8 @@ internal fun ChatPanel(
                     .pointerInput(keyboardVisible) {
                         if (keyboardVisible) observeKeyboardPull { focus.clearFocus() }
                     }) {
-                    MessageTranscript(entry, chat, visible && !covered, controller::markRead) { message, continuation ->
-                        MessageBubble(message, continuation, state, call, controller, open, save, !composing && !covered) {
+                    MessageTranscript(entry, chat, visible && !covered, controller::markRead) { message, continuation, lastInGroup ->
+                        MessageBubble(message, continuation, lastInGroup, state, call, controller, open, save, !composing && !covered) {
                             inspect(message.scope, false)
                         }
                     }
@@ -173,22 +188,23 @@ internal fun ChatPanel(
             }
         }
     }
-    if (recipients) ReadOnlyDialog(stringResource(R.string.recipient_list), { recipients = false }, R.drawable.ic_group) { AudienceList(call) }
     warning?.let { (to, draft) ->
         Decision(stringResource(R.string.review_recipients), stringResource(R.string.send), { warning = null }, {
             warning = null
             controller.sendDraft(entry, to, draft, reviewed = true)
         }, enabled = visible && !blocked && !composing && call.canSendChat && call.audience == to && chat.draft == draft) {
-            Text(stringResource(R.string.roster_changed))
             AudienceList(call)
             SensitiveSelection { Text(draft) }
         }
     }
     if (attach) ReadOnlyDialog(stringResource(R.string.attach), { attach = false }, R.drawable.ic_attach) {
-        Detail(stringResource(R.string.attachment_limits))
-        val canPick = visible && !blocked && call.canSelectFile
-        SettingRow(R.drawable.ic_image, stringResource(R.string.pick_photos), onClick = { pick(true) }, enabled = canPick)
-        SettingRow(R.drawable.ic_attach, stringResource(R.string.choose_file), onClick = { pick(false) }, enabled = canPick)
+        if (targets?.isEmpty() == true) {
+            Detail(stringResource(R.string.attachment_needs_member))
+        } else {
+            val canPick = visible && !blocked && call.canSelectFile && !targets.isNullOrEmpty()
+            SettingRow(R.drawable.ic_image, stringResource(R.string.pick_photos), onClick = { pick(true) }, enabled = canPick, tone = ChirpTone.Mint)
+            SettingRow(R.drawable.ic_attach, stringResource(R.string.choose_file), onClick = { pick(false) }, enabled = canPick, tone = ChirpTone.Blue)
+        }
     }
     if (transfers) TransferList(call, controller, { transfers = false }, open, save, inspect)
     preview?.let { info ->
@@ -234,7 +250,6 @@ internal fun AudienceList(call: CallState) {
         return
     }
     Text(pluralStringResource(R.plurals.send_to_devices, recipients.size, recipients.size), style = MaterialTheme.typography.titleSmall)
-    Text(stringResource(R.string.recipient_help))
     RecipientDetails(recipients)
 }
 
@@ -251,6 +266,7 @@ internal fun ChatEditor(
         composition(field.composition != null)
     }
     val invalid = chat.draft.isNotBlank() && !validChatText(chat.draft)
+    val colors = MaterialTheme.colorScheme
     OutlinedTextField(field, { next ->
         if (next.text != field.text) edit(next.text)
         if (next.text.utf8Length(MAX_CHAT_TEXT) >= 0) {
@@ -277,7 +293,13 @@ internal fun ChatEditor(
         else -> 5
     },
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-        shape = RoundedCornerShape(24.dp), placeholder = { Text(stringResource(R.string.write_message), maxLines = 1) },
+        shape = RoundedCornerShape(24.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            unfocusedContainerColor = colors.surfaceContainerLow,
+            focusedContainerColor = colors.surfaceContainerLow,
+            unfocusedBorderColor = colors.outlineVariant.copy(alpha = .75f),
+        ),
+        placeholder = { Text(stringResource(R.string.write_message), maxLines = 1) },
         isError = chat.rejected || invalid)
 }
 
@@ -286,7 +308,7 @@ private class TranscriptPosition(var lastId: String, var followPending: Boolean 
 @Composable
 internal fun MessageTranscript(
     entry: String, chat: ChatState, visible: Boolean, markRead: (String) -> Unit,
-    bubble: @Composable (ChatMessage, Boolean) -> Unit,
+    bubble: @Composable (ChatMessage, Boolean, Boolean) -> Unit,
 ) {
     val messages = chat.messages
     val last = messages.lastOrNull()
@@ -338,37 +360,51 @@ internal fun MessageTranscript(
     LaunchedEffect(visible, focused, atEnd, latest, last.id, chat.unread) {
         if (visible && focused && latest && atEnd && chat.unread > 0) markRead(last.id)
     }
-    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-        LazyColumn(Modifier.fillMaxWidth().weight(1f), state = position, reverseLayout = true,
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), state = position, reverseLayout = true,
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = endPadding),
             verticalArrangement = Arrangement.Bottom) {
             itemsIndexed(reversed, key = { _, item -> item.id }) { index, message ->
                 val marker = message.id == first && chat.unread > 0
                 val continuation = !marker && message.continues(reversed.getOrNull(index + 1))
-                Column(Modifier.padding(top = if (continuation) 4.dp else 12.dp)) {
+                val next = reversed.getOrNull(index - 1)
+                val lastInGroup = next == null || next.id == first || !next.continues(message)
+                Column(Modifier.padding(top = if (continuation) 4.dp else 14.dp)) {
                     if (marker) Row(Modifier.fillMaxWidth().padding(vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        HorizontalDivider(Modifier.weight(1f))
-                        Text(stringResource(R.string.unread_start), color = MaterialTheme.colorScheme.primary,
-                            style = MaterialTheme.typography.labelLarge)
-                        HorizontalDivider(Modifier.weight(1f))
+                        HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.primary.copy(alpha = .35f))
+                        StatusPill(stringResource(R.string.unread_start), ChirpTone.Blue)
+                        HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.primary.copy(alpha = .35f))
                     }
                     if (index == reversed.lastIndex && chat.trimmed)
                         Detail(stringResource(R.string.chat_history_limit, MAX_CHAT_ITEMS))
-                    bubble(message, continuation)
+                    bubble(message, continuation, lastInGroup)
                 }
             }
         }
-        if (!latest) FilledTonalButton({ scope.launch { position.scrollToItem(0) } }, Modifier.padding(vertical = 4.dp)) {
-            Glyph(R.drawable.ic_expand_more)
-            Text(if (chat.unread > 0) stringResource(R.string.unread_count, chat.unread) else stringResource(R.string.latest))
+        androidx.compose.animation.AnimatedVisibility(
+            visible = !latest,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut() + slideOutVertically { it / 2 },
+        ) {
+            FilledTonalButton(
+                onClick = { scope.launch { position.animateScrollToItem(0) } },
+                shape = CircleShape,
+                elevation = ButtonDefaults.filledTonalButtonElevation(defaultElevation = 2.dp),
+            ) {
+                Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (chat.unread > 0) stringResource(R.string.unread_count, chat.unread) else stringResource(R.string.latest))
+            }
         }
     }
 }
 
 @Composable
 private fun MessageBubble(
-    message: ChatMessage, continuation: Boolean, state: MainState, call: CallState, controller: CallController,
+    message: ChatMessage, continuation: Boolean, lastInGroup: Boolean,
+    state: MainState, call: CallState, controller: CallController,
     open: (AttachmentInfo) -> Unit, save: (AttachmentInfo) -> Unit, canRestore: Boolean, inspect: () -> Unit,
 ) {
     val own = message.own
@@ -377,32 +413,72 @@ private fun MessageBubble(
     val stamp = DateFormat.getTimeFormat(context).format(Date(message.time))
     val author = message.author
     val align = if (own) Alignment.End else Alignment.Start
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (!own) {
-            if (continuation) Spacer(Modifier.width(32.dp)) else RoomAvatar(state, author, size = 32)
+    val info = message.attachment
+    val detailsLabel = stringResource(R.string.message_details)
+    val top = if (continuation) 6.dp else 18.dp
+    val bottom = if (lastInGroup) 18.dp else 6.dp
+    val bubbleShape = if (own) RoundedCornerShape(18.dp, top, bottom, 18.dp)
+        else RoundedCornerShape(top, 18.dp, 18.dp, bottom)
+    val bubbleColor = when {
+        info != null -> colors.surfaceContainerLow
+        own -> colors.primary
+        else -> colors.surfaceContainerLow
+    }
+    val bubbleContentColor = when {
+        info != null -> colors.onSurface
+        own -> colors.onPrimary
+        else -> colors.onSurface
+    }
+    val bubbleBorder = when {
+        info != null || !own -> BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .7f))
+        else -> null
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
+        // Give every bubble the same text column. The opposite margin mirrors the avatar slot.
+        Box(Modifier.width(34.dp).padding(top = 2.dp)) {
+            if (!own && !continuation) RoomAvatar(state, author, size = 34, padded = false)
         }
         Column(Modifier.weight(1f), horizontalAlignment = align, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            // Every row remains inspectable, including local echoes and continued messages.
-            Column(Modifier.clip(MaterialTheme.shapes.small)
-                .clickable(onClickLabel = stringResource(R.string.message_details), onClick = inspect)
-                .heightIn(min = 48.dp).padding(horizontal = 4.dp),
-                horizontalAlignment = align, verticalArrangement = Arrangement.Center) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (own) stringResource(R.string.you) else author.shortName(),
-                        Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, color = colors.primary,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(stamp, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                    Glyph(R.drawable.ic_fingerprint, Modifier.size(18.dp), label = stringResource(R.string.message_details))
+            if (!continuation) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClickLabel = detailsLabel, onClick = inspect)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (own) stringResource(R.string.you) else author.shortName(),
+                        Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (own) colors.primary else colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!own && author.confirmed) {
+                        PlatformBadge(author.platform)
+                    }
+                    Text(stamp, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                    Glyph(R.drawable.ic_info, Modifier.size(15.dp), label = detailsLabel,
+                        tint = colors.onSurfaceVariant.copy(alpha = .75f))
                 }
-                if (!own) Text(author.platformName() + " · " + author.statusLabel(),
-                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
             }
-            val info = message.attachment
-            val shape = if (own) RoundedCornerShape(20.dp, 6.dp, 20.dp, 20.dp) else RoundedCornerShape(6.dp, 20.dp, 20.dp, 20.dp)
-            Surface(Modifier.widthIn(max = 500.dp), shape = shape,
-                color = if (own) colors.primaryContainer else colors.surfaceContainerLow) {
+            Surface(
+                Modifier.widthIn(max = 500.dp).clip(bubbleShape)
+                    .clickable(onClickLabel = detailsLabel, onClick = inspect),
+                shape = bubbleShape,
+                color = bubbleColor,
+                contentColor = bubbleContentColor,
+                border = bubbleBorder,
+            ) {
                 if (info == null) SensitiveSelection {
-                    Text(message.text, Modifier.padding(horizontal = 15.dp, vertical = 11.dp), style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        message.text,
+                        Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
                 } else key(call.cacheRevision, info.id) {
                     val item = call.files.items[info.id]?.takeIf { it.info == info }
                     if (item == null) ClearedAttachment(info)
@@ -410,7 +486,8 @@ private fun MessageBubble(
                 }
             }
             when (message.delivery) {
-                Delivery.Sending -> Text(stringResource(R.string.sending_message), style = MaterialTheme.typography.labelSmall)
+                Delivery.Sending -> Text(stringResource(R.string.sending_message), style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant)
                 Delivery.Failed -> {
                     Detail(stringResource(R.string.send_failed), error = true)
                     if (info == null) {
@@ -421,7 +498,7 @@ private fun MessageBubble(
                     }
                 }
                 // Publishing an attachment descriptor is different from completing its upload.
-                Delivery.Sent -> if (info == null) Text(stringResource(R.string.sent),
+                Delivery.Sent -> if (info == null && lastInGroup) Text(stringResource(R.string.sent),
                     style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                 Delivery.Received -> Unit
             }

@@ -3,11 +3,19 @@
 package cn.youzifeile.chirp.ui
 
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
+import androidx.compose.material3.adaptive.HingeInfo
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextOverflow
@@ -15,6 +23,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -26,7 +35,7 @@ import cn.youzifeile.chirp.media.*
 internal fun NewDevice(state: MainState, model: MainViewModel, back: () -> Unit) {
     LogScreen(LogEvent.pairingRequest)
     SettingsPage(stringResource(R.string.pair_this), back) {
-        state.site?.let { Note(R.drawable.ic_lock, it.authority) }
+        state.site?.let { StatusPill(it.authority, ChirpTone.Neutral, icon = R.drawable.ic_lock) }
         ClockNotice(state.clock, model::retryClock)
         val attempt = state.attempt
         val pickup = state.pickup
@@ -39,7 +48,7 @@ internal fun NewDevice(state: MainState, model: MainViewModel, back: () -> Unit)
             ItemHeading(stringResource(R.string.new_device_title), stringResource(R.string.pair_my_devices))
             SettingsCard {
                 Note(R.drawable.ic_qr, stringResource(R.string.pair_step_one))
-                Note(R.drawable.ic_fingerprint, stringResource(R.string.pair_step_two))
+                Note(R.drawable.ic_shield, stringResource(R.string.pair_step_two))
                 Note(R.drawable.ic_lock, stringResource(R.string.pair_step_three))
             }
             WideButton(stringResource(R.string.create_pair_qr), R.drawable.ic_qr, enabled = state.idle && state.clock.ready, click = model::requestDevice)
@@ -109,7 +118,6 @@ internal fun AttemptNotice(attempt: PairingAttempt, state: MainState, model: Mai
             SettingsToggle(stringResource(R.string.auto_sign_in_next_time), autoSignIn, enabled = state.idle) {
                 autoSignIn = it
             }
-            Detail(stringResource(R.string.auto_sign_in_hint))
             CopyValue(stringResource(R.string.account_id), saved.account)
             CopyValue(stringResource(R.string.device_fingerprint), saved.fingerprint)
         }
@@ -176,20 +184,27 @@ internal fun ReplacingActiveIdentity(state: MainState, slot: IdentitySlot) {
 }
 
 @Composable
-private fun ComparisonDigits(code: String) {
+private fun ComparisonDigits(code: String, inRoom: Boolean = false) {
     val groups = code.split('-')
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val stacked = maxWidth / LocalDensity.current.fontScale < 260.dp
+            val width = maxWidth / LocalDensity.current.fontScale
+            val stacked = width < if (inRoom) 208.dp else 260.dp
+            val size = if (inRoom && !stacked && width < 260.dp) 23.sp else 28.sp
             val tiles: @Composable (Modifier) -> Unit = { tile ->
                 groups.forEachIndexed { index, segment ->
                     val group = stringResource(R.string.sas_group, index + 1)
-                    Surface(tile, shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.primaryContainer) {
-                        Column(Modifier.padding(vertical = 8.dp).clearAndSetSemantics {
+                    Surface(
+                        tile,
+                        shape = RoundedCornerShape(if (inRoom) 12.dp else 16.dp),
+                        color = if (inRoom) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.primaryContainer,
+                        border = if (inRoom) null else BorderStroke(1.dp, LocalChirpTones.current.blue.border.copy(alpha = .75f)),
+                    ) {
+                        Column(Modifier.padding(vertical = if (inRoom) 12.dp else 8.dp).clearAndSetSemantics {
                             contentDescription = group + ", " + segment.toList().joinToString(" ")
                         }, horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(group, style = MaterialTheme.typography.labelMedium)
-                            Text(segment, fontFamily = FontFamily.Monospace, fontSize = 28.sp, lineHeight = 34.sp,
+                            if (!inRoom) Text(group, style = MaterialTheme.typography.labelMedium)
+                            Text(segment, fontFamily = FontFamily.Monospace, fontSize = size, lineHeight = 34.sp,
                                 fontWeight = FontWeight.Bold, letterSpacing = .5.sp, softWrap = false)
                         }
                     }
@@ -231,14 +246,14 @@ internal fun CompareDevices(state: MainState, model: MainViewModel, minimize: ((
             ClockNotice(state.clock, model::retryClock)
             if (locked) {
                 code?.let { ComparisonDigits(it) }
-                LinearProgressIndicator(Modifier.fillMaxWidth())
+                LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
                 Text(stringResource(R.string.confirming))
             } else if (session.step == ComparisonStep.Waiting) {
                 if (session.qr != null) {
                     Detail(stringResource(R.string.pair_only_myself))
                     ShowPairingQr(session.qr, session.deadline)
                 }
-                LinearProgressIndicator(Modifier.fillMaxWidth())
+                LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
                 Text(stringResource(R.string.waiting_other))
             } else if (code != null) {
                 if (peer != null) {
@@ -289,61 +304,156 @@ internal fun CompareDevices(state: MainState, model: MainViewModel, minimize: ((
 }
 
 @Composable
-internal fun VerificationAction(row: VerificationRow, state: MainState, open: (VerificationChoice) -> Unit) {
+internal fun VerificationAction(
+    row: VerificationRow, state: MainState, open: (VerificationChoice) -> Unit, modifier: Modifier = Modifier,
+) {
     val choice = row.choice ?: return
     val resume = row.action == CheckAction.Resume
     if (state.comparison != null && !resume) return
     val enabled = if (resume) state.comparison?.minimized == true && secondsUntil(state.comparison.deadline) > 0
         else !state.blocking
+    val select = { open(choice) }
+    val label = when (row.action) {
+        CheckAction.Review -> return InvitationNotice(choice, enabled, modifier, select)
+        CheckAction.Repeat -> R.string.sas_again
+        CheckAction.Resume -> R.string.sas_resume
+        CheckAction.Start -> R.string.sas_start
+    }
     key(choice.target, choice.invitation?.id, row.action) {
-        val select = { open(choice) }
-        val modifier = Modifier.semantics { stateDescription = choice.author.deviceName() }
-        when (row.action) {
-            CheckAction.Accept -> Button(select, modifier, enabled, colors = ButtonDefaults.buttonColors(
-                containerColor = roomCaution().first, contentColor = roomCaution().second)) { Text(stringResource(R.string.sas_accept)) }
-            CheckAction.Repeat -> OutlinedButton(select, modifier, enabled) { Text(stringResource(R.string.sas_again)) }
-            CheckAction.Resume -> Button(select, modifier, enabled) { Text(stringResource(R.string.sas_resume)) }
-            CheckAction.Start -> Button(select, modifier, enabled) { Text(stringResource(R.string.sas_start)) }
+        val colors = MaterialTheme.colorScheme
+        Button(
+            select, modifier.semantics { stateDescription = choice.author.deviceName() }, enabled,
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            colors = if (row.action == CheckAction.Repeat) ButtonDefaults.buttonColors(
+                containerColor = colors.secondaryContainer, contentColor = colors.primary,
+            ) else ButtonDefaults.buttonColors(),
+        ) {
+            Text(stringResource(label))
         }
     }
 }
 
 @Composable
-internal fun InvitationNotice(choice: VerificationChoice, enabled: Boolean, open: () -> Unit) {
+internal fun InvitationNotice(
+    choice: VerificationChoice, enabled: Boolean, modifier: Modifier = Modifier, open: () -> Unit,
+) {
     val invitation = stringResource(R.string.sas_invited, choice.author.deviceName())
-    key(choice.invitation?.id) {
-        FilledTonalButton(open, enabled = enabled, modifier = Modifier.semantics {
-            liveRegion = LiveRegionMode.Polite
-            stateDescription = invitation
-        }, contentPadding = PaddingValues(horizontal = 8.dp), colors = ButtonDefaults.filledTonalButtonColors(
-            containerColor = roomCaution().first, contentColor = roomCaution().second)) {
+    val colors = MaterialTheme.colorScheme
+    key(choice.target, choice.invitation?.id) {
+        Button(
+            onClick = open,
+            enabled = enabled,
+            modifier = modifier.semantics { stateDescription = invitation },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = colors.tertiaryFixedDim,
+                contentColor = colors.onTertiaryFixed,
+            ),
+            shape = MaterialTheme.shapes.small,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+        ) {
+            Glyph(R.drawable.ic_invitation, Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
             Text(stringResource(R.string.sas_review), maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
+/** Cover just the room panes. Outside taps postpone the check and never accept or reject it. */
 @Composable
-internal fun ReviewVerification(choice: VerificationChoice, state: MainState, model: MainViewModel) {
-    val invite = choice.invitation
-    val later = { model.reviewVerification(null) }
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(if (invite == null) R.string.sas_invite else R.string.sas_accept_question),
-                Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-            choice.author.Summary()
-            Detail(stringResource(R.string.sas_ten_minutes))
-            choice.author.IdentityDisclosure()
-            Actions {
-                Button({ model.startVerification(choice) }, enabled = !state.blocking) {
-                    Text(stringResource(if (invite == null) R.string.sas_start else R.string.sas_accept))
-                }
-                TextButton(later) { Text(stringResource(if (invite == null) R.string.cancel else R.string.sas_later)) }
-                if (invite != null) TextButton({ model.startVerification(choice, decline = true) }, enabled = state.idle) {
-                    Text(stringResource(R.string.sas_decline))
+internal fun VerificationOverlay(hinges: List<HingeInfo>, dismiss: () -> Unit, content: @Composable () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val hide by rememberUpdatedState(dismiss)
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.matchParentSize().background(colors.scrim.copy(alpha = .26f))
+            .pointerInput(Unit) { detectTapGestures { hide() } })
+        FormPane(hinges) {
+            BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val compact = maxHeight < 340.dp
+                val inset = if (maxWidth < 360.dp) 12.dp else 20.dp
+                Surface(
+                    modifier = Modifier.padding(horizontal = inset, vertical = if (compact) 4.dp else 16.dp)
+                        .widthIn(max = 432.dp).fillMaxWidth().semantics { isTraversalGroup = true },
+                    shape = RoundedCornerShape(24.dp),
+                    color = colors.surfaceContainerLow,
+                    contentColor = colors.onSurface,
+                    border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .65f)),
+                    shadowElevation = 8.dp,
+                ) {
+                    Column(
+                        Modifier.padding(horizontal = inset).dialogScroll(colors.surfaceContainerLow)
+                            .padding(vertical = if (compact) 8.dp else 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 14.dp),
+                    ) { content() }
                 }
             }
-            if (invite != null) CopyValue(stringResource(R.string.sas_invitation_id), invite.id)
+        }
+    }
+}
+
+@Composable
+private fun VerificationPeer(
+    author: RoomAuthor, state: MainState, invitation: String?, actions: (@Composable RowScope.() -> Unit)? = null,
+) {
+    var expanded by remember(author.entry, author.fingerprint) { mutableStateOf(false) }
+    val disclosure = stringResource(if (expanded) R.string.settings_expanded else R.string.settings_collapsed)
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f).clip(MaterialTheme.shapes.medium)
+                .clickable(onClickLabel = stringResource(R.string.member_details)) { expanded = !expanded }
+                .semantics { stateDescription = disclosure }.padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            RoomAvatar(state, author, 42)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(author.shortName(), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                    maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+                if (author.label != null && author.nickname.isNotEmpty() && author.nickname != author.label) {
+                    Text(stringResource(R.string.site_nickname, author.nickname), style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant, maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(author.platformName(), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    if (actions == null) author.fingerprint?.let { hash ->
+                        Text(" · " + stringResource(R.string.fingerprint_prefix, hash.take(12)),
+                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp).rotate(if (expanded) 180f else 0f), tint = colors.onSurfaceVariant)
+        }
+        actions?.invoke(this)
+    }
+    if (expanded) {
+        StatusPill(author.statusLabel(), author.statusTone())
+        author.Identifiers()
+        if (invitation != null) CopyValue(stringResource(R.string.sas_invitation_id), invitation)
+        if (actions == null) HorizontalDivider(color = colors.outlineVariant)
+    }
+}
+
+@Composable
+internal fun ReviewVerification(choice: VerificationChoice, state: MainState, model: MainViewModel, dismiss: () -> Unit) {
+    val invite = choice.invitation
+    val title = stringResource(if (invite == null) R.string.sas_invite else R.string.sas_accept_question)
+    Text(title, Modifier.semantics { heading(); paneTitle = title }, style = MaterialTheme.typography.titleLarge,
+        fontWeight = FontWeight.SemiBold)
+    VerificationPeer(choice.author, state, invite?.id)
+    Note(R.drawable.ic_clock, stringResource(R.string.sas_ten_minutes))
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        itemVerticalAlignment = Alignment.CenterVertically) {
+        if (invite != null) TextButton({ model.startVerification(choice, decline = true) }, enabled = state.idle,
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+            Text(stringResource(R.string.sas_decline))
+        }
+        TextButton(dismiss) {
+            Text(stringResource(if (invite == null) R.string.cancel else R.string.sas_later))
+        }
+        Button({ model.startVerification(choice) }, enabled = !state.blocking, shape = MaterialTheme.shapes.medium,
+            modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(stringResource(if (invite == null) R.string.sas_start else R.string.sas_accept))
         }
     }
 }
@@ -356,66 +466,67 @@ internal fun ComparisonClock(shown: Comparison, remaining: Long = secondsUntil(s
         style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
 }
 
-/** This replaces just the scrollable pane, leaving the live risk and the call deck in place. */
 @Composable
 internal fun RoomComparison(
-    shown: Comparison, ready: Boolean, model: MainViewModel, edit: (Comparison, String, Boolean) -> Unit,
+    shown: Comparison, ready: Boolean, state: MainState, model: MainViewModel, edit: (Comparison, String, Boolean) -> Unit,
 ) {
     val choice = shown.room ?: return
     val time = secondsUntil(shown.deadline)
     val compare = shown.step == ComparisonStep.Compare && shown.code != null && time > 0
     val valid = Friend.validLabel(shown.note.trim())
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        val typing = WindowInsets.isImeVisible
-        Column(Modifier.widthIn(max = 540.dp).fillMaxWidth().padding(horizontal = 16.dp)) {
-            // While editing on a short screen the room header takes over Hide.
-            // Leave the whole remaining viewport to the focused field.
-            if (!typing) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(choice.author.shortName(), Modifier.semantics { heading() },
-                        style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(choice.author.platformName(), style = MaterialTheme.typography.labelMedium)
-                }
-                ComparisonClock(shown, time)
-                TextButton({ edit(shown, shown.note, true) }) { Text(stringResource(R.string.minimize_verification)) }
-                IconButton({ model.cancelComparison(shown.id) }) {
-                    Glyph(R.drawable.ic_close, label = stringResource(R.string.sas_cancel))
-                }
-            }
-            HorizontalDivider()
-            Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val step = when {
-                    time <= 0 -> R.string.verification_ended
-                    !ready -> R.string.sas_rebuilding
-                    compare -> R.string.verification_ready
-                    shown.step == ComparisonStep.Waiting -> R.string.waiting_other
-                    else -> R.string.sas_wait_confirm
-                }
-                Text(stringResource(step), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    style = MaterialTheme.typography.titleMedium)
-                if (ready && compare) {
-                    ComparisonDigits(checkNotNull(shown.code))
-                    Detail(stringResource(R.string.sas_compare))
-                    OutlinedTextField(shown.note, { edit(shown, it, false) }, Modifier.fillMaxWidth(),
-                        singleLine = true, label = { Text(stringResource(R.string.private_label)) }, isError = !valid,
-                        supportingText = if (typing && valid) null else ({ Text(stringResource(R.string.label_help)) }))
-                } else if (time > 0) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (compare) {
-                    Button({ model.confirmFriend(shown) }, Modifier.fillMaxWidth(), enabled = ready && valid) {
-                        Text(stringResource(R.string.sas_match))
-                    }
-                    OutlinedButton({ model.mismatch(shown) }, Modifier.fillMaxWidth(), enabled = ready) {
-                        Text(stringResource(R.string.sas_mismatch), color = MaterialTheme.colorScheme.error)
-                    }
-                }
-                if (choice.invitation != null) Detail(stringResource(R.string.sas_ten_minutes))
-                SettingsDisclosure(R.drawable.ic_fingerprint, stringResource(R.string.member_details), null) {
-                    choice.author.Summary()
-                    IdentityDetails(choice.target.peer)
-                    CopyValue(stringResource(R.string.sas_invitation_id), shown.id)
-                }
+    val typing = WindowInsets.isImeVisible
+    val title = stringResource(when {
+        time <= 0 -> R.string.verification_ended
+        !ready -> R.string.sas_rebuilding
+        compare -> R.string.verification_ready
+        shown.step == ComparisonStep.Waiting -> R.string.verification_pending
+        else -> R.string.sas_wait_confirm
+    })
+    // Keep the scroll position and editing focus while the IME animates. The room header takes over Hide.
+    VerificationPeer(choice.author, state, shown.id) {
+        if (!typing) {
+            TextButton({ edit(shown, shown.note, true) }) { Text(stringResource(R.string.minimize_verification)) }
+            IconButton({ model.cancelComparison(shown.id) }) {
+                Glyph(R.drawable.ic_close, Modifier.size(20.dp), label = stringResource(R.string.sas_cancel))
             }
         }
     }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(title, Modifier.weight(1f).semantics { heading(); liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        if (!typing && time > 0) {
+            Glyph(R.drawable.ic_clock, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            ComparisonClock(shown, time)
+        }
+    }
+    if (compare && ready) {
+        ComparisonDigits(checkNotNull(shown.code), inRoom = true)
+        Detail(stringResource(R.string.sas_compare))
+        OutlinedTextField(
+            shown.note, { edit(shown, it, false) }, Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text(stringResource(R.string.private_label)) }, isError = !valid,
+            shape = MaterialTheme.shapes.medium,
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
+            supportingText = if (valid) null else ({ Text(stringResource(R.string.label_help)) }),
+        )
+    } else if (time > 0) LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
+    if (compare) {
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+            verticalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton({ model.mismatch(shown) }, enabled = ready,
+                modifier = Modifier.heightIn(min = 48.dp), shape = MaterialTheme.shapes.medium,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                Text(stringResource(R.string.sas_mismatch))
+            }
+            Button({ model.confirmFriend(shown) }, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                shape = MaterialTheme.shapes.medium, enabled = ready && valid,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
+                Glyph(R.drawable.ic_check, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.sas_match))
+            }
+        }
+    }
+    if (choice.invitation != null) Detail(stringResource(R.string.sas_ten_minutes))
 }

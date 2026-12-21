@@ -3,7 +3,9 @@ package cn.youzifeile.chirp
 import android.app.ActivityManager.TaskDescription
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -14,6 +16,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import cn.youzifeile.chirp.media.speakerVolume
 import cn.youzifeile.chirp.ui.ChirpApp
 import cn.youzifeile.chirp.ui.AppLanguage
 import cn.youzifeile.chirp.ui.ChirpTheme
@@ -21,6 +24,8 @@ import cn.youzifeile.chirp.ui.MainViewModel
 import cn.youzifeile.chirp.ui.authenticateLogin
 import cn.youzifeile.chirp.ui.isDark
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -30,6 +35,31 @@ class MainActivity : ComponentActivity() {
     private lateinit var taskPreview: TaskPreview
     private var appliedDark: Boolean? = null
     private val app get() = application as ChirpApplication
+
+    // Telecom can override the window's suggested stream while a call is active.
+    // Adjust only the stream the user is hearing, only on a foreground key press.
+    private fun speakerVolumeActive(): Boolean {
+        val calls = model.calls
+        return calls.state.value.speakerVolume(calls.audio.state.value.actualOutput)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val direction = when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP -> AudioManager.ADJUST_RAISE
+            KeyEvent.KEYCODE_VOLUME_DOWN -> AudioManager.ADJUST_LOWER
+            else -> return super.onKeyDown(keyCode, event)
+        }
+        if (!speakerVolumeActive()) return super.onKeyDown(keyCode, event)
+        getSystemService(AudioManager::class.java).adjustStreamVolume(
+            AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+        return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            speakerVolumeActive()) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override fun onStart() {
         super.onStart()
@@ -116,6 +146,14 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         window.isNavigationBarContrastEnforced = false
         model = app.modelForTask(taskId)
+        val defaultStream = volumeControlStream
+        lifecycleScope.launch {
+            val calls = model.calls
+            combine(calls.state, calls.audio.state) { call, devices -> call.speakerVolume(devices.actualOutput) }
+                .distinctUntilChanged().collect { speaker ->
+                    volumeControlStream = if (speaker) AudioManager.STREAM_MUSIC else defaultStream
+                }
+        }
         taskPreview = TaskPreview(window.decorView, ::setRecentsScreenshotEnabled)
         receive(intent)
         lifecycleScope.launch {

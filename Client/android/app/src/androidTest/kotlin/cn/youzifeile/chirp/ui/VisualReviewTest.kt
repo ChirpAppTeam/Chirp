@@ -135,17 +135,14 @@ class VisualReviewTest {
     private fun room(name: String, value: CallState = call, chat: Boolean = false,
                      state: MainState = if (value.chatVisible) inRoom else active) =
         show(name) {
-            val mute: (() -> Unit)? = if (value.wantsMic) ({}) else null
-            CompositionLocalProvider(LocalMuteCall provides mute) {
-                RoomScreen(activity, state, value, it, chat, {}, {})
-            }
+            RoomScreen(activity, state, value, it, chat, {}, {})
         }
 
     // Keep the member sheet open as the media monitor delivers new samples. Screenshot
     // encoding can take longer than a real monitor tick on a software-rendered emulator.
     private fun memberMonitor(initial: CallState): (ReceptionSample?) -> Unit {
         var stage by mutableStateOf(initial)
-        compose.runOnIdle { scene = { RoomScreen(activity, inRoom, stage, it, false, {}, {}) } }
+        compose.runOnIdle { scene = { RoomScreen(activity, example.first, stage, it, false, {}, {}) } }
         return { sample ->
             compose.runOnIdle { stage = initial.copy(reception = sample?.copy(at = SystemClock.elapsedRealtime())) }
         }
@@ -155,12 +152,18 @@ class VisualReviewTest {
         compose.onNode(hasContentDescription(call.members[1].author.deviceName()) and hasStateDescription(value)).assertIsDisplayed()
     }
 
-    private fun assertPairedScanButtons() {
-        val (scan, image) = listOf(R.string.scan_qr, R.string.pair_choose_image).map {
-            compose.onNode(hasText(label(it)) and hasClickAction()).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+    private fun assertPairedScanButtons(login: Boolean = false) {
+        fun bounds(id: Int) = compose.onNode(hasText(label(id)) and hasClickAction())
+            .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val left = bounds(if (login) R.string.pair_choose_image else R.string.scan_qr)
+        val right = bounds(if (login) R.string.enter_connection_code else R.string.pair_choose_image)
+        check(left.right <= right.left && left.top == right.top && left.bottom == right.bottom &&
+            kotlin.math.abs(left.width - right.width) <= 1f) { "QR source buttons differ in size or alignment" }
+        if (login) {
+            val scan = bounds(R.string.scan_connection_qr)
+            check(scan.bottom < left.top && kotlin.math.abs(scan.left - left.left) <= 1f &&
+                kotlin.math.abs(scan.right - right.right) <= 1f) { "The scan button must span both secondary actions" }
         }
-        check(scan.right <= image.left && scan.top == image.top && scan.bottom == image.bottom &&
-            kotlin.math.abs(scan.width - image.width) <= 1f) { "QR source buttons differ in size or alignment" }
     }
 
     private fun label(id: Int, vararg args: Any) = if (args.isEmpty()) activity.getString(id) else activity.getString(id, *args)
@@ -260,10 +263,36 @@ class VisualReviewTest {
         }
     }
 
+    @Test fun loginOptionsAndSettings() {
+        show("01-welcome") { model ->
+            val current by model.state.collectAsState()
+            ChirpApp(activity, ready.copy(siteInput = current.siteInput), CallState(), model)
+        }
+        assertPairedScanButtons(login = true)
+        icon(R.string.settings)
+        capture("login-settings")
+        val previous = if (Build.VERSION.SDK_INT >= 37) R.string.local_network else R.string.theme
+        fun bounds(id: Int) = compose.onNodeWithText(label(id)).fetchSemanticsNode().boundsInRoot
+        val clear = bounds(R.string.erase_all)
+        check(bounds(previous).bottom <= clear.top && clear.bottom <= bounds(R.string.settings_support).top)
+        tap(R.string.erase_all)
+        compose.onNodeWithText(label(R.string.unlock_erase)).assertIsNotEnabled()
+        capture("login-clear-confirmation")
+        tap(R.string.cancel)
+        scroll(R.string.project_link).assertIsDisplayed()
+        capture("login-about")
+        back()
+        tap(R.string.enter_connection_code)
+        aboveKeyboard(R.string.check_site)
+        capture("170-manual-empty")
+        input(R.string.connection_code, "chirp://connect?v=6")
+        capture("02-manual")
+        input(R.string.connection_code, site.connectionCode())
+        aboveKeyboard(R.string.check_site)
+        capture("171-manual-ready")
+    }
+
     @Test fun connectAndResume() {
-        home("01-welcome", ready)
-        assertPairedScanButtons()
-        home("02-manual", ready.copy(siteInput = "chirp://connect?v=6"))
         home("03-invitation", ready.copy(proposed = site))
         tap(R.string.check_root)
         capture("04-pin")
@@ -310,7 +339,7 @@ class VisualReviewTest {
         compose.waitUntil(8_000) {
             compose.onAllNodes(hasText(label(R.string.submit_registration)) and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
         }
-        tap(R.string.submit_registration)
+        compose.onNodeWithText(label(R.string.submit_registration)).assertIsEnabled()
         capture("18-submit")
         setup("19-recover", null, false)
         val old = slot.copy(device = devices[1].id, fingerprint = devices[1].fingerprint)
@@ -360,12 +389,9 @@ class VisualReviewTest {
         val empty = user.copy(lobby = lobby.copy(rooms = emptyList()))
         home("45-empty-rooms", active.copy(signed = empty))
         compose.runOnIdle { scene = { ChirpApp(activity, active, CallState(), it) } }
-        input(R.string.search_rooms, "试音")
+        compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
         compose.onNodeWithText(studio.name).assertIsDisplayed()
-        compose.onNodeWithText(lobbyRoom.name).assertDoesNotExist()
-        capture("46-search")
-        input(R.string.search_rooms, "unlisted")
-        capture("47-filter")
+        compose.onNodeWithText(lobbyRoom.name).assertIsDisplayed()
         val window = Maintenance(3, true, nowSeconds(), nowSeconds() + 240)
         home("48-maintenance", active.copy(signed = user.copy(lobby = lobby.copy(maintenance = window))))
         val next = RoomSwitch(Admission(lobbyRoom.id, requireNotNull(call.entryID)), studio)
@@ -398,7 +424,8 @@ class VisualReviewTest {
         friends()
         tap(R.string.blacklist)
         capture("58-empty-blacklist")
-        val usage = TrustUsage(user.friends.version, TRUST_LIMIT, listOf(SeenDevice(guest.account, guest.id, guest.fingerprint)))
+        val usage = TrustUsage(user.friends.version, TRUST_LIMIT, listOf(SeenDevice(guest.account, guest.id, guest.fingerprint)),
+            reclaimable = 184)
         show("59-manage-seen") {
             ManageSeen(active, usage, it::previewForget, it::forgetSeen) {}
         }
@@ -412,6 +439,10 @@ class VisualReviewTest {
         home("62-account-home", admin)
         tap(R.string.my_tab)
         capture("63-me")
+        scroll(R.string.storage_cache)
+        capture("63-general")
+        scroll(R.string.open_source_licenses)
+        capture("63-support")
         scroll(R.string.identity_details).performClick()
         capture("64-identity")
         tap(R.string.close)
@@ -465,6 +496,10 @@ class VisualReviewTest {
         show("73-devices") { Devices(activity, active.copy(devices = devices.take(2), issued = listOf(devices[1].fingerprint)), it) {} }
         compose.onNodeWithText(label(R.string.authorize_own_device)).assertIsDisplayed()
         assertPairedScanButtons()
+        compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
+        compose.onNodeWithText(label(R.string.this_device)).assertDoesNotExist()
+        scroll(R.string.site_devices).performClick()
+        scroll(R.string.details).performClick()
         frameAction(R.string.revoke)
         capture("74-device-detail")
         tap(R.string.revoke)
@@ -566,7 +601,7 @@ class VisualReviewTest {
     @Test fun inCallControls() {
         val now = SystemClock.elapsedRealtime()
         val wall = System.currentTimeMillis()
-        val rotation = Rotation(8, "scheduled_rotation", wall - 94000, wall - 55000, 180000, now + 65000, 3,
+        val rotation = Rotation(8, "scheduled_rotation", wall - 1375000, wall - 115000, 180000, now + 65000, 3,
             null, null, 3, false, 0, 0, now, deadline())
         val devices = listOf("Earpiece" to CallEndpointCompat.TYPE_EARPIECE, "Speaker" to CallEndpointCompat.TYPE_SPEAKER,
             "Pixel Buds" to CallEndpointCompat.TYPE_BLUETOOTH).map { (title, type) ->
@@ -577,10 +612,13 @@ class VisualReviewTest {
         icon(R.string.audio_output_device)
         capture("121-routing")
         room("122-live", connected.copy(micOn = true, micRequested = true))
-        icon(R.string.room_details)
+        icon(R.string.key_details)
         capture("123-keys")
-        compose.onAllNodesWithText(lobbyRoom.id).onLast().performScrollTo()
-        capture("124-key-details")
+        compose.onNodeWithText(label(R.string.room_id)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.room_description)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.next_rotation)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.scheduled_rotation)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.keys_ready_reports)).assertDoesNotExist()
         val entry = call.members[1].person.entry
         val measured = SystemClock.elapsedRealtime()
         val track = TrackDiagnostic(entry, true, false, "GOOD", 8.0, 39.0, 2, 425, measured - 50, true, measuredAt = measured)
@@ -595,13 +633,16 @@ class VisualReviewTest {
         report(sample)
         tap(R.string.call_diagnostics)
         compose.onNodeWithText(label(R.string.track_verified)).assertIsDisplayed()
-        compose.onNodeWithText(activity.getString(R.string.quality_now, label(R.string.quality_good))).assertIsDisplayed()
+        compose.onNodeWithText(activity.getString(R.string.quality_now, label(R.string.quality_good)))
+            .performScrollTo().assertIsDisplayed()
         capture("127-diagnostics")
-        room("128-held", connected.copy(held = true, listening = false, speaking = emptySet()))
+        room("128-held", connected.copy(held = true, speaking = emptySet()))
         room("129-delayed", connected.copy(audioStartDelayed = true))
-        room("130-rekey", connected.copy(phase = CallPhase.Securing, keys = KeySchedule(rotation.copy(
+        room("130-rekey", connected.copy(keys = KeySchedule(rotation.copy(
             candidate = "ef".repeat(32), kind = RoundKind.rotate, ready = 2), ScheduleMode.Confirmed)))
-        icon(R.string.room_details)
+        icon(R.string.key_details)
+        compose.onNodeWithText(label(R.string.keys_report_count, 2, 3)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.keys_report_count, 0, 3)).assertIsDisplayed()
         capture("131-progress")
         room("132-recovery", connected.copy(phase = CallPhase.Securing, recoveringVoice = true))
         room("133-system-muted", connected.copy(systemMuted = true))
@@ -634,8 +675,8 @@ class VisualReviewTest {
     @Test fun transcriptAndFiles() {
         room("142-chat", call.copy(files = FilePanel(),
             chat = call.chat.copy(messages = call.chat.messages.filter { it.attachment == null })), chat = true)
-        icon(R.string.recipient_list)
-        capture("143-recipients")
+        compose.onNodeWithContentDescription(label(R.string.recipient_list)).assertDoesNotExist()
+        compose.onNodeWithContentDescription(label(R.string.transfers)).assertDoesNotExist()
         room("144-uploading", chat = true)
         icon(R.string.transfers)
         capture("145-transfer")
@@ -727,8 +768,6 @@ class VisualReviewTest {
 
     @Test fun returningAndRegistration() {
         home("168-previous-site", ready.copy(site = site, sites = listOf(site), choosingSite = true))
-        home("170-manual-empty", ready.copy(siteInput = ""))
-        home("171-manual-ready", ready.copy(siteInput = site.connectionCode()))
         home("172-account-chooser", saved.copy(selected = null))
         scroll(R.string.recover)
         capture("174-alternate-login")
@@ -821,7 +860,7 @@ class VisualReviewTest {
             nickname.assertTextContains(name)
         }
         compose.onNodeWithText(label(R.string.pick_photo)).assertIsDisplayed().assertIsEnabled()
-        compose.onNodeWithText(label(R.string.choose_photo_file)).assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText(label(R.string.choose_photo_file)).assertDoesNotExist()
         capture("606-avatar-try-again")
     }
 
@@ -908,11 +947,13 @@ class VisualReviewTest {
         show("201-devices-unregistered") {
             Devices(activity, active.copy(devices = listOf(devices[0], inactive, more), issued = issued), it) {}
         }
+        scroll(R.string.site_devices).performClick()
+        scroll(R.string.details).performClick()
         scroll(R.string.inactive_device)
         capture("202-devices-inactive")
-        scroll(R.string.details)
+        val lastDevice = compose.onAllNodesWithText(label(R.string.details)).onLast().performScrollTo()
         capture("203-devices-collapsed")
-        tap(R.string.details)
+        lastDevice.performClick()
         frameAction(R.string.revoke)
         capture("204-devices-revoke")
         home("205-in-call-entry", active.copy(issued = issued), call)
@@ -948,7 +989,7 @@ class VisualReviewTest {
             android.content.pm.PackageManager.PERMISSION_GRANTED)
         compose.runOnIdle { scene = { ChirpApp(activity, ready, CallState(), it) } }
         fun scan(name: String, choose: String, title: Int) {
-            tap(R.string.scan_qr)
+            tap(if (title == R.string.scan_site) R.string.scan_connection_qr else R.string.scan_qr)
             compose.waitUntil(15_000) {
                 compose.onAllNodesWithText(label(R.string.camera_preparing)).fetchSemanticsNodes().isEmpty() &&
                     compose.onAllNodesWithText(label(R.string.scan_camera_hint)).fetchSemanticsNodes().isNotEmpty()
@@ -1070,7 +1111,7 @@ class VisualReviewTest {
         capture("248-hold-route-menu")
         room("249-speaker", stage.copy(endpoint = routes.last()))
         room("250-changing-output", stage.copy(routeChanging = true))
-        room("251-paused-listening", stage.copy(listening = false, micRequested = true, micOn = true))
+        room("251-microphone-on", stage.copy(micRequested = true, micOn = true))
         room("252-mic-starting", stage.copy(micRequested = true, micChanging = true))
         room("253-joining-media", stage.copy(phase = CallPhase.Securing, chatVisible = false,
             admitted = true, connectingMedia = true, speaking = emptySet()))
@@ -1091,11 +1132,10 @@ class VisualReviewTest {
             null, null, 3, false, 0, 0, now, deadline())
         room("260-previous-key", stage.copy(keys = KeySchedule(rotation, ScheduleMode.Previous),
             phase = CallPhase.Securing, audience = null))
-        icon(R.string.room_details)
+        icon(R.string.key_details)
         capture("261-previous-key-details")
-        scroll(R.string.call_tips).performClick()
-        compose.onAllNodesWithText(lobbyRoom.id).onLast().performScrollTo()
-        capture("262-call-tips")
+        compose.onNodeWithText(label(R.string.room_id)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.room_description)).assertDoesNotExist()
     }
 
     @Test fun voiceStatesAndFeedback() {
@@ -1108,17 +1148,17 @@ class VisualReviewTest {
             }
             val playing = phase == MicrophoneTestPhase.Playing
             frameAction(if (playing) R.string.microphone_stop_playback else R.string.microphone_test_stop)
-            compose.onNodeWithText(label(R.string.permission_mic_purpose)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.microphone_test_start)).assertDoesNotExist()
             if (playing) compose.onNodeWithText(label(R.string.microphone_test_discard)).assertIsDisplayed()
             capture("${263 + index}-test-${phase.name}")
         }
         val routes = builtInOutputs()
-        val live = call.copy(endpoints = routes, endpoint = routes.last(), listening = false, micOn = true, micRequested = true)
+        val live = call.copy(endpoints = routes, endpoint = routes.last(), micOn = true, micRequested = true)
         show("266-chosen-preset") {
             AudioSettingsForm(options.copy(preset = AudioPreset.WebRTC, fellBack = true), live, {})
         }
         scroll(R.string.audio_output).performClick()
-        scroll(R.string.mic_still_on)
+        scroll(R.string.membership_sounds)
         capture("267-call-output")
         scroll(R.string.microphone_test_leave)
         capture("268-call-test-blocked")
@@ -1148,14 +1188,14 @@ class VisualReviewTest {
         room("279-delivery-failed", sample.copy(chat = ChatState(listOf(failed))), true)
         room("280-restore-disabled", sample.copy(chat = ChatState(listOf(failed), draft = "刚才的海浪声很合适")), true)
         room("281-chat-held", sample.copy(held = true), true)
-        room("282-chat-paused", sample.copy(micOn = true, micRequested = true, listening = false), true)
+        room("282-chat-microphone-on", sample.copy(micOn = true, micRequested = true), true)
         room("283-chat-rekey", sample.copy(phase = CallPhase.Securing, audience = null), true)
-        icon(R.string.recipient_list)
-        capture("284-recipients-rekey")
+        compose.onNodeWithContentDescription(label(R.string.send)).assertIsNotEnabled()
         val solo = sample.copy(members = call.members.take(1), chat = ChatState())
         room("285-chat-alone", solo, true)
-        icon(R.string.recipient_list)
-        capture("286-recipients-alone")
+        icon(R.string.attach)
+        compose.onNodeWithText(label(R.string.attachment_needs_member)).assertIsDisplayed()
+        capture("286-attachment-alone")
         room("287-chat-maintenance", sample.copy(maintenance = true), true)
         room("288-chat-rejected", sample.copy(chat = sample.chat.copy(rejected = true, draft = "今晚的节目单\n".repeat(8))), true)
         val thread = List(26) { i ->
@@ -1175,8 +1215,11 @@ class VisualReviewTest {
         val account = checkNotNull(state.signed)
         val invited = state.copy(signed = account.copy(lobby = account.lobby.copy(invitations = listOf(invite))))
         room("623-invited", sample, state = invited)
-        tap(R.string.security_details)
-        compose.onNodeWithText(label(R.string.sas_accept)).assertIsEnabled()
+        val details = label(R.string.security_details)
+        compose.onNode((hasText(details) or hasContentDescription(details)) and hasClickAction()).performClick()
+        val review = compose.onNode(hasText(label(R.string.sas_review)) and hasAnyAncestor(isDialog()))
+        review.assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText(label(R.string.sas_accept)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.sas_again)).assertDoesNotExist()
         capture("624-invited-first")
         tap(activity.getString(R.string.security_completed, 1))
@@ -1185,10 +1228,32 @@ class VisualReviewTest {
         scroll(R.string.security_others).performClick()
         scroll(R.string.pair_incomplete)
         capture("626-read-only-pairs")
+        var current by mutableStateOf(invited)
+        show("626-incoming") { model ->
+            RoomScreen(activity, current, sample, model, false, {}, {},
+                reviewVerification = { current = current.withRoomReview(it) })
+        }
+        tap("小满")
+        review.performScrollTo().assertIsEnabled()
+        capture("626-review-invitation")
+        review.performClick()
+        compose.onNodeWithText(label(R.string.sas_accept)).assertIsEnabled()
+        tap(R.string.sas_later)
+        compose.onNodeWithText(label(R.string.sas_review)).assertIsDisplayed()
+        val (strangers, unverified) = previewCall(verified = false)
+        room("626-unverified", unverified, state = strangers)
+        val prefix = checkNotNull(unverified.members[1].author.fingerprint).take(12)
+        compose.onNode(hasText(prefix, substring = true) and hasClickAction()).performScrollTo().performClick()
+        scroll(R.string.sas_start).assertIsEnabled()
+        capture("626-start-verification")
         room("627-live-member", sample, state = state)
         tap("阿青")
-        scroll(R.string.sas_again).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.sas_again)).assertDoesNotExist()
         capture("628-same-device")
+        scroll(R.string.member_identity).performClick()
+        scroll(R.string.sas_again).assertIsEnabled()
+        frameAction(R.string.entry_id)
+        capture("628-expanded-identity")
         val received = sample.chat.messages.first()
         room("629-authored-message", sample.copy(chat = ChatState(listOf(received)), files = FilePanel()), true, state)
         icon(R.string.message_details)
@@ -1198,9 +1263,59 @@ class VisualReviewTest {
         capture("631-original-recipients")
     }
 
+    @Test fun verificationOverChatAndCompletedProgress() {
+        val (state, sample) = previewCall()
+        val own = sample.chat.messages.first { it.own }.scope
+        val received = sample.chat.messages.first()
+        val chat = ChatState(listOf(
+            received,
+            ChatMessage(received.scope, "海边录的那段声音", Delivery.Received),
+            ChatMessage(received.scope, "还在吗？", Delivery.Received),
+            ChatMessage(own, "还在。", Delivery.Sent),
+            ChatMessage(own, "先听听海浪的声音。", Delivery.Sent),
+            ChatMessage(own, "听到远处的海鸥了吗？", Delivery.Sent),
+        ))
+        val live = sample.copy(chat = chat, files = FilePanel())
+        val choice = state.roomChoices(live).first()
+        val guest = choice.target
+        val offer = Invitation("6a".repeat(32), guest.peer.account, guest.peer.id, guest.peer.fingerprint, guest.incoming)
+        val signed = checkNotNull(state.signed)
+        val invited = state.copy(signed = signed.copy(lobby = signed.lobby.copy(invitations = listOf(offer))))
+        room("632-consecutive", live, true, state)
+        room("633-send-invite", live, true, state.copy(roomReview = choice))
+        var current by mutableStateOf(invited)
+        show("633-incoming-notice") { model ->
+            RoomScreen(activity, current, live, model, true, {}, {},
+                reviewVerification = { current = current.withRoomReview(it) })
+        }
+        tap(R.string.sas_review)
+        capture("634-receive-invite")
+        tap(R.string.sas_later)
+        compose.onNodeWithText(label(R.string.sas_review)).assertIsDisplayed().assertIsEnabled()
+        capture("634-after-later")
+        tap(R.string.security_limited)
+        val review = compose.onNode(hasText(label(R.string.sas_review)) and hasAnyAncestor(isDialog()))
+        review.assertIsDisplayed().assertIsEnabled()
+        capture("634-pending-details")
+        review.performClick()
+        compose.onNodeWithText(label(R.string.sas_accept)).assertIsEnabled()
+        compose.runOnIdle { check(current.roomReview?.invitation == offer) }
+        val comparison = state.previewComparison(live)
+        val shown = checkNotNull(comparison.comparison)
+        room("635-waiting", live, true, state.copy(comparison = shown.copy(code = null, step = ComparisonStep.Waiting)))
+        room("636-compare", live, true, comparison)
+        room("637-confirming", live, true, state.copy(comparison = shown.copy(step = ComparisonStep.Confirming)))
+        val complete = live.security.copy(level = SecurityLevel.Verified,
+            others = live.security.others.map { it.copy(status = PairStatus.Complete) })
+        room("638-verified", live.copy(security = complete), true, state)
+        tap(R.string.security_verified)
+        tap(activity.getString(R.string.security_completed, 2))
+        capture("639-verified-expanded")
+    }
+
     @Test fun roomRiskAndVerificationStayAboveTheKeyboard() {
         val (session, sample) = previewCall(longName = true)
-        val live = sample.copy(micOn = true, micRequested = true, files = FilePanel(), listening = false)
+        val live = sample.copy(micOn = true, micRequested = true, files = FilePanel())
         var stage by mutableStateOf(live)
         var state by mutableStateOf(session.previewComparison(live))
         var chat by mutableStateOf(false)
@@ -1216,12 +1331,8 @@ class VisualReviewTest {
         for (digits in listOf("0 0 4 2", "0 9 0 0", "0 0 0 7"))
             compose.onNodeWithContentDescription(digits, substring = true).performScrollTo().assertIsDisplayed()
         focusField(R.string.private_label)
-        fun checkRisk() {
-            aboveKeyboard(R.string.security_limited)
-            aboveKeyboard(label(R.string.mute), hasContentDescription(label(R.string.mute)))
-            aboveKeyboard(R.string.mic_still_on)
-        }
-        checkRisk()
+        aboveKeyboard(R.string.security_limited)
+        aboveKeyboard(label(R.string.mute), hasContentDescription(label(R.string.mute)))
         aboveKeyboard(R.string.minimize_verification)
         aboveKeyboard(label(R.string.private_label), hasSetTextAction())
         capture("617-sas-note-ime")
@@ -1229,7 +1340,8 @@ class VisualReviewTest {
         capture("618-sas-minimized")
         icon(R.string.room_chat)
         compose.onNode(hasSetTextAction()).performClick()
-        checkRisk()
+        aboveKeyboard(R.string.security_limited)
+        compose.onNodeWithContentDescription(label(R.string.mute)).assertDoesNotExist()
         aboveKeyboard(label(R.string.send), hasContentDescription(label(R.string.send)))
         aboveKeyboard(R.string.sas_resume)
         capture("619-chat-risk-ime")
@@ -1260,7 +1372,7 @@ class VisualReviewTest {
         capture("294-keyboard-hidden")
         room("295-compose-live", sample.copy(micOn = true, micRequested = true), true)
         edit()
-        compose.onNodeWithContentDescription(label(R.string.mute)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(label(R.string.microphone_on)).assertIsDisplayed().assertHasNoClickAction()
         capture("296-keyboard-live")
         icon(R.string.hide_keyboard)
         capture("297-live-hidden")
@@ -1284,7 +1396,7 @@ class VisualReviewTest {
             field.assertIsNotFocused().assertTextContains(sample.chat.draft)
         }
         dismissByDrag(empty = false)
-        compose.onNodeWithContentDescription(label(R.string.mute)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(label(R.string.mute)).assertDoesNotExist()
         compose.runOnIdle {
             scene = { model ->
                 val empty = sample.copy(chat = sample.chat.copy(messages = emptyList(), unread = 0))
@@ -1338,8 +1450,7 @@ class VisualReviewTest {
             show(name) { TransferList(value, it.calls, {}, {}, {}) { _, _ -> } }
         }
         room("298-empty-transfers", sample, true)
-        icon(R.string.transfers)
-        capture("299-transfer-help")
+        compose.onNodeWithContentDescription(label(R.string.transfers)).assertDoesNotExist()
         room("300-preparing", sample.copy(files = FilePanel(senderBusy = true)), true)
         icon(R.string.transfers)
         capture("301-cancel-preparation")
@@ -1425,13 +1536,13 @@ class VisualReviewTest {
             progress = .36f, reading = reading)
         show("335-no-route") { AudioSettingsForm(AudioState(), call, {}) }
         scroll(R.string.audio_output).performClick()
-        scroll(R.string.receiving_audio)
+        scroll(R.string.membership_sounds)
         capture("336-output-pending")
         var sample by mutableStateOf(AudioState(applied = true, activation = true))
         compose.runOnIdle {
             scene = { AudioSettingsForm(sample, CallState(), {}, startTest = { sample = measure }) }
         }
-        scroll(R.string.permission_mic_purpose)
+        scroll(R.string.microphone_test_start)
         capture("337-mic-sample")
         tap(R.string.microphone_test_start)
         for (id in listOf(R.string.microphone_test_listen, R.string.microphone_test_stop)) {
@@ -1441,13 +1552,11 @@ class VisualReviewTest {
         capture("338-recording-level")
         val mic = call.copy(micRequested = true, micOn = true)
         show("339-applying-in-call") {
-            CompositionLocalProvider(LocalMuteCall provides {}) {
-                androidx.compose.foundation.layout.Column {
-                    androidx.compose.foundation.layout.Box(Modifier.weight(1f)) {
-                        AudioSettingsForm(AudioState(changingPreset = true), mic, {})
-                    }
-                    ReturnToCall(mic, bottom = true, navigationEnabled = false) {}
+            androidx.compose.foundation.layout.Column {
+                androidx.compose.foundation.layout.Box(Modifier.weight(1f)) {
+                    AudioSettingsForm(AudioState(changingPreset = true), mic, {})
                 }
+                ReturnToCall(mic, bottom = true, navigationEnabled = false) {}
             }
         }
         home("340-muted-while-rekeying", inRoom, mic.copy(micOn = false, phase = CallPhase.Securing, audience = null))
@@ -1464,18 +1573,18 @@ class VisualReviewTest {
         scroll(R.string.join_room)
         capture("345-long-room-join")
         room("346-long-call", call.copy(room = large), state = directory)
-        icon(R.string.room_details)
+        icon(R.string.key_details)
         capture("347-long-call-details")
         room("348-no-key", call.copy(keys = null))
-        icon(R.string.room_details)
+        icon(R.string.key_details)
         capture("349-key-unavailable")
         val own = request.copy(applicant = call.members[0].person.copy(admitted = false, alias = null),
             pairs = listOf(WaitingPair(call.members[1].person, null, TrustResult.eligible)))
         room("350-checking-devices", CallState(lobbyRoom, CallPhase.Securing, call.entryID, waiting = listOf(own)))
-        icon(R.string.room_details)
+        icon(R.string.key_details)
         capture("351-key-pending")
         room("352-before-audio", CallState(lobbyRoom, CallPhase.Joining, call.entryID))
-        icon(R.string.room_details)
+        icon(R.string.key_details)
         capture("353-key-establishing")
         val admission = Admission(lobbyRoom.id, requireNotNull(call.entryID))
         val changed = RoomSwitch(admission, studio.copy(name = "录音棚"))
@@ -1541,13 +1650,13 @@ class VisualReviewTest {
         val newest = compose.onNodeWithText(mic.chat.messages.last().text).assertIsDisplayed().fetchSemanticsNode()
         val feedback = compose.onNodeWithText(label(R.string.forgotten_devices)).assertIsDisplayed().fetchSemanticsNode()
         check(newest.boundsInWindow.bottom < feedback.boundsInWindow.top)
-        val paused = mic.copy(listening = false).interrupted()
-        room("370-held-paused", paused)
-        room("371-chat-held-paused", paused, chat = true)
+        val paused = mic.interrupted()
+        room("370-held", paused)
+        room("371-chat-held", paused, chat = true)
         show("372-settings-held") { AudioSettingsForm(AudioState(), paused, {}) }
         frameAction(R.string.audio_resume_call)
         capture("373-settings-resume")
-        room("374-held-listening", mic.interrupted())
+        room("374-resuming", mic.interrupted().copy(resumingAudio = true))
     }
 
     @Test fun systemAudioFeedback() {
@@ -1571,7 +1680,7 @@ class VisualReviewTest {
     }
 
     @Test fun delayedRouteAndMicrophone() {
-        val awaitingMic = call.copy(micRequested = true, micOn = false, micChanging = true, listening = false)
+        val awaitingMic = call.copy(micRequested = true, micOn = false, micChanging = true)
         room("380-mic-opening", awaitingMic)
         room("381-mic-opening-chat", awaitingMic, chat = true)
         home("382-mic-opening-banner", active, awaitingMic)
@@ -1580,7 +1689,7 @@ class VisualReviewTest {
         val audio = AudioState(outputs = listOf(speaker), output = speaker.id)
         show("383-managed-route") { AudioSettingsForm(audio, waiting, {}) }
         scroll(R.string.audio_output).performClick()
-        scroll(R.string.receiving_audio)
+        scroll(R.string.membership_sounds)
         capture("384-managed-speaker")
         room("385-managed-room", waiting)
         icon(R.string.audio_output_device)
@@ -1590,8 +1699,8 @@ class VisualReviewTest {
     @Suppress("DEPRECATION") // Render Android's own expanded CallStyle template without posting a notification.
     @Test fun notificationActions() {
         val mic = call.copy(micRequested = true, micOn = true)
-        val notices = listOf(call, mic, mic.copy(listening = false),
-            mic.copy(listening = false, micOn = false, micChanging = true), mic.interrupted())
+        val notices = listOf(call, mic,
+            mic.copy(micOn = false, micChanging = true), mic.interrupted())
             .map { it.notification().build(activity, java.util.UUID.randomUUID().toString()) }
         try {
             val cards = notices.map { notice ->
@@ -1631,7 +1740,7 @@ class VisualReviewTest {
         val audio = AudioState(outputs = listOf(buds), output = buds.id)
         show("390-headset-transition") { AudioSettingsForm(audio, waiting, {}) }
         scroll(R.string.audio_output).performClick()
-        scroll(R.string.receiving_audio)
+        scroll(R.string.membership_sounds)
         capture("391-headset-options")
     }
 
@@ -1753,9 +1862,13 @@ class VisualReviewTest {
         friends(active.copy(signed = user.copy(friends = FriendList(1, rows))))
         tap("Cloud")
         capture("442-two-devices")
-        show("443-nothing-to-forget") {
-            ManageSeen(active, TrustUsage(user.friends.version, TRUST_LIMIT, emptyList()), it::previewForget, it::forgetSeen) {}
+        compose.runOnIdle {
+            scene = { model ->
+                Friends(active, model, loadUsage = { it(TrustUsage(user.friends.version, 12288, emptyList())) }) {}
+            }
         }
+        tap(R.string.manage_seen)
+        capture("443-nothing-to-forget")
         compose.runOnIdle { scene = { ChirpApp(activity, active, awaiting, it) } }
         tap(R.string.friends_tab)
         capture("446-pending-in-room")
@@ -1781,9 +1894,9 @@ class VisualReviewTest {
         compose.onNodeWithText(activity.getString(R.string.quality_now, label(R.string.quality_poor))).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.no_sample)).assertDoesNotExist()
         capture("449-track-failed")
-        compose.runOnIdle { scene = { RoomScreen(activity, active, call.copy(listening = false), it, false, {}, {}) } }
+        compose.runOnIdle { scene = { RoomScreen(activity, active, call.interrupted(), it, false, {}, {}) } }
         tap("阿青")
-        capture("450-paused-volume")
+        capture("450-interrupted-volume")
         val waiting = call.members.toMutableList()
         waiting[1] = waiting[1].copy(author = RoomAuthor.unavailable(waiting[1].person), audio = null)
         room("451-identity-unknown", call.copy(members = waiting, speaking = emptySet(),
@@ -1897,11 +2010,13 @@ class VisualReviewTest {
         val add = next.copy(candidate = "ee".repeat(32), kind = RoundKind.add, count = 4, ready = 1)
         val rotate = next.copy(candidate = "ef".repeat(32), kind = RoundKind.rotate, ready = 3)
         fun info(name: String, sample: Rotation, mode: ScheduleMode = ScheduleMode.Confirmed) = show(name) {
-            CallInformation(requireNotNull(call.room), call.copy(keys = KeySchedule(sample, mode)), inRoom) {}
+            CallInformation(call.copy(keys = KeySchedule(sample, mode))) {}
         }
         info("456-first-key", first)
+        info("456-members-changed", first.copy(reason = "members_changed"))
         info("457-recovery-key", next)
         info("458-key-add", add)
+        info("458-key-preparing", rotate.copy(reason = "scheduled_rotation", ready = 2))
         info("459-key-ready", rotate)
         info("460-key-confirming", rotate.copy(target = now, verifying = true, accepted = 1))
         info("461-key-complete", rotate.copy(target = now, verifying = true, accepted = 3))
@@ -2051,6 +2166,7 @@ class VisualReviewTest {
         tap(R.string.my_devices)
         scroll(R.string.issued_unavailable)
         capture("493-reminders-missing")
+        scroll(R.string.site_devices).performClick()
         scroll(R.string.this_device).assertIsDisplayed()
     }
 
@@ -2058,14 +2174,10 @@ class VisualReviewTest {
         val selected = AudioState(preset = AudioPreset.RNNoise)
         var current by mutableStateOf(call.interrupted())
         compose.runOnIdle {
-            scene = { AudioSettingsForm(selected, current, {}, listen = { current = current.chooseListening(it) }) }
+            scene = { AudioSettingsForm(selected, current, {}) }
         }
-        scroll(R.string.receiving_audio).performClick()
         frameAction(R.string.audio_resume_call)
-        capture("494-interrupted-pause")
-        scroll(R.string.receiving_audio).performClick()
-        frameAction(R.string.audio_resume_call)
-        capture("495-interrupted-listen")
+        capture("495-interrupted-resume")
         scroll(R.string.preset_webrtc).performClick()
         scroll(R.string.apply_preset).assertIsEnabled()
         capture("496-preset-held")
@@ -2265,7 +2377,8 @@ class VisualReviewTest {
         scroll(R.string.my_devices).performClick()
         compose.onNodeWithText(label(R.string.device_verification_pending)).assertIsDisplayed()
         capture("527-device-check-first")
-        scroll(R.string.details).performClick()
+        scroll(R.string.site_devices).performClick()
+        compose.onAllNodesWithText(label(R.string.details)).onLast().performScrollTo().performClick()
         frameAction(R.string.revoke).assertIsNotEnabled()
         capture("528-revoke-later")
         show("529-profile-empty") { EditProfile(activity, active.copy(profileDraft = ProfileDraft(name = "")), it) {} }
@@ -2359,18 +2472,18 @@ class VisualReviewTest {
         capture("540-edited-password")
         val applying = CallState(studio, CallPhase.Joining, applicant.entry)
         compose.runOnIdle { session = active.copy(openedEntry = applying.entryID); stage = applying }
-        compose.onNodeWithContentDescription(label(R.string.audio_settings)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(label(R.string.key_details)).assertIsDisplayed()
         compose.runOnIdle { session = active; stage = applying.leaving() }
         capture("541-withdrawing")
         compose.runOnIdle { stage = CallState(leftRoom = applying.leaving().leftRoom) }
         compose.onNodeWithText(label(R.string.join_room)).assertIsNotEnabled()
         capture("542-restored-preview")
         compose.runOnIdle { stage = call; session = inRoom.copy(openedEntry = call.entryID) }
-        icon(R.string.audio_settings)
-        capture("543-in-call-preferences")
+        icon(R.string.key_details)
+        capture("543-in-call-encryption")
         compose.runOnIdle { session = active; stage = CallState() }
         compose.onNodeWithText(label(R.string.audio_presets)).assertDoesNotExist()
-        compose.onNodeWithText(label(R.string.search_rooms)).assertExists()
+        compose.onNodeWithText(lobbyRoom.name).assertExists()
         capture("544-after-call")
     }
 
@@ -2379,9 +2492,9 @@ class VisualReviewTest {
         var session by mutableStateOf(scenario)
         var stage by mutableStateOf(call)
         compose.runOnIdle { scene = { ChirpApp(activity, session, stage, it) } }
-        compose.onNodeWithContentDescription(label(R.string.audio_settings)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(label(R.string.key_details)).assertIsDisplayed()
         compose.runOnIdle { session = inRoom; stage = call.leaving() }
-        compose.onNodeWithContentDescription(label(R.string.room_details)).assertDoesNotExist()
+        compose.onNodeWithContentDescription(label(R.string.key_details)).assertDoesNotExist()
         compose.onNodeWithContentDescription(label(R.string.audio_settings)).assertDoesNotExist()
         capture("545-leave-progress")
         tap(R.string.return_to_directory)
@@ -2472,7 +2585,7 @@ class VisualReviewTest {
         val settings = (activity.application as ChirpApplication).settings
         val previous = runBlocking { settings.dynamicColorFlow.first() }
         val routes = builtInOutputs()
-        var session by mutableStateOf(ready)
+        var session by mutableStateOf(active)
         var stage by mutableStateOf(CallState())
         lateinit var actual: MainViewModel
         compose.runOnIdle {
@@ -2487,11 +2600,11 @@ class VisualReviewTest {
         compose.waitForIdle()
         fun waitForColor(enabled: Boolean) {
             compose.waitUntil(5_000) { actual.state.value.dynamicColor == enabled }
-            val control = compose.onNodeWithText(label(R.string.dynamic_color)).assertIsDisplayed()
+            val control = scroll(R.string.dynamic_color).assertIsDisplayed()
             if (enabled) control.assertIsOn() else control.assertIsOff()
         }
         try {
-            icon(R.string.settings)
+            tap(R.string.my_tab)
             waitForColor(previous)
             if (previous) {
                 tap(R.string.dynamic_color)
@@ -2499,13 +2612,13 @@ class VisualReviewTest {
             }
             val palette = scroll(R.string.dynamic_color)
             val row = palette.fetchSemanticsNode().boundsInWindow
-            val audio = scroll(R.string.audio_settings).fetchSemanticsNode().boundsInWindow
-            check(row.left == audio.left && row.right == audio.right)
+            val language = scroll(R.string.language).fetchSemanticsNode().boundsInWindow
+            check(row.left == language.left && row.right == language.right)
             // The leading palette icon must be part of the same switch.
             scroll(R.string.dynamic_color).performTouchInput { click(androidx.compose.ui.geometry.Offset(36.dp.toPx(), centerY)) }
             waitForColor(true)
             capture("569-wallpaper-settings")
-            back()
+            compose.runOnIdle { session = ready }
             capture("570-wallpaper-welcome")
             compose.runOnIdle { session = active }
             capture("571-wallpaper-rooms")
@@ -2517,19 +2630,18 @@ class VisualReviewTest {
             }
             compose.onNodeWithContentDescription(label(R.string.audio_use_speaker)).assertIsEnabled()
             capture("573-wallpaper-call")
-            icon(R.string.room_details)
+            icon(R.string.key_details)
             capture("574-wallpaper-keys")
         } finally {
             runBlocking { settings.saveDynamicColor(previous) }
         }
     }
 
-    @Test fun keyboardKeepsSecondaryMuteAndPendingChecksInReach() {
+    @Test fun keyboardKeepsRoomReturnAndPendingChecksInReach() {
         val mic = call.copy(micOn = true, micRequested = true)
-        fun checkMute() {
-            val mute = hasContentDescription(label(R.string.mute))
-            aboveKeyboard(label(R.string.mute), mute)
-            compose.onNode(mute).assertIsDisplayed().assertIsEnabled()
+        fun checkReturn() {
+            aboveKeyboard(R.string.back_to_room)
+            compose.onNodeWithContentDescription(label(R.string.mute)).assertDoesNotExist()
             compose.onNodeWithContentDescription(label(R.string.unmute)).assertDoesNotExist()
         }
         compose.runOnIdle {
@@ -2540,7 +2652,7 @@ class VisualReviewTest {
         tap(R.string.edit_profile)
         focusField(R.string.nickname)
         aboveKeyboard(R.string.save)
-        checkMute()
+        checkReturn()
         capture("607-live-profile-keyboard")
 
         compose.runOnIdle { scene = { ChirpApp(activity, inRoom, mic, it) } }
@@ -2548,9 +2660,9 @@ class VisualReviewTest {
         focusField(R.string.room_password)
         input(R.string.room_password, "demo-room")
         aboveKeyboard(R.string.join_room)
-        compose.onNode(hasText(activity.getString(R.string.room_destination, studio.name, studio.id)) and !hasAnyAncestor(hasScrollAction())).assertIsDisplayed()
-        compose.onNodeWithText(label(R.string.join_room)).assert(hasStateDescription(activity.getString(R.string.room_destination, studio.name, studio.id)))
-        checkMute()
+        compose.onNode(hasText(studio.name) and !hasAnyAncestor(hasScrollAction())).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.join_room)).assert(hasStateDescription(studio.name))
+        checkReturn()
         capture("608-live-switch-keyboard")
 
         var current by mutableStateOf(mic)
@@ -2559,17 +2671,17 @@ class VisualReviewTest {
         tap("阿青")
         tap(R.string.edit_note)
         focusField(R.string.private_label)
-        checkMute()
+        checkReturn()
         capture("609-live-friend-keyboard")
         compose.runOnIdle { current = mic.copy(micOn = false) }
-        checkMute()
-        compose.onNodeWithText(label(R.string.mic_starting)).assertIsDisplayed()
+        checkReturn()
         capture("610-starting-friend-keyboard")
 
         val request = Comparison("ca".repeat(32), ComparisonKind.Authorize, deadline())
         compose.runOnIdle { scene = { ChirpApp(activity, active.copy(comparison = request), CallState(), it) } }
         tap(R.string.minimize_verification)
-        focusField(R.string.search_rooms)
+        tap(studio.name)
+        focusField(R.string.room_password)
         aboveKeyboard(R.string.verification_pending)
         capture("611-check-room-keyboard")
     }
@@ -2583,12 +2695,13 @@ class VisualReviewTest {
         var current by mutableStateOf(live)
         compose.runOnIdle { scene = { ChirpApp(activity, state, current, it) } }
         tap(R.string.minimize_verification)
+        tap(R.string.back_to_room)
         icon(R.string.room_chat)
         compose.onNode(hasSetTextAction()).performClick()
         fun checkChat(name: String, ready: Boolean = true) {
             aboveKeyboard(label(R.string.send), hasContentDescription(label(R.string.send)))
             compose.onNode(hasSetTextAction()).assertIsFocused().assertTextContains(draft)
-            compose.onNodeWithContentDescription(label(R.string.mute)).assertIsDisplayed().assertIsEnabled()
+            compose.onNodeWithContentDescription(label(R.string.leave_action)).assertDoesNotExist()
             compose.onNodeWithContentDescription(label(R.string.send)).apply {
                 if (ready) assertIsEnabled() else assertIsNotEnabled()
             }
@@ -2628,12 +2741,6 @@ class VisualReviewTest {
         aboveKeyboard(R.string.save)
         capture("576-keyboard-profile")
 
-        compose.runOnIdle { scene = { Devices(activity, active.copy(devices = devices.take(2)), it) {} } }
-        focusField(R.string.paste_device)
-        input(R.string.paste_device, "example".repeat(18))
-        aboveKeyboard(R.string.continue_label)
-        capture("577-keyboard-authorize")
-
         val draft = RoomDraft(name = "新房间名称", description = "海边的声音。".repeat(24))
         manage(AdminPage.Rooms, admin.copy(roomDrafts = mapOf(studio.id to draft)))
         tap(studio.name)
@@ -2665,7 +2772,7 @@ class VisualReviewTest {
         compose.onNode(hasText(label(R.string.theme_dark)) and isSelectable()).assertIsDisplayed()
         capture("633-theme-picker")
         tap(R.string.cancel)
-        scroll(R.string.settings_storage_support).assertIsDisplayed()
+        scroll(R.string.settings_support).assertIsDisplayed()
         scroll(R.string.open_source_licenses).performClick()
 
         // 3. Third-party licenses viewer loads every bundled notice from APK assets
@@ -2682,28 +2789,25 @@ class VisualReviewTest {
             capture("${634 + index}-licenses-${index}")
         }
 
-        // 4. Grouped audio settings: Devices & test, Playback & alerts, Audio processing
-        val mutedAudio = AudioState(
-            inputVolume = 0,
-            playbackVolume = 0,
+        // 4. Device defaults, local test, room alerts and processing.
+        val audio = AudioState(
             inputs = listOf(AudioDevice(1, "Pixel 7", AudioDeviceInfo.TYPE_BUILTIN_MIC)),
             outputs = listOf(AudioDevice(2, "Pixel 7", AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)),
             output = 2,
         )
-        show("638-audio-devices-zero-mic") { AudioSettingsForm(mutedAudio, CallState(), {}) }
-        scroll(R.string.audio_mic_volume_zero).assertIsDisplayed()
-        scroll(R.string.audio_test_playback_muted).assertIsDisplayed()
+        show("638-audio-devices") { AudioSettingsForm(audio, CallState(), {}) }
+        compose.onNodeWithText(label(R.string.audio_default)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.audio_speaker)).assertIsDisplayed()
+        scroll(R.string.microphone_test_start).assertIsEnabled()
 
-        val boostAudio = mutedAudio.copy(inputVolume = 150, playbackVolume = 160)
-        val riskCall = call.copy(listening = false, micOn = true, micRequested = true)
-        compose.runOnIdle { scene = { AudioSettingsForm(boostAudio, riskCall, {}) } }
+        val activeCall = call.copy(micOn = true, micRequested = true)
+        compose.runOnIdle { scene = { AudioSettingsForm(audio, activeCall, {}) } }
         scroll(R.string.audio_section_playback).assertIsDisplayed()
-        scroll(R.string.audio_playback_volume_boost).assertIsDisplayed()
-        scroll(R.string.mic_still_on).assertIsDisplayed()
-        capture("639-audio-playback-boost-risk")
+        scroll(R.string.membership_sounds).assertIsDisplayed()
+        capture("639-room-alerts")
         scroll(R.string.audio_section_processing).assertIsDisplayed()
-        scroll(R.string.audio_chain_note).assertIsDisplayed()
-        scroll(R.string.audio_gain_ceiling_note).assertIsDisplayed()
+        scroll(R.string.audio_presets).assertIsDisplayed()
+        scroll(R.string.preset_echo).assertIsDisplayed()
         capture("640-audio-processing-chain")
 
         // 5. Admin search (Requests & Rooms), duplicate room IDs, default room non-deletable & Site certificate card

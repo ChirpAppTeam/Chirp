@@ -1,3 +1,30 @@
+--- a/io/livekit/android/audio/AudioProcessorOptions.kt
++++ b/io/livekit/android/audio/AudioProcessorOptions.kt
+@@ -42,2 +42,4 @@
+     val renderPreBypass: Boolean = false,
++    /** Receive-only endpoint with its own playout reference and no external processors. */
++    val isolatedPlayback: Boolean = false,
+ )
+--- a/io/livekit/android/webrtc/CustomAudioProcessingFactory.kt
++++ b/io/livekit/android/webrtc/CustomAudioProcessingFactory.kt
+@@ -31,3 +31,10 @@
+ internal class CustomAudioProcessingFactory() : AuthedAudioProcessingController {
++    private var isolatedPlayback = false
+     constructor(audioProcessorOptions: AudioProcessorOptions) : this() {
++        if (audioProcessorOptions.isolatedPlayback) {
++            require(audioProcessorOptions.capturePostProcessor == null && audioProcessorOptions.renderPreProcessor == null)
++            // Null setters would also modify the publisher's process-wide M150 external APM.
++            isolatedPlayback = true
++            return
++        }
+         capturePostProcessor = audioProcessorOptions.capturePostProcessor
+@@ -61,3 +68,6 @@
+     fun getAudioProcessingFactory(): AudioProcessingFactory {
++        // Match PeerConnectionFactory.Builder without an APM override. Native WebRTC
++        // creates a per-factory APM so this playout cannot feed the publisher's AEC.
++        if (isolatedPlayback) return AudioProcessingFactory { 0L }
+         return externalAudioProcessor
+     }
 --- a/io/livekit/android/ConnectOptions.kt
 +++ b/io/livekit/android/ConnectOptions.kt
 @@ -71,6 +71,7 @@

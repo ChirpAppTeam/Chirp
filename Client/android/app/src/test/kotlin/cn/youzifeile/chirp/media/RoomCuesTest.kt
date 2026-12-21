@@ -116,6 +116,55 @@ class RoomCuesTest {
         assertEquals("sounds/EN/WarningEN.mp3", p.played.last().path)
     }
 
+    @Test fun finalVerificationPlaysOneRecoveryEvenIfTheRouteIsStillOpening() = runTest {
+        val p = Playback(this)
+        p.sounds.membership(false)
+        p.update(Limited)
+        p.update(Pending)
+        p.update(Verified)
+        p.output = CueResult.Unavailable
+        val event = p.change(1, Verified).copy(done = 1)
+        p.sounds.changed(event)
+        advanceTimeBy(150)
+        p.sounds.routeChanged()
+        p.output = null
+        repeat(3) {
+            p.update(Verified)
+            p.sounds.changed(event)
+        }
+        advanceUntilIdle()
+        assertEquals(listOf(Restored), p.finished)
+        assertEquals("sounds/CN/SecurityRestoredCN.mp3", p.played.single().path)
+        assertTrue(p.effects.isEmpty())
+    }
+
+    @Test fun noDelayedRecoveryAfterMuteRosterChangeOrRouteTimeout() = runTest {
+        for (reason in listOf("mute", "roster", "timeout")) {
+            val p = Playback(this)
+            p.sounds.membership(false)
+            p.update(Limited)
+            p.update(Verified)
+            p.output = CueResult.Unavailable
+            val event = p.change(1, Verified).copy(done = 1)
+            p.sounds.changed(event)
+            advanceTimeBy(100)
+            when (reason) {
+                "mute" -> p.update(Verified, listen = false)
+                "roster" -> p.update(Pending, 3, 2)
+                "timeout" -> {
+                    advanceTimeBy(2500)
+                    p.sounds.routeChanged()
+                    advanceTimeBy(500)
+                }
+            }
+            p.output = null
+            p.update(Verified)
+            p.sounds.changed(event)
+            advanceUntilIdle()
+            assertTrue(reason, p.played.isEmpty())
+        }
+    }
+
     @Test fun announcementsFollowTheEventLanguageAndANewWarningPreemptsRecovery() = runTest {
         val p = Playback(this)
         p.sounds.membership(false)
@@ -266,7 +315,53 @@ class RoomCuesTest {
         assertEquals(listOf(Joined), p.finished)
     }
 
-    @Test fun pausedListeningDoesNotReplayAndOrdinaryChangesCoalesceAndExpire() = runTest {
+    @Test fun aLateOutputAnnouncesOnlyTheCurrentInvitationAndPlaysJoinThenLeave() = runTest {
+        val p = Playback(this)
+        p.update(Solo, 1)
+        advanceUntilIdle()
+        p.output = CueResult.Unavailable
+        p.update(Limited, 2, 2)
+        p.sounds.invitations(setOf("gone", "current"))
+        advanceTimeBy(200)
+        p.sounds.routeChanged()
+        p.output = null
+        repeat(3) { p.sounds.invitations(setOf("current")) }
+        advanceUntilIdle()
+        p.update(Solo, 1, 3)
+        advanceUntilIdle()
+        assertEquals(listOf(Joined, Joined, Invitation, Left), p.finished)
+    }
+
+    @Test fun liveInvitationSurvivesLateTelecomWithoutAnotherDirectoryUpdate() = runTest {
+        val p = Playback(this)
+        p.sounds.membership(false)
+        p.update(Limited)
+        p.output = CueResult.Unavailable
+        p.sounds.invitations(setOf("current"))
+        advanceTimeBy(200)
+        p.output = null
+        advanceUntilIdle()
+        p.sounds.invitations(setOf("current"))
+        advanceUntilIdle()
+        assertEquals(listOf(Invitation), p.finished)
+    }
+
+    @Test fun switchingDeviceBeforeStartDoesNotConsumeAnInvitation() = runTest {
+        val p = Playback(this)
+        p.sounds.membership(false)
+        p.update(Limited)
+        p.prepare = 200
+        p.sounds.invitations(setOf("current"))
+        runCurrent()
+        p.sounds.routeChanged()
+        advanceUntilIdle()
+        p.sounds.routeChanged()
+        p.sounds.invitations(setOf("current"))
+        advanceUntilIdle()
+        assertEquals(listOf(Invitation), p.finished)
+    }
+
+    @Test fun systemHoldDoesNotReplayAndOrdinaryChangesCoalesceAndExpire() = runTest {
         val p = Playback(this)
         p.update(Solo, 1)
         runCurrent()

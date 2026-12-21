@@ -106,6 +106,86 @@ class IdentityVectorTest {
             launch = launch.copy(fingerprint = bob.fingerprint)) { true })
     }
 
+    @Test fun launchRecordOnlyRestoresTheMatchingDevice() {
+        val slot = IdentitySlot(alice.account, alice.id, alice.fingerprint, null, pending = false)
+        val saved = SavedLogin(fixture, slot, autoSignIn = true)
+        val choice = LaunchChoice(fixture.key, alice.account, alice.id, alice.fingerprint, enabled = true)
+        val marker = randomBytes()
+        val wire = LaunchRecord.encode(choice, marker)
+        val reopened = LaunchRecord.decode(wire)
+        val cached = reopened.use {
+            assertEquals(choice, it.choice)
+            rejects("IDENTITY_CHANGED") { it.markerFor(saved.copy(site = fixture.copy(pin = hexId(77, 48))), alice) }
+            rejects("IDENTITY_CHANGED") { it.markerFor(saved.copy(autoSignIn = false), alice) }
+            rejects("IDENTITY_CHANGED") { it.markerFor(saved.copy(slot = slot.copy(pending = true)), alice) }
+            for (wrong in listOf(alice.copy(account = bob.account), alice.copy(id = bob.id),
+                alice.copy(fingerprint = bob.fingerprint))) {
+                rejects("IDENTITY_CHANGED") { it.markerFor(saved, wrong) }
+            }
+            it.markerFor(saved, alice)
+        }
+        assertArrayEquals(ByteArray(32), reopened.previous)
+        assertArrayEquals(marker, cached)
+        val fields = Cbor.decode(wire).array(8)
+        rejects { LaunchRecord.decode(Cbor.encode(fields.dropLast(1))) }
+        rejects { LaunchRecord.decode(Cbor.encode(fields.dropLast(1) + listOf(ByteArray(31)))) }
+        rejects { LaunchRecord.encode(choice, ByteArray(33)) }
+    }
+
+    @Test fun continueSignInResumesAfterOneUnlockWithAutomaticSignInOff() = runTest {
+        val slot = IdentitySlot(alice.account, alice.id, alice.fingerprint, null, pending = false)
+        val choice = LaunchChoice(fixture.key, alice.account, alice.id, alice.fingerprint, enabled = false)
+        val index = AccountIndex(listOf(AccountChoice(alice.account, slot, null)), alice.account, null)
+        val marker = randomBytes()
+        val reopened = LaunchRecord.decode(LaunchRecord.encode(choice, marker))
+        val saved = checkNotNull(resolveSavedLogin(fixture, listOf(fixture), 1, index, reopened.choice) { true })
+        assertFalse(saved.autoSignIn)
+        val previous = reopened.use { it.markerFor(saved, alice) }
+        var attempts = 0
+        resumeAfterUnlock(previous) { mode ->
+            attempts++
+            assertArrayEquals(marker, (mode as? LoginMode.Resume)?.previous)
+            Login("Robin", false, marker)
+        }
+        assertEquals(1, attempts)
+        LaunchRecord.decode(LaunchRecord.encode(choice, null)).use {
+            assertNull(it.markerFor(saved, alice))
+        }
+    }
+
+    @Test fun unlockedLoginRetriesOnlyForAnExpiredLoginResponseAndNeverTakesOver() = runTest {
+        val previous = randomBytes()
+        val fresh = randomBytes()
+        val attempts = mutableListOf<LoginMode>()
+        var answer = Reply(409, "LOGIN_EXPIRED")
+        var me = Reply(200, fields("account" to alice.account.unhex(), "device" to alice.id.unhex(),
+            "name" to "Robin", "is_admin" to false))
+        val api = TestGateway { path, _, _ -> when (path) {
+            "/login" -> answer
+            "/me" -> me
+            else -> error(path)
+        } }
+        suspend fun resume(marker: ByteArray?) = resumeAfterUnlock(marker) { mode ->
+            attempts += mode
+            if (mode == LoginMode.OnlyIfIdle) answer = Reply(200, fields("continuity" to fresh.copyOf()))
+            api.completeLogin(alice, mode, randomBytes(48))
+        }
+        assertArrayEquals(fresh, resume(previous).continuity)
+        assertEquals(listOf(LoginMode.Resume(previous), LoginMode.OnlyIfIdle), attempts)
+        attempts.clear()
+        assertArrayEquals(fresh, resume(null).continuity)
+        assertEquals(listOf(LoginMode.OnlyIfIdle), attempts)
+        attempts.clear()
+        answer = Reply(403, "DENIED")
+        assertTrue(runCatching { resume(previous) }.exceptionOrNull() is ConditionalLoginDenied)
+        assertEquals(listOf(LoginMode.Resume(previous)), attempts)
+        attempts.clear()
+        answer = Reply(200, fields("continuity" to previous.copyOf()))
+        me = Reply(409, "LOGIN_EXPIRED")
+        rejects("LOGIN_EXPIRED") { resume(previous) }
+        assertEquals(listOf(LoginMode.Resume(previous)), attempts)
+    }
+
     @Test fun launchLoginGateEnforcesWindowClockAndDefaultToggle() {
         val gate = LaunchLoginGate()
         assertTrue(gate.isArmed)

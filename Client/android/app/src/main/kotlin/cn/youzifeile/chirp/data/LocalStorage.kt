@@ -9,7 +9,6 @@ import java.security.KeyStore
 internal object LocalStorage {
     const val KEY_PREFIX = "cn.youzifeile.chirp.$APPLICATION_PROFILE."
     const val SETTINGS = "$APPLICATION_PROFILE-settings"
-    const val LANGUAGE = "$APPLICATION_PROFILE-language"
     const val LOG_PREFS = "$APPLICATION_PROFILE-log"
     const val LOG_DIRECTORY = "$APPLICATION_PROFILE-logs"
     const val ATTACHMENTS = "$APPLICATION_PROFILE-files"

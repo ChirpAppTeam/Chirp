@@ -64,7 +64,7 @@ class IdentityVaultTest {
             assertNull(index.selected)
             assertTrue(index.choices.isEmpty())
             val missing = DeviceRef(attempt.account, randomBytes(2592).hex(), attempt.device, first)
-            val failed = runCatching { reopened.recordLogin(site, missing) }.exceptionOrNull()
+            val failed = runCatching { reopened.recordLogin(site, missing, randomBytes()) }.exceptionOrNull()
             assertEquals("IDENTITY_CHANGED", (failed as? ChirpException)?.code)
             assertEquals(attempt, reopened.accountIndex(site).attempt)
             assertNull(reopened.get("launch/${site.key}"))
@@ -142,6 +142,39 @@ class IdentityVaultTest {
         assertEquals("UNLOCK_CANCELLED", (error as? ChirpException)?.code)
     }
 
+    @Test fun loginMarkerSurvivesTurningOffAutomaticSignInAndClearsOnSignOut() = runBlocking {
+        val site = Site("https://launch.test", randomBytes().hex(), randomBytes(48).hex())
+        val ref = DeviceRef(randomBytes().hex(), randomBytes(2592).hex(), randomBytes().hex(), randomBytes(48).hex())
+        val choice = LaunchChoice(site.key, ref.account, ref.id, ref.fingerprint, enabled = true)
+        val before = vault.get("launch")
+        val marker = randomBytes()
+        suspend fun assertRecord(enabled: Boolean, expected: ByteArray?) {
+            val data = checkNotNull(IdentityVault(context).get("launch"))
+            data.using { LaunchRecord.decode(it) }.use {
+                assertEquals(choice.copy(enabled = enabled), it.choice)
+                assertArrayEquals(expected, it.previous)
+            }
+        }
+        try {
+            for (enabled in listOf(false, true)) {
+                LaunchRecord.encode(choice.copy(enabled = !enabled), marker).using { vault.set("launch", it) }
+                val reopened = IdentityVault(context)
+                reopened.setAutoSignIn(site, ref, enabled)
+                assertRecord(enabled, marker)
+                reopened.clearLaunchSession(site.copy(pin = randomBytes(48).hex()))
+                assertRecord(enabled, marker)
+                reopened.clearLaunchSession(site)
+                assertRecord(false, null)
+            }
+            val stale = runCatching { vault.setAutoSignIn(site, ref, true) }.exceptionOrNull()
+            assertEquals("IDENTITY_CHANGED", (stale as? ChirpException)?.code)
+            assertRecord(false, null)
+        } finally {
+            vault.set("launch", before)
+            before?.fill(0)
+        }
+    }
+
     @Test fun multiSiteHistoryAndLaunchPreferenceRespectMruAndAvatarValidation() = runBlocking {
         val first = Site("https://alpha.test", randomBytes().hex(), randomBytes(48).hex())
         val second = Site("https://beta.test", randomBytes().hex(), randomBytes(48).hex())
@@ -162,13 +195,13 @@ class IdentityVaultTest {
             // Reopening reads the same encrypted site MRU list.
             val reopened = IdentityVault(context)
             assertEquals(listOf(first, second), reopened.sites())
-            // With no matching promoted active slot, lastLogin resolves to null and setLaunchEnabled refuses.
+            // With no matching promoted active slot, lastLogin resolves to null and setAutoSignIn refuses.
             assertNull(reopened.lastLogin(Pins(reopened)) { true })
             val unknown = DeviceRef(randomBytes().hex(), randomBytes(2592).hex(), randomBytes().hex(), randomBytes(48).hex())
-            val setErr = runCatching { reopened.setLaunchEnabled(first, unknown, true) }.exceptionOrNull()
+            val setErr = runCatching { reopened.setAutoSignIn(first, unknown, true) }.exceptionOrNull()
             assertEquals("IDENTITY_CHANGED", (setErr as? ChirpException)?.code)
-            // Disabling launch when unset is a safe no-op.
-            reopened.disableLaunch(first)
+            // Ending a session with no saved login is a safe no-op.
+            reopened.clearLaunchSession(first)
             assertNull(reopened.lastLogin(Pins(reopened)) { true })
 
             // Validate stored avatar PNG check (240x240 PNG passes, arbitrary bytes fail).

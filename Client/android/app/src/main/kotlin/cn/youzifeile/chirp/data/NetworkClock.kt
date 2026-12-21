@@ -16,8 +16,9 @@ import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -41,7 +42,7 @@ internal data class NetworkTimeSample(val utcMillis: Long, val elapsedMillis: Lo
 internal class NetworkClock(
     private val wallMillis: () -> Long = System::currentTimeMillis,
     private val elapsedMillis: () -> Long = SystemClock::elapsedRealtime,
-    private val query: suspend () -> List<NetworkTimeSample>,
+    private val query: suspend () -> NetworkTimeSample?,
 ) {
     private var reference: NetworkTimeSample? = null
     private var lastAttempt: Long? = null
@@ -73,21 +74,15 @@ internal class NetworkClock(
             lastAttempt = now
             try {
                 publish(read())
-                val samples = try { query() }
+                val sample = try { query() }
                 catch (cancelled: CancellationException) {
                     // A suspended Activity did not complete a measurement. Retry on its next resume.
                     lastAttempt = previousAttempt
                     throw cancelled
                 }
-                catch (_: Exception) { emptyList() }
-                val end = elapsedMillis()
-                val selected = when (samples.size) {
-                    0 -> null
-                    2 -> samples.minBy { it.roundTripMillis }
-                    else -> samples.sortedBy { it.utcAt(end) }[samples.size / 2]
-                }
-                lastAttemptSucceeded = selected != null
-                if (selected != null) reference = selected
+                catch (_: Exception) { null }
+                lastAttemptSucceeded = sample != null
+                if (sample != null) reference = sample
             } finally {
                 measuring = false
             }
@@ -109,24 +104,31 @@ internal object NtpTime {
     private val servers = listOf("time.windows.com", "ntp.aliyun.com", "time.cloudflare.com")
     private const val TIMEOUT_MS = 4_000L
 
-    suspend fun query(context: Context): List<NetworkTimeSample> = withContext(Dispatchers.IO) {
+    suspend fun query(context: Context): NetworkTimeSample? = withContext(Dispatchers.IO) {
         val network = context.getSystemService(ConnectivityManager::class.java).activeNetwork
-            ?: return@withContext emptyList()
+            ?: return@withContext null
         @Suppress("DEPRECATION")
         val resolver = if (Build.VERSION.SDK_INT >= 37) DnsResolver(context, null) else DnsResolver.getInstance()
-        servers.map { host ->
-            async {
-                try {
-                    withTimeoutOrNull(TIMEOUT_MS) {
-                        val address = resolver.resolve(network, host) ?: return@withTimeoutOrNull null
-                        runInterruptible { exchange(InetSocketAddress(address, 123), network, SystemClock::elapsedRealtime) }
-                    }
-                } catch (_: IOException) { null }
-                catch (_: SecurityException) { null }
-                catch (_: IllegalArgumentException) { null } // Android can invalidate a network handle during DNS.
-            }
-        }.awaitAll().filterNotNull()
+        firstValid { host ->
+            val address = resolver.resolve(network, host) ?: return@firstValid null
+            runInterruptible { exchange(InetSocketAddress(address, 123), network, SystemClock::elapsedRealtime) }
+        }
     }
+
+    // One deadline covers DNS and UDP for all three sources. firstOrNull cancels the
+    // remaining resolver callbacks and interruptible socket reads as soon as one succeeds.
+    internal suspend fun firstValid(probe: suspend (String) -> NetworkTimeSample?): NetworkTimeSample? =
+        withTimeoutOrNull(TIMEOUT_MS) {
+            channelFlow {
+                for (host in servers) launch {
+                    val sample = try { probe(host) }
+                    catch (_: IOException) { null }
+                    catch (_: SecurityException) { null }
+                    catch (_: IllegalArgumentException) { null } // Network lost during DNS.
+                    if (sample != null) send(sample)
+                }
+            }.firstOrNull()
+        }
 
     private suspend fun DnsResolver.resolve(network: Network, host: String): InetAddress? = suspendCancellableCoroutine { result ->
         val signal = CancellationSignal()
