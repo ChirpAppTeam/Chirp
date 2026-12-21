@@ -18,6 +18,7 @@ import android.os.PowerManager
 import cn.youzifeile.chirp.data.verify
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
 import livekit.org.webrtc.audio.ChirpAudioDeviceRoutes
 import livekit.org.webrtc.audio.JavaAudioDeviceModule
 
@@ -66,6 +67,7 @@ internal fun captureAccess(
 /** Telecom owns playback focus. Observe the system call mode and the microphones actually receiving input. */
 internal class RoomAudioMonitor(
     context: Context,
+    private val devices: StateFlow<AudioState>,
     private val playbackInterrupted: () -> Unit,
     private val takenOver: () -> Unit,
     private val captureSilenced: () -> Unit = takenOver,
@@ -75,11 +77,10 @@ internal class RoomAudioMonitor(
     var captureModule: JavaAudioDeviceModule? = null
     private var lastCaptureSession: Int? = null
     private var observed: AudioRecord? = null
-    private var input: Int? = null
+    private var originalInput: Int? = null
     private val moved = AudioRouting.OnRoutingChangedListener { source ->
-        // A queued route callback from the previous recorder cannot close a
-        // new action. Never adopt the replacement input on this action.
-        if (source === observed && source.routedDevice?.id != input) captureSilenced()
+        // A queued callback from a retired recorder cannot close a later action.
+        if (source === observed && !devices.value.acceptsInput(source.routedDevice?.id, originalInput)) captureSilenced()
     }
 
     suspend fun duringCall(block: suspend () -> Unit) {
@@ -110,22 +111,27 @@ internal class RoomAudioMonitor(
 
     fun available() = access() != CaptureAccess.TakenOver
 
-    fun recordingInput(): Int? {
-        val source = captureModule?.let(ChirpAudioDeviceRoutes::recordingSource)
-            ?.takeIf { it.recordingState == AudioRecord.RECORDSTATE_RECORDING } ?: return null
+    // Keep the first validated input as the reference throughout this recording,
+    // including across a speaker/earpiece switch and a simultaneous key rotation.
+    fun boundInput(): Int? = captureModule?.let(ChirpAudioDeviceRoutes::recordingSource)?.let(::observeInput)
+
+    fun observeInput(source: AudioRecord): Int? {
+        if (source.recordingState != AudioRecord.RECORDSTATE_RECORDING ||
+            observed != null && observed !== source) return null
         val id = source.routedDevice?.id ?: return null
+        if (!devices.value.acceptsInput(id, originalInput)) return null
         if (observed == null) {
             source.addOnRoutingChangedListener(moved, Handler(Looper.getMainLooper()))
             observed = source
-            input = id
+            originalInput = id
         }
-        return id.takeIf { source === observed && it == input }
+        return originalInput
     }
 
     fun stopObservingInput() {
         val old = observed
         observed = null
-        input = null
+        originalInput = null
         runCatching { old?.removeOnRoutingChangedListener(moved) }
     }
 

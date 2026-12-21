@@ -115,12 +115,15 @@ internal fun MemberPlayback(call: CallState, author: RoomAuthor, controller: Cal
     SectionHeading(stringResource(R.string.listen_volume), trailing = percent)
     val slider = rememberSliderState(value = level, steps = 39, trackRange = 0f..2f)
     slider.value = level
-    Slider(slider, { controller.setVolume(call.entryID, author, it) }, colors = audioSliderColors(),
+    ChirpSlider(
+        state = slider,
+        onValueChange = { controller.setVolume(call.entryID, author, it) },
         modifier = Modifier.semantics {
             contentDescription = author.deviceName()
             // The midpoint of a 0–200% gain control is normal playback.
             stateDescription = percent
-        })
+        },
+    )
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
         itemVerticalAlignment = Alignment.CenterVertically) {
         if (level == 1f) Text(stringResource(R.string.volume_local_only), Modifier.weight(1f),
@@ -129,16 +132,17 @@ internal fun MemberPlayback(call: CallState, author: RoomAuthor, controller: Cal
         if (level != 1f && toggled != 1f) {
             TextButton({ controller.setVolume(call.entryID, author, 1f) }) { Text(stringResource(R.string.reset_volume)) }
         }
-        FilledTonalButton({ controller.setVolume(call.entryID, author, toggled) }, shape = RoundedCornerShape(12.dp)) {
+        ChirpSoftButton({ controller.setVolume(call.entryID, author, toggled) },
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
             Glyph(if (level == 0f) R.drawable.ic_speaker else R.drawable.ic_speaker_off, Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
             Text(if (level == 0f) stringResource(R.string.unmute_member, (toggled * 100f + .5f).toInt())
                 else stringResource(R.string.mute_member))
         }
     }
-    if (author.entry in call.delayedAudio) FilledTonalButton({
+    if (author.entry in call.delayedAudio) ChirpSoftButton({
         controller.retryReception(call.entryID, listOf(author))
-    }, shape = RoundedCornerShape(12.dp)) { Text(stringResource(R.string.retry_voice)) }
+    }) { Text(stringResource(R.string.retry_voice)) }
 }
 
 @Composable
@@ -183,14 +187,14 @@ private fun TrackDetails(value: TrackDiagnostic, index: Int?) {
         else -> stringResource(R.string.track_not_playable)
     }
     Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainerLowest) {
+        color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (index != null) SectionHeading(stringResource(R.string.track_index, index))
             Text(stringResource(R.string.quality_now, quality), style = MaterialTheme.typography.titleSmall)
             Detail(listOfNotNull(subscription, playback).joinToString(" · "))
             Detail(if (ago != null) stringResource(R.string.last_verified, ago / 1_000)
                 else stringResource(R.string.no_verified_frame))
-            HorizontalDivider(Modifier.padding(vertical = 2.dp))
+            HorizontalDivider(Modifier.padding(vertical = 2.dp), thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
             Metric(R.string.track_received, value.received?.let { formatter.format(it) } ?: unknown)
             Metric(R.string.track_lost, value.lost?.let { formatter.format(it) } ?: unknown)
             Metric(R.string.track_rtt, ms(value.roundTripMS))

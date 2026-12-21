@@ -6,10 +6,16 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioDeviceInfo
 import android.media.AudioRecord
 import android.os.ParcelFileDescriptor
+import android.os.ParcelUuid
 import android.os.PowerManager
 import androidx.activity.ComponentActivity
+import androidx.core.telecom.CallControlResult
+import androidx.core.telecom.CallControlScope
+import androidx.core.telecom.CallEndpointCompat
+import androidx.core.telecom.CallException
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
@@ -17,7 +23,9 @@ import cn.youzifeile.chirp.ChirpApplication
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.media.*
 import cn.youzifeile.chirp.ui.hasLocalAccess
+import java.util.UUID
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import livekit.org.webrtc.audio.ChirpAudioDeviceRoutes
 
 /** Opt-in, loopback gateway and a disposable AVD only. Never read, log or persist PCM. */
@@ -61,6 +69,77 @@ internal suspend fun verifyGatewayRecording(
             val s = calls.state.value
             "Recording timeout $step ${s.phase} members=${s.members.size} waiting=${s.waiting.size} " +
                 "wanted=${s.wantsMic} on=${s.micOn} held=${s.held} capture=${input() != null} fgs=${service().foregroundServiceType}"
+        }
+    }
+    // Stock AVDs expose only a speaker. Drive the two platform callbacks independently,
+    // keeping the real call service, recorder, WebRTC playout and sender active.
+    suspend fun checkOutputs(place: Admission, muteDuringSwitch: Boolean = false) {
+        val owner = calls.field("request") as JoinRequest
+        val service = service()
+        val control = service.javaClass.getDeclaredField("control").apply { isAccessible = true }
+        val active = control.get(service) as CallControlScope
+        val initial = calls.state.value
+        val speaker = checkNotNull(initial.endpoint).also { check(it.type == CallEndpointCompat.TYPE_SPEAKER) }
+        val ear = initial.alternateBuiltInOutput()
+            ?: CallEndpointCompat("Earpiece", CallEndpointCompat.TYPE_EARPIECE, ParcelUuid(UUID.randomUUID()))
+        @Suppress("UNCHECKED_CAST")
+        val devices = calls.audio.field("mutable") as MutableStateFlow<AudioState>
+        val outputs = devices.value.outputs
+        val phone = checkNotNull(devices.value.actualOutput)
+        val receiver = outputs.singleOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+            ?: AudioDevice(Int.MAX_VALUE, "Earpiece", AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
+        val recorder = input()
+        var open = initial.micOn
+        fun verifyChoice() {
+            val state = calls.state.value
+            check(state.live && state.micOn == open && state.wantsMic == open && !state.micChanging)
+            check(if (open) input() === recorder && transmitting() else stopped())
+        }
+        fun output(from: AudioDevice, to: AudioDevice) {
+            devices.value = devices.value.copy(output = to.id)
+            calls.outputChanged(owner, from, to)
+        }
+        try {
+            var reject = true
+            control.set(service, object : CallControlScope by active {
+                override suspend fun requestEndpointChange(endpoint: CallEndpointCompat) =
+                    if (reject) CallControlResult.Error(CallException.ERROR_UNKNOWN) else CallControlResult.Success()
+            })
+            if (ear !in initial.endpoints) calls.setEndpoints(owner, initial.endpoints + ear)
+            if (receiver !in outputs) devices.value = devices.value.copy(outputs = outputs + receiver)
+            calls.route(ear, speaker)
+            await("rejected output") { !calls.state.value.routeChanging }
+            check(calls.state.value.failure?.code == "AUDIO_ROUTE_UNAVAILABLE")
+            calls.clearError()
+            verifyChoice()
+            reject = false
+            calls.route(ear, speaker)
+            check(calls.state.value.routeChanging)
+            verifyChoice()
+            output(phone, receiver)
+            delay(200) // Allow the media watchdog to recheck capture during the switch.
+            verifyChoice()
+            if (muteDuringSwitch) {
+                calls.mute(place.entry)
+                open = false
+                await("mute during output change", ::stopped)
+            }
+            calls.setEndpoint(owner, ear)
+            await("earpiece") { !calls.state.value.routeChanging }
+            verifyChoice()
+            calls.route(speaker) // Explicit picker, with AudioManager arriving after Telecom.
+            check(calls.state.value.routeChanging)
+            calls.setEndpoint(owner, speaker)
+            await("speaker") { !calls.state.value.routeChanging }
+            output(receiver, phone)
+            delay(200)
+            verifyChoice()
+            if (!muteDuringSwitch) check(calls.state.value.microphoneRevision == initial.microphoneRevision)
+        } finally {
+            control.set(service, active)
+            devices.value = devices.value.copy(output = phone.id, outputs = outputs)
+            calls.setEndpoint(owner, speaker)
+            calls.setEndpoints(owner, initial.endpoints)
         }
     }
     val main = Dispatchers.Main.immediate
@@ -115,6 +194,7 @@ internal suspend fun verifyGatewayRecording(
                 val room = checkNotNull(calls.state.value.room)
                 check(calls.state.value.members.single().author.own)
                 check(calls.state.value.microphoneNotice == null && transmitting())
+                checkOutputs(place)
                 val initial = checkNotNull(calls.group?.active)
                 peer().use { b ->
                     b.start()
@@ -128,6 +208,7 @@ internal suspend fun verifyGatewayRecording(
                     .single { it.id == CALL_NOTICE }.notification.actions.single { it.title == app.getString(R.string.mute) }
                 action.actionIntent.send()
                 await("notification", ::stopped)
+                checkOutputs(place)
                 peer().use { b ->
                     b.start()
                     await("muted-pair") { check(!b.stopped); b.permitted && calls.group?.active == b.active && stopped() }
@@ -137,6 +218,9 @@ internal suspend fun verifyGatewayRecording(
                 report("recording-muted")
                 calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
                 await("manual", ::transmitting)
+                checkOutputs(place, muteDuringSwitch = true)
+                calls.openMicrophone(place.entry, calls.state.value.microphoneRevision)
+                await("after output change", ::transmitting)
                 val owner = calls.field("request") as JoinRequest
                 calls.setSystemMute(owner, true)
                 calls.setSystemMute(owner, false)

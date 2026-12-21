@@ -228,7 +228,14 @@ internal fun Setup(
 
     SettingsPage(if (registering) stringResource(R.string.register) else stringResource(R.string.recover), close) {
         state.site?.let { site ->
-            StatusPill(site.authority, ChirpTone.Neutral, icon = R.drawable.ic_lock)
+            Row(
+                Modifier.padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Glyph(R.drawable.ic_lock, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(site.authority, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         if (registering && !state.accountsUnavailable) {
             RegistrationStepBar(currentStep)
@@ -294,8 +301,7 @@ internal fun Setup(
                         if (draft.keyFile == null) {
                             WideButton(stringResource(R.string.save_key_file), R.drawable.ic_key, enabled = state.idle && !busyPicker, click = saveKey)
                         } else {
-                            OutlinedButton(saveKey, Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(14.dp), enabled = state.idle && !busyPicker) {
+                            ChirpSoftButton(saveKey, Modifier.fillMaxWidth(), enabled = state.idle && !busyPicker) {
                                 Text(stringResource(R.string.save_key_again))
                             }
                         }
@@ -313,8 +319,7 @@ internal fun Setup(
                         if (draft.passwordFile == null) {
                             WideButton(stringResource(R.string.save_password_file), R.drawable.ic_shield, enabled = state.idle && !busyPicker, click = openWarning)
                         } else {
-                            OutlinedButton(openWarning, Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(14.dp), enabled = state.idle && !busyPicker) {
+                            ChirpSoftButton(openWarning, Modifier.fillMaxWidth(), enabled = state.idle && !busyPicker) {
                                 Text(stringResource(R.string.save_password_again))
                             }
                         }
@@ -333,7 +338,7 @@ internal fun Setup(
                 SettingsCard {
                     BackupFileRow(R.drawable.ic_key, stringResource(R.string.recovery_key_file_label),
                         draft.keyFile?.name ?: backupName, saved = true, tone = ChirpTone.Blue)
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+                    HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                     BackupFileRow(R.drawable.ic_shield, stringResource(R.string.recovery_password_file_label),
                         draft.passwordFile?.name ?: passwordName, saved = true, tone = ChirpTone.Amber)
                 }
@@ -351,10 +356,10 @@ internal fun Setup(
                     SettingsCard {
                         BackupChoice(manualKeyUri) { pickFile("key") }
                         if (!typePasswordMode) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+                            HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                             PasswordFileChoice(manualPasswordUri) { pickFile("password", "text/*") }
                         } else {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+                            HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                             PasswordField(
                                 password,
                                 R.string.backup_password,
@@ -409,7 +414,7 @@ internal fun Setup(
                 SettingsCard {
                     BackupFileRow(R.drawable.ic_key, stringResource(R.string.recovery_key_file_label),
                         draft.keyFile?.name ?: backupName, saved = true, tone = ChirpTone.Blue)
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+                    HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                     BackupFileRow(R.drawable.ic_shield, stringResource(R.string.recovery_password_file_label),
                         draft.passwordFile?.name ?: passwordName, saved = true, tone = ChirpTone.Amber)
                 }
@@ -550,6 +555,7 @@ internal fun NicknameField(
     val invalid = (requireName || name.isNotEmpty()) && !validName(name.trim())
     OutlinedTextField(name, { if (it.length <= 320) change(it) }, Modifier.fillMaxWidth(),
         enabled = enabled, singleLine = true, shape = MaterialTheme.shapes.medium,
+        colors = chirpInputColors(),
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
         label = { Text(stringResource(R.string.nickname)) }, isError = invalid,
         supportingText = {
@@ -583,7 +589,7 @@ private fun BackupChoice(file: Uri?, select: () -> Unit) {
         )
         if (file != null) StatusPill(stringResource(R.string.file_saved_badge), ChirpTone.Mint)
     }
-    OutlinedButton(select, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(14.dp)) {
+    ChirpSoftButton(select, Modifier.fillMaxWidth()) {
         Text(if (file == null) stringResource(R.string.choose_file) else stringResource(R.string.choose_again))
     }
 }
@@ -599,7 +605,7 @@ private fun PasswordFileChoice(file: Uri?, select: () -> Unit) {
             fontWeight = FontWeight.Medium,
         )
     }
-    OutlinedButton(select, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(14.dp)) {
+    ChirpSoftButton(select, Modifier.fillMaxWidth()) {
         Text(if (file == null) stringResource(R.string.choose_password_file) else stringResource(R.string.choose_again))
     }
 }

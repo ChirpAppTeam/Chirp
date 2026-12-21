@@ -163,7 +163,7 @@ internal fun ScanButtons(
             try { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
             catch (_: Exception) { error = R.string.qr_image_unavailable }
         }
-        OutlinedButton({
+        ChirpSoftButton({
             sources = false
             try { picker.launch(arrayOf("image/*")) } catch (_: Exception) { error = R.string.qr_image_unavailable }
         }, Modifier.fillMaxWidth(), enabled = enabled) { Text(stringResource(R.string.choose_photo_file)) }
@@ -172,7 +172,7 @@ internal fun ScanButtons(
     val startScan = { onBegin(); error = 0; camera() }
     if (onEnterCode != null) {
         WideButton(
-            stringResource(R.string.scan_connection_qr), R.drawable.ic_qr, Modifier.heightIn(min = 60.dp),
+            stringResource(R.string.scan_connection_qr), R.drawable.ic_qr, Modifier.heightIn(min = 56.dp),
             enabled = canStart, labelStyle = MaterialTheme.typography.titleMedium, click = startScan,
         )
     }
@@ -188,14 +188,14 @@ internal fun ScanButtons(
                 Text(stringResource(R.string.scan_qr))
             }
         }
-        OutlinedButton(choose, button, enabled = canStart, shape = shape, contentPadding = padding) {
-            Glyph(R.drawable.ic_image, Modifier.size(20.dp))
+        ChirpSoftButton(choose, button, enabled = canStart, contentPadding = padding) {
+            Glyph(R.drawable.ic_image, Modifier.size(19.dp))
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.pair_choose_image))
         }
         if (onEnterCode != null) {
-            OutlinedButton({ error = 0; onEnterCode() }, button, enabled = canStart, shape = shape, contentPadding = padding) {
-                Glyph(R.drawable.ic_link, Modifier.size(20.dp))
+            ChirpSoftButton({ error = 0; onEnterCode() }, button, enabled = canStart, contentPadding = padding) {
+                Glyph(R.drawable.ic_link, Modifier.size(19.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.enter_connection_code))
             }
@@ -260,14 +260,14 @@ internal fun ShowPairingQr(value: String, deadline: Long) {
             }
         }
         if (pixels != null) {
-            OutlinedButton({
-                if (exporting != null || expired()) return@OutlinedButton
+            ChirpSoftButton({
+                if (exporting != null || expired()) return@ChirpSoftButton
                 saved = false
                 error = false
                 exporting = pixels
                 try { create.launch("Chirp-pair.png") } catch (_: Exception) { exporting = null; error = true }
             }, enabled = exporting == null && !expired()) {
-                Glyph(R.drawable.ic_image)
+                Glyph(R.drawable.ic_image, Modifier.size(19.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.save_qr))
             }

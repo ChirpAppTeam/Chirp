@@ -6,6 +6,7 @@ import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -75,7 +76,7 @@ internal fun RotationRing(call: CallState) {
     val now = rotationTime(schedule.sample)
     val fraction = schedule.ringFraction(now, call.members.size) ?: return
     CircularProgressIndicator({ fraction }, Modifier.size(30.dp).clearAndSetSemantics {},
-        strokeWidth = 2.dp, trackColor = MaterialTheme.colorScheme.outlineVariant)
+        strokeWidth = 2.dp, trackColor = LocalChirpPalette.current.hairline)
 }
 
 @Composable
@@ -121,7 +122,7 @@ internal fun KeyStatusPanel(call: CallState) {
             }
         }
         if (sample.candidate != null || schedule.mode == ScheduleMode.UpdatingReports) {
-            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+            HorizontalDivider(Modifier.padding(vertical = 10.dp), thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
             KeyReports(schedule)
         }
     }
@@ -176,7 +177,7 @@ private fun KeyHistory(sample: Rotation) {
     SettingsCard {
         if (sample.number > 1) {
             KeyEvent(R.drawable.ic_refresh, ChirpTone.Iris, stringResource(R.string.keys_last), sample.switched, reason)
-            HorizontalDivider(Modifier.padding(vertical = 2.dp), color = MaterialTheme.colorScheme.outlineVariant)
+            HorizontalDivider(Modifier.padding(vertical = 2.dp), thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
         }
         KeyEvent(R.drawable.ic_link, ChirpTone.Mint, stringResource(R.string.keys_joined), sample.established,
             reason.takeIf { sample.number == 1L })
@@ -202,11 +203,12 @@ private fun KeyEvent(icon: Int, tone: ChirpTone, title: String, epochMS: Long, r
 
 @Composable
 private fun KeyBanner(label: String, title: String, detail: @Composable ColumnScope.() -> Unit) {
+    val shape = RoundedCornerShape(22.dp)
     Surface(
-        Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.extraLarge,
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .65f)),
+        Modifier.fillMaxWidth().chirpShadow(shape),
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = LocalChirpPalette.current.cardBorder,
     ) {
         Column {
             TideBanner(TidePlacement.Keys) {

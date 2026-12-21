@@ -164,22 +164,25 @@ internal fun AudioSettingsForm(
 
         SectionHeading(stringResource(R.string.audio_section_processing))
         SettingsCard(title = stringResource(R.string.audio_presets)) {
+            val palette = LocalChirpPalette.current
             Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 AudioPreset.entries.forEach { preset ->
                     val selected = selection == preset
                     val fill by animateColorAsState(
-                        if (selected) colors.secondaryContainer else colors.surface,
+                        if (selected) colors.primaryContainer.copy(alpha = .72f) else colors.surfaceContainer,
                         animationSpec = tween(160),
                         label = "Preset card fill",
                     )
+                    val border = when {
+                        selected -> BorderStroke(1.5.dp, colors.primary)
+                        palette.highContrast -> BorderStroke(1.dp, colors.outlineVariant)
+                        else -> null
+                    }
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = fill,
-                        contentColor = if (selected) colors.onSecondaryContainer else colors.onSurface,
-                        border = BorderStroke(
-                            if (selected) 1.5.dp else 1.dp,
-                            if (selected) colors.primary.copy(alpha = .75f) else colors.outlineVariant.copy(alpha = .6f),
-                        ),
+                        contentColor = if (selected) colors.onPrimaryContainer else colors.onSurface,
+                        border = border,
                     ) {
                         Row(
                             Modifier
@@ -261,9 +264,8 @@ internal fun AudioSettingsForm(
             }
             if (audio.unconfirmed) {
                 SettingsDescription(stringResource(R.string.preset_unconfirmed_help))
-                if (selection == audio.preset && idle) OutlinedButton(
+                if (selection == audio.preset && idle) ChirpSoftButton(
                     retryPreset,
-                    Modifier.heightIn(min = 48.dp),
                     enabled = canApplyPreset,
                 ) {
                     Text(stringResource(R.string.retry_preset))
@@ -322,7 +324,8 @@ private fun MicrophoneTestCard(
     SettingsCard {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            SettingIcon(if (playing) R.drawable.ic_headphones else R.drawable.ic_waveform,
+            if (idle) SettingsGullIcon(SettingsGullPose.Microphone, size = 42.dp)
+            else SettingIcon(if (playing) R.drawable.ic_headphones else R.drawable.ic_waveform,
                 tone = if (measuring) ChirpTone.Mint else ChirpTone.Blue)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stringResource(title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -355,8 +358,8 @@ private fun MicrophoneTestCard(
             val button = Modifier.weight(1f).widthIn(min = 132.dp).heightIn(min = 48.dp)
             val padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
             val shape = RoundedCornerShape(14.dp)
-            OutlinedButton({ stopTest(false) }, button, enabled = phase != MicrophoneTestPhase.Stopping,
-                shape = shape, contentPadding = padding) {
+            ChirpSoftButton({ stopTest(false) }, button, enabled = phase != MicrophoneTestPhase.Stopping,
+                contentPadding = padding) {
                 Text(stringResource(when (phase) {
                     MicrophoneTestPhase.PreparingPlayback -> R.string.microphone_cancel_playback
                     MicrophoneTestPhase.Playing -> R.string.microphone_stop_playback
@@ -389,10 +392,11 @@ private fun VoiceActivationMeter(
     val thresholdFraction = voiceLevelFraction(audio.threshold)
     val gateOpen = !muted && audio.activation && audio.reading.processing && audio.reading.open
     val tones = LocalChirpTones.current
+    val palette = LocalChirpPalette.current
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = colors.surface,
-        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .65f)),
+        color = colors.surfaceContainer,
+        border = if (palette.highContrast) BorderStroke(1.dp, colors.outlineVariant) else null,
     ) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -449,8 +453,12 @@ private fun VoiceActivationMeter(
             val threshold = rememberSliderState(value = audio.threshold, steps = 69, trackRange = -80f..-10f)
             threshold.value = audio.threshold
             val label = stringResource(R.string.voice_threshold, audio.threshold.toInt())
-            Slider(threshold, onThresholdChange, enabled = audio.activation && !audio.changingPreset, colors = audioSliderColors(),
-                modifier = Modifier.semantics { contentDescription = label })
+            ChirpSlider(
+                state = threshold,
+                onValueChange = onThresholdChange,
+                enabled = audio.activation && !audio.changingPreset,
+                modifier = Modifier.semantics { contentDescription = label },
+            )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 SettingsDescription(stringResource(R.string.more_sensitive))
                 SettingsDescription(stringResource(R.string.more_quiet))

@@ -64,7 +64,7 @@ internal fun StorageSettingsForm(
     SettingsPage(stringResource(R.string.storage_cache), back) {
         SettingsCard {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                SettingIcon(R.drawable.ic_attach, tone = ChirpTone.Amber)
+                SettingsGullIcon(SettingsGullPose.Folder, size = 44.dp)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(stringResource(R.string.cache_size), style = MaterialTheme.typography.labelLarge,
                         color = colors.onSurfaceVariant)
@@ -74,12 +74,14 @@ internal fun StorageSettingsForm(
                 }
             }
             budget?.let { (reserved, count) ->
-                HorizontalDivider(color = colors.outlineVariant.copy(alpha = .5f))
+                HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                 Text(stringResource(R.string.cache_reserved, fileSizeLabel(reserved),
                     fileSizeLabel(CACHE_LIMIT)), style = MaterialTheme.typography.titleSmall)
                 LinearProgressIndicator(
                     progress = { reserved.toFloat() / CACHE_LIMIT },
-                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                    gapSize = 0.dp,
+                    drawStopIndicator = {},
                 )
                 Detail(stringResource(R.string.cache_quota_help, count, MAX_CHAT_ITEMS))
             }

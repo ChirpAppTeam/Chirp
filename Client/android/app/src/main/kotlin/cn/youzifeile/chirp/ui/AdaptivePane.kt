@@ -1,5 +1,13 @@
 package cn.youzifeile.chirp.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -88,7 +96,36 @@ internal fun AdaptivePair(
         val split = allowSplit && maxHeight >= minSplitHeight && (hinges.isEmpty() || fold != null) &&
             (maxWidth >= 800.dp || fold != null) && first >= threshold && maxWidth - first - gap >= threshold
         if (!split) {
-            FormPane(hinges) { frame(false, null) { if (showDetail) detail(false) else leading(false) } }
+            val motionEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+            FormPane(hinges) {
+                frame(false, null) {
+                    AnimatedContent(
+                        targetState = showDetail,
+                        transitionSpec = {
+                            if (targetState) {
+                                ContentTransform(
+                                    targetContentEnter = slideInHorizontally(tween(260, easing = motionEasing)) { it / 4 } +
+                                        fadeIn(tween(220, easing = motionEasing)),
+                                    initialContentExit = slideOutHorizontally(tween(260, easing = motionEasing)) { -it / 10 } +
+                                        fadeOut(tween(160)),
+                                    targetContentZIndex = 1f,
+                                )
+                            } else {
+                                ContentTransform(
+                                    targetContentEnter = slideInHorizontally(tween(240, easing = motionEasing)) { -it / 10 } +
+                                        fadeIn(tween(200, easing = motionEasing)),
+                                    initialContentExit = slideOutHorizontally(tween(240, easing = motionEasing)) { it / 4 } +
+                                        fadeOut(tween(180)),
+                                    targetContentZIndex = 0f,
+                                )
+                            }
+                        },
+                        label = "Adaptive pair",
+                    ) { showingDetail ->
+                        if (showingDetail) detail(false) else leading(false)
+                    }
+                }
+            }
         } else {
             frame(true, first.takeIf { fold != null }) {
                 androidx.compose.foundation.layout.Row(Modifier.fillMaxSize()) {

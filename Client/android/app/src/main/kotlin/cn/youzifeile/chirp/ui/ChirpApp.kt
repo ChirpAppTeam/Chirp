@@ -6,7 +6,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -17,7 +22,10 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -27,6 +35,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
@@ -217,28 +229,14 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                     val rail = main && (maxWidth >= 680.dp || maxWidth >= 540.dp && maxHeight < 440.dp)
                     Row(Modifier.fillMaxSize()) {
                         if (rail) HomeNavigation(section, signed, rail = true) { selected = it }
-                        // Let child screens consume the measured bars once. Their IME inset only
-                        // covers the remaining distance from the top of the keyboard to the content.
-                        Scaffold(Modifier.weight(1f).fillMaxHeight(), contentWindowInsets = WindowInsets(0),
-                            bottomBar = {
-                                // Keep return and verification reachable above the IME.
-                                val navigation = main && !rail && !WindowInsets.isImeVisible
-                                val strip = comparison?.takeIf { minimized }
-                                Column(if (showCall || strip != null) Modifier.imePadding() else Modifier) {
-                                    if (strip != null) {
-                                        VerificationStrip(strip, bottom = !showCall && !navigation &&
-                                            page !in setOf(Page.Call, Page.Chat),
-                                            cancel = { model.cancelComparison(strip.id) }) { minimized = false }
-                                    }
-                                    if (showCall) {
-                                        ReturnToCall(call, bottom = !navigation,
-                                            navigationEnabled = !changingPreset) { navigate(Page.Call) }
-                                    }
-                                    if (navigation) HomeNavigation(section, signed, rail = false) { selected = it }
-                                }
-                            },
-                        ) { bars ->
-                            Box(Modifier.fillMaxSize().padding(bars).consumeWindowInsets(bars)) {
+                        val navigation = main && !rail && !WindowInsets.isImeVisible
+                        val strip = comparison?.takeIf { minimized }
+                        val hasOverlay = strip != null || showCall || navigation
+                        val density = LocalDensity.current
+                        var overlayHeightPx by remember { mutableIntStateOf(0) }
+                        val floatingInset = if (hasOverlay) with(density) { overlayHeightPx.toDp() } else 0.dp
+                        Box(Modifier.weight(1f).fillMaxHeight()) {
+                            CompositionLocalProvider(LocalFloatingBottomInset provides floatingInset) {
                                 AnimatedContent(
                                     targetState = page,
                                     transitionSpec = { pageTransition(initialState, targetState) },
@@ -281,14 +279,41 @@ internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallS
                                         }
                                     }
                                 }
-                                // Keep messages above the measured home, call and verification bars.
-                                // In the room the shared frame measures feedback above the composer.
+                            }
+                            // True floating overlay: only the capsules themselves occupy area; everything
+                            // around their rounded corners and margins reveals the live scrolling content underneath.
+                            Column(
+                                Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .then(if (showCall || strip != null || !navigation) Modifier.imePadding() else Modifier),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
                                 if (page != Page.Call && page != Page.Chat) {
                                     SnackbarHost(
                                         hostState = host,
-                                        modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding().imePadding(),
+                                        modifier = if (hasOverlay) Modifier.padding(bottom = 4.dp)
+                                            else Modifier.navigationBarsPadding().padding(bottom = 8.dp),
                                     ) { data ->
                                         Snackbar(data, shape = RoundedCornerShape(16.dp))
+                                    }
+                                }
+                                if (hasOverlay) {
+                                    Column(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .onSizeChanged { overlayHeightPx = it.height },
+                                    ) {
+                                        if (strip != null) {
+                                            VerificationStrip(strip, bottom = !showCall && !navigation &&
+                                                page !in setOf(Page.Call, Page.Chat),
+                                                cancel = { model.cancelComparison(strip.id) }) { minimized = false }
+                                        }
+                                        if (showCall) {
+                                            ReturnToCall(call, bottom = !navigation,
+                                                navigationEnabled = !changingPreset) { navigate(Page.Call) }
+                                        }
+                                        if (navigation) HomeNavigation(section, signed, rail = false) { selected = it }
                                     }
                                 }
                             }
@@ -406,11 +431,11 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
 }
 
 @Composable
-private fun HomeIcon(item: Home, selected: Boolean, renewal: Boolean) {
+private fun HomeIcon(item: Home, selected: Boolean, renewal: Boolean, size: androidx.compose.ui.unit.Dp = 24.dp) {
     BadgedBox(badge = {
         if (item == Home.Admin && renewal) Badge()
     }) {
-        Glyph(if (selected) item.filled else item.outline)
+        Glyph(if (selected) item.filled else item.outline, Modifier.size(size))
     }
 }
 
@@ -418,8 +443,8 @@ private fun HomeIcon(item: Home, selected: Boolean, renewal: Boolean) {
 private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose: (Home) -> Unit) {
     val items = Home.entries.filter { it != Home.Admin || user.admin }
     val renewal = certificateReminder(user) != null
-    val palette = MaterialTheme.colorScheme
-    val container = palette.surfaceContainerLow
+    val scheme = MaterialTheme.colorScheme
+    val chirpPalette = LocalChirpPalette.current
     val view = LocalView.current
     // A labeled Material destination can clear the icon's semantics. Announce the
     // status on the selectable item so it is also read when a keyboard focuses it.
@@ -432,39 +457,117 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
         choose(item)
     }
     if (!rail) {
-        val colors = NavigationBarItemDefaults.colors(
-            indicatorColor = palette.primaryContainer,
-            selectedIconColor = palette.primary,
-            selectedTextColor = palette.primary,
-            unselectedIconColor = palette.onSurfaceVariant,
-            unselectedTextColor = palette.onSurfaceVariant,
-        )
-        Column {
-            HorizontalDivider(color = palette.outlineVariant.copy(alpha = .55f))
-            NavigationBar(tonalElevation = 0.dp, containerColor = container) {
-                for (item in items) NavigationBarItem(
-                    selected = section == item,
-                    onClick = { select(item) },
-                    icon = { HomeIcon(item, section == item, renewal) },
-                    modifier = badgeState(item),
-                    label = {
-                        Text(
-                            stringResource(item.label),
-                            fontWeight = if (section == item) FontWeight.SemiBold else FontWeight.Medium,
-                        )
-                    },
-                    colors = colors,
-                )
+        val selectedIndex = items.indexOf(section).coerceAtLeast(0)
+        val dockInset = if (items.size >= 4) 14.dp else 20.dp
+        val activeFill = if (chirpPalette.dark) {
+            scheme.primary.copy(alpha = .18f)
+        } else {
+            scheme.primary.copy(alpha = .10f)
+        }
+        val activeBorder = when {
+            chirpPalette.highContrast -> BorderStroke(1.dp, scheme.primary.copy(alpha = .55f))
+            chirpPalette.dark -> BorderStroke(0.5.dp, Color(0x24FFFFFF))
+            else -> null
+        }
+        val capsuleFill = if (chirpPalette.dark) Color(0xE0142233) else Color(0xEAFFFFFF)
+        val capsuleBorder = when {
+            chirpPalette.highContrast -> BorderStroke(1.dp, scheme.outlineVariant)
+            chirpPalette.dark -> BorderStroke(0.75.dp, Color(0x32A9D0FF))
+            else -> BorderStroke(0.75.dp, Color(0x2219385C))
+        }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .padding(start = dockInset, end = dockInset, top = 4.dp, bottom = 10.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .chirpShadow(CircleShape, elevation = 12.dp),
+                shape = CircleShape,
+                color = capsuleFill,
+                border = capsuleBorder,
+            ) {
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(5.dp)) {
+                    val slotWidth = maxWidth / items.size
+                    val pillOffset by animateDpAsState(
+                        targetValue = slotWidth * selectedIndex,
+                        animationSpec = spring(dampingRatio = .78f, stiffness = 420f),
+                        label = "Home nav indicator",
+                    )
+                    // Sliding concentric glass pill wrapping both icon and label together.
+                    Box(
+                        Modifier
+                            .offset(x = pillOffset)
+                            .width(slotWidth)
+                            .height(54.dp)
+                            .clip(CircleShape)
+                            .background(activeFill)
+                            .then(if (activeBorder != null) Modifier.border(activeBorder, CircleShape) else Modifier)
+                            .clearAndSetSemantics {},
+                    )
+                    Row(Modifier.fillMaxWidth().selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
+                        for (item in items) {
+                            val isSelected = section == item
+                            val tint by animateColorAsState(
+                                targetValue = if (isSelected) scheme.primary else scheme.onSurfaceVariant.copy(alpha = .78f),
+                                animationSpec = tween(180),
+                                label = "Home nav tint",
+                            )
+                            val iconScale by animateFloatAsState(
+                                targetValue = if (isSelected) 1.05f else 1f,
+                                animationSpec = spring(dampingRatio = .62f, stiffness = Spring.StiffnessMedium),
+                                label = "Home nav scale",
+                            )
+                            val interaction = remember(item) { MutableInteractionSource() }
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(54.dp)
+                                    .clip(CircleShape)
+                                    .selectable(
+                                        selected = isSelected,
+                                        interactionSource = interaction,
+                                        indication = null,
+                                        role = Role.Tab,
+                                        onClick = { select(item) },
+                                    )
+                                    .then(badgeState(item))
+                                    .padding(horizontal = 4.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                            ) {
+                                CompositionLocalProvider(LocalContentColor provides tint) {
+                                    Box(Modifier.scale(iconScale)) {
+                                        HomeIcon(item, isSelected, renewal, size = 22.dp)
+                                    }
+                                    Text(
+                                        stringResource(item.label),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         return
     }
+    val container = scheme.surfaceContainerLow
     val colors = NavigationRailItemDefaults.colors(
-        indicatorColor = palette.primaryContainer,
-        selectedIconColor = palette.primary,
-        selectedTextColor = palette.primary,
-        unselectedIconColor = palette.onSurfaceVariant,
-        unselectedTextColor = palette.onSurfaceVariant,
+        indicatorColor = scheme.primary.copy(alpha = if (chirpPalette.dark) .18f else .10f),
+        selectedIconColor = scheme.primary,
+        selectedTextColor = scheme.primary,
+        unselectedIconColor = scheme.onSurfaceVariant,
+        unselectedTextColor = scheme.onSurfaceVariant,
     )
     Row {
         NavigationRail(containerColor = container) {
@@ -489,7 +592,7 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
                 )
             }
         }
-        VerticalDivider(color = palette.outlineVariant.copy(alpha = .55f))
+        VerticalDivider(thickness = 0.5.dp, color = chirpPalette.hairline)
     }
 }
 
@@ -497,28 +600,33 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
 internal fun ReturnToCall(call: CallState, bottom: Boolean, navigationEnabled: Boolean = true, open: () -> Unit) {
     val room = call.room ?: return
     val tones = LocalChirpTones.current
+    val palette = LocalChirpPalette.current
     val highlight = call.highlightReturn
     val bg = if (highlight) roomCaution().first else tones.mint.container
     val fg = if (highlight) roomCaution().second else tones.mint.ink
     val border = if (highlight) tones.amber.border else tones.mint.border
+    val pillShape = CircleShape
     val actionLabel = stringResource(if (call.chatVisible) R.string.back_to_room else call.returnLabel)
     Box(
         Modifier
             .fillMaxWidth()
             .then(if (bottom) Modifier.navigationBarsPadding() else Modifier)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-            .padding(horizontal = 16.dp, vertical = 6.dp),
+            .padding(horizontal = 18.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Surface(
             onClick = open,
             enabled = navigationEnabled,
-            modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth().heightIn(min = 50.dp),
-            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .chirpShadow(pillShape, elevation = if (palette.dark) 0.dp else 4.dp),
+            shape = pillShape,
             color = bg,
             contentColor = fg,
-            border = BorderStroke(1.dp, border.copy(alpha = .85f)),
-            shadowElevation = 2.dp,
+            border = if (palette.highContrast) BorderStroke(1.dp, border) else null,
         ) {
             Row(
                 Modifier.padding(horizontal = 16.dp, vertical = 10.dp),

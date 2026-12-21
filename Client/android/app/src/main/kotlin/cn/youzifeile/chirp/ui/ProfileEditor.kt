@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -86,10 +87,10 @@ internal fun EditProfile(activity: ComponentActivity, state: MainState, model: M
         SettingsCard(title = stringResource(R.string.avatar)) {
             ProfilePreview(user.me, name, draft, state.images)
             if (reading) LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
-            FilledTonalButton({
+            ChirpSoftButton({
                 try { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
                 catch (_: Exception) { model.report("DOCUMENT_UNAVAILABLE") }
-            }, Modifier.align(Alignment.CenterHorizontally).heightIn(min = 48.dp), shape = RoundedCornerShape(14.dp), enabled = idle) {
+            }, Modifier.align(Alignment.CenterHorizontally), enabled = idle) {
                 Glyph(R.drawable.ic_image, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.pick_photo))
@@ -146,11 +147,18 @@ private fun ProfilePreview(profile: Profile, name: String, draft: ProfileDraft, 
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val size = 112.dp
-        if (shown == null) Avatar(profile.id, name.trim().takeIf(::validName) ?: profile.name, null, null, size)
-        else {
-            val description = if (draft.replacement != null) R.string.preview_avatar else R.string.avatar
-            Image(shown.asImageBitmap(), stringResource(description),
-                Modifier.size(size).clip(CircleShape).border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape))
+        Box(
+            Modifier
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = .48f))
+                .padding(5.dp),
+        ) {
+            if (shown == null) Avatar(profile.id, name.trim().takeIf(::validName) ?: profile.name, null, null, size, padded = false)
+            else {
+                val description = if (draft.replacement != null) R.string.preview_avatar else R.string.avatar
+                Image(shown.asImageBitmap(), stringResource(description),
+                    Modifier.size(size).clip(CircleShape).border(.75.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = .12f), CircleShape))
+            }
         }
         val previewName = name.trim()
         if (previewName.isNotEmpty() && previewName != profile.name && validName(previewName)) {

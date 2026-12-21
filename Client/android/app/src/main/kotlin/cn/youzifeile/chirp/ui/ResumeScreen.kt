@@ -81,7 +81,7 @@ internal fun ResumeContent(slow: Boolean, cancellable: Boolean, openingSite: Boo
                         Text(stringResource(if (openingSite) R.string.connecting_site else R.string.restoring_login),
                             Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
                     }
-                    if (cancellable) FilledTonalButton(manual, Modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(14.dp)) {
+                    if (cancellable) ChirpSoftButton(manual) {
                         Text(stringResource(R.string.manual_login))
                     }
                 }

@@ -56,8 +56,7 @@ internal data class CallState(
     // A known external device rules out a built-in shortcut. It can never be
     // converted to a Telecom endpoint by guessing its name or identifier.
     fun reportedEndpoint(observed: AudioDevice?): CallEndpointCompat? = endpoint?.takeUnless {
-        observed?.builtInOutput == false &&
-            (it.type == CallEndpointCompat.TYPE_SPEAKER || it.type == CallEndpointCompat.TYPE_EARPIECE)
+        observed?.builtInOutput == false && it.builtInOutput
     }
 
     fun alternateBuiltInOutput(observed: AudioDevice? = null): CallEndpointCompat? {
@@ -155,7 +154,7 @@ internal data class CallState(
     fun reportedAudio(capturing: Boolean, handingOff: Boolean = false): RoomAudioStatus? {
         if (phase != CallPhase.Connected) return null
         return RoomAudioStatus.confirmed(!held, off = held || systemMuted || !micRequested,
-            on = micOn && !micChanging && !routeChanging, capturing = capturing, handingOff = handingOff)
+            on = micOn && !micChanging, capturing = capturing, handingOff = handingOff)
     }
     val delayedAudio get() = if (held || !live && !audioStartDelayed) emptySet() else
         reception?.delayed.orEmpty().filterTo(mutableSetOf()) { entry ->
@@ -482,7 +481,9 @@ internal class CallController(private val context: Context, settings: LocalSetti
         return request === call && !call.releasing && presentationOwner === g.api &&
             s.entryID == g.place.entry && s.room?.id == g.place.room && s.admitted && s.live &&
             call.microphone.observe(g.api, g.place, g.formalSession) && g.permitted &&
-            media?.available == true && !s.systemMuted && !s.routeChanging && call.muteKnown &&
+            media?.available == true && !s.systemMuted && call.muteKnown &&
+            // Only an already-open recorder can continue during an output switch.
+            (!s.routeChanging || s.micOn && call.microphone.established) &&
             !call.initialOutputPending && s.endpoint?.let { s.resolveOutput(it, null) } != null
     }
 
@@ -861,20 +862,26 @@ internal class CallController(private val context: Context, settings: LocalSetti
     fun route(endpoint: CallEndpointCompat, quickFrom: CallEndpointCompat? = null) {
         val state = current
         if (!state.canChangeOutput(audio.state.value.changingPreset)) return
-        val observed = if (quickFrom != null) audio.currentCallOutput() else null
+        val observed = audio.currentCallOutput()
         val destination = state.resolveOutput(endpoint, quickFrom, observed) ?: return
-        protect()
+        val handsetSwitch = state.endpoint?.builtInOutput == true && destination.builtInOutput &&
+            observed?.builtInOutput == true
+        if (!handsetSwitch) protect()
         request?.initialOutputPending = false
         service?.route(destination)
     }
-    fun outputChanged(call: JoinRequest) {
-        if (request !== call || call.releasing || current.routeChanging) return
-        protect()
-        cues?.routeChanged()
+    fun outputChanged(call: JoinRequest, previous: AudioDevice, output: AudioDevice?) {
+        if (request !== call || call.releasing) return
+        // AudioManager can report the switch after Telecom has already completed it.
+        if (!output.sameCaptureRouteAs(previous)) protect()
+        if (!current.routeChanging) cues?.routeChanged()
     }
     fun routeFailed(entry: String) {
         if (current.entryID != entry || group == null) return
-        protect()
+        // Keep an established input if the original route is still usable, but
+        // never let failure of the initial route start a pending microphone.
+        val mic = request?.microphone ?: return
+        if (mic.wanted && !mic.established) protect()
         showError("AUDIO_ROUTE_UNAVAILABLE")
     }
     private fun applyInitialOutput() {
@@ -899,8 +906,9 @@ internal class CallController(private val context: Context, settings: LocalSetti
     }
     fun setEndpoint(call: JoinRequest, value: CallEndpointCompat) {
         if (request !== call || call.releasing) return
-        if (current.endpoint?.let { it.identifier != value.identifier || it.type != value.type } == true) {
-            if (!current.routeChanging) protect()
+        val previous = current.endpoint
+        if (previous != null && (previous.identifier != value.identifier || previous.type != value.type)) {
+            if (!previous.builtInOutput || !value.builtInOutput) protect()
             cues?.routeChanged()
         }
         mutable.update { it.copy(endpoint = value) }

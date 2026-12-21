@@ -93,23 +93,38 @@ internal fun PageContent(padding: PaddingValues, refresh: PageRefresh?, content:
     }
 }
 
+/** Height of the floating bottom overlay (navigation capsule / active call bar) for scroll content padding. */
+internal val LocalFloatingBottomInset = compositionLocalOf { 0.dp }
+
+@Composable
+internal fun floatingBottomPadding(extra: Dp = 16.dp): Dp {
+    val nav = if (WindowInsets.isImeVisible) 0.dp
+        else WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    return maxOf(nav, LocalFloatingBottomInset.current) + extra
+}
+
 @Composable
 internal fun SettingsPage(
     title: String, back: (() -> Unit)? = null, actions: @Composable () -> Unit = {},
     backEnabled: Boolean = true, refresh: PageRefresh? = null,
     subtitle: String? = null,
+    largeTitle: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     BackHandler(enabled = back != null && !backEnabled) {}
     val bar = TopAppBarDefaults.pinnedScrollBehavior()
+    val bottomPad = floatingBottomPadding(16.dp)
     FormPane {
-        Scaffold(Modifier.nestedScroll(bar.nestedScrollConnection),
+        Scaffold(
+            Modifier.nestedScroll(bar.nestedScrollConnection),
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
             topBar = { ScreenBar(title, back, scrollBehavior = bar, subtitle = subtitle,
-                backEnabled = backEnabled, actions = actions) }) { padding ->
+                backEnabled = backEnabled, largeTitle = largeTitle, actions = actions) },
+        ) { padding ->
             PageContent(padding, refresh) {
                 Column(
                     Modifier.widthIn(max = 664.dp).fillMaxWidth().verticalScroll(rememberScrollState())
-                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                        .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = bottomPad),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     content = content,
                 )
@@ -120,7 +135,7 @@ internal fun SettingsPage(
 
 @Composable
 internal fun ItemHeading(title: String, caption: String?) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Text(title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
         if (!caption.isNullOrEmpty()) Detail(caption)
     }
@@ -137,6 +152,7 @@ internal fun Banner(title: String, message: String, icon: Int = R.drawable.ic_no
                     action: (@Composable () -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     val tones = LocalChirpTones.current
+    val highContrast = LocalChirpPalette.current.highContrast
     val border = if (warning) tones.amber.border else tones.blue.border
     val badgeBg = if (warning) tones.amber.ink.copy(alpha = .12f) else tones.blue.ink.copy(alpha = .12f)
     val badgeInk = if (warning) tones.amber.ink else tones.blue.ink
@@ -145,14 +161,14 @@ internal fun Banner(title: String, message: String, icon: Int = R.drawable.ic_no
         shape = MaterialTheme.shapes.large,
         color = if (warning) colors.tertiaryContainer else colors.primaryContainer,
         contentColor = if (warning) colors.onTertiaryContainer else colors.onPrimaryContainer,
-        border = BorderStroke(1.dp, border.copy(alpha = .75f)),
+        border = if (highContrast) BorderStroke(1.dp, border) else null,
     ) {
         Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
-            Surface(shape = RoundedCornerShape(12.dp), color = badgeBg, contentColor = badgeInk) {
-                Glyph(icon, Modifier.padding(8.dp).size(20.dp))
+            Surface(shape = RoundedCornerShape(11.dp), color = badgeBg, contentColor = badgeInk) {
+                Glyph(icon, Modifier.padding(8.dp).size(19.dp))
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Text(message, style = MaterialTheme.typography.bodyMedium)
                 action?.invoke()
             }
@@ -262,9 +278,9 @@ internal fun CopyValue(label: String, value: String, grouped: Boolean = true, sh
         }
         Surface(
             Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = colors.surfaceContainer.copy(alpha = .75f),
-            border = BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = .5f)),
+            shape = MaterialTheme.shapes.small,
+            color = colors.surfaceContainer.copy(alpha = .78f),
+            border = if (LocalChirpPalette.current.highContrast) BorderStroke(1.dp, colors.outlineVariant) else null,
         ) {
             SensitiveSelection {
                 Text(
@@ -292,7 +308,69 @@ internal fun UserAvatar(state: MainState, id: String, size: Int = 42) {
     Avatar(id, profile?.name ?: id.take(1), profile, state.images?.let { it::forDisplay }, size.dp)
 }
 
-internal val FormActionHeight = 54.dp
+internal val FormActionHeight = 52.dp
+
+/** Clean input styling: borderless soft pill for standalone composers, crisp hairline outline for labeled card inputs. */
+@Composable
+internal fun chirpInputColors(onCard: Boolean = true): TextFieldColors {
+    val colors = MaterialTheme.colorScheme
+    val highContrast = LocalChirpPalette.current.highContrast
+    if (!onCard) {
+        val fill = colors.surfaceContainerLow
+        return OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = fill,
+            unfocusedContainerColor = fill,
+            disabledContainerColor = fill.copy(alpha = .6f),
+            errorContainerColor = fill,
+            unfocusedBorderColor = if (highContrast) colors.outline else androidx.compose.ui.graphics.Color.Transparent,
+            disabledBorderColor = if (highContrast) colors.outlineVariant else androidx.compose.ui.graphics.Color.Transparent,
+            focusedBorderColor = colors.primary,
+            errorBorderColor = colors.error,
+        )
+    }
+    val transparent = androidx.compose.ui.graphics.Color.Transparent
+    return OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = transparent,
+        unfocusedContainerColor = transparent,
+        disabledContainerColor = transparent,
+        errorContainerColor = transparent,
+        unfocusedBorderColor = if (highContrast) colors.outline else colors.outlineVariant,
+        disabledBorderColor = colors.outlineVariant.copy(alpha = .55f),
+        focusedBorderColor = colors.primary,
+        errorBorderColor = colors.error,
+    )
+}
+
+/** Soft borderless tonal button for secondary actions, replacing rigid wireframe OutlinedButtons. */
+@Composable
+internal fun ChirpSoftButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    danger: Boolean = false,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+    content: @Composable RowScope.() -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val palette = LocalChirpPalette.current
+    val view = LocalView.current
+    val neutralFill = if (palette.dark) colors.surfaceContainerHighest else colors.surfaceContainer
+    FilledTonalButton(
+        onClick = { view.chirpHaptic(); onClick() },
+        modifier = modifier.heightIn(min = 48.dp),
+        enabled = enabled,
+        shape = MaterialTheme.shapes.medium,
+        contentPadding = contentPadding,
+        colors = if (danger) ButtonDefaults.filledTonalButtonColors(
+            containerColor = palette.softDangerFill,
+            contentColor = palette.softDangerInk,
+        ) else ButtonDefaults.filledTonalButtonColors(
+            containerColor = neutralFill,
+            contentColor = colors.onSurface,
+        ),
+        content = content,
+    )
+}
 
 @Composable
 internal fun WideButton(label: String, icon: Int, modifier: Modifier = Modifier,
@@ -303,7 +381,7 @@ internal fun WideButton(label: String, icon: Int, modifier: Modifier = Modifier,
         onClick = { view.chirpHaptic(); click() },
         modifier = modifier.fillMaxWidth().heightIn(min = FormActionHeight),
         enabled = enabled,
-        shape = RoundedCornerShape(16.dp),
+        shape = MaterialTheme.shapes.medium,
         colors = if (danger) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error,
             contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors(),
     ) {
@@ -415,7 +493,7 @@ internal fun MaintenanceNotice(window: Maintenance) {
     val colors = MaterialTheme.colorScheme
     Surface({ expanded = true }, Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
         color = colors.tertiaryContainer, contentColor = colors.onTertiaryContainer,
-        border = BorderStroke(1.dp, LocalChirpTones.current.amber.border.copy(alpha = .75f))) {
+        border = if (LocalChirpPalette.current.highContrast) BorderStroke(1.dp, LocalChirpTones.current.amber.border) else null) {
         Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Glyph(R.drawable.ic_tune)
@@ -450,7 +528,7 @@ internal fun SettingsToggle(title: String, checked: Boolean, enabled: Boolean, c
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(MaterialTheme.shapes.small)
             .toggleable(checked, enabled = enabled, role = Role.Switch) {
                 view.chirpHaptic()
                 change(it)
@@ -461,6 +539,6 @@ internal fun SettingsToggle(title: String, checked: Boolean, enabled: Boolean, c
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-        Switch(checked, null, enabled = enabled)
+        ChirpSwitch(checked = checked, enabled = enabled)
     }
 }

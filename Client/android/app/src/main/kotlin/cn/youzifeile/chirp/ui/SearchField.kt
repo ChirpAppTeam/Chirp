@@ -18,13 +18,15 @@ import cn.youzifeile.chirp.R
 @Composable
 internal fun SearchField(value: String, hint: String, change: (String) -> Unit) {
     val clear = Color.Transparent
-    val palette = MaterialTheme.colorScheme
+    val colors = MaterialTheme.colorScheme
+    val palette = LocalChirpPalette.current
     val focus = LocalFocusManager.current
+    val shape = RoundedCornerShape(24.dp)
     Surface(
-        Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(26.dp),
-        color = palette.surfaceContainerLow,
-        border = BorderStroke(1.dp, palette.outlineVariant.copy(alpha = .75f)),
+        Modifier.fillMaxWidth().chirpShadow(shape, elevation = if (palette.dark) 0.dp else 1.dp),
+        shape = shape,
+        color = colors.surfaceContainerLow,
+        border = palette.cardBorder,
     ) {
         TextField(
             value = value,
@@ -33,8 +35,8 @@ internal fun SearchField(value: String, hint: String, change: (String) -> Unit) 
             singleLine = true,
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-            shape = RoundedCornerShape(26.dp),
-            placeholder = { Text(hint, color = palette.onSurfaceVariant) },
+            shape = shape,
+            placeholder = { Text(hint, color = colors.onSurfaceVariant) },
             colors = TextFieldDefaults.colors(
                 unfocusedContainerColor = clear,
                 focusedContainerColor = clear,
@@ -42,10 +44,10 @@ internal fun SearchField(value: String, hint: String, change: (String) -> Unit) 
                 focusedIndicatorColor = clear,
                 disabledIndicatorColor = clear,
             ),
-            leadingIcon = { Glyph(R.drawable.ic_search, tint = palette.onSurfaceVariant) },
+            leadingIcon = { Glyph(R.drawable.ic_search, tint = colors.onSurfaceVariant) },
             trailingIcon = {
                 if (value.isNotEmpty()) IconButton({ change("") }) {
-                    Glyph(R.drawable.ic_close, label = stringResource(R.string.clear_search), tint = palette.onSurfaceVariant)
+                    Glyph(R.drawable.ic_close, label = stringResource(R.string.clear_search), tint = colors.onSurfaceVariant)
                 }
             },
         )

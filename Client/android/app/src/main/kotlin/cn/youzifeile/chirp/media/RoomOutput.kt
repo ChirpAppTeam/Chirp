@@ -5,6 +5,15 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import androidx.core.telecom.CallEndpointCompat
 
+internal val CallEndpointCompat.builtInOutput get() =
+    type == CallEndpointCompat.TYPE_SPEAKER || type == CallEndpointCompat.TYPE_EARPIECE
+
+// The phone can change its playback stream without changing the recording device.
+// An external route may also select a different microphone.
+internal fun AudioDevice?.sameCaptureRouteAs(previous: AudioDevice?): Boolean =
+    this != null && previous != null &&
+        (id == previous.id && type == previous.type || builtInOutput && previous.builtInOutput)
+
 internal fun CallState.speakerVolume(observed: AudioDevice?) =
     admitted && phase != CallPhase.Leaving && !held && !routeChanging &&
         (endpoint == null || endpoint.type == CallEndpointCompat.TYPE_SPEAKER) &&

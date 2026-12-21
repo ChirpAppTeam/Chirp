@@ -19,8 +19,11 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -151,7 +154,7 @@ internal fun RoomScreen(
                         // Keep the transcript, draft and split panes mounted behind the check.
                         // Only the middle of the room is covered. The safety bar stays live.
                         Box(Modifier.weight(1f).fillMaxWidth()) {
-                            val covered = if (checking) Modifier.focusProperties { canFocus = false }
+                            val covered = if (checking) Modifier.blur(12.dp).focusProperties { canFocus = false }
                                 .clearAndSetSemantics { hideFromAccessibility() } else Modifier
                             Box(Modifier.fillMaxSize().then(covered)) { panes() }
                             if (checking) VerificationOverlay(hinges, ::hideCheck) {
@@ -263,15 +266,18 @@ internal fun RoomScreen(
 /** No member, chat or audio actions survive withdrawal. Back never interrupts the receipt. */
 @Composable
 private fun LeavingRoom(room: LobbyRoom, call: CallState, back: () -> Unit) {
+    val palette = LocalChirpPalette.current
+    val shape = RoundedCornerShape(24.dp)
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         Surface(
-            shape = MaterialTheme.shapes.extraLarge,
+            modifier = Modifier.chirpShadow(shape, elevation = 4.dp),
+            shape = shape,
             color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .7f)),
+            border = palette.cardBorder,
         ) {
             Column {
-                TideBanner(TidePlacement.Room) {
+                CoastalRoomBanner(coastSceneFor(room.id), minHeight = 136.dp) {
                     Glyph(R.drawable.ic_waveform)
                     Text(room.title(), style = MaterialTheme.typography.headlineSmall, maxLines = 2,
                         overflow = TextOverflow.Ellipsis)
@@ -361,67 +367,96 @@ private fun CallDeck(
 ) {
     val colors = MaterialTheme.colorScheme
     val tones = LocalChirpTones.current
-    Surface(
-        color = colors.surfaceContainerLow,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .55f)),
-        shadowElevation = 4.dp,
+    val palette = LocalChirpPalette.current
+    val dockShape = RoundedCornerShape(28.dp)
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = if (compact) 4.dp else 10.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = if (compact) 4.dp else 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally) {
-            if (!call.chatVisible && (!call.admitted || !call.wantsMic && !call.held)) {
-                Button(leave, Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.errorContainer, contentColor = colors.onErrorContainer)) {
-                    Glyph(R.drawable.ic_call_end)
-                    Spacer(Modifier.width(10.dp))
-                    Text(stringResource(if (call.admitted) R.string.leave_action else R.string.cancel_request))
+        Surface(
+            modifier = Modifier
+                .widthIn(max = 520.dp)
+                .fillMaxWidth()
+                .chirpShadow(dockShape, elevation = 8.dp),
+            color = palette.dockFill,
+            shape = dockShape,
+            border = palette.dockBorder,
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = if (compact) 5.dp else 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                if (!call.chatVisible && (!call.admitted || !call.wantsMic && !call.held)) {
+                    Button(
+                        leave,
+                        Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                        shape = RoundedCornerShape(20.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.softDangerFill,
+                            contentColor = palette.softDangerInk,
+                        ),
+                    ) {
+                        Glyph(R.drawable.ic_call_end)
+                        Spacer(Modifier.width(10.dp))
+                        Text(stringResource(if (call.admitted) R.string.leave_action else R.string.cancel_request))
+                    }
+                    return@Column
                 }
-                return@Column
-            }
-            val wanted = call.wantsMic
-            val pending = wanted && !call.micOn
-            val audio by control.audio.state.collectAsStateWithLifecycle()
-            MicrophoneNotice(call, Modifier.padding(start = 6.dp, end = 6.dp, top = if (compact) 6.dp else 2.dp, bottom = 4.dp))
-            val small = compact || LocalDensity.current.fontScale > 1.15f
-            Row(Modifier.widthIn(max = 560.dp).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                // Replacing the button also cancels an in-flight gesture if the system mutes first.
-                key(wanted) {
+                val wanted = call.wantsMic
+                val pending = wanted && !call.micOn
+                val audio by control.audio.state.collectAsStateWithLifecycle()
+                MicrophoneNotice(call, Modifier.padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 4.dp))
+                val small = compact || LocalDensity.current.fontScale > 1.15f
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    // Replacing the button also cancels an in-flight gesture if the system mutes first.
+                    key(wanted) {
+                        DeckAction(
+                            if (wanted) R.drawable.ic_mic else R.drawable.ic_mic_off,
+                            if (pending) R.string.cancel_microphone else if (wanted) R.string.call_close_mic else R.string.call_open_mic,
+                            if (pending) R.string.cancel_microphone else if (wanted) R.string.mute else R.string.unmute,
+                            enabled = call.canToggleMic && (wanted || !audio.changingPreset),
+                            fill = if (wanted) colors.primary else colors.surfaceContainer,
+                            inkOverride = if (wanted) colors.onPrimary else colors.onSurface,
+                            busy = call.micChanging, compact = small, onClick = mic,
+                            state = stringResource(when {
+                                call.systemMuted -> R.string.system_muted
+                                call.micOn && audio.activation -> if (audio.reading.open) R.string.audio_activation_open else R.string.audio_activation_wait
+                                call.micOn -> R.string.microphone_on
+                                wanted -> R.string.mic_starting
+                                else -> R.string.microphone_off
+                            }),
+                        )
+                    }
+                    RoomAudioOutputButton(call, audio.changingPreset, observed = audio.actualOutput, compact = small, clearFailure = {
+                        val latest = control.state.value
+                        if (latest.entryID == call.entryID && latest.failure?.code == "AUDIO_ROUTE_UNAVAILABLE") control.clearError()
+                    }) { target, quickFrom ->
+                        if (control.admission?.entry == call.entryID) control.route(target, quickFrom)
+                    }
+                    if (call.held) {
+                        DeckAction(
+                            R.drawable.ic_speaker, R.string.resume_audio, R.string.resume_audio,
+                            enabled = !call.resumingAudio, busy = call.resumingAudio, compact = small,
+                            fill = tones.amber.container, inkOverride = tones.amber.ink,
+                        ) {
+                            if (control.admission?.entry == call.entryID) control.resume()
+                        }
+                    }
                     DeckAction(
-                        if (wanted) R.drawable.ic_mic else R.drawable.ic_mic_off,
-                        if (pending) R.string.cancel_microphone else if (wanted) R.string.call_close_mic else R.string.call_open_mic,
-                        if (pending) R.string.cancel_microphone else if (wanted) R.string.mute else R.string.unmute,
-                        enabled = call.canToggleMic && (wanted || !audio.changingPreset),
-                        fill = if (wanted) colors.primary else colors.secondaryContainer,
-                        busy = call.micChanging, compact = small, onClick = mic,
-                        state = stringResource(when {
-                            call.systemMuted -> R.string.system_muted
-                            call.micOn && audio.activation -> if (audio.reading.open) R.string.audio_activation_open else R.string.audio_activation_wait
-                            call.micOn -> R.string.microphone_on
-                            wanted -> R.string.mic_starting
-                            else -> R.string.microphone_off
-                        }),
+                        R.drawable.ic_chat,
+                        if (split) R.string.call_hide else R.string.call_chat,
+                        if (split) R.string.hide_chat else R.string.room_chat,
+                        enabled = call.chatVisible, compact = small,
+                        badge = if (split) 0 else call.chat.unread, onClick = toggleChat,
+                    )
+                    DeckAction(
+                        R.drawable.ic_call_end, R.string.leave_now, R.string.leave_action,
+                        enabled = true, compact = small,
+                        fill = palette.softDangerFill, inkOverride = palette.softDangerInk, onClick = leave,
                     )
                 }
-                RoomAudioOutputButton(call, audio.changingPreset, observed = audio.actualOutput, compact = small, clearFailure = {
-                    val latest = control.state.value
-                    if (latest.entryID == call.entryID && latest.failure?.code == "AUDIO_ROUTE_UNAVAILABLE") control.clearError()
-                }) { target, quickFrom ->
-                    if (control.admission?.entry == call.entryID) control.route(target, quickFrom)
-                }
-                if (call.held) {
-                    DeckAction(R.drawable.ic_speaker, R.string.resume_audio, R.string.resume_audio,
-                        enabled = !call.resumingAudio, busy = call.resumingAudio, compact = small,
-                        fill = tones.amber.container, inkOverride = tones.amber.ink) {
-                        if (control.admission?.entry == call.entryID) control.resume()
-                    }
-                }
-                DeckAction(R.drawable.ic_chat,
-                    if (split) R.string.call_hide else R.string.call_chat,
-                    if (split) R.string.hide_chat else R.string.room_chat,
-                    enabled = call.chatVisible, compact = small,
-                    badge = if (split) 0 else call.chat.unread, onClick = toggleChat)
-                DeckAction(R.drawable.ic_call_end, R.string.leave_now, R.string.leave_action,
-                    enabled = true, compact = small, fill = colors.error, onClick = leave)
             }
         }
     }
@@ -430,25 +465,28 @@ private fun CallDeck(
 @Composable
 internal fun RowScope.DeckAction(
     icon: Int, caption: Int, action: Int, enabled: Boolean, badge: Int = 0, compact: Boolean = false,
-    fill: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.secondaryContainer,
-    inkOverride: androidx.compose.ui.graphics.Color? = null,
+    fill: Color = Color.Transparent,
+    inkOverride: Color? = null,
     state: String? = null, busy: Boolean = false, longClickLabel: String? = null,
     onLongClick: (() -> Unit)? = null, onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val view = LocalView.current
     val description = stringResource(action)
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(20.dp)
+    val disabledFill = if (fill == Color.Transparent) Color.Transparent else colors.surfaceContainer.copy(alpha = .55f)
     val animatedFill by animateColorAsState(
-        targetValue = if (enabled || busy) fill else colors.surfaceContainer,
+        targetValue = if (enabled || busy) fill else disabledFill,
         animationSpec = tween(180),
         label = "Deck action fill",
     )
-    val resolvedInk = if (enabled || busy) (inkOverride ?: contentColorFor(fill)) else colors.onSurface.copy(alpha = .38f)
+    val resolvedInk = if (enabled || busy) {
+        inkOverride ?: if (fill == Color.Transparent) colors.onSurface else contentColorFor(fill)
+    } else colors.onSurface.copy(alpha = .38f)
     Surface(
         Modifier
             .weight(1f)
-            .heightIn(min = if (compact) 48.dp else 64.dp)
+            .heightIn(min = if (compact) 48.dp else 60.dp)
             .clip(shape)
             .combinedClickable(
                 enabled = enabled,
@@ -509,6 +547,7 @@ private fun VoiceSeatCard(
 ) {
     val colors = MaterialTheme.colorScheme
     val tones = LocalChirpTones.current
+    val palette = LocalChirpPalette.current
     val person = member.person
     val author = member.author
     val mine = author.own
@@ -520,16 +559,22 @@ private fun VoiceSeatCard(
     val duplicate = author.confirmed && call.members.any {
         it.author.entry != author.entry && it.author.shortName() == author.shortName()
     }
+    val cardShape = RoundedCornerShape(20.dp)
+    val speakingFill = lerp(colors.surfaceContainerLow, tones.mint.container, if (palette.dark) .52f else .60f)
     val cardFill by animateColorAsState(
-        targetValue = if (speaking) tones.mint.container.copy(alpha = .52f) else colors.surfaceContainerLow,
+        targetValue = if (speaking) speakingFill else colors.surfaceContainerLow,
         animationSpec = tween(220),
         label = "Seat fill",
     )
-    val cardBorder by animateColorAsState(
-        targetValue = if (speaking) tones.mint.ink else colors.outlineVariant.copy(alpha = .7f),
+    val speakingBorderColor by animateColorAsState(
+        targetValue = if (speaking) tones.mint.ink.copy(alpha = .68f) else Color.Transparent,
         animationSpec = tween(220),
         label = "Seat border",
     )
+    val cardBorder = when {
+        speaking -> BorderStroke(1.dp, speakingBorderColor)
+        else -> palette.cardBorder
+    }
     val volume = when {
         !author.remote || level == 1f -> null
         level == 0f -> stringResource(R.string.member_muted)
@@ -538,10 +583,13 @@ private fun VoiceSeatCard(
     val delayed = person.entry in call.delayedAudio
     Surface(
         onClick = open,
-        modifier = Modifier.fillMaxWidth().then(if (compactGrid) Modifier.fillMaxHeight() else Modifier),
-        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (compactGrid) Modifier.fillMaxHeight() else Modifier)
+            .chirpShadow(cardShape, elevation = if (speaking && !palette.dark) 3.dp else palette.cardElevation),
+        shape = cardShape,
         color = cardFill,
-        border = BorderStroke(if (speaking) 1.6.dp else 1.dp, cardBorder),
+        border = cardBorder,
     ) {
         val name: @Composable () -> Unit = {
             Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
@@ -552,17 +600,17 @@ private fun VoiceSeatCard(
             }
         }
         val info: @Composable () -> Unit = {
-            Glyph(R.drawable.ic_info, Modifier.size(20.dp), label = stringResource(R.string.member_details),
-                tint = colors.onSurfaceVariant)
+            Glyph(R.drawable.ic_info, Modifier.size(17.dp), label = stringResource(R.string.member_details),
+                tint = colors.onSurfaceVariant.copy(alpha = .46f))
         }
         if (compactGrid) {
-            Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterVertically)) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 14.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
                 Box(Modifier.fillMaxWidth()) {
-                    if (author.confirmed) PlatformBadge(author.platform, Modifier.align(Alignment.TopStart))
+                    if (author.confirmed) PlatformBadge(author.platform, Modifier.align(Alignment.TopStart), subtle = true)
                     Box(Modifier.align(Alignment.TopEnd)) { info() }
-                    Box(Modifier.align(Alignment.TopCenter).padding(top = 14.dp)) {
-                        SeatPortrait(state, author, speaking)
+                    Box(Modifier.align(Alignment.TopCenter).padding(top = 12.dp)) {
+                        SeatPortrait(state, author, speaking, cardFill)
                     }
                 }
                 name()
@@ -575,8 +623,8 @@ private fun VoiceSeatCard(
             Row(Modifier.padding(14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Box {
-                    SeatPortrait(state, author, speaking)
-                    if (author.confirmed) PlatformBadge(author.platform, Modifier.offset((-6).dp, (-6).dp))
+                    SeatPortrait(state, author, speaking, cardFill)
+                    if (author.confirmed) PlatformBadge(author.platform, Modifier.offset((-4).dp, (-4).dp), subtle = true)
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     name()
@@ -591,20 +639,20 @@ private fun VoiceSeatCard(
 }
 
 @Composable
-private fun SeatPortrait(state: MainState, author: RoomAuthor, speaking: Boolean) {
+private fun SeatPortrait(state: MainState, author: RoomAuthor, speaking: Boolean, ringCutout: Color) {
     if (!author.confirmed) {
-        Box(Modifier.size(56.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainer),
+        Box(Modifier.size(60.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainer),
             contentAlignment = Alignment.Center) { Glyph(R.drawable.ic_account) }
         return
     }
     Box {
-        RoomAvatar(state, author, 56, speaking)
+        RoomAvatar(state, author, 60, speaking)
         if (author.remote) {
             val swatch = LocalChirpTones.current[author.statusTone()]
             Surface(Modifier.align(Alignment.BottomEnd), shape = CircleShape, color = swatch.container,
-                border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.surface), contentColor = swatch.ink) {
+                border = BorderStroke(2.dp, ringCutout), contentColor = swatch.ink) {
                 Glyph(if (author.identity == RoomIdentity.Verified) R.drawable.ic_shield else R.drawable.ic_notice,
-                    Modifier.padding(4.dp).size(14.dp), label = author.statusLabel())
+                    Modifier.padding(4.dp).size(13.dp), label = author.statusLabel())
             }
         }
     }

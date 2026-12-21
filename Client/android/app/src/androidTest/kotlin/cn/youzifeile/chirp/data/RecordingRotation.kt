@@ -268,7 +268,7 @@ internal suspend fun verifyRecordingRotation(
     val output = Timeline()
     var failure: String? = null
     val audio = AudioControl(app, busy = { true })
-    val monitor = RoomAudioMonitor(app, { failure = "PLAYBACK" }, { failure = "TAKEN_OVER" })
+    val monitor = RoomAudioMonitor(app, audio.state, { failure = "PLAYBACK" }, { failure = "TAKEN_OVER" })
     var sample: ReceptionSample? = null
     val listener = RoomMedia(app, b, this, audio, monitor,
         WarningGate(this, SystemClock::elapsedRealtime, { b.security.scope }) {}, fault = { failure = it },

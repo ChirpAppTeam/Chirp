@@ -20,6 +20,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -45,22 +46,32 @@ internal fun Account(
     LogScreen(LogEvent.settings)
     var logout by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
-    SettingsPage(stringResource(R.string.my_tab)) {
+    val palette = LocalChirpPalette.current
+    val heroShape = RoundedCornerShape(24.dp)
+    SettingsPage(stringResource(R.string.my_tab), largeTitle = true) {
         MaintenanceNotice(state.maintenance)
         Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.extraLarge,
+            modifier = Modifier
+                .fillMaxWidth()
+                .chirpShadow(heroShape, elevation = if (palette.dark) 0.dp else 3.dp),
+            shape = heroShape,
             color = colors.surfaceContainerLow,
             contentColor = colors.onSurface,
-            border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .7f)),
+            border = palette.cardBorder,
         ) {
-            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .background(Brush.linearGradient(listOf(palette.heroStart, palette.heroEnd)))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    UserAvatar(state, user.ref.account, size = 62)
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    UserAvatar(state, user.ref.account, size = 64)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -72,32 +83,44 @@ internal fun Account(
                                 ChirpTone.Blue, icon = R.drawable.ic_shield)
                         }
                         SensitiveSelection {
-                            StatusPill(site.authority, ChirpTone.Neutral, icon = R.drawable.ic_lock)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Glyph(R.drawable.ic_lock, Modifier.size(13.dp), tint = colors.onSurfaceVariant)
+                                Text(
+                                    site.authority,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
-                FlowRow(
+                Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Button(
                         onClick = { open(Page.Profile) },
-                        modifier = Modifier.heightIn(min = 48.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                         shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     ) {
                         Glyph(R.drawable.ic_account, Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.edit_profile))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.edit_profile), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    FilledTonalButton(
+                    ChirpSoftButton(
                         onClick = { open(Page.Devices) },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     ) {
                         Glyph(R.drawable.ic_qr, Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.authorize_device))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.authorize_device), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -120,7 +143,7 @@ internal fun Account(
         }
         SettingsGroup(stringResource(R.string.account_security)) {
             SettingRow(R.drawable.ic_account, stringResource(R.string.my_devices), stringResource(R.string.devices_caption),
-                onClick = { open(Page.Devices) }, tone = ChirpTone.Blue)
+                onClick = { open(Page.Devices) }, tone = ChirpTone.Blue, gull = SettingsGullPose.Key)
         }
         PreferenceGroups(activity, state, model, open, inCall = inCall, closingAudio = closingAudio)
         SettingsGroup {
@@ -245,6 +268,7 @@ private fun PreferenceGroups(
                 onClick = { open(Page.Audio) },
                 enabled = closingAudio == null,
                 tone = ChirpTone.Mint,
+                gull = SettingsGullPose.Microphone,
             )
             SettingsDivider()
             SettingRow(
@@ -253,6 +277,7 @@ private fun PreferenceGroups(
                 stringResource(R.string.cache_auto_clear),
                 onClick = { open(Page.Storage) },
                 tone = ChirpTone.Amber,
+                gull = SettingsGullPose.Folder,
             )
         }
     }
@@ -276,7 +301,7 @@ private fun PreferenceGroups(
     if (identity && user != null && site != null) {
         ReadOnlyDialog(stringResource(R.string.identity_details), { identity = false }, icon = R.drawable.ic_fingerprint) {
             IdentityDetails(user.ref)
-            HorizontalDivider()
+            HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
             SiteDetails(site)
         }
     }
@@ -383,7 +408,7 @@ internal fun Devices(activity: ComponentActivity, state: MainState, model: MainV
                 R.drawable.ic_shield, stringResource(R.string.site_devices),
                 state.devices?.let { pluralStringResource(R.plurals.registered_device_count, it.size, it.size) },
             ) {
-                if (state.devices == null) OutlinedButton(refresh.action, Modifier.heightIn(min = 48.dp), enabled = refresh.enabled) {
+                if (state.devices == null) ChirpSoftButton(refresh.action, enabled = refresh.enabled) {
                     Text(stringResource(R.string.refresh))
                 }
                 state.devices.orEmpty().sortedBy {
@@ -394,7 +419,7 @@ internal fun Devices(activity: ComponentActivity, state: MainState, model: MainV
                         else -> 2
                     }
                 }.forEachIndexed { index, device ->
-                    if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    if (index > 0) HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                     key(device.id) {
                         RegisteredDeviceRow(device, state, onRemove = { remove = device.fingerprint }, onRevoke = { revoke = device })
                     }

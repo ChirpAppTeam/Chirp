@@ -58,10 +58,13 @@ internal fun CallOutputOptions(
             val ambiguous = matches.size != 1
             val selected = !ambiguous && current?.identifier == id && current.type == endpoint.type
             val enabled = !ambiguous && call.canChangeOutput(changingPreset)
+            val routeShape = RoundedCornerShape(16.dp)
             Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = if (selected) colors.secondaryContainer else colors.surfaceContainerLowest,
-                contentColor = if (selected) colors.onSecondaryContainer else colors.onSurface,
+                modifier = Modifier.chirpShadow(routeShape),
+                shape = routeShape,
+                color = if (selected) colors.primaryContainer.copy(alpha = .75f) else colors.surfaceContainerLow,
+                contentColor = if (selected) colors.onPrimaryContainer else colors.onSurface,
+                border = if (selected) null else LocalChirpPalette.current.cardBorder,
             ) {
                 Row(
                     Modifier
@@ -167,7 +170,7 @@ internal fun RowScope.RoomAudioOutputButton(
             onDismissRequest = dismiss,
             sheetState = sheetState,
             sheetMaxWidth = 520.dp,
-            containerColor = scheme.surfaceContainerLow,
+            containerColor = scheme.surface,
             contentColor = scheme.onSurface,
         ) {
             Column(

@@ -175,7 +175,7 @@ private fun SavedLoginView(activity: ComponentActivity, saved: SavedLogin, state
         ) {
             SavedPortrait(saved.slot.account, saved.slot.displayName, saved.avatarPng, size = 86.dp)
         }
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 saved.slot.displayName,
                 style = MaterialTheme.typography.headlineSmall,
@@ -184,7 +184,19 @@ private fun SavedLoginView(activity: ComponentActivity, saved: SavedLogin, state
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            StatusPill(saved.site.authority, ChirpTone.Neutral, icon = R.drawable.ic_lock)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Glyph(R.drawable.ic_lock, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    saved.site.authority,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (lan.denied) Notice(stringResource(R.string.lan_connection_denied), icon = R.drawable.ic_link)
         Spacer(Modifier.height(4.dp))
@@ -255,12 +267,13 @@ private fun ConnectedAccountPicker(
 private fun SiteRow(site: Site) {
     var details by remember { mutableStateOf(false) }
     val mint = LocalChirpTones.current.mint
+    val palette = LocalChirpPalette.current
     Surface(
         onClick = { details = true },
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = mint.container.copy(alpha = .55f),
-        border = BorderStroke(1.dp, mint.border.copy(alpha = .75f)),
+        shape = RoundedCornerShape(18.dp),
+        color = mint.container.copy(alpha = if (palette.dark) .65f else .78f),
+        border = if (palette.highContrast) BorderStroke(1.dp, mint.border) else null,
     ) {
         Row(
             Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
@@ -354,7 +367,7 @@ private fun ActiveIdentityCard(
             }
             IconButton({ details = true }) {
                 Glyph(R.drawable.ic_info, Modifier.size(20.dp), label = stringResource(R.string.identity_details),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .55f))
             }
         }
         if (state.promoted?.sameIdentity(slot) == true) {
@@ -364,8 +377,7 @@ private fun ActiveIdentityCard(
         if (!hasPending) {
             WideButton(label, R.drawable.ic_lock, enabled = state.clock.ready && state.idle) { onRequestLogin(slot) }
         } else {
-            OutlinedButton({ onRequestLogin(slot) }, Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                shape = RoundedCornerShape(14.dp), enabled = state.clock.ready && state.idle) {
+            ChirpSoftButton({ onRequestLogin(slot) }, Modifier.fillMaxWidth(), enabled = state.clock.ready && state.idle) {
                 Glyph(R.drawable.ic_lock, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(label)
@@ -410,11 +422,14 @@ internal fun LoginConfirmDialog(
         icon = R.drawable.ic_lock,
     ) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
             SavedPortrait(slot.account, slot.displayName, state.savedAvatarFor(slot), size = 64.dp)
             Text(slot.displayName, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-            StatusPill(site.authority, ChirpTone.Neutral, icon = R.drawable.ic_lock)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Glyph(R.drawable.ic_lock, Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(site.authority, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         if (state.savedSignInTarget != null) Text(errorMessage(checkNotNull(state.failure)))
         if (form != null && state.receiptFor(slot)?.state != "approved") {
@@ -497,7 +512,7 @@ internal fun PendingIdentity(
             }
             IconButton({ details = true }) {
                 Glyph(R.drawable.ic_info, Modifier.size(20.dp), label = stringResource(R.string.identity_details),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .55f))
             }
         }
         if (receipt?.state == "pending") Detail(stringResource(R.string.pending_instructions))
@@ -549,7 +564,7 @@ internal fun PendingIdentity(
                     model.checkRequest(slot)
                 }
                 Actions {
-                    OutlinedButton({ model.checkRequest(slot) }, enabled = state.idle) {
+                    ChirpSoftButton({ model.checkRequest(slot) }, enabled = state.idle) {
                         Text(stringResource(R.string.check_status))
                     }
                     TextButton({ model.prepareDiscard(slot) }, enabled = state.idle) {

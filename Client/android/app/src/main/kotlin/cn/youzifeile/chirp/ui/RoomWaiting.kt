@@ -27,9 +27,9 @@ internal fun WaitingSummary(manage: (() -> Unit)?) {
     Surface(
         Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        color = amber.container.copy(alpha = .7f),
+        color = amber.container,
         contentColor = amber.ink,
-        border = BorderStroke(1.dp, amber.border.copy(alpha = .75f)),
+        border = if (LocalChirpPalette.current.highContrast) BorderStroke(1.dp, amber.border) else null,
     ) {
         Row(
             Modifier.padding(horizontal = 14.dp, vertical = 6.dp).fillMaxWidth().heightIn(min = 44.dp),
@@ -56,7 +56,7 @@ internal fun WaitingSheet(state: MainState, call: CallState, model: MainViewMode
         onDismissRequest = close,
         sheetState = sheet,
         sheetMaxWidth = 560.dp,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        containerColor = MaterialTheme.colorScheme.surface,
     ) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.manage_waiting), Modifier.weight(1f).semantics { heading() },

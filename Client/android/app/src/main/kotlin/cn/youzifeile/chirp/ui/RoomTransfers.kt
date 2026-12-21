@@ -159,12 +159,19 @@ internal fun TransferList(
     inspect: (MessageScope, Boolean) -> Unit,
 ) {
     val data = call.files.items.values.toList().asReversed()
+    val palette = LocalChirpPalette.current
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        val dialogShape = MaterialTheme.shapes.extraLarge
         Surface(
-            Modifier.safeDrawingPadding().widthIn(max = 610.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 24.dp),
-            shape = MaterialTheme.shapes.extraLarge,
+            Modifier
+                .safeDrawingPadding()
+                .widthIn(max = 610.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 24.dp)
+                .chirpShadow(dialogShape, elevation = 14.dp),
+            shape = dialogShape,
             color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .7f)),
+            border = palette.cardBorder,
         ) {
             Column(Modifier.padding(16.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -184,10 +191,12 @@ internal fun TransferList(
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (data.isEmpty() && !call.files.preparing) item { Detail(stringResource(R.string.no_files)) }
                     items(data, key = { it.info.id }) { row ->
+                        val itemShape = MaterialTheme.shapes.large
                         Surface(
-                            shape = MaterialTheme.shapes.large,
+                            modifier = Modifier.chirpShadow(itemShape),
+                            shape = itemShape,
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .7f)),
+                            border = palette.cardBorder,
                         ) {
                             Column {
                                 val author = row.scope.author
@@ -322,10 +331,10 @@ internal fun TransferCard(
                 if (info.isImage) FilledTonalButton(startPreview, enabled = enabled, shape = RoundedCornerShape(12.dp)) {
                     Text(stringResource(if (row.cached) R.string.preview else R.string.preview_after_download))
                 }
-                OutlinedButton({
+                ChirpSoftButton({
                     controller.prepareExport(info)
                     pendingAction = FileAction.Save
-                }, enabled = enabled && call.canExport, shape = RoundedCornerShape(12.dp)) {
+                }, enabled = enabled && call.canExport, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
                     Text(stringResource(if (row.cached) R.string.save_as else R.string.save_after_download))
                 }
             }
@@ -454,9 +463,11 @@ internal fun ImageViewerContent(row: TransferState, image: Bitmap?, error: Boole
         Scaffold(topBar = { ScreenBar(info.displayName, close, actions = {
             TextButton(save, enabled = canExport) { Text(stringResource(R.string.save_as)) }
         }) }, bottomBar = {
-            if (image != null) Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+            if (image != null) Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.fillMaxWidth().navigationBarsPadding()
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
+                    HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
+                    Spacer(Modifier.height(6.dp))
                     Detail(stringResource(if (row.saved) R.string.saved_copy else R.string.save_copy_privacy), Modifier.padding(horizontal = 16.dp))
                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp)
                         .horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
