@@ -95,12 +95,11 @@ class TrackDiagnosticTest {
         assertEquals(MemberAudioStatus.NetworkLost, memberAudioStatus(true, listOf(track.copy(quality = "LOST"))))
     }
 
-    @Test fun initialPlaybackIsRequiredOnlyBeforeEntryAndOnlyWhenListening() {
-        val opening = EntryReadiness(false, true, true, false, true, false)
+    @Test fun initialPlaybackIsRequiredOnlyBeforeEntry() {
+        val opening = EntryReadiness(false, true, true, false, false)
         assertFalse(opening.ready)
         assertTrue(opening.awaitingAudio)
         assertTrue(opening.copy(playable = true).ready)
-        assertTrue(opening.copy(listening = false).ready)
         assertTrue(opening.copy(entered = true).ready)
         // The system holds audio only. The already admitted data session
         // still depends on both the connection and a current permit.
@@ -109,7 +108,7 @@ class TrackDiagnosticTest {
         assertFalse(held.copy(permitted = false).ready)
         assertFalse(held.copy(connected = false).ready)
         for (blocked in listOf(opening.copy(held = true, playable = true),
-            opening.copy(connected = false, listening = false), opening.copy(entered = true, permitted = false))) {
+            opening.copy(connected = false), opening.copy(entered = true, permitted = false))) {
             assertFalse(blocked.ready)
             assertFalse(blocked.awaitingAudio)
         }

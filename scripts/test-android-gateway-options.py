@@ -75,6 +75,9 @@ class GatewayOptions(unittest.TestCase):
         self.denied(*args, "--recording")
         self.denied(*args, "vowels", "--recording")
         self.denied(*args, "unknown", "--recording-rotation")
+        self.denied("--livekit", __file__, "--recording-rotation", "--late-listener")
+        with self.assertRaises(FixtureReady):
+            self.launch(*args, "vowels", "--recording-rotation", "--late-listener")
         with self.assertRaises(FixtureReady):
             self.launch(*args, "vowels", "--recording-rotation")
         self.denied(*args, "--recording-rotation", granted=False)

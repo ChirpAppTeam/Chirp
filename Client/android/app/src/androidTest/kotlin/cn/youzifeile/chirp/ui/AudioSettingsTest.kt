@@ -63,10 +63,22 @@ class AudioSettingsTest {
             val node = listen.assertIsDisplayed().fetchSemanticsNode()
             assertTrue(node.boundsInWindow.height >= node.size.height - 1)
             listen.performClick()
-            compose.waitUntil(3000) { audio.state.value.test == MicrophoneTestPhase.Playing || audio.state.value.error != null }
-            assertEquals(audio.state.value.toString(), MicrophoneTestPhase.Playing, audio.state.value.test)
-            compose.onNodeWithText(compose.activity.getString(R.string.microphone_stop_playback)).assertIsDisplayed()
-            if (speaker != null) assertEquals(speaker.id, manager.communicationDevice?.id)
+            // The real player keeps ticking. Waiting for Compose to become idle
+            // can skip the entire short preview, including its visible Stop button.
+            val stop = compose.onNodeWithText(compose.activity.getString(R.string.microphone_stop_playback))
+            compose.mainClock.autoAdvance = false
+            try {
+                compose.waitUntil(3000) {
+                    compose.mainClock.advanceTimeByFrame()
+                    audio.state.value.error != null || audio.state.value.test == MicrophoneTestPhase.Playing && stop.isDisplayed()
+                }
+                val visible = stop.assertIsDisplayed().assertIsEnabled().fetchSemanticsNode()
+                assertTrue(visible.boundsInWindow.height >= visible.size.height - 1)
+                assertEquals(audio.state.value.toString(), MicrophoneTestPhase.Playing, audio.state.value.test)
+                if (speaker != null) assertEquals(speaker.id, manager.communicationDevice?.id)
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
             compose.waitUntil(5000) { audio.state.value.test == MicrophoneTestPhase.Idle }
             assertNull(audio.state.value.error)
         }
@@ -162,60 +174,22 @@ class AudioSettingsTest {
         assertNull(audio.state.value.error)
     }
 
-    @Test fun inAppVolumesZeroGuidanceResetAndWindowsDifferenceRemainReachableAndPersist() {
-        val app = compose.activity.application as ChirpApplication
-        val original = runBlocking { app.settings.audioVolumes() }
-        try {
-            compose.onNodeWithText(compose.activity.getString(R.string.audio_section_devices)).performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText(compose.activity.getString(R.string.audio_section_playback)).performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText(compose.activity.getString(R.string.audio_section_processing)).performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText(compose.activity.getString(R.string.audio_chain_note)).performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText(compose.activity.getString(R.string.audio_gain_ceiling_note)).performScrollTo().assertIsDisplayed()
-
-            compose.runOnUiThread {
-                app.calls.setInputVolume(0)
-                app.calls.setPlaybackVolume(0)
-            }
-            compose.onNodeWithText(compose.activity.getString(R.string.audio_mic_volume_zero)).performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText(compose.activity.getString(R.string.audio_test_playback_muted)).performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText(compose.activity.getString(R.string.audio_playback_volume_zero)).performScrollTo().assertIsDisplayed()
-
-            compose.runOnUiThread {
-                app.calls.setInputVolume(150)
-                app.calls.setPlaybackVolume(160)
-            }
-            compose.onNodeWithText(compose.activity.getString(R.string.audio_mic_volume_boost)).performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText(compose.activity.getString(R.string.audio_playback_volume_boost)).performScrollTo().assertIsDisplayed()
-
-            val saved = runBlocking {
-                withTimeout(3000) {
-                    var pair = app.settings.audioVolumes()
-                    while (pair != (150 to 160)) {
-                        delay(25)
-                        pair = app.settings.audioVolumes()
-                    }
-                    pair
-                }
-            }
-            assertEquals(150 to 160, saved)
-
-            val resetMic = compose.activity.getString(R.string.audio_reset_volume_desc,
-                compose.activity.getString(R.string.audio_mic_volume))
-            compose.onNodeWithContentDescription(resetMic).performScrollTo().assertIsEnabled().performClick()
-            compose.waitUntil(3000) { app.calls.audio.state.value.inputVolume == 100 }
-            compose.activityRule.scenario.recreate()
-            compose.waitForIdle()
-            assertEquals(100, app.calls.audio.state.value.inputVolume)
-            assertEquals(160, app.calls.audio.state.value.playbackVolume)
-        } finally {
-            runBlocking {
-                app.settings.saveInputVolume(original.first)
-                app.settings.savePlaybackVolume(original.second)
-            }
-            compose.runOnUiThread {
-                app.calls.setInputVolume(original.first)
-                app.calls.setPlaybackVolume(original.second)
-            }
+    @Test fun defaultInputAndOutputAreSelectedAndOnlyTheVoiceThresholdHasASlider() {
+        val audio = (compose.activity.application as ChirpApplication).calls.audio.state.value
+        fun label(id: Int) = compose.activity.getString(id)
+        assertEquals(0, audio.input)
+        compose.onNodeWithText(label(R.string.audio_input)).performScrollTo().performClick()
+        compose.onNode(hasText(label(R.string.audio_default)) and isSelectable()).assertIsSelected()
+        compose.onNodeWithText(label(R.string.audio_input)).performClick()
+        compose.onNodeWithText(label(R.string.audio_output)).performScrollTo().performClick()
+        if (audio.outputs.all { it.builtInOutput } && audio.outputs.any { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }) {
+            compose.onNode(hasText(label(R.string.audio_speaker)) and isSelectable()).assertIsSelected()
+        }
+        compose.onNodeWithText(label(R.string.audio_output)).performClick()
+        compose.onAllNodes(SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo))
+            .assertCountEquals(1)
+        for (id in listOf(R.string.membership_sounds, R.string.audio_presets, R.string.preset_echo)) {
+            compose.onNodeWithText(label(id)).performScrollTo().assertIsDisplayed()
         }
     }
 }

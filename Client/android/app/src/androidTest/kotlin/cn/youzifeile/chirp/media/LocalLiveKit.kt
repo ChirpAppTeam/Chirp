@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.SystemClock
 import cn.youzifeile.chirp.ui.hasLocalAccess
 import io.livekit.android.room.Room
+import io.livekit.android.room.restartChirpPlayout
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -52,7 +53,7 @@ private class SilentPeer(private val context: Context, scope: CoroutineScope, pr
         RoomMedia::class.java.getDeclaredField("room").apply { isAccessible = true }.get(media) as Room
     }
 
-    private fun sync() = media.update(mic = false, listen = call.listening, onHold = call.held,
+    private fun sync() = media.update(mic = false, onHold = call.held,
         systemMute = true, volume = emptyMap())
 
     override suspend fun connect() {
@@ -106,7 +107,7 @@ private class SilentPeer(private val context: Context, scope: CoroutineScope, pr
 
     fun currentTrack() = checkNotNull(sample?.tracks?.singleOrNull())
 
-    // Diagnostics intentionally stop while listening is off. Inspect the installed receiver
+    // Diagnostics intentionally stop during a system hold. Inspect the installed receiver
     // separately so a frozen diagnostic alone cannot pass the no-decryption assertion.
     private fun receiverFrame(trackID: String): NativeVoice.Frame {
         val receivers = RoomMedia::class.java.getDeclaredField("receivers")
@@ -124,6 +125,20 @@ private class SilentPeer(private val context: Context, scope: CoroutineScope, pr
         val track = checkNotNull(publication.track)
         val receiver = receiverFrame(sid)
         check(track.enabled && receiver.sample()?.last != null)
+
+        // Exercise the actual WebRTC output while the sender keeps publishing silence.
+        // Merely changing the builder or the Activity's volume stream cannot pass this.
+        val module = checkNotNull(monitor.captureModule)
+        val original = checkNotNull(ChirpAudioDeviceRoutes.playoutTarget(module))
+        val first = if (original.streamType == RoomOutput.Speaker.stream) RoomOutput.Speaker else RoomOutput.Communication
+        for (route in listOf(RoomOutput.entries.single { it != first }, first)) {
+            sdk.restartChirpPlayout(route.attributes())
+            check(withTimeoutOrNull(4_000) {
+                while (ChirpAudioDeviceRoutes.playoutTarget(module)?.streamType != route.stream) delay(25)
+                true
+            } == true) { "WebRTC did not switch to ${route.name}" }
+            checkSilent()
+        }
 
         suspend fun apply(next: CallState, audible: Boolean) {
             val before = checkNotNull(sample)
@@ -165,26 +180,17 @@ private class SilentPeer(private val context: Context, scope: CoroutineScope, pr
             }
         }
 
-        suspend fun interruptAndResume(next: Boolean = call.listening) {
-            val previous = call.listening
-            apply(call.interrupted(), audible = false)
-            check(call.held && call.listening == previous)
-            if (previous != next) apply(call.chooseListening(next), audible = false)
-            call = call.copy(resumingAudio = true)
-            media.restoreOutput()
-            check(!track.enabled)
-            apply(call.copy(held = false, resumingAudio = false), audible = next)
-        }
-
         check(withTimeoutOrNull(20_000) {
-            apply(call.copy(listening = false), audible = false)
-            interruptAndResume() // Restoring system audio must preserve an explicit pause.
-            apply(call.copy(listening = true), audible = true)
-            interruptAndResume() // An active listener needs fresh frames after manual resume.
-            interruptAndResume(next = false)
-            interruptAndResume(next = true)
+            repeat(2) {
+                apply(call.interrupted(), audible = false)
+                check(call.held)
+                call = call.copy(resumingAudio = true)
+                media.restoreOutput()
+                check(!track.enabled)
+                apply(call.copy(held = false, resumingAudio = false), audible = true)
+            }
             true
-        } == true) { "Listening interruption did not settle (held=${call.held}, listening=${call.listening})" }
+        } == true) { "System interruption did not settle (held=${call.held})" }
     }
 
     fun receptionProgress(): String {

@@ -134,6 +134,26 @@ internal static class RoomAudioProbe
             $"warm_n={warm.Length} p50={P(.50):F2} p95={P(.95):F2} max={P(1):F2}";
     }
 
+    private static void EmptyCaptureCallbacks()
+    {
+        using var audio = new AudioService { Preset = AudioService.SystemCommunicationsPreset };
+        audio.StartSynthetic();
+        var block = new short[480];
+        int emitted = 0;
+        audio.Encoded += (_, _, _) => ++emitted;
+        // A WASAPI read can end with an empty, unflagged callback after each 10 ms packet.
+        for (int i = 0; i < 100; i++)
+        {
+            RoomCodec.Signal(block, i * block.Length);
+            audio.Feed(block);
+            audio.Feed([], 0);
+        }
+        Check(emitted == 50 && audio.Partial == 0 && audio.Speaking &&
+            audio.ProcessorResets == 0 && audio.GateResets == 0,
+            $"Empty callbacks interrupted capture: frames={emitted}, resets={audio.ProcessorResets}, level={audio.Level}");
+        Console.WriteLine($"PASS interleaved empty callbacks frames={emitted} resets={audio.ProcessorResets}");
+    }
+
     private static void Discontinuity()
     {
         using var audio = new AudioService { Preset = AudioService.SystemCommunicationsPreset };
@@ -156,7 +176,8 @@ internal static class RoomAudioProbe
     {
         var signal = new short[960];
         RoomCodec.Signal(signal, 1000);
-        foreach (var cause in new[] { "fingerprint", "alias", "roster", "recovery", "redundancy", "generation", "timestamp", "late" })
+        foreach (var cause in new[] { "fingerprint", "alias", "roster", "recovery", "redundancy", "generation",
+            "timestamp", "zero timestamp", "empty timestamp error", "late" })
         {
             using var audio = new AudioService { Preset = AudioService.SystemCommunicationsPreset };
             audio.StartSynthetic();
@@ -185,6 +206,8 @@ internal static class RoomAudioProbe
                     Check(packets.Count == 0, "callback crossed abandoned recorder");
                     continue;
                 case "timestamp": audio.Feed(signal, flags: AudioClientBufferFlags.TimestampError); break;
+                case "zero timestamp": audio.Feed(signal, 0); break;
+                case "empty timestamp error": audio.Feed([], 0, AudioClientBufferFlags.TimestampError); break;
                 case "late":
                     Thread.Sleep(24);
                     Check(audio.Renew(next), "late handoff");
@@ -299,6 +322,7 @@ internal static class RoomAudioProbe
 
     internal static async Task Run()
     {
+        EmptyCaptureCallbacks();
         Handoff(false, false);
         Handoff(true, false);
         Handoff(true, true);

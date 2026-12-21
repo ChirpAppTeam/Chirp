@@ -3,10 +3,19 @@
 package cn.youzifeile.chirp.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -15,15 +24,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
 
 @Composable
-internal fun Friends(state: MainState, model: MainViewModel, rooms: () -> Unit) {
+internal fun Friends(
+    state: MainState, model: MainViewModel, inCall: Boolean = false,
+    loadUsage: ((TrustUsage) -> Unit) -> Unit = model::loadTrustUsage, rooms: () -> Unit,
+) {
     val signed = state.signed ?: return
     LogScreen(LogEvent.friends)
     var blacklist by remember(state.sessionId) { mutableStateOf(false) }
@@ -38,89 +53,137 @@ internal fun Friends(state: MainState, model: MainViewModel, rooms: () -> Unit) 
     }
     fun toggle(id: String) { expanded = if (id in expanded) expanded - id else expanded + id }
     val current = usage
-    if (current != null) {
+    if (current != null && current.devices.isNotEmpty()) {
         ManageSeen(state, current, model::previewForget, model::forgetSeen) { usage = null }
         return
     }
+    if (current != null) {
+        BasicAlertDialog(onDismissRequest = { usage = null }) {
+            Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Column(Modifier.padding(horizontal = 22.dp, vertical = 18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(R.string.manage_seen), Modifier.weight(1f).semantics { heading() },
+                            style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                        IconButton({ usage = null }) {
+                            Glyph(R.drawable.ic_close, label = stringResource(R.string.close))
+                        }
+                    }
+                    TrustSpace(current.used, current.reclaimable)
+                    Note(R.drawable.ic_check, stringResource(R.string.no_seen), color = LocalChirpTones.current.mint.ink)
+                }
+            }
+        }
+    }
+    fun freeSpace() = loadUsage { usage = it }
+    val nearTrustLimit = signed.trustUsed >= (TRUST_LIMIT * 3L) / 4L
     FormPane {
         Scaffold(topBar = {
             Column {
-                ScreenBar(stringResource(R.string.friends_tab))
-                SecondaryTabRow(if (blacklist) 1 else 0) {
-                    Tab(!blacklist, { blacklist = false }, text = { Text(stringResource(R.string.verified_devices)) })
-                    Tab(blacklist, { blacklist = true }, text = { Text(stringResource(R.string.blacklist)) })
-                }
+                ScreenBar(stringResource(R.string.friends_tab), actions = {
+                    if (!blacklist) {
+                        TextButton(::freeSpace, enabled = !state.blocking) {
+                            Text(stringResource(R.string.manage_seen))
+                        }
+                    }
+                })
+                FriendsSegmentBar(blacklist = blacklist, onSelect = { blacklist = it })
             }
         }) { inner ->
-            key(blacklist) {
-                LazyColumn(Modifier.padding(inner).consumeWindowInsets(inner).fillMaxSize(),
-                    contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (state.maintenance.active) item { MaintenanceNotice(state.maintenance) }
-                    if (blacklist) {
-                        item {
+            AnimatedContent(
+                targetState = blacklist,
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                label = "Friends tab",
+            ) { showingBlacklist ->
+                LazyColumn(
+                    Modifier.padding(inner).consumeWindowInsets(inner).fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (state.maintenance.active) item("maintenance") { MaintenanceNotice(state.maintenance) }
+                    if (showingBlacklist) {
+                        if (blocked.isNotEmpty()) item("blocked-summary") {
                             Detail(stringResource(R.string.blacklist_description, blocked.size, signed.blocked.size))
                         }
-                        if (blocked.isEmpty()) item {
+                        if (blocked.isEmpty()) item("blocked-empty") {
                             EmptyState(R.drawable.ic_group_outlined, stringResource(R.string.blacklist_empty),
                                 stringResource(R.string.no_denials))
                         }
                         for ((id, rows) in blocked) {
-                            item(id) {
+                            item("blocked-head-$id") {
                                 val reasons = rows.flatMap { it.reasons() }.distinct().joinToString(" · ")
-                                AccountHeader(state, id, signed.name(id), reasons, rows.size, id in expanded) { toggle(id) }
+                                AccountHeader(state, id, signed.name(id), reasons, rows.size, id in expanded, isBlocked = true) { toggle(id) }
                             }
                             if (id in expanded) items(rows, key = { "blocked-${it.ref.id}" }) { row ->
                                 SettingsCard {
-                                    Detail(row.reasons().joinToString(" · "), error = true)
-                                    IdentityDetails(row.ref)
+                                    StatusPill(row.reasons().joinToString(" · "), ChirpTone.Rose, icon = R.drawable.ic_notice)
+                                    CopyValue(stringResource(R.string.device_fingerprint), row.ref.fingerprint)
                                 }
                             }
                         }
                     } else {
-                        item { Detail(stringResource(R.string.friend_count, accounts.size, signed.friends.entries.size)) }
-                        if (accounts.isEmpty()) item {
-                            EmptyState(R.drawable.ic_group_outlined, stringResource(R.string.no_friends),
-                                stringResource(R.string.trust_explanation))
-                            OutlinedButton(rooms, Modifier.fillMaxWidth()) { Text(stringResource(R.string.browse_rooms)) }
+                        if (accounts.isNotEmpty()) item("friend-summary") {
+                            Detail(stringResource(R.string.friend_count, accounts.size, signed.friends.entries.size))
                         }
-                        item {
-                            SettingsCard {
-                                Detail(stringResource(R.string.trust_usage, signed.trustUsed, TRUST_LIMIT),
-                                    error = signed.trustUsed >= TRUST_LIMIT)
-                                TextButton({ model.loadTrustUsage { usage = it } }, enabled = !state.blocking) {
+                        if (accounts.isEmpty()) item("friends-empty") {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                EmptyState(R.drawable.ic_group_outlined, stringResource(R.string.no_friends),
+                                    stringResource(if (inCall) R.string.trust_in_room else R.string.trust_explanation))
+                                if (!inCall) OutlinedButton(rooms, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    shape = RoundedCornerShape(14.dp)) {
+                                    Text(stringResource(R.string.browse_rooms))
+                                }
+                            }
+                        }
+                        if (nearTrustLimit) item("trust-usage") {
+                            Banner(
+                                stringResource(R.string.manage_seen),
+                                stringResource(R.string.trust_usage, signed.trustUsed, TRUST_LIMIT),
+                                warning = true,
+                            ) {
+                                TextButton(::freeSpace, enabled = !state.blocking) {
                                     Text(stringResource(R.string.manage_seen))
                                 }
                             }
                         }
                         for (account in accounts) {
                             val id = account.account
-                            item(id) {
+                            item("friend-head-$id") {
                                 AccountHeader(state, id, account.label,
                                     stringResource(R.string.site_nickname, signed.name(id)), account.devices.size,
-                                    id in expanded) { toggle(id) }
+                                    id in expanded, isBlocked = false) { toggle(id) }
                             }
                             if (id in expanded) {
                                 item("edit-$id") {
-                                    TextButton({ editing = account.devices.first() }, enabled = !state.blocking) {
-                                        Text(stringResource(R.string.edit_note))
+                                    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
+                                        FilledTonalButton(
+                                            onClick = { editing = account.devices.first() },
+                                            enabled = !state.blocking,
+                                            shape = RoundedCornerShape(12.dp),
+                                        ) {
+                                            Text(stringResource(R.string.edit_note))
+                                        }
                                     }
                                 }
                                 items(account.devices, key = { "device-${it.ref.id}" }) { friend ->
                                     SettingsCard {
                                         val valid = signed.allowed[friend.ref.id] == friend.ref
-                                        Text(when (friend.platform) {
-                                            "android" -> "Android"
-                                            "windows" -> "Windows"
-                                            "macos" -> "macOS"
-                                            "ios" -> "iOS"
-                                            else -> stringResource(R.string.unknown_platform)
-                                        }, style = MaterialTheme.typography.titleMedium)
-                                        Detail(stringResource(if (valid) R.string.authorized else R.string.unauthorized),
-                                            error = !valid)
-                                        CopyValue(stringResource(R.string.device_id), friend.ref.id)
+                                        Row(
+                                            Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            PlatformBadge(friend.platform, showText = true)
+                                            StatusPill(
+                                                text = stringResource(if (valid) R.string.authorized else R.string.unauthorized),
+                                                tone = if (valid) ChirpTone.Mint else ChirpTone.Rose,
+                                                icon = if (valid) R.drawable.ic_check else R.drawable.ic_notice,
+                                            )
+                                        }
                                         CopyValue(stringResource(R.string.device_fingerprint), friend.ref.fingerprint)
-                                        TextButton({ removing = friend }, enabled = !state.blocking) {
-                                            Text(stringResource(R.string.remove_trust), color = MaterialTheme.colorScheme.error)
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                            TextButton({ removing = friend }, enabled = !state.blocking) {
+                                                Text(stringResource(R.string.remove_trust), color = MaterialTheme.colorScheme.error)
+                                            }
                                         }
                                     }
                                 }
@@ -140,12 +203,13 @@ internal fun Friends(state: MainState, model: MainViewModel, rooms: () -> Unit) 
         Decision(stringResource(R.string.edit_note), stringResource(R.string.save), { editing = null }, {
             editing = null
             model.editFriend(friend, next)
-        }, enabled = known && !state.blocking && valid && next != friend.label) {
+        }, enabled = known && !state.blocking && valid && next != friend.label, icon = R.drawable.ic_account) {
             Text(stringResource(R.string.site_nickname, signed.name(friend.ref.account)))
             Detail(stringResource(R.string.note_sync))
             LaunchedEffect(friend) { focus.requestFocus() }
             OutlinedTextField(text, { if (it.length <= NOTE_DRAFT_LIMIT) text = it }, Modifier.fillMaxWidth().focusRequester(focus),
                 label = { Text(stringResource(R.string.private_label)) }, singleLine = true,
+                shape = MaterialTheme.shapes.medium,
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
                 isError = text.isNotEmpty() && !valid, supportingText = { Text(stringResource(R.string.label_help)) })
             if (!known) ErrorNote("TRUST_CHANGED")
@@ -156,11 +220,63 @@ internal fun Friends(state: MainState, model: MainViewModel, rooms: () -> Unit) 
         Decision(stringResource(R.string.remove_trust), stringResource(R.string.remove_trust), { removing = null }, {
             removing = null
             model.editFriend(friend, null)
-        }, enabled = known && !state.blocking, danger = true) {
-            Text(friend.label)
+        }, enabled = known && !state.blocking, danger = true, icon = R.drawable.ic_delete) {
+            Text(friend.label, style = MaterialTheme.typography.titleMedium)
             Text(stringResource(R.string.remove_effect))
             IdentityDetails(friend.ref)
             if (!known) ErrorNote("TRUST_CHANGED")
+        }
+    }
+}
+
+@Composable
+private fun FriendsSegmentBar(blacklist: Boolean, onSelect: (Boolean) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val view = LocalView.current
+    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+        Surface(
+            Modifier.fillMaxWidth(),
+            shape = CircleShape,
+            color = colors.surfaceContainer,
+            border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .6f)),
+        ) {
+            Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                SegmentTab(
+                    label = stringResource(R.string.verified_devices),
+                    selected = !blacklist,
+                    modifier = Modifier.weight(1f),
+                    onClick = { if (blacklist) { view.chirpHaptic(); onSelect(false) } },
+                )
+                SegmentTab(
+                    label = stringResource(R.string.blacklist),
+                    selected = blacklist,
+                    modifier = Modifier.weight(1f),
+                    onClick = { if (!blacklist) { view.chirpHaptic(); onSelect(true) } },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SegmentTab(label: String, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        modifier = modifier.heightIn(min = 40.dp).semantics { this.selected = selected },
+        shape = CircleShape,
+        color = if (selected) colors.surfaceContainerLow else androidx.compose.ui.graphics.Color.Transparent,
+        contentColor = if (selected) colors.primary else colors.onSurfaceVariant,
+        shadowElevation = if (selected) 1.dp else 0.dp,
+    ) {
+        Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -172,21 +288,68 @@ private fun BlockedDevice.reasons() = listOfNotNull(
 )
 
 @Composable
-private fun AccountHeader(state: MainState, id: String, title: String, subtitle: String, devices: Int,
-                          expanded: Boolean, toggle: () -> Unit) {
+private fun AccountHeader(
+    state: MainState,
+    id: String,
+    title: String,
+    subtitle: String,
+    devices: Int,
+    expanded: Boolean,
+    isBlocked: Boolean,
+    toggle: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
     val description = stringResource(if (expanded) R.string.settings_expanded else R.string.settings_collapsed)
-    Surface(toggle, Modifier.fillMaxWidth().semantics { stateDescription = description },
-        shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            UserAvatar(state, id)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title, style = MaterialTheme.typography.titleMedium)
+    val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(200), label = "Friend arrow")
+    Surface(
+        onClick = toggle,
+        modifier = Modifier.fillMaxWidth().semantics { stateDescription = description },
+        shape = MaterialTheme.shapes.large,
+        color = colors.surfaceContainerLow,
+        border = BorderStroke(1.dp, if (expanded) colors.primary.copy(alpha = .45f) else colors.outlineVariant.copy(alpha = .7f)),
+    ) {
+        Row(
+            Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            UserAvatar(state, id, size = 44)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Detail(subtitle)
-                Detail(stringResource(R.string.friend_devices, devices, id.take(12)))
             }
-            Glyph(R.drawable.ic_expand_more, Modifier.rotate(if (expanded) 180f else 0f))
+            StatusPill(
+                text = devices.toString(),
+                tone = if (isBlocked) ChirpTone.Rose else ChirpTone.Mint,
+                icon = if (isBlocked) R.drawable.ic_notice else R.drawable.ic_shield,
+            )
+            Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp).rotate(rotation), tint = colors.onSurfaceVariant)
         }
+    }
+}
+
+@Composable
+private fun TrustSpace(used: Int, reclaimable: Int?) {
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(stringResource(R.string.trust_used), style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+                Text(fileSizeLabel(used.toLong()), style = MaterialTheme.typography.titleLarge, color = colors.primary,
+                    fontWeight = FontWeight.SemiBold)
+            }
+            VerticalDivider(color = colors.outlineVariant)
+            Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(stringResource(R.string.trust_reclaimable), style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+                Text(reclaimable?.let { fileSizeLabel(it.toLong()) } ?: "—", style = MaterialTheme.typography.titleLarge,
+                    color = LocalChirpTones.current.mint.ink, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        LinearProgressIndicator(progress = { used.toFloat() / TRUST_LIMIT }, modifier = Modifier.fillMaxWidth().height(6.dp),
+            color = colors.primary, trackColor = colors.secondaryContainer, gapSize = 0.dp, drawStopIndicator = {})
+        Text(stringResource(R.string.trust_capacity, fileSizeLabel(TRUST_LIMIT.toLong())),
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
     }
 }
 
@@ -212,9 +375,9 @@ internal fun ManageSeen(
     FormPane {
         Scaffold(topBar = { ScreenBar(stringResource(R.string.manage_seen), ::back) },
             bottomBar = {
-                if (usage.devices.isNotEmpty() && !stale) Surface {
+                if (!stale) Surface {
                     WideButton(stringResource(if (review == null) R.string.review_seen else R.string.confirm_forget,
-                        selected.size), R.drawable.ic_fingerprint, enabled = enabled && selected.isNotEmpty(), danger = review != null,
+                        selected.size), R.drawable.ic_delete, enabled = enabled && selected.isNotEmpty(), danger = review != null,
                         modifier = Modifier.padding(16.dp)) {
                         if (review == null) reviewSelection(usage.version, selected.toList()) { preview = it }
                         else {
@@ -227,15 +390,22 @@ internal fun ManageSeen(
             key(review) {
                 LazyColumn(Modifier.padding(inner).consumeWindowInsets(inner).fillMaxSize(),
                     contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    item { Text(stringResource(R.string.trust_usage, if (stale) signed.trustUsed else usage.used, TRUST_LIMIT)) }
+                    item {
+                        SettingsCard {
+                            TrustSpace(if (stale) signed.trustUsed else usage.used, usage.reclaimable.takeUnless { stale })
+                        }
+                    }
                     when {
                         stale -> item { ErrorNote("TRUST_CHANGED") }
-                        usage.devices.isEmpty() -> item { Detail(stringResource(R.string.no_seen)) }
                         review == null -> {
                             item { Detail(stringResource(R.string.select_seen)) }
                             items(usage.devices, key = { it.id }) { row ->
                                 val checked = row in selected
-                                Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                                Surface(
+                                    shape = MaterialTheme.shapes.large,
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .7f)),
+                                ) {
                                     Row(Modifier.fillMaxWidth().toggleable(checked, enabled, Role.Checkbox) {
                                         selected = if (it) selected + row else selected - row
                                     }.padding(12.dp), verticalAlignment = Alignment.CenterVertically,

@@ -127,11 +127,8 @@ internal class RNNoiseProcessor(private val gate: MediaGate, private val setting
         val preset = selection.preset
         // The external capture callback can observe a mute or expired permit before the main thread.
         // Drop delayed samples on the first allowed frame, even if the recorder was never restarted.
-        // Apply in-app microphone gain after RNNoise and before voice activation so the level meter,
-        // voice gate and local test playback share the exact same signal.
         val processed = valid && (!preset.rnnoise ||
             (!clearHistory || reset(handle).also { observer?.discard() }) && process(handle, buffer, numFrames)) &&
-            scaleCaptureBuffer(buffer, numFrames, settings.inputGain) &&
             voice.process(buffer, numFrames, rate, selection.activation, selection.threshold)
         if (processed) {
             clearHistory = !preset.rnnoise

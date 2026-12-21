@@ -456,6 +456,46 @@ private suspend fun batchAndNotes(first: ActiveAccount, second: ActiveAccount, c
         }
     }
 
+private suspend fun coldLaunch(http: ChirpHttp, site: Site, child: LocalDevice, parent: LocalDevice, autoSignIn: Boolean) {
+    val slot = IdentitySlot(child.account, child.id, child.ref.fingerprint, null, pending = false)
+    val saved = SavedLogin(site, slot, autoSignIn)
+    val choice = LaunchChoice(site.key, slot.account, slot.device, slot.fingerprint, enabled = autoSignIn)
+    // Drop the tunnel without /logout, and discard the original in-memory login.
+    val record = http.connect(site, 1).use { api ->
+        api.login(child, clockCheck = {}).continuity.using { LaunchRecord.encode(choice, it) }
+    }
+    suspend fun restart(api: Gateway): Login {
+        val previous = LaunchRecord.decode(record).use { checkNotNull(it.markerFor(saved, child.ref)) }
+        return previous.using { resumeAfterUnlock(it) { mode -> api.login(child, mode, {}) } }
+    }
+    record.using {
+        http.connect(site, 1).use { api ->
+            val oldPath = runCatching { api.login(child, LoginMode.OnlyIfIdle, {}) }.exceptionOrNull()
+            check(oldPath is ConditionalLoginDenied)
+            restart(api).continuity.using { marker ->
+                LaunchRecord.decode(record).use { check(marker.contentEquals(it.previous)) }
+            }
+            check(api.currentIdentity(child.ref).name == "Cumulus")
+            api.post("/logout")
+        }
+        // A forgotten marker permits a fresh idle-only login, never a takeover.
+        http.connect(site, 1).use { api ->
+            restart(api).continuity.using { marker ->
+                LaunchRecord.decode(record).use { check(!marker.contentEquals(it.previous)) }
+            }
+        }
+        http.connect(site, 1).use { other ->
+            other.login(parent, clockCheck = {}).continuity.fill(0)
+            http.connect(site, 1).use { api ->
+                check(runCatching { restart(api) }.exceptionOrNull() is ConditionalLoginDenied)
+            }
+            check(other.currentIdentity(parent.ref).name == "Cumulus")
+            other.post("/logout")
+        }
+    }
+    println("PASS cold launch (autoSignIn=$autoSignIn) resumes after disconnect, renews after expiry and preserves another device's login")
+}
+
 internal suspend fun trustInterop(
     http: ChirpHttp, first: ActiveAccount, second: ActiveAccount, originalPins: Pins, file: ByteArray, password: ByteArray,
 ) {
@@ -494,6 +534,8 @@ internal suspend fun trustInterop(
                 check(paired.snapshot().allowed[second.local.id] == second.local.ref)
                 fresh.post("/logout")
             } finally { paired.retire(true); login.continuity.fill(0) }
+            coldLaunch(http, site, child, second.local, autoSignIn = false)
+            coldLaunch(http, site, child, second.local, autoSignIn = true)
             println("PASS original login keeps local removal while a newly paired device decrypts the verified record")
         }
     }

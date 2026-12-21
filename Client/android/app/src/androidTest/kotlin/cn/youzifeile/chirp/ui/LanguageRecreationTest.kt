@@ -45,7 +45,7 @@ class LanguageRecreationTest {
             }
             try {
                 choose("en")
-                expectScreen("en", "Audio settings", "Devices and sound test")
+                expectScreen("en", "Audio settings", "Devices & sound test")
                 choose("zh-CN")
                 expectScreen("zh", "声音设置", "设备与试音")
             } finally {

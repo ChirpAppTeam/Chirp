@@ -138,33 +138,10 @@ internal class IdentityVault(context: Context) : Records {
         else writeSites(listOf(site) + loadSites().filterNot { it.key == site.key })
     }
 
-    private fun loadLaunch(): LaunchChoice? {
-        val data = read(diskKey("launch")) ?: return null
-        val row = Cbor.decode(data).array(7)
-        val revision = row[5]?.str()
-        val png = row[6]?.bytes()
-        val avatar = if (revision != null && png != null) runCatching { SavedAvatar(revision, png) }.getOrNull() else null
-        return LaunchChoice(
-            siteKey = row[0].bytes(48).hex(),
-            account = row[1].bytes(32).hex(),
-            device = row[2].bytes(32).hex(),
-            fingerprint = row[3].bytes(48).hex(),
-            enabled = row[4].bool(),
-            avatar = avatar,
-        )
-    }
-    private fun writeLaunch(choice: LaunchChoice?) {
-        write(diskKey("launch"), choice?.let {
-            Cbor.encode(listOf(
-                it.siteKey.unhex(48),
-                it.account.unhex(),
-                it.device.unhex(),
-                it.fingerprint.unhex(48),
-                it.enabled,
-                it.avatar?.revision,
-                it.avatar?.png,
-            ))
-        })
+    private fun loadLaunch() = read(diskKey("launch"))?.using { LaunchRecord.decode(it) }
+
+    private fun writeLaunch(choice: LaunchChoice, continuity: ByteArray?) {
+        LaunchRecord.encode(choice, continuity).using { write(diskKey("launch"), it) }
     }
 
     suspend fun lastLogin(pins: Pins, isValidPng: (ByteArray) -> Boolean): SavedLogin? {
@@ -174,22 +151,35 @@ internal class IdentityVault(context: Context) : Records {
             val all = loadSites()
             if (all.firstOrNull() != last) return@access null
             val index = loadIndex(last)
-            val launch = loadLaunch()
-            resolveSavedLogin(last, all, floor, index, launch, isValidPng)
+            val choice = loadLaunch()?.use { it.choice }
+            resolveSavedLogin(last, all, floor, index, choice, isValidPng)
         }
     }
 
-    suspend fun setLaunchEnabled(site: Site, ref: DeviceRef, enabled: Boolean): Boolean = access {
-        val choice = loadLaunch() ?: invalid("IDENTITY_CHANGED")
-        verify(choice.matches(site, ref), "IDENTITY_CHANGED")
-        if (choice.enabled != enabled) writeLaunch(choice.copy(enabled = enabled))
-        enabled
+    // Recheck the selection after the system prompt. Only return a marker for the unlocked device.
+    suspend fun savedLoginMarker(saved: SavedLogin, device: LocalDevice): ByteArray? = access {
+        verify(loadSites().firstOrNull() == saved.site && selected(saved.site) == device.account, "IDENTITY_CHANGED")
+        val record = loadLaunch() ?: invalid("IDENTITY_CHANGED")
+        record.use { it.markerFor(saved, device.ref) }
     }
 
-    suspend fun disableLaunch(site: Site) = access {
-        val choice = loadLaunch() ?: return@access
-        if (choice.siteKey != site.key) return@access
-        if (choice.enabled) writeLaunch(choice.copy(enabled = false))
+    suspend fun setAutoSignIn(site: Site, ref: DeviceRef, enabled: Boolean) = access {
+        val record = loadLaunch() ?: invalid("IDENTITY_CHANGED")
+        record.use {
+            verify(it.choice.matches(site, ref) && it.previous != null, "IDENTITY_CHANGED")
+            writeLaunch(it.choice.copy(enabled = enabled), it.previous)
+        }
+    }
+
+    // Signing out or ending a session clears continuity even if automatic sign-in was already off.
+    suspend fun clearLaunchSession(site: Site) = access {
+        val record = loadLaunch() ?: return@access
+        record.use {
+            val choice = it.choice
+            if (choice.siteKey == site.key && (choice.enabled || it.previous != null)) {
+                writeLaunch(choice.copy(enabled = false), null)
+            }
+        }
     }
 
     suspend fun updateSavedProfile(
@@ -206,10 +196,12 @@ internal class IdentityVault(context: Context) : Records {
         if (active.slot.name != name) {
             write(key, user.copy(active = active.copy(slot = active.slot.copy(name = name))).encode())
         }
-        val launch = loadLaunch()
-        if (launch != null && launch.matches(site, ref)) {
-            val updated = launch.withProfile(avatarRevision, avatarPng)
-            if (updated != launch) writeLaunch(updated)
+        loadLaunch()?.use { record ->
+            val launch = record.choice
+            if (launch.matches(site, ref)) {
+                val updated = launch.withProfile(avatarRevision, avatarPng)
+                if (updated != launch) writeLaunch(updated, record.previous)
+            }
         }
         loadIndex(site)
     }
@@ -298,6 +290,7 @@ internal class IdentityVault(context: Context) : Records {
     suspend fun recordLogin(
         site: Site,
         ref: DeviceRef,
+        continuity: ByteArray,
         profileName: String? = null,
         avatarRevision: String? = null,
         rememberAutoSignIn: Boolean? = null,
@@ -311,13 +304,13 @@ internal class IdentityVault(context: Context) : Records {
         if (profileName != null && activeBox.slot.name != profileName) {
             write(key, user.copy(active = activeBox.copy(slot = activeBox.slot.copy(name = profileName))).encode())
         }
-        val oldLaunch = loadLaunch()
+        val oldLaunch = loadLaunch()?.use { it.choice }
         val nextLaunch = if (oldLaunch != null && oldLaunch.matches(site, ref)) {
             oldLaunch.withProfile(avatarRevision, null).copy(enabled = rememberAutoSignIn ?: oldLaunch.enabled)
         } else {
             LaunchChoice(site.key, ref.account, ref.id, ref.fingerprint, enabled = rememberAutoSignIn ?: false, avatar = null)
         }
-        writeLaunch(nextLaunch)
+        writeLaunch(nextLaunch, continuity)
         val index = loadIndex(site)
         if (index.attempt?.savedIn(index.choices)?.sameIdentity(activeBox.slot) == true) {
             write(diskKey("attempt/${site.key}"), null)

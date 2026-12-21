@@ -12,6 +12,8 @@ import livekit.org.webrtc.audio.JavaAudioDeviceModule
 internal class RotationSignal(module: JavaAudioDeviceModule, private val vowels: Boolean) {
     @Volatile var frames = 0
         private set
+    @Volatile var minimumRms = Int.MAX_VALUE
+        private set
     private var phase = 0.0
     private var time = 0.0
 
@@ -68,12 +70,15 @@ internal class RotationSignal(module: JavaAudioDeviceModule, private val vowels:
         field.set(source, JavaAudioDeviceModule.AudioBufferCallback { buffer, format, channels, hz, bytes, stamp ->
             if (bytes > 0 && format == AudioFormat.ENCODING_PCM_16BIT && channels == 1 && hz in 8000..48000) {
                 val pitch = if (vowels) prepareVowel() else 0.0
+                var energy = 0L
                 repeat(bytes / 2) { i ->
                     val v = if (vowels) vowel(pitch, hz, bytes / 2 - i) else tone(hz)
+                    energy += v * v
                     buffer.put(i * 2, v.toByte())
                     buffer.put(i * 2 + 1, (v shr 8).toByte())
                     time += 1.0 / hz
                 }
+                minimumRms = minOf(minimumRms, kotlin.math.sqrt(energy.toDouble() / (bytes / 2)).toInt())
                 frames += bytes / 2
             }
             original.onBuffer(buffer, format, channels, hz, bytes, stamp)

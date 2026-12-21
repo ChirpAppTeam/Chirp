@@ -11,7 +11,7 @@ import kotlinx.serialization.json.put
 internal enum class CallStage {
     admissionAccepted, groupStarted, mediaConnectStarted, mediaConnected, keysInstalled, activated,
     decryptionRecovery, firstRemoteDecryption, microphoneRequested, microphoneChanged,
-    listeningChanged, memberVolumeChanged, audioRouteChanged, audioInterrupted, audioResumed, leaving, cleanedUp, failed
+    memberVolumeChanged, audioRouteChanged, audioInterrupted, audioResumed, leaving, cleanedUp, failed
 }
 internal enum class DiagnosticPhase { idle, connecting, securing, active, recovering, leaving }
 internal enum class DiagnosticRoute { unknown, speaker, earpiece, wired, bluetooth, streaming }

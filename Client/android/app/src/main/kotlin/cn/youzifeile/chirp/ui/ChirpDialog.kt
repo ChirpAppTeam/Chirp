@@ -2,6 +2,7 @@ package cn.youzifeile.chirp.ui
 
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.KeyboardActionHandler
 import androidx.compose.foundation.text.input.TextFieldState
@@ -45,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalView
@@ -53,8 +56,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
@@ -88,6 +91,8 @@ internal fun ChirpDialog(
     status: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
+    val tones = LocalChirpTones.current
+    val iconSwatch = if (destructive) tones.rose else tones.blue
     val compact = compactWindowHeight()
     BasicAlertDialog(
         onDismissRequest = onDismissRequest,
@@ -107,10 +112,11 @@ internal fun ChirpDialog(
             val symbol: @Composable (Modifier) -> Unit = { modifier ->
                 Surface(
                     modifier = modifier,
-                    shape = MaterialTheme.shapes.large,
-                    color = if (destructive) colors.errorContainer else colors.secondaryContainer,
-                    contentColor = if (destructive) colors.onErrorContainer else colors.onSecondaryContainer,
-                ) { Glyph(icon, Modifier.padding(if (inlineTitle) 9.dp else 11.dp).size(22.dp)) }
+                    shape = RoundedCornerShape(16.dp),
+                    color = iconSwatch.container,
+                    contentColor = iconSwatch.ink,
+                    border = BorderStroke(1.dp, iconSwatch.border.copy(alpha = .7f)),
+                ) { Glyph(icon, Modifier.padding(if (inlineTitle) 9.dp else 12.dp).size(22.dp)) }
             }
             // Always keep the decision title and its actions visible while reviewing
             // a long list of fingerprints. The editor stays mounted as the IME opens.
@@ -136,13 +142,18 @@ internal fun ChirpDialog(
                 }
             }
             val actions: @Composable () -> Unit = {
-                MuteCallButton()
                 dismissButton?.invoke()
                 confirmButton()
             }
-            Surface(Modifier.widthIn(max = if (side) 560.dp else 420.dp).fillMaxWidth(),
-                shape = MaterialTheme.shapes.extraLarge, color = colors.surfaceContainerHigh, contentColor = colors.onSurface) {
-                val inset = Modifier.padding(horizontal = if (condensed) 16.dp else 24.dp, vertical = if (condensed) 6.dp else 20.dp)
+            Surface(
+                Modifier.widthIn(max = if (side) 560.dp else 420.dp).fillMaxWidth(),
+                shape = MaterialTheme.shapes.extraLarge,
+                color = colors.surfaceContainerHigh,
+                contentColor = colors.onSurface,
+                border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .65f)),
+                shadowElevation = 6.dp,
+            ) {
+                val inset = Modifier.padding(horizontal = if (condensed) 16.dp else 24.dp, vertical = if (condensed) 6.dp else 22.dp)
                 if (side) {
                     Row(inset, horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         body(Modifier.weight(1f))
@@ -157,7 +168,7 @@ internal fun ChirpDialog(
                         body(Modifier.fillMaxWidth().weight(1f, fill = false))
                         FlowRow(
                             Modifier.fillMaxWidth().heightIn(max = actionHeight)
-                                .verticalScroll(rememberScrollState()).padding(top = if (condensed) 4.dp else 12.dp),
+                                .verticalScroll(rememberScrollState()).padding(top = if (condensed) 4.dp else 14.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) { actions() }
@@ -170,9 +181,10 @@ internal fun ChirpDialog(
 
 /** Keep the indicator in the dialog's inset so it never covers a digit or a control. */
 @Composable
-private fun Modifier.dialogScroll(): Modifier {
+internal fun Modifier.dialogScroll(
+    background: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+): Modifier {
     val scroll = rememberScrollState()
-    val background = MaterialTheme.colorScheme.surfaceContainerHigh
     val indicator = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .50f)
     return drawWithCache {
         val edge = minOf(10.dp.toPx(), size.height / 5)
@@ -212,6 +224,7 @@ internal fun ConfirmDestructiveAction(
             Button(
                 onClick = { close(); action() },
                 enabled = enabled,
+                shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
             ) { Text(stringResource(actionLabel)) }
         },

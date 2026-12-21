@@ -31,8 +31,10 @@ import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -134,11 +136,21 @@ internal fun Detail(text: String, modifier: Modifier = Modifier, error: Boolean 
 internal fun Banner(title: String, message: String, icon: Int = R.drawable.ic_notice, warning: Boolean = false,
                     action: (@Composable () -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
-    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large,
+    val tones = LocalChirpTones.current
+    val border = if (warning) tones.amber.border else tones.blue.border
+    val badgeBg = if (warning) tones.amber.ink.copy(alpha = .12f) else tones.blue.ink.copy(alpha = .12f)
+    val badgeInk = if (warning) tones.amber.ink else tones.blue.ink
+    Surface(
+        Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
         color = if (warning) colors.tertiaryContainer else colors.primaryContainer,
-        contentColor = if (warning) colors.onTertiaryContainer else colors.onPrimaryContainer) {
-        Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Glyph(icon)
+        contentColor = if (warning) colors.onTertiaryContainer else colors.onPrimaryContainer,
+        border = BorderStroke(1.dp, border.copy(alpha = .75f)),
+    ) {
+        Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+            Surface(shape = RoundedCornerShape(12.dp), color = badgeBg, contentColor = badgeInk) {
+                Glyph(icon, Modifier.padding(8.dp).size(20.dp))
+            }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 Text(message, style = MaterialTheme.typography.bodyMedium)
@@ -210,7 +222,9 @@ internal fun SensitiveSelection(content: @Composable () -> Unit) {
 @Composable
 internal fun CopyValue(label: String, value: String, grouped: Boolean = true, share: Boolean = false) {
     val context = LocalContext.current
-    val accent = MaterialTheme.colorScheme.primary
+    val view = LocalView.current
+    val colors = MaterialTheme.colorScheme
+    val accent = colors.primary
     val shareable = share && (entryIDPattern.matches(value) || digestPattern.matches(value))
     var copies by remember(value) { mutableIntStateOf(0) }
     LaunchedEffect(copies) {
@@ -219,20 +233,22 @@ internal fun CopyValue(label: String, value: String, grouped: Boolean = true, sh
             copies = 0
         }
     }
-    Column(Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = accent)
             IconButton({
                 try {
                     (context.applicationContext as ChirpApplication).copyReference(label, value)
+                    view.chirpHaptic(confirm = true)
                     copies++
                 } catch (_: SecurityException) {
                     Toast.makeText(context, R.string.copy_failed, Toast.LENGTH_SHORT).show()
                 }
             }) {
                 Glyph(if (copies == 0) R.drawable.ic_copy else R.drawable.ic_check,
-                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    label = stringResource(if (copies == 0) R.string.copy_value else R.string.copied_value, label), tint = accent)
+                    Modifier.size(20.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    label = stringResource(if (copies == 0) R.string.copy_value else R.string.copied_value, label),
+                    tint = if (copies == 0) accent else LocalChirpTones.current.mint.ink)
             }
             if (shareable) IconButton({
                 try {
@@ -242,11 +258,23 @@ internal fun CopyValue(label: String, value: String, grouped: Boolean = true, sh
                 } catch (_: SecurityException) {
                     Toast.makeText(context, R.string.share_failed, Toast.LENGTH_SHORT).show()
                 }
-            }) { Glyph(R.drawable.ic_share, label = stringResource(R.string.share_value, label), tint = accent) }
+            }) { Glyph(R.drawable.ic_share, Modifier.size(20.dp), label = stringResource(R.string.share_value, label), tint = accent) }
         }
-        SensitiveSelection {
-            Text(if (grouped) value.groupedID() else value, fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.bodyMedium)
+        Surface(
+            Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = colors.surfaceContainer.copy(alpha = .75f),
+            border = BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = .5f)),
+        ) {
+            SensitiveSelection {
+                Text(
+                    if (grouped) value.groupedID() else value,
+                    Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurface,
+                )
+            }
         }
     }
 }
@@ -268,13 +296,20 @@ internal val FormActionHeight = 54.dp
 
 @Composable
 internal fun WideButton(label: String, icon: Int, modifier: Modifier = Modifier,
-                        enabled: Boolean = true, danger: Boolean = false, click: () -> Unit) {
-    Button(click, modifier.fillMaxWidth().heightIn(min = FormActionHeight), enabled = enabled,
+                        enabled: Boolean = true, danger: Boolean = false,
+                        labelStyle: TextStyle = MaterialTheme.typography.labelLarge, click: () -> Unit) {
+    val view = LocalView.current
+    Button(
+        onClick = { view.chirpHaptic(); click() },
+        modifier = modifier.fillMaxWidth().heightIn(min = FormActionHeight),
+        enabled = enabled,
+        shape = RoundedCornerShape(16.dp),
         colors = if (danger) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error,
-            contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors()) {
-        Glyph(icon)
+            contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors(),
+    ) {
+        Glyph(icon, Modifier.size(20.dp))
         Spacer(Modifier.width(10.dp))
-        Text(label, textAlign = TextAlign.Center)
+        Text(label, style = labelStyle, textAlign = TextAlign.Center)
     }
 }
 
@@ -318,7 +353,7 @@ internal fun Decision(
     ChirpDialog(dismiss, { Text(title) },
         text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = description) },
         confirmButton = {
-            Button(confirm, enabled = enabled,
+            Button(confirm, enabled = enabled, shape = RoundedCornerShape(14.dp),
                 colors = if (danger) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error,
                     contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors()) { Text(action) }
         },
@@ -337,19 +372,15 @@ internal fun ConfirmationDeadline(remaining: Long, stale: Boolean = false) {
     }
     // Keep ticking seconds outside a live region. Announce the change to expired once.
     val urgent = remaining <= 30
-    Surface(shape = RoundedCornerShape(50), color = if (urgent) colors.tertiaryContainer else colors.surface,
-        contentColor = if (urgent) colors.onTertiaryContainer else colors.primary) {
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Glyph(R.drawable.ic_clock, Modifier.size(16.dp))
-            Text(stringResource(R.string.expires_in, clockDuration(remaining)),
-                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
-        }
-    }
+    StatusPill(
+        text = stringResource(R.string.expires_in, clockDuration(remaining)),
+        tone = if (urgent) ChirpTone.Amber else ChirpTone.Blue,
+        icon = R.drawable.ic_clock,
+    )
 }
 
 @Composable
-internal fun ReadOnlyDialog(title: String, dismiss: () -> Unit, icon: Int = R.drawable.ic_fingerprint,
+internal fun ReadOnlyDialog(title: String, dismiss: () -> Unit, icon: Int = R.drawable.ic_info,
                             body: @Composable ColumnScope.() -> Unit) {
     ChirpDialog(dismiss, { Text(title) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp), content = body)
@@ -383,7 +414,8 @@ internal fun MaintenanceNotice(window: Maintenance) {
     var expanded by remember(window.revision) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     Surface({ expanded = true }, Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
-        color = colors.tertiaryContainer, contentColor = colors.onTertiaryContainer) {
+        color = colors.tertiaryContainer, contentColor = colors.onTertiaryContainer,
+        border = BorderStroke(1.dp, LocalChirpTones.current.amber.border.copy(alpha = .75f))) {
         Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Glyph(R.drawable.ic_tune)
@@ -414,11 +446,15 @@ internal fun remainingTime(end: Long) = clockDuration(secondsUntil(end))
 
 @Composable
 internal fun SettingsToggle(title: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
+    val view = LocalView.current
     Row(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = change)
+            .toggleable(checked, enabled = enabled, role = Role.Switch) {
+                view.chirpHaptic()
+                change(it)
+            }
             .heightIn(min = 48.dp)
             .padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,

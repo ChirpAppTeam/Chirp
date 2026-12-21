@@ -172,7 +172,8 @@ def diagnostic(status):
 
 
 def instrument(adb, env, invite, cert, bootstrap, *, media=False, frames=False, peer_exit=False, rotation=False,
-               telecom=False, recording=False, recording_rotation=False, signal=None, trio=None, nonce=None, mixed=False):
+               telecom=False, recording=False, recording_rotation=False, signal=None, trio=None, nonce=None,
+               mixed=False, late_listener=False):
     nonce = nonce or secrets.token_hex(16)
     marker = "INSTRUMENTATION_STATUS: chirp=" + nonce + " "
     steps = ["bootstrap", "accounts", "profile", "solo", "unverified-pair", "unverified-trio", "rebuild"]
@@ -206,10 +207,13 @@ def instrument(adb, env, invite, cert, bootstrap, *, media=False, frames=False, 
         arguments = ["-e", "chirpRecording", "1"]
     if recording_rotation:
         steps = ["bootstrap", "accounts", "recording-live", "recording-pair", "capture-boundary",
-                 "capture-frames", "capture-output", "capture-switches", "recording-rotation"]
+                 "capture-frames", *(["capture-quality"] if signal else []),
+                 "capture-output", "capture-switches", "recording-rotation"]
         arguments = ["-e", "chirpRecordingRotation", "1"]
         if signal:
             arguments.extend(["-e", "chirpSignal", signal])
+            if late_listener:
+                arguments.extend(["-e", "chirpLateListener", "1"])
     if trio:
         steps = ["bootstrap", "trio"] if trio.startswith("A-") else ["trio"]
         arguments = ["-e", "chirpTrio", trio]
@@ -257,14 +261,21 @@ def instrument(adb, env, invite, cert, bootstrap, *, media=False, frames=False, 
                             "capture-frames": "between armUs fenceUs crossedUs missed pauseUs drainUs dispatchUs "
                                               "checkUs rebindUs resumeUs freshUs txMs rxMs decodedMs outputMs "
                                               "txGapMs rxGapMs",
+                            "capture-quality": "vowels signalMinRms baseInputDb preInputDb postInputDb baseLowWindows "
+                                               "cutLowWindows baseLowRun cutLowRun minDecodedMs edgeLost "
+                                               "edgeDiscarded edgeEvents prePlc postPlc cutLost cutDiscarded "
+                                               "cutEvents baseLost baseDiscarded baseEvents",
                             "capture-output": "baseP50 baseP95 baseMax cutP50 cutP95 cutMax baseZeros cutZeros "
                                               "baseMinDb cutMinDb steadyMinDb preMinDb postMinDb inputMinDb minMs "
                                               "baseMinRms cutMinRms priorMinRms afterMinRms steadyMinRms edgePlc "
                                               "baseUnderruns underruns basePlc plc",
-                            "capture-switches": "txViews rxViews txFirstPermit rxFirstPermit skewMs",
+                            "capture-switches": "txViews rxViews txFirstPermit rxFirstPermit skewMs arriveSkewMs "
+                                                "txQueueMs rxQueueMs txInstallUs rxInstallUs txViewUs rxViewUs",
                         }[step].split()
                         if not re.fullmatch(" ".join(key + r"=-?\d{1,10}" for key in fields), payload):
                             raise RuntimeError("Missing bounded capture observations")
+                        if step == "capture-quality" and not payload.startswith(f"vowels={int(signal == 'vowels')} "):
+                            raise RuntimeError("Unexpected synthetic signal")
                         print("OBS", step, payload, flush=True)
                     else:
                         print("PASS", step, flush=True)
@@ -366,9 +377,13 @@ def main():
                          help="Scheduled AudioRecord handoff with a listen-only peer. Same isolation as --recording.")
     capture.add_argument("--mixed-recording-rotation", action="store_true",
                          help="Use Test-RoomMedia.ps1 -Case Mixed with one dedicated AVD and its loopback Windows build")
+    parser.add_argument("--late-listener", action="store_true",
+                        help="Delay ordered rotation delivery to the listener by 40 ms during a synthetic signal test")
     parser.add_argument("--signal", nargs="?", const="harmonics", choices=["harmonics", "vowels"],
                         help="Replace emulator input with harmonics or synthetic vowels during --recording-rotation")
     args = parser.parse_args()
+    if args.late_listener and not args.signal:
+        parser.error("--late-listener requires --signal")
     if args.signal and not args.recording_rotation:
         parser.error("--signal requires --recording-rotation")
     if not re.fullmatch(r"emulator-[0-9]{4,5}", args.serial):
@@ -445,7 +460,7 @@ def main():
                 instrument(adb, env, invite, cert, bootstrap, media=args.livekit is not None,
                            frames=args.silent_frames, peer_exit=args.peer_exit, rotation=args.rotation,
                            telecom=args.telecom, recording=args.recording, recording_rotation=args.recording_rotation,
-                           signal=args.signal)
+                           signal=args.signal, late_listener=args.late_listener)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -38,7 +39,7 @@ internal fun LogScreen(event: LogEvent) {
 
 @Composable
 internal fun LogSettingsRow(open: () -> Unit) {
-    SettingRow(R.drawable.ic_notice, stringResource(R.string.log_management), stringResource(R.string.log_management_detail), open)
+    SettingRow(R.drawable.ic_info, stringResource(R.string.log_management), stringResource(R.string.log_management_detail), open, tone = ChirpTone.Neutral)
 }
 
 /** Only the current process can deliver the exact private snapshot that opened the picker. */
@@ -164,12 +165,12 @@ internal fun LogSettings(activity: ComponentActivity, logs: ClientLog = (activit
             SettingRow(R.drawable.ic_delete, stringResource(R.string.clear_logs), onClick = { confirm = true },
                 enabled = !actions.busy, destructive = true)
         }
-        if (actions.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (actions.busy) LinearProgressIndicator(Modifier.fillMaxWidth().clip(androidx.compose.foundation.shape.CircleShape))
         actions.notice?.let { message ->
             val feedback = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
             when (message) {
                 R.string.logs_cleared, R.string.logs_exported ->
-                    Note(R.drawable.ic_check, stringResource(message), feedback, color = MaterialTheme.colorScheme.primary)
+                    Note(R.drawable.ic_check, stringResource(message), feedback, color = LocalChirpTones.current.mint.ink)
                 R.string.logs_empty -> Notice(stringResource(message), feedback)
                 else -> Notice(stringResource(message), feedback, isError = true)
             }

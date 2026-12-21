@@ -256,9 +256,8 @@ def mixed_recording(peer, link, android):
                 if not result["saved"] or result["stage"] != "complete":
                     raise RuntimeError("Mixed verification not saved")
                 peer.wait("room", lambda v: v["security"]["level"] == "verified")
-            # Change one control at a time. Each deafened receiver must
-            # have an actively encrypting sender throughout the cut.
-            local, remote = (phase != 4, phase != 3), (phase != 6, phase != 5)
+            # Windows can pause playback. Android keeps listening while the call is active.
+            local, remote = (phase != 4, phase != 3), (phase != 6, True)
             base = peer.events["room"]["group"]
             peer.rpc("mute", group=base, entry=entry, enabled=not local[0])
             peer.rpc("listening", group=base, entry=entry, enabled=local[1])

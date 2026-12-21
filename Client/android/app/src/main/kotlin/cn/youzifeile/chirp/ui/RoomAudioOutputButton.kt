@@ -187,7 +187,6 @@ internal fun RowScope.RoomAudioOutputButton(
                         Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleLarge,
                     )
-                    MuteCallButton()
                     IconButton(onClick = dismiss) { Glyph(R.drawable.ic_close, label = stringResource(R.string.close)) }
                 }
                 if (call.routeChanging) {

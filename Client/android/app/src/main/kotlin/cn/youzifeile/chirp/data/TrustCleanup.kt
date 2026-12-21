@@ -1,7 +1,14 @@
 package cn.youzifeile.chirp.data
 
 internal data class SeenDevice(val account: String, val id: String, val fingerprint: String)
-internal data class TrustUsage(val version: Long, val used: Int, val devices: List<SeenDevice>)
+internal data class TrustUsage(
+    val version: Long, val used: Int, val devices: List<SeenDevice>, val reclaimable: Int = 0,
+) {
+    // Measure all eligible records together. Siblings may share an account root.
+    // This read-only estimate never becomes a pending deletion confirmation.
+    fun measured(snapshot: TrustSnapshot, owner: DeviceRef): TrustUsage = if (devices.isEmpty()) this
+        else copy(reclaimable = snapshot.preview(owner, this, devices).released)
+}
 internal class ForgetPreview(
     val version: Long, selected: List<SeenDevice>, val released: Int, val lostRoots: Set<String>,
 ) {

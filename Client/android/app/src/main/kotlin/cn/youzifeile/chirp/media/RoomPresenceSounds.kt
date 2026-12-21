@@ -13,12 +13,12 @@ import java.nio.ByteOrder
 import kotlinx.coroutines.*
 
 /** Shared, read-only PCM. No decoder or file access on a call or audio callback. */
-internal class RoomPresenceSounds(
-    private val context: Context,
-    private val playbackVolume: () -> Int = { DEFAULT_AUDIO_VOLUME },
-) : CuePlayer {
+internal class RoomPresenceSounds(private val context: Context) : CuePlayer {
     private val manager = context.getSystemService(AudioManager::class.java)
-    private val samples = mutableMapOf<String, ShortArray>()
+    private class Samples(val original: ShortArray) {
+        val speaker = speakerCueSamples(original)
+    }
+    private val samples = mutableMapOf<String, Samples>()
 
     fun chinese() = AppLanguage.displayContext(context).resources.getBoolean(R.bool.chinese_room_sounds)
 
@@ -27,10 +27,10 @@ internal class RoomPresenceSounds(
             ensureActive()
             val path = RoomClip(sound, cn).path
             if (path in samples) continue
-            samples[path] = try { decode(path) } catch (_: Exception) {
+            samples[path] = try { Samples(decode(path)) } catch (_: Exception) {
                 ensureActive()
                 LogEvent.presenceSound.record(LogOutcome.failed)
-                shortArrayOf()
+                Samples(shortArrayOf())
             }
         }
     }
@@ -92,32 +92,33 @@ internal class RoomPresenceSounds(
         return cueSamples(shorts, raw.getInteger(MediaFormat.KEY_SAMPLE_RATE), raw.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
     }
 
-    fun outputFailure(device: Int? = null): CueResult? = cueOutputFailure(
-        manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL),
-        manager.isStreamMute(AudioManager.STREAM_VOICE_CALL) || manager.ringerMode == AudioManager.RINGER_MODE_SILENT,
-        manager.communicationDevice?.let { device == null || it.id == device } == true,
-        playbackVolume(),
-    )
+    fun outputFailure(device: Int? = null): CueResult? {
+        val current = manager.communicationDevice ?: return CueResult.Unavailable
+        val stream = RoomOutput.forDevice(current.type).stream
+        return cueOutputFailure(manager.getStreamVolume(stream), manager.isStreamMute(stream),
+            device == null || current.id == device)
+    }
 
     override suspend fun play(clip: RoomClip, deadline: Long, started: suspend (Long) -> Unit): CueResult =
         withContext(Dispatchers.IO) {
-            val pcm = samples[clip.path]?.takeIf { it.isNotEmpty() } ?: return@withContext CueResult.Failed
-            outputFailure()?.let { return@withContext it }
-            val gain = cueVolumeGain(playbackVolume())
-            if (gain <= 0f) return@withContext CueResult.Muted
-            val device = manager.communicationDevice?.id ?: return@withContext CueResult.Unavailable
+            val target = manager.communicationDevice ?: return@withContext CueResult.Unavailable
+            val device = target.id
+            val route = RoomOutput.forDevice(target.type)
+            val recording = samples[clip.path] ?: return@withContext CueResult.Failed
+            val pcm = if (route == RoomOutput.Speaker) recording.speaker else recording.original
+            if (pcm.isEmpty()) return@withContext CueResult.Failed
+            outputFailure(device)?.let { return@withContext it }
             val mask = AudioFormat.CHANNEL_OUT_MONO
             val encoding = AudioFormat.ENCODING_PCM_16BIT
             val minimum = AudioTrack.getMinBufferSize(CUE_RATE, mask, encoding)
             if (minimum <= 0) return@withContext CueResult.Unavailable
-            val track = AudioTrack.Builder().setAudioAttributes(voiceAttributes())
+            val track = AudioTrack.Builder().setAudioAttributes(route.attributes())
                 .setAudioFormat(AudioFormat.Builder().setSampleRate(CUE_RATE).setChannelMask(mask).setEncoding(encoding).build())
                 .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(maxOf(minimum, 3840)).build()
             try {
                 if (track.state != AudioTrack.STATE_INITIALIZED) return@withContext CueResult.Unavailable
+                if (route == RoomOutput.Speaker && !track.setPreferredDevice(target)) return@withContext CueResult.Unavailable
                 ensureActive()
-                // Cues stay capped at 100% original level and never modify Android system volume.
-                track.setVolume(gain)
                 track.play()
                 val output = object : CueOutput {
                     override fun failure() = when {
@@ -125,10 +126,8 @@ internal class RoomPresenceSounds(
                         track.routedDevice?.let { it.id != device } == true -> CueResult.Unavailable
                         else -> outputFailure(device)
                     }
-                    override fun write(pcm: ShortArray, offset: Int, count: Int): Int {
-                        track.setVolume(cueVolumeGain(playbackVolume()))
-                        return track.write(pcm, offset, count, AudioTrack.WRITE_NON_BLOCKING)
-                    }
+                    override fun write(pcm: ShortArray, offset: Int, count: Int): Int =
+                        track.write(pcm, offset, count, AudioTrack.WRITE_NON_BLOCKING)
                     override val routed get() = track.routedDevice?.id == device
                     override val played get() = track.playbackHeadPosition
                 }

@@ -75,6 +75,5 @@ class LocalStorageTest {
         assertNotEquals("chirp", LocalStorage.SETTINGS)
         assertNotEquals("client-log", LocalStorage.LOG_PREFS)
         assertNotEquals("ClientLogs", LocalStorage.LOG_DIRECTORY)
-        assertNotEquals("language-initialization", LocalStorage.LANGUAGE)
     }
 }

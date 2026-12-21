@@ -89,11 +89,10 @@ android {
         minSdk = 35
         targetSdk = 37
         // Android upgrades use versionCode. Chirp displays and reports the build within each versionName.
-        versionCode = 35
-        versionName = "2026.12.20"
-        buildConfigField("int", "CLIENT_BUILD", "1")
+        versionCode = 46
+        versionName = "2026.12.22"
+        buildConfigField("int", "CLIENT_BUILD", "6")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild.cmake.arguments += "-DCHIRP_RNNOISE_DIR=${rnnoiseDirectory.get().asFile}"
     }
 
@@ -129,7 +128,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Local emulator tests also need x86_64.
+            ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        }
         release {
+            ndk { abiFilters += "arm64-v8a" }
             signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             isShrinkResources = true

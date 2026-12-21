@@ -27,9 +27,7 @@ internal val CallState.microphoneNotice: Int?
         !chatVisible && !live -> R.string.join_microphone
         switchingKeys -> R.string.mic_waiting_for_key
         !live -> R.string.mic_return_notice
-        listening -> null
-        micOn -> R.string.mic_still_on
-        else -> R.string.mic_starting_paused
+        else -> null
     }
 
 internal data class CallNotice(@get:StringRes val label: Int, val canMute: Boolean)
@@ -38,12 +36,11 @@ internal fun CallState.notification(): CallNotice {
     val label = when {
         phase == CallPhase.Idle -> R.string.call_notification
         phase == CallPhase.Leaving -> phaseLabel
-        held -> if (listening) R.string.held_call else R.string.held_paused
+        held -> R.string.held_call
         else -> microphoneNotice ?: when {
             !live -> phaseLabel
             micOn -> R.string.microphone_on
             micRequested -> R.string.mic_starting
-            !listening -> R.string.listening_paused
             else -> R.string.microphone_off
         }
     }

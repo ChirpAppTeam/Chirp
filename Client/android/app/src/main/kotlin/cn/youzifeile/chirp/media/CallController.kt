@@ -12,7 +12,6 @@ import androidx.core.telecom.CallEndpointCompat
 import cn.youzifeile.chirp.data.*
 import kotlin.math.roundToInt
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
@@ -31,7 +30,7 @@ internal data class CallState(
     val retrying: String? = null, val keys: KeySchedule? = null, val audience: RoomAudience? = null,
     val recoveringVoice: Boolean = false,
     val speaking: Set<String> = emptySet(), val micOn: Boolean = false, val micRequested: Boolean = false,
-    val micChanging: Boolean = false, val systemMuted: Boolean = false, val listening: Boolean = true, val held: Boolean = false,
+    val micChanging: Boolean = false, val systemMuted: Boolean = false, val held: Boolean = false,
     val microphoneRevision: Long = 0,
     val permission: CallMicrophone.Permission? = null,
     val resumingAudio: Boolean = false,
@@ -52,9 +51,6 @@ internal data class CallState(
     val canChangeOutput get() = entryID != null && phase != CallPhase.Leaving && !held && !routeChanging && !micChanging
     val canChangePreset get() = (phase == CallPhase.Idle || phase == CallPhase.Connected) &&
         !routeChanging && !micChanging && !resumingAudio
-    val canChooseListening get() = entryID != null && phase != CallPhase.Leaving
-    fun chooseListening(enabled: Boolean) =
-        if (canChooseListening && listening != enabled) copy(listening = enabled) else this
     fun canChangeOutput(changingPreset: Boolean) = canChangeOutput && !changingPreset
     // AudioManager and Telecom can deliver their route callbacks in either order.
     // A known external device rules out a built-in shortcut. It can never be
@@ -158,10 +154,10 @@ internal data class CallState(
         failure = failure ?: ClientFailure(CAPTURE_SILENCED))
     fun reportedAudio(capturing: Boolean, handingOff: Boolean = false): RoomAudioStatus? {
         if (phase != CallPhase.Connected) return null
-        return RoomAudioStatus.confirmed(listening && !held, off = held || systemMuted || !micRequested,
+        return RoomAudioStatus.confirmed(!held, off = held || systemMuted || !micRequested,
             on = micOn && !micChanging && !routeChanging, capturing = capturing, handingOff = handingOff)
     }
-    val delayedAudio get() = if (held || !listening || !live && !audioStartDelayed) emptySet() else
+    val delayedAudio get() = if (held || !live && !audioStartDelayed) emptySet() else
         reception?.delayed.orEmpty().filterTo(mutableSetOf()) { entry ->
             volumes[entry] != 0f && members.any { it.person.entry == entry && it.author.remote }
         }
@@ -232,14 +228,10 @@ internal class CallController(private val context: Context, settings: LocalSetti
         request?.let { fail(it, ClientFailure(code)) }
     }
     val cache = AttachmentCache(context.cacheDir)
-    private val sounds = RoomPresenceSounds(context) { audio.state.value.playbackVolume }
+    private val sounds = RoomPresenceSounds(context)
     private val prepared = lifetime.async { sounds.prepare() }
     private val membership = MutableStateFlow(true)
     val membershipSounds = membership.asStateFlow()
-    private val inputVolumeSaves = Channel<Int>(Channel.CONFLATED)
-    private val playbackVolumeSaves = Channel<Int>(Channel.CONFLATED)
-    private var inputVolumeEdited = false
-    private var playbackVolumeEdited = false
     private var cues: RoomCues? = null
     init {
         lifetime.launch {
@@ -248,49 +240,8 @@ internal class CallController(private val context: Context, settings: LocalSetti
                 cues?.membership(it)
             }
         }
-        lifetime.launch {
-            try {
-                val (input, playback) = settings.audioVolumes()
-                if (!inputVolumeEdited) audio.setInputVolume(input)
-                if (!playbackVolumeEdited) {
-                    audio.setPlaybackVolume(playback)
-                    if (playback == 0) cues?.silence(CueResult.Muted)
-                    updateMedia()
-                }
-            } catch (e: Exception) {
-                ensureActive()
-                audio.reportError("SETTINGS_FAILED")
-            }
-            launch {
-                for (value in inputVolumeSaves) {
-                    try { settings.saveInputVolume(value) }
-                    catch (e: Exception) { ensureActive(); audio.reportError("SETTINGS_FAILED") }
-                }
-            }
-            launch {
-                for (value in playbackVolumeSaves) {
-                    try { settings.savePlaybackVolume(value) }
-                    catch (e: Exception) { ensureActive(); audio.reportError("SETTINGS_FAILED") }
-                }
-            }
-        }
     }
 
-    fun setInputVolume(value: Int) {
-        val next = audioVolumePercent(value)
-        inputVolumeEdited = true
-        audio.setInputVolume(next)
-        inputVolumeSaves.trySend(next)
-    }
-
-    fun setPlaybackVolume(value: Int) {
-        val next = audioVolumePercent(value)
-        playbackVolumeEdited = true
-        audio.setPlaybackVolume(next)
-        if (next == 0) cues?.silence(CueResult.Muted)
-        updateMedia()
-        playbackVolumeSaves.trySend(next)
-    }
     private val diagnostics = CallDiagnostics()
     private var request: JoinRequest? = null
     private var presentationOwner: Gateway? = null
@@ -449,8 +400,8 @@ internal class CallController(private val context: Context, settings: LocalSetti
         // Admission is sticky. The active key can disappear temporarily during
         // a rebuild, and the first playback permit may arrive after admission.
         val admitted = call.admitted.isCompleted || g.active != null
-        val playback = EntryReadiness(entered, permitted, connected, current.held, current.listening,
-            entered || !current.listening || (connected && permitted && media?.readyToListen() == true))
+        val playback = EntryReadiness(entered, permitted, connected, current.held,
+            entered || (connected && permitted && media?.readyToListen() == true))
         val ready = playback.ready
         if (!playback.awaitingAudio) {
             call.audioNotice?.cancel()
@@ -458,7 +409,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
         } else if (call.audioNotice == null) {
             call.audioNotice = call.scope.launch {
                 delay(8_000)
-                if (request === call && !call.releasing && !current.chatVisible && current.listening &&
+                if (request === call && !call.releasing && !current.chatVisible &&
                     !current.held && g.permitted && media?.available == true) {
                     if (media?.readyToListen() == true) synchronize(call)
                     else mutable.update { it.copy(audioStartDelayed = true) }
@@ -480,7 +431,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
             if (lastRound != null) { diagnostics.keyRevision++; stage(CallStage.keysInstalled) }
         }
         if (admitted) call.microphone.observe(g.api, g.place, g.formalSession)
-        val listenRound = g.active?.takeIf { permitted && !g.awaitingSwitch && current.listening && !current.held }
+        val listenRound = g.active?.takeIf { permitted && !g.awaitingSwitch && !current.held }
         val now = SystemClock.elapsedRealtime()
         if (continuous && listenRound != null) {
             call.reception.carry(checkNotNull(g.continuousFrom), listenRound, now) { media?.matchesReceiver(it) == true }
@@ -520,10 +471,10 @@ internal class CallController(private val context: Context, settings: LocalSetti
         // EntryReadiness and the native voice gate still require a current grant.
         if (g.active != null && call.admitted.complete(Unit)) LogEvent.join.record()
         // A hold may cancel a pending warning and synchronously end its wait.
-        // Install the latest mic/listening choices before that can happen.
+        // Install the latest microphone and hold state before that can happen.
         updateMedia()
         cues?.update(current.security, if (ready) active.mapTo(mutableSetOf()) { it.entry } else null,
-            current.listening && !current.held)
+            !current.held)
     }
     private fun bound(call: JoinRequest): Boolean {
         val g = call.group
@@ -605,7 +556,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
                 micChanging = capture && !on, permission = mic.permission, microphoneRevision = mic.revision)
             val bridge = mic.established && call.group.active != null &&
                 (call.group.awaitingSwitch || call.group.waitingForPermit)
-            media?.update(capture, s.listening, s.held, s.systemMuted, s.volumes, audio.state.value.playbackVolume, bridge)
+            media?.update(capture, s.held, s.systemMuted, s.volumes, keepTrack = bridge, routeChanging = s.routeChanging)
             reportAudio(call)
             // Keep an existing service type across a short adjacent cutover.
             // No recorder or sender is enabled by that service type alone.
@@ -688,7 +639,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
     }
 
     private fun receiveSample(call: JoinRequest, sample: ReceptionSample, epoch: Long) {
-        if (request !== call || call.releasing || !current.listening || current.held ||
+        if (request !== call || call.releasing || current.held ||
             !call.group.permitted || call.group.awaitingSwitch) return
         val now = SystemClock.elapsedRealtime()
         val received = call.reception.record(sample, call.group.active, now) ?: return
@@ -859,19 +810,9 @@ internal class CallController(private val context: Context, settings: LocalSetti
         if (next === current) return
         mutable.value = next
         // Close the native transmit gate before releasing microphone foreground
-        // status. Playback still follows the user's separate listening choice.
+        // status. Playback continues unless the system also interrupts it.
         updateMedia()
         stage(CallStage.microphoneChanged, CAPTURE_SILENCED)
-    }
-    fun listen(value: Boolean) {
-        val call = request ?: return
-        if (call.releasing || group == null) return
-        // A hold silences the actual track, not the preference for manual resume.
-        val next = current.chooseListening(value)
-        if (next === current) return
-        mutable.value = next
-        synchronize(call)
-        stage(CallStage.listeningChanged)
     }
     fun interruptAudio(call: JoinRequest, cause: String? = null) {
         if (request !== call || call.releasing || current.held && !current.resumingAudio) return
@@ -904,7 +845,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
             if (request !== call || call.releasing || owner !== service) return@launch
             mutable.update { it.copy(held = !accepted, resumingAudio = false) }
             if (!accepted) return@launch showError("AUDIO_RESUME_DECLINED")
-            // Re-read the current roster, lease, round and user listening preference after the system await.
+            // Re-read the current roster, lease and round after the system await.
             synchronize(call)
             stage(CallStage.audioResumed)
         }
@@ -929,7 +870,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
     fun outputChanged(call: JoinRequest) {
         if (request !== call || call.releasing || current.routeChanging) return
         protect()
-        cues?.silence()
+        cues?.routeChanged()
     }
     fun routeFailed(entry: String) {
         if (current.entryID != entry || group == null) return
@@ -960,7 +901,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
         if (request !== call || call.releasing) return
         if (current.endpoint?.let { it.identifier != value.identifier || it.type != value.type } == true) {
             if (!current.routeChanging) protect()
-            cues?.silence()
+            cues?.routeChanged()
         }
         mutable.update { it.copy(endpoint = value) }
         applyInitialOutput()
@@ -969,7 +910,7 @@ internal class CallController(private val context: Context, settings: LocalSetti
     }
     fun setRouteChanging(entryID: String, changing: Boolean) {
         if (current.entryID == entryID && group != null) {
-            if (changing) cues?.silence()
+            if (changing) cues?.routeChanged()
             mutable.update { it.copy(routeChanging = changing) }
             updateMedia()
         }

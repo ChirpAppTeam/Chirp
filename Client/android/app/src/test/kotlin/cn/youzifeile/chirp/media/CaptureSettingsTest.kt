@@ -88,6 +88,23 @@ class CaptureSettingsTest {
         assertFalse(CaptureCursor().accepts(100, 140, 141, first))
     }
 
+    @Test fun listenerSkewAllowanceCannotSkipTheHardwareHeadOrConsumeAudio() {
+        for (rate in listOf(8000, 16000, 44100, 48000)) {
+            val cursor = CaptureCursor()
+            val frames = rate / 100
+            val position = frames * 2L
+            cursor.read(frames)
+            assertFalse(cursor.readyForRotation(position, 60_000_000, true))
+            cursor.read(frames)
+            assertFalse(cursor.readyForRotation(0, 60_000_000, true))
+            assertFalse(cursor.readyForRotation(position, -1, false))
+            assertTrue(cursor.readyForRotation(position, 0, false))
+            assertFalse(cursor.readyForRotation(position, 39_999_999, true))
+            assertTrue(cursor.readyForRotation(position, 40_000_000, true))
+            assertEquals(position, cursor.read(frames))
+        }
+    }
+
     @Test fun continuousCaptureRequiresDecisionDrainAndPostInstallReadOnTheSameCursor() {
         for (rate in listOf(8000, 16000, 44100, 48000)) {
             val cursor = CaptureCursor()
@@ -311,55 +328,11 @@ class CaptureSettingsTest {
         assertEquals(-45f, activationThreshold(Float.NaN))
     }
 
-    @Test fun inAppInputAndPlaybackVolumesClampAndKeepRoomAlertsAtOriginalMaximum() {
-        assertEquals(0, audioVolumePercent(-50))
-        assertEquals(0, audioVolumePercent(0))
-        assertEquals(100, audioVolumePercent(100))
-        assertEquals(200, audioVolumePercent(200))
-        assertEquals(200, audioVolumePercent(400))
-
-        assertEquals(0f, cueVolumeGain(0), 0f)
-        assertEquals(0.5f, cueVolumeGain(50), 0.001f)
-        assertEquals(1f, cueVolumeGain(100), 0f)
-        assertEquals(1f, cueVolumeGain(150), 0f)
-        assertEquals(1f, cueVolumeGain(200), 0f)
-
-        assertEquals(0f, callVolumeGain(0, 2f), 0f)
-        assertEquals(1.5f, callVolumeGain(100, 1.5f), 0.001f)
-        assertEquals(4f, callVolumeGain(200, 2f), 0.001f)
-        assertEquals(1.5f, callVolumeGain(150, Float.NaN), 0.001f)
-
-        val settings = CaptureSettings()
-        settings.updateInputGain(155)
-        assertEquals(155, settings.inputGain)
-        settings.update(AudioPreset.WebRTC, true, -40f)
-        assertEquals(155, settings.inputGain)
-        assertEquals(AudioPreset.WebRTC, settings.preset)
-    }
-
-    @Test fun captureScalingZeroesAtZeroPercentClampsBoostAndFeedsVoiceGate() {
+    @Test fun silentCaptureKeepsVoiceGateClosed() {
         val gate = VoiceGate()
-        frame(1000f)
-        assertTrue(scaleCaptureBuffer(buffer, 480, 0))
-        assertTrue((0 until 480).all { buffer.getFloat(it * 4) == 0f })
+        frame(0f)
         assertTrue(gate.process(buffer, 480, 48000, true, -45f))
         assertFalse(gate.open)
         assertEquals(-96f, gate.db, 0.01f)
-
-        frame(20000f)
-        assertTrue(scaleCaptureBuffer(buffer, 480, 200))
-        assertTrue((0 until 480).all { buffer.getFloat(it * 4) == 32767f })
-        frame(-20000f)
-        assertTrue(scaleCaptureBuffer(buffer, 480, 200))
-        assertTrue((0 until 480).all { buffer.getFloat(it * 4) == -32768f })
-
-        buffer.putFloat(0, Float.NaN)
-        assertFalse(scaleCaptureBuffer(buffer, 480, 150))
-
-        val original = shortArrayOf(-20000, -100, 0, 100, 20000)
-        assertArrayEquals(shortArrayOf(0, 0, 0, 0, 0), scalePcm16(original, 0))
-        assertArrayEquals(original, scalePcm16(original, 100))
-        assertArrayEquals(shortArrayOf(-32768, -200, 0, 200, 32767), scalePcm16(original, 200))
-        assertArrayEquals(shortArrayOf(-20000, -100, 0, 100, 20000), original)
     }
 }

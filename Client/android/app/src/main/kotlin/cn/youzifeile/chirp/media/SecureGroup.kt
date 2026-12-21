@@ -86,6 +86,8 @@ internal class GroupSession(
     // Synchronous Tx fence before event delivery and before any new permit.
     // No playback or network wait on the actor.
     var beforeDowngrade: (SecurityChange) -> Unit = {}
+    // Observer receives the ordered stream arrival time on entry to the actor.
+    var onSwitchDispatch: ((Long) -> Unit)? = null
     // Observation point while only the immutable old capture binding exists.
     var afterRotationInstall: () -> Unit = {}
     // Only the ordered reader can prepare this one-use continuation. Preparation
@@ -407,6 +409,7 @@ internal class GroupSession(
                 apply(GroupSnapshot.parse(event["state"].obj(), arrived))
             }
             "switch" -> {
+                onSwitchDispatch?.invoke(arrived)
                 val before = state ?: invalid()
                 verify(event.bin("session", 32).hex() == before.session)
                 val id = event.id("round")

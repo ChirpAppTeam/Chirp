@@ -322,6 +322,9 @@ internal sealed partial class AudioService : IDisposable
                     if (encoder != null || filled != 0) DiscardCapture();
                     return;
                 }
+                // NAudio can report an empty read with QPC 0 after draining WASAPI.
+                // Preserve the partial frame unless the callback carries a status flag.
+                if (buffer.IsEmpty && flags == AudioClientBufferFlags.None) return;
                 if (flags.HasFlag(AudioClientBufferFlags.TimestampError) || packetQpc <= 0)
                 {
                     ResetCaptureProcessors(testing);

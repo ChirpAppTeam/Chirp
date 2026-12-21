@@ -110,7 +110,8 @@ internal data class MainState(
     val choosingSite: Boolean = false,
     val autoSignIn: Boolean = false,
     val proposed: Site? = null, val site: Site? = null, val connected: Boolean = false,
-    val siteInput: String = "",
+    // A non-null draft keeps the manual entry dialog open, even when the field is empty.
+    val siteInput: String? = null,
     val accounts: List<AccountChoice> = emptyList(), val selected: String? = null, val setup: SetupState? = null,
     val accountsUnavailable: Boolean = false, val promoted: IdentitySlot? = null,
     val receipts: Map<ReceiptKey, Receipt> = emptyMap(),
@@ -158,13 +159,19 @@ internal data class MainState(
         return signed.verificationChoices(targets, call.members.map { it.author })
     }
 
+    fun withRoomReview(choice: VerificationChoice?): MainState {
+        val id = choice?.invitation?.id
+        return copy(roomReview = choice,
+            reviewedInvitations = if (id == null) reviewedInvitations else reviewedInvitations + id)
+    }
+
     // A cold ACTION_VIEW can arrive while the last site's index is still loading.
     // It may propose a site for review, never replace an ongoing interaction.
     fun incomingSite(raw: String, launching: Boolean): Site? {
         if (connected || signed != null || interrupted || checkingOnWake || setup != null ||
             comparison != null || failure != null || pendingApplication != null ||
             discardReview != null || receiptNotice != null || missingResubmit != null ||
-            proposed != null || siteInput.isNotBlank() || busy != null && !(launching && busy == Operation.Loading))
+            proposed != null || siteInput != null || busy != null && !(launching && busy == Operation.Loading))
             return null
         if (raw.length !in 1..4096) return null
         return try { Site.parse(raw) } catch (_: Exception) { null }
@@ -198,6 +205,12 @@ internal data class MainState(
         if (row.pending?.sameIdentity(slot) != true || slot == missing) return false
         val form = slot.application ?: return true
         return !form.correcting && receiptFor(slot)?.state != "rejected"
+    }
+
+    val savedSignInTarget get() = lastLogin?.takeIf { saved ->
+        failure?.code == "SAVED_LOGIN_DENIED" && siteReady && site == saved.site && signed == null &&
+            setup == null && attempt == null && pickup == null && choice?.pending == null &&
+            selected == saved.slot.account && !saved.slot.pending && canSignIn(saved.slot)
     }
 
     val reviewTarget get() = pendingApplication?.takeIf { pending ->

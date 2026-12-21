@@ -12,15 +12,20 @@ from unittest.mock import patch
 check = runpy.run_path(str(Path(__file__).with_name("check-android.py")))
 
 
+def elf_header(machine):
+    data = bytearray(64 + 2 * 56)
+    data[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<H", data, 18, machine)
+    struct.pack_into("<Q", data, 32, 64)
+    struct.pack_into("<HH", data, 54, 56, 2)
+    for offset in (64, 120):
+        struct.pack_into("<II6Q", data, offset, 1, 0, 0, 0, 0, 1, 1, 16384)
+    return data
+
+
 class AndroidCheckTest(unittest.TestCase):
     def test_each_load_segment_requires_16k_and_matching_machine(self):
-        data = bytearray(64 + 2 * 56)
-        data[:6] = b"\x7fELF\x02\x01"
-        struct.pack_into("<H", data, 18, 183)
-        struct.pack_into("<Q", data, 32, 64)
-        struct.pack_into("<HH", data, 54, 56, 2)
-        for offset in (64, 120):
-            struct.pack_into("<II6Q", data, offset, 1, 0, 0, 0, 0, 1, 1, 16384)
+        data = elf_header(183)
         check["check_elf"](data, 183, "arm64")
         with self.assertRaisesRegex(SystemExit, "ABI mismatch"):
             check["check_elf"](data, 62, "x86")
@@ -28,6 +33,21 @@ class AndroidCheckTest(unittest.TestCase):
             struct.pack_into("<II6Q", data, 120, 1, 0, 0, address, 0, 1, 1, alignment)
             with self.assertRaisesRegex(SystemExit, "PT_LOAD alignment"):
                 check["check_elf"](data, 183, "arm64")
+
+    def test_x86_64_is_required_in_full_debug_and_rejected_in_release(self):
+        for variant, other, abis in (
+            ("RELEASE_MACHINES", "DEBUG_MACHINES", {"arm64-v8a": 183}),
+            ("DEBUG_MACHINES", "RELEASE_MACHINES", {"arm64-v8a": 183, "x86_64": 62}),
+        ):
+            data = BytesIO()
+            with ZipFile(data, "w") as archive:
+                for abi, machine in abis.items():
+                    for lib in check["NATIVE_LIBS"]:
+                        archive.writestr(f"lib/{abi}/lib{lib}.so", elf_header(machine))
+            with self.subTest(variant=variant), ZipFile(data) as archive:
+                check["packaged_native"](archive, check[variant])
+                with self.assertRaisesRegex(SystemExit, "native library list or ABIs"):
+                    check["packaged_native"](archive, check[other])
 
     def test_apk_requires_each_original_sound_once_uncompressed(self):
         cues = check["room_sounds"]()
@@ -142,9 +162,13 @@ class AndroidCheckTest(unittest.TestCase):
                     "var name by rememberSaveable { mutableStateOf(\"\") }",
                     "passwords and staged IDs must stay out of saved state")
         self.reject("onboarding_safety", check["PKG"] / "ui/MainViewModel.kt",
-                    "api.login(device, LoginMode.OnlyIfIdle, ::requireClock)",
+                    "api.login(device, mode, ::requireClock)",
                     "api.login(device, LoginMode.Manual, ::requireClock)",
                     "conditional")
+        self.reject("onboarding_safety", check["PKG"] / "data/IdentitySetup.kt",
+                    "attempt(LoginMode.OnlyIfIdle)", "attempt(LoginMode.Manual)", "conditional")
+        self.reject("onboarding_safety", check["PKG"] / "data/IdentitySetup.kt",
+                    'e.code != "REUNLOCK_IDLE"', 'e.code != "DENIED"', "conditional")
 
     def test_mobile_privacy_rejects_saved_entry_id_logcat_and_system_volume_changes(self):
         self.reject("mobile_privacy", check["PKG"] / "ui/ChirpApp.kt",
@@ -152,7 +176,7 @@ class AndroidCheckTest(unittest.TestCase):
                     "var audioEntry by rememberSaveable { mutableStateOf<String?>(null) }",
                     "savedInstanceState")
         self.reject("mobile_privacy", check["PKG"] / "media/RoomPresenceSounds.kt",
-                    "track.setVolume(gain)",
+                    "track.play()",
                     "manager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 1, 0)",
                     "system volume")
         self.reject("mobile_privacy", check["PKG"] / "media/CallNotification.kt",

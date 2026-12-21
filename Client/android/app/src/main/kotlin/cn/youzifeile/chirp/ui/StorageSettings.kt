@@ -1,10 +1,12 @@
 package cn.youzifeile.chirp.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -61,11 +63,9 @@ internal fun StorageSettingsForm(
     val colors = MaterialTheme.colorScheme
     SettingsPage(stringResource(R.string.storage_cache), back) {
         SettingsCard {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Surface(shape = MaterialTheme.shapes.large, color = colors.primaryContainer) {
-                    Glyph(R.drawable.ic_attach, Modifier.padding(14.dp).size(24.dp))
-                }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                SettingIcon(R.drawable.ic_attach, tone = ChirpTone.Amber)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(stringResource(R.string.cache_size), style = MaterialTheme.typography.labelLarge,
                         color = colors.onSurfaceVariant)
                     Text(bytes?.let { fileSizeLabel(it) }
@@ -74,10 +74,13 @@ internal fun StorageSettingsForm(
                 }
             }
             budget?.let { (reserved, count) ->
-                HorizontalDivider()
+                HorizontalDivider(color = colors.outlineVariant.copy(alpha = .5f))
                 Text(stringResource(R.string.cache_reserved, fileSizeLabel(reserved),
                     fileSizeLabel(CACHE_LIMIT)), style = MaterialTheme.typography.titleSmall)
-                LinearProgressIndicator(progress = { reserved.toFloat() / CACHE_LIMIT }, modifier = Modifier.fillMaxWidth())
+                LinearProgressIndicator(
+                    progress = { reserved.toFloat() / CACHE_LIMIT },
+                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                )
                 Detail(stringResource(R.string.cache_quota_help, count, MAX_CHAT_ITEMS))
             }
             if (failed) ErrorNote("ATTACHMENT_CACHE_FAILED")

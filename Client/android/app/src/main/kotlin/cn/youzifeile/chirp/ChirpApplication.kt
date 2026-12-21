@@ -9,7 +9,6 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import cn.youzifeile.chirp.data.*
 import cn.youzifeile.chirp.media.CallController
-import cn.youzifeile.chirp.ui.AppLanguage
 import cn.youzifeile.chirp.ui.MainViewModel
 import kotlinx.coroutines.*
 
@@ -19,7 +18,6 @@ class ChirpApplication : Application() {
         logs = ClientLog.install(this)
         io.livekit.android.LiveKit.loggingLevel = io.livekit.android.util.LoggingLevel.OFF
         io.livekit.android.LiveKit.enableWebRTCLogging = false
-        AppLanguage.initialize(this)
     }
 
     internal lateinit var logs: ClientLog

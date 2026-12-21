@@ -4,6 +4,16 @@ package cn.youzifeile.chirp.ui
 
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -25,6 +35,8 @@ import androidx.compose.ui.unit.dp
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
 
+private enum class WelcomeStep { Saved, Connect, Accounts }
+
 @Composable
 internal fun Welcome(activity: ComponentActivity, state: MainState, model: MainViewModel, open: (Page) -> Unit) {
     LogScreen(LogEvent.login)
@@ -42,25 +54,33 @@ internal fun Welcome(activity: ComponentActivity, state: MainState, model: MainV
         }
     }
 
+    val step = when {
+        available && site != null -> WelcomeStep.Accounts
+        showSavedCard -> WelcomeStep.Saved
+        else -> WelcomeStep.Connect
+    }
+
     FormPane {
         Scaffold(topBar = {
             ScreenBar("", brand = true, containerColor = sky, actions = {
                 FilledTonalIconButton({ model.editSite(); open(Page.LocalSettings) }, enabled = state.idle,
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = .8f),
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = .84f),
                         contentColor = MaterialTheme.colorScheme.onSurface)) {
                     Glyph(R.drawable.ic_tune, label = stringResource(R.string.settings))
                 }
                 Spacer(Modifier.width(8.dp))
             })
         }) { padding ->
-            BoxWithConstraints(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
+            // The connection dialog handles its own keyboard. Keep the artwork behind it still.
+            val content = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)
+            BoxWithConstraints(if (step == WelcomeStep.Connect) content else content.imePadding()) {
                 val wide = maxWidth >= 840.dp && maxHeight >= 360.dp
                 val cover = when {
                     wide || maxHeight < 460.dp || !showTide -> 0.dp
-                    available -> minOf(128.dp, maxHeight * .16f)
+                    available -> minOf(120.dp, maxHeight * .15f)
                     showSavedCard -> minOf(240.dp, maxHeight * .30f)
-                    else -> minOf(220.dp, maxHeight * .26f)
+                    else -> minOf(380.dp, maxWidth * .9f, maxHeight * .46f)
                 }
                 val viewport = maxHeight
                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
@@ -74,16 +94,32 @@ internal fun Welcome(activity: ComponentActivity, state: MainState, model: MainV
                         .fillMaxHeight().verticalScroll(rememberScrollState()), content = {
                         if (cover > 0.dp) TideArtwork(TidePlacement.Welcome)
                         Column(Modifier.fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp))
+                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
                             .padding(horizontal = 24.dp, vertical = if (cover > 0.dp) 24.dp else 16.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             ClockNotice(state.clock, model::retryClock)
-                            when {
-                                available && site != null -> ConnectedAccountPicker(site, state, model, open) { slot ->
-                                    confirmLogin = slot
+                            AnimatedContent(
+                                targetState = step,
+                                transitionSpec = {
+                                    (fadeIn(tween(200, easing = FastOutSlowInEasing)) +
+                                        slideInVertically(tween(200, easing = FastOutSlowInEasing)) { it / 16 }) togetherWith
+                                        fadeOut(tween(140))
+                                },
+                                label = "Welcome step",
+                            ) { current ->
+                                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                                    when (current) {
+                                        WelcomeStep.Accounts -> if (site != null) {
+                                            ConnectedAccountPicker(site, state, model, open) { slot ->
+                                                confirmLogin = slot
+                                            }
+                                        }
+                                        WelcomeStep.Saved -> state.lastLogin?.let { saved ->
+                                            SavedLoginView(activity, saved, state, model)
+                                        }
+                                        WelcomeStep.Connect -> Connect(activity, state, model)
+                                    }
                                 }
-                                showSavedCard -> SavedLoginView(activity, checkNotNull(state.lastLogin), state, model)
-                                else -> Connect(activity, state, model)
                             }
                         }
                     }) { children, constraints ->
@@ -91,9 +127,9 @@ internal fun Welcome(activity: ComponentActivity, state: MainState, model: MainV
                         // the extra sky first, keeping all connection options in view.
                         val form = children.last().measure(constraints.copy(minHeight = 0))
                         val height = (viewport.roundToPx() - form.height)
-                            .coerceIn(minOf(cover, 128.dp).roundToPx(), cover.roundToPx())
+                            .coerceIn(minOf(cover, 120.dp).roundToPx(), cover.roundToPx())
                         val artwork = if (cover > 0.dp) children.first().measure(
-                            Constraints.fixed(form.width, height + 32.dp.roundToPx())) else null
+                            Constraints.fixed(form.width, height + 28.dp.roundToPx())) else null
                         layout(form.width, constraints.constrainHeight(height + form.height)) {
                             artwork?.placeRelative(0, 0)
                             form.placeRelative(0, height)
@@ -129,10 +165,17 @@ private fun SavedLoginView(activity: ComponentActivity, saved: SavedLogin, state
     Column(
         Modifier.fillMaxWidth().padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        SavedPortrait(saved.slot.account, saved.slot.displayName, saved.avatarPng, size = 84.dp)
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(
+            Modifier
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = .55f))
+                .padding(5.dp),
+        ) {
+            SavedPortrait(saved.slot.account, saved.slot.displayName, saved.avatarPng, size = 86.dp)
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
                 saved.slot.displayName,
                 style = MaterialTheme.typography.headlineSmall,
@@ -141,18 +184,13 @@ private fun SavedLoginView(activity: ComponentActivity, saved: SavedLogin, state
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                saved.site.authority,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
+            StatusPill(saved.site.authority, ChirpTone.Neutral, icon = R.drawable.ic_lock)
         }
         if (lan.denied) Notice(stringResource(R.string.lan_connection_denied), icon = R.drawable.ic_link)
         Spacer(Modifier.height(4.dp))
         WideButton(
             stringResource(R.string.continue_saved_login),
-            R.drawable.ic_fingerprint,
+            R.drawable.ic_lock,
             enabled = state.idle && state.clock.ready,
         ) {
             if (saved.site.needsLocalAccess && !activity.hasLocalAccess()) lan.ask()
@@ -175,9 +213,9 @@ private fun ConnectedAccountPicker(
     val firstAccount = !state.accountsUnavailable && state.accounts.isEmpty() && state.attempt == null && state.pickup == null
     ItemHeading(
         stringResource(if (firstAccount) R.string.add_account_title else R.string.choose_account_title),
-        if (firstAccount) stringResource(R.string.first_visit_help) else null,
+        null,
     )
-    SiteRow(site, model::disconnect, state.idle)
+    SiteRow(site)
     if (state.accountsUnavailable) {
         AccountReadNotice(state, model)
     } else if (firstAccount) {
@@ -187,25 +225,25 @@ private fun ConnectedAccountPicker(
         SectionHeading(stringResource(R.string.already_have_account))
         SettingsGroup {
             SettingRow(R.drawable.ic_qr, stringResource(R.string.pair_this), stringResource(R.string.pair_hint),
-                onClick = { open(Page.Pair) }, enabled = state.idle)
+                onClick = { open(Page.Pair) }, enabled = state.idle, tone = ChirpTone.Mint)
             SettingsDivider()
             SettingRow(R.drawable.ic_key, stringResource(R.string.recover), stringResource(R.string.recover_hint),
-                onClick = { open(Page.Recover) }, enabled = state.idle)
+                onClick = { open(Page.Recover) }, enabled = state.idle, tone = ChirpTone.Amber)
         }
     } else {
         SignIn(site, state, model, onRequestLogin)
         val canPair = state.pickup == null && state.attempt == null
         SettingsGroup(stringResource(R.string.account_actions)) {
             SettingRow(R.drawable.ic_person_add, stringResource(R.string.register_new_account), stringResource(R.string.register_hint),
-                onClick = { open(Page.Register) }, enabled = state.idle)
+                onClick = { open(Page.Register) }, enabled = state.idle, tone = ChirpTone.Blue)
             if (canPair) {
                 SettingsDivider()
                 SettingRow(R.drawable.ic_qr, stringResource(R.string.pair_this), stringResource(R.string.pair_hint),
-                    onClick = { open(Page.Pair) }, enabled = state.idle)
+                    onClick = { open(Page.Pair) }, enabled = state.idle, tone = ChirpTone.Mint)
             }
             SettingsDivider()
             SettingRow(R.drawable.ic_key, stringResource(R.string.recover), stringResource(R.string.recover_hint),
-                onClick = { open(Page.Recover) }, enabled = state.idle)
+                onClick = { open(Page.Recover) }, enabled = state.idle, tone = ChirpTone.Amber)
         }
     }
     TextButton(model::disconnect, Modifier.fillMaxWidth(), enabled = state.idle) {
@@ -214,16 +252,36 @@ private fun ConnectedAccountPicker(
 }
 
 @Composable
-private fun SiteRow(site: Site, disconnect: () -> Unit, enabled: Boolean) {
+private fun SiteRow(site: Site) {
     var details by remember { mutableStateOf(false) }
-    SettingsGroup {
-        SettingRow(R.drawable.ic_lock, site.authority, stringResource(R.string.verified_site), onClick = { details = true })
+    val mint = LocalChirpTones.current.mint
+    Surface(
+        onClick = { details = true },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = mint.container.copy(alpha = .55f),
+        border = BorderStroke(1.dp, mint.border.copy(alpha = .75f)),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Surface(shape = CircleShape, color = mint.ink.copy(alpha = .14f), contentColor = mint.ink) {
+                Glyph(R.drawable.ic_shield, Modifier.padding(6.dp).size(16.dp))
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(site.authority, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(stringResource(R.string.verified_site), style = MaterialTheme.typography.labelSmall, color = mint.ink)
+            }
+            Glyph(R.drawable.ic_info, Modifier.size(18.dp), label = stringResource(R.string.server_details), tint = mint.ink)
+        }
     }
     if (details) ChirpDialog({ details = false }, { Text(stringResource(R.string.server_details)) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { SiteDetails(site) }
     }, confirmButton = { TextButton({ details = false }) { Text(stringResource(R.string.close)) } },
-        dismissButton = { TextButton({ details = false; disconnect() }, enabled = enabled) { Text(stringResource(R.string.other_site)) } },
-        icon = R.drawable.ic_lock)
+        icon = R.drawable.ic_shield)
 }
 
 @Composable
@@ -238,7 +296,7 @@ internal fun AccountReadNotice(state: MainState, model: MainViewModel) {
 private fun SignIn(site: Site, state: MainState, model: MainViewModel, onRequestLogin: (IdentitySlot) -> Unit) {
     if (state.accountsUnavailable) return AccountReadNotice(state, model)
     if (state.interrupted) {
-        Banner(stringResource(R.string.resume_title), stringResource(R.string.resume_help), R.drawable.ic_fingerprint) {
+        Banner(stringResource(R.string.resume_title), stringResource(R.string.resume_help), R.drawable.ic_lock) {
             Button(model::resumeLogin, enabled = state.clock.ready && state.idle) { Text(stringResource(R.string.resume_unlock)) }
         }
     }
@@ -287,23 +345,16 @@ private fun ActiveIdentityCard(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             SavedPortrait(slot.account, slot.displayName, state.savedAvatarFor(slot), size = 48.dp)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(slot.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Detail(stringResource(R.string.saved_identity))
-            }
-            if (isLastLogin) {
-                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
-                    Text(
-                        stringResource(R.string.last_sign_in_badge),
-                        Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
+                if (isLastLogin) {
+                    StatusPill(stringResource(R.string.last_sign_in_badge), ChirpTone.Mint)
                 }
             }
             IconButton({ details = true }) {
-                Glyph(R.drawable.ic_fingerprint, label = stringResource(R.string.identity_details))
+                Glyph(R.drawable.ic_info, Modifier.size(20.dp), label = stringResource(R.string.identity_details),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         if (state.promoted?.sameIdentity(slot) == true) {
@@ -311,16 +362,17 @@ private fun ActiveIdentityCard(
         }
         val label = stringResource(if (hasPending) R.string.use_active else R.string.unlock_sign_in)
         if (!hasPending) {
-            WideButton(label, R.drawable.ic_fingerprint, enabled = state.clock.ready && state.idle) { onRequestLogin(slot) }
+            WideButton(label, R.drawable.ic_lock, enabled = state.clock.ready && state.idle) { onRequestLogin(slot) }
         } else {
-            OutlinedButton({ onRequestLogin(slot) }, Modifier.fillMaxWidth(), enabled = state.clock.ready && state.idle) {
-                Glyph(R.drawable.ic_fingerprint, Modifier.size(18.dp))
+            OutlinedButton({ onRequestLogin(slot) }, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                shape = RoundedCornerShape(14.dp), enabled = state.clock.ready && state.idle) {
+                Glyph(R.drawable.ic_lock, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(label)
             }
         }
     }
-    if (details) ReadOnlyDialog(stringResource(R.string.identity_details), { details = false }, R.drawable.ic_fingerprint) {
+    if (details) ReadOnlyDialog(stringResource(R.string.identity_details), { details = false }, R.drawable.ic_info) {
         Text(slot.displayName, style = MaterialTheme.typography.titleMedium)
         CopyValue(stringResource(R.string.account_id), slot.account)
         CopyValue(stringResource(R.string.device_id), slot.device)
@@ -329,7 +381,7 @@ private fun ActiveIdentityCard(
 }
 
 @Composable
-private fun LoginConfirmDialog(
+internal fun LoginConfirmDialog(
     site: Site,
     slot: IdentitySlot,
     state: MainState,
@@ -341,6 +393,7 @@ private fun LoginConfirmDialog(
     var autoSignIn by remember(site.key, slot, state.lastLogin) {
         mutableStateOf(LaunchLoginGate.defaultFor(site, slot, state.lastLogin))
     }
+    var showTechDetails by remember(slot) { mutableStateOf(false) }
     val actionLabel = stringResource(when {
         registering -> R.string.activate
         else -> R.string.sign_in
@@ -354,15 +407,16 @@ private fun LoginConfirmDialog(
             model.login(slot, autoSignIn)
         },
         enabled = state.idle && state.clock.ready,
-        icon = R.drawable.ic_fingerprint,
+        icon = R.drawable.ic_lock,
     ) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SavedPortrait(slot.account, slot.displayName, state.savedAvatarFor(slot), size = 64.dp)
             Text(slot.displayName, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Detail(site.authority)
+            StatusPill(site.authority, ChirpTone.Neutral, icon = R.drawable.ic_lock)
         }
+        if (state.savedSignInTarget != null) Text(errorMessage(checkNotNull(state.failure)))
         if (form != null && state.receiptFor(slot)?.state != "approved") {
             Text(stringResource(if (form.registering) R.string.check_activation_effect else R.string.check_recovery_effect))
         }
@@ -371,9 +425,24 @@ private fun LoginConfirmDialog(
         SettingsToggle(stringResource(R.string.auto_sign_in_next_time), autoSignIn, enabled = state.idle) {
             autoSignIn = it
         }
-        Detail(stringResource(R.string.auto_sign_in_hint))
-        if (form != null) CopyValue(stringResource(R.string.request_id), form.id)
-        CopyValue(stringResource(R.string.device_fingerprint), slot.fingerprint)
+        TextButton(
+            onClick = { showTechDetails = !showTechDetails },
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+            Glyph(R.drawable.ic_info, Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.identity_details))
+        }
+        AnimatedVisibility(
+            visible = showTechDetails,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (form != null) CopyValue(stringResource(R.string.request_id), form.id)
+                CopyValue(stringResource(R.string.device_fingerprint), slot.fingerprint)
+            }
+        }
     }
 }
 
@@ -405,23 +474,30 @@ internal fun PendingIdentity(
         receipt?.state == "rejected" -> stringResource(R.string.request_rejected)
         else -> stringResource(R.string.request_unconfirmed)
     }
+    val statusTone = when {
+        receipt?.state == "approved" -> ChirpTone.Mint
+        receipt?.state == "rejected" || correcting || missing -> ChirpTone.Rose
+        else -> ChirpTone.Amber
+    }
     SettingsCard {
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            SavedPortrait(slot.account, slot.displayName, null, size = 44.dp)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            SavedPortrait(slot.account, slot.displayName, null, size = 46.dp)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(slot.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("$kindLabel · $statusText", style = MaterialTheme.typography.bodySmall,
-                    color = if (receipt?.state == "rejected" || correcting) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite })
+                StatusPill(
+                    text = if (request == null) statusText else "$kindLabel · $statusText",
+                    tone = statusTone,
+                    modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite },
+                )
             }
             IconButton({ details = true }) {
-                Glyph(R.drawable.ic_fingerprint, label = stringResource(R.string.identity_details))
+                Glyph(R.drawable.ic_info, Modifier.size(20.dp), label = stringResource(R.string.identity_details),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         if (receipt?.state == "pending") Detail(stringResource(R.string.pending_instructions))
@@ -429,7 +505,7 @@ internal fun PendingIdentity(
         if (request != null && !correcting && receipt == null && !missing) Detail(stringResource(R.string.check_before_retry))
         when {
             request == null -> {
-                WideButton(stringResource(R.string.pair_login), R.drawable.ic_fingerprint, enabled = state.idle && state.clock.ready) {
+                WideButton(stringResource(R.string.pair_login), R.drawable.ic_lock, enabled = state.idle && state.clock.ready) {
                     onRequestLogin(slot)
                 }
                 TextButton({ model.prepareDiscard(slot) }, enabled = state.idle) {
@@ -452,14 +528,15 @@ internal fun PendingIdentity(
             receipt?.state == "approved" -> {
                 WideButton(
                     stringResource(if (request.registering) R.string.activate else R.string.unlock_sign_in),
-                    R.drawable.ic_fingerprint,
+                    R.drawable.ic_lock,
                     enabled = state.idle && state.clock.ready,
                 ) { onRequestLogin(slot) }
             }
             receipt?.state == "rejected" -> {
                 Button(
                     { model.prepareDiscard(slot) },
-                    Modifier.fillMaxWidth(),
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(14.dp),
                     enabled = state.idle,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
@@ -482,7 +559,7 @@ internal fun PendingIdentity(
             }
             else -> {
                 // Highlight checking progress as the primary step before approval.
-                WideButton(stringResource(R.string.check_status), R.drawable.ic_search, enabled = state.idle) {
+                WideButton(stringResource(R.string.check_status), R.drawable.ic_refresh, enabled = state.idle) {
                     model.checkRequest(slot)
                 }
                 TextButton({ model.prepareDiscard(slot) }, enabled = state.idle) {
@@ -491,7 +568,7 @@ internal fun PendingIdentity(
             }
         }
     }
-    if (details) ReadOnlyDialog(kindLabel, { details = false }, R.drawable.ic_fingerprint) {
+    if (details) ReadOnlyDialog(kindLabel, { details = false }, R.drawable.ic_info) {
         Text(slot.displayName, style = MaterialTheme.typography.titleMedium)
         CopyValue(stringResource(R.string.account_id), slot.account)
         if (request != null) CopyValue(stringResource(R.string.request_id), request.id, share = receipt != null)
@@ -501,7 +578,7 @@ internal fun PendingIdentity(
         Decision(stringResource(R.string.submit_correction), stringResource(R.string.submit), { correction = null }, {
             correction = null
             model.correctName(slot, name)
-        }, enabled = state.idle && correcting, icon = R.drawable.ic_fingerprint) {
+        }, enabled = state.idle && correcting, icon = R.drawable.ic_info) {
             Text(name, style = MaterialTheme.typography.titleLarge)
             Text(stringResource(R.string.correct_registration_help))
             request?.let { CopyValue(stringResource(R.string.request_id), it.id) }
@@ -520,39 +597,56 @@ private fun ReceiptNoticeDialog(
     val receipt = notice.receipt
     val registering = receipt.kind == "register"
     val approved = receipt.state == "approved"
+    val rejected = receipt.state == "rejected"
     val offerLogin = approved && notice.slot != null && state.clock.ready
+    var showIds by remember(receipt) { mutableStateOf(!approved) }
     val title = stringResource(when {
         registering && approved -> R.string.registration_approved_title
-        registering && receipt.state == "rejected" -> R.string.registration_rejected_title
+        registering && rejected -> R.string.registration_rejected_title
         registering && notice.checked -> R.string.registration_pending_title
         registering -> R.string.registration_submitted_title
         approved -> R.string.request_approved
-        receipt.state == "rejected" -> R.string.request_rejected
+        rejected -> R.string.request_rejected
         else -> R.string.application_receipt_title
     })
     val detail = stringResource(when {
         registering && approved -> R.string.registration_approved_detail
-        registering && receipt.state == "rejected" -> R.string.registration_rejected_detail
+        registering && rejected -> R.string.registration_rejected_detail
         registering && notice.checked -> R.string.registration_pending_detail
         registering -> R.string.registration_submitted_detail
         approved -> R.string.recovery_approved_detail
-        receipt.state == "rejected" -> R.string.recovery_rejected_detail
+        rejected -> R.string.recovery_rejected_detail
         else -> R.string.pending_instructions
     })
     ChirpDialog(
         onDismissRequest = onDismiss,
         icon = if (approved) R.drawable.ic_check else R.drawable.ic_notice,
+        destructive = rejected,
         title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(detail)
-                CopyValue(stringResource(R.string.request_id), receipt.id, share = true)
-                CopyValue(stringResource(R.string.device_fingerprint), receipt.fingerprint, share = true)
+                if (approved) {
+                    TextButton(
+                        onClick = { showIds = !showIds },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        Glyph(R.drawable.ic_info, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.identity_details))
+                    }
+                }
+                AnimatedVisibility(visible = showIds, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        CopyValue(stringResource(R.string.request_id), receipt.id, share = true)
+                        CopyValue(stringResource(R.string.device_fingerprint), receipt.fingerprint, share = true)
+                    }
+                }
             }
         },
         confirmButton = {
             if (offerLogin) {
-                Button({ onSignIn(checkNotNull(notice.slot)) }, enabled = state.idle) {
+                Button({ onSignIn(checkNotNull(notice.slot)) }, enabled = state.idle, shape = RoundedCornerShape(14.dp)) {
                     Text(stringResource(if (registering) R.string.activate else R.string.sign_in))
                 }
             } else {

@@ -1,6 +1,9 @@
 package cn.youzifeile.chirp.media
 
 import kotlinx.coroutines.*
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 internal const val CUE_RATE = 48_000
 
@@ -8,9 +11,8 @@ internal fun cueOutputFailure(
     volume: Int,
     muted: Boolean,
     connected: Boolean,
-    appVolume: Int = DEFAULT_AUDIO_VOLUME,
 ): CueResult? = when {
-    muted || volume <= 0 || audioVolumePercent(appVolume) <= 0 -> CueResult.Muted
+    muted || volume <= 0 -> CueResult.Muted
     !connected -> CueResult.Unavailable
     else -> null
 }
@@ -34,6 +36,20 @@ internal fun cueSamples(source: ShortArray, rate: Int, channels: Int): ShortArra
     return pcm.copyOfRange(pcm.indexOfFirst { it != 0.toShort() }, pcm.size)
 }
 
+/** Prepare once, before playback. Keep headroom for resampling and cap the boost at 6 dB. */
+internal fun speakerCueSamples(pcm: ShortArray): ShortArray {
+    var peak = 0
+    var energy = 0.0
+    for (sample in pcm) {
+        peak = maxOf(peak, abs(sample.toInt()))
+        energy += sample.toDouble() * sample
+    }
+    if (peak == 0) return pcm
+    val gain = minOf(2.0, 29_000.0 / peak, 4_800.0 / sqrt(energy / pcm.size))
+    if (gain <= 1.0) return pcm
+    return ShortArray(pcm.size) { (pcm[it] * gain).roundToInt().toShort() }
+}
+
 internal interface CueOutput {
     fun failure(): CueResult?
     fun write(pcm: ShortArray, offset: Int, count: Int): Int
@@ -41,7 +57,7 @@ internal interface CueOutput {
     val played: Int
 }
 
-/** Feed the private voice-communication output off the realtime path. A running
+/** Feed the selected room output off the realtime path. A running
  * track may accept zero or only part of a chunk, or still be acquiring its route. */
 internal suspend fun streamCue(
     pcm: ShortArray, output: CueOutput, now: () -> Long, deadline: Long, started: suspend (Long) -> Unit,

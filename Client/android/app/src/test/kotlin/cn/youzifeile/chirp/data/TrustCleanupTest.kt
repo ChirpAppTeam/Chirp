@@ -58,6 +58,18 @@ class TrustCleanupTest {
         }
     }
 
+    @Test fun spaceSummaryMeasuresAllEligibleRowsOnceAndKeepsProtectedSiblings() {
+        val snapshot = book.snapshot()
+        val allRows = book.usage().measured(snapshot, alice)
+        assertEquals(snapshot.used - TrustBook().encode(alice).size, allRows.reclaimable)
+        val busy = book.usage(busy = setOf(sibling.id)).measured(snapshot, alice)
+        assertEquals(snapshot.used - TrustBook().pin(listOf(sibling)).encode(alice).size, busy.reclaimable)
+        val none = book.usage(busy = all.map { it.id }.toSet()).measured(snapshot, alice)
+        assertEquals(snapshot.used, none.used)
+        assertEquals(0, none.reclaimable)
+        rejects("TRUST_CHANGED") { allRows.measured(snapshot.copy(version = version + 1), alice) }
+    }
+
     @Test fun exactReleaseIncludesOnlyTheRootsActuallyForgotten() {
         val usage = book.usage()
         val single = usage.devices.take(1)

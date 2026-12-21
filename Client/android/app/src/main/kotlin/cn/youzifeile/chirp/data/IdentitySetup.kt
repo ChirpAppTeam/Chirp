@@ -119,6 +119,18 @@ internal sealed interface LoginMode {
     data object OnlyIfIdle : LoginMode
 }
 
+// The user has just unlocked this device. Only an expired marker from /login permits
+// another challenge, and the second attempt must still find the account unclaimed.
+internal suspend fun resumeAfterUnlock(previous: ByteArray?, attempt: suspend (LoginMode) -> Login): Login {
+    if (previous != null) {
+        try { return attempt(LoginMode.Resume(previous)) }
+        catch (e: ChirpException) { if (e.code != "REUNLOCK_IDLE") throw e }
+    }
+    return attempt(LoginMode.OnlyIfIdle)
+}
+
+internal class ConditionalLoginDenied : ChirpException("DENIED", 403)
+
 internal data class CurrentIdentity(val name: String, val admin: Boolean)
 
 /** Initial login and wake probes must validate exactly the same device and profile fields. */
@@ -140,6 +152,7 @@ private suspend fun Gateway.submitLogin(mode: LoginMode, mac: ByteArray): ByteAr
     val reply = try { post("/login", payload) }
     catch (e: ChirpException) {
         if (mode is LoginMode.Resume && e.status == 409 && e.code == "LOGIN_EXPIRED") invalid("REUNLOCK_IDLE")
+        if (mode != LoginMode.Manual && e.status == 403 && e.code == "DENIED") throw ConditionalLoginDenied()
         throw e
     }
     return reply.obj().bin("continuity")

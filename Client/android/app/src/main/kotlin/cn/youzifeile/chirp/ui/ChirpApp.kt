@@ -4,16 +4,33 @@ package cn.youzifeile.chirp.ui
 
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -31,31 +48,38 @@ private enum class Home(val label: Int, val outline: Int, val filled: Int) {
 
 internal enum class Page { Home, Register, Recover, Pair, LocalSettings, Profile, Audio, Logs, Storage, Licenses, Devices, Call, Chat }
 
-// Secondary surfaces only ever turn the microphone off, even after the entry or mute state changes.
-internal val LocalMuteCall = compositionLocalOf<(() -> Unit)?> { null }
+private fun pageDepth(page: Page): Int = when (page) {
+    Page.Home -> 0
+    Page.Call -> 1
+    Page.Chat -> 2
+    Page.Logs, Page.Storage, Page.Licenses -> 2
+    else -> 1
+}
 
-@Composable
-internal fun MuteCallButton() {
-    val mute = LocalMuteCall.current ?: return
-    val colors = MaterialTheme.colorScheme
-    FilledTonalIconButton(mute, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-        colors = IconButtonDefaults.filledTonalIconButtonColors(
-            containerColor = colors.errorContainer, contentColor = colors.onErrorContainer)) {
-        Glyph(R.drawable.ic_mic_off, label = stringResource(R.string.mute))
+private fun pageTransition(initial: Page, target: Page): ContentTransform {
+    val duration = 220
+    if (initial == Page.Home && target == Page.Call) {
+        return (slideInVertically(tween(duration, easing = FastOutSlowInEasing)) { it / 6 } +
+            fadeIn(tween(duration))) togetherWith fadeOut(tween(150))
+    }
+    if (initial == Page.Call && target == Page.Home) {
+        return fadeIn(tween(duration)) togetherWith
+            (slideOutVertically(tween(duration, easing = FastOutSlowInEasing)) { it / 6 } + fadeOut(tween(160)))
+    }
+    val forward = pageDepth(target) >= pageDepth(initial)
+    return if (forward) {
+        (slideInHorizontally(tween(duration, easing = FastOutSlowInEasing)) { it / 7 } +
+            fadeIn(tween(duration))) togetherWith
+            (slideOutHorizontally(tween(duration, easing = FastOutSlowInEasing)) { -it / 10 } + fadeOut(tween(150)))
+    } else {
+        (slideInHorizontally(tween(duration, easing = FastOutSlowInEasing)) { -it / 10 } +
+            fadeIn(tween(duration))) togetherWith
+            (slideOutHorizontally(tween(duration, easing = FastOutSlowInEasing)) { it / 7 } + fadeOut(tween(150)))
     }
 }
 
 @Composable
 internal fun ChirpApp(activity: ComponentActivity, state: MainState, call: CallState, model: MainViewModel) {
-    val entry = call.entryID
-    val mute: (() -> Unit)? = remember(model, entry, call.wantsMic) {
-        if (entry != null && call.wantsMic) ({ model.calls.mute(entry) }) else null
-    }
-    CompositionLocalProvider(LocalMuteCall provides mute) { ChirpContent(activity, state, call, model) }
-}
-
-@Composable
-private fun ChirpContent(activity: ComponentActivity, state: MainState, call: CallState, model: MainViewModel) {
     val signed = state.signed
     val controller = model.calls
     val continuing = signed != null || state.busy == Operation.Recovering
@@ -67,7 +91,7 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
         administration = tab
         selected = Home.Admin
     }
-    val browser = remember(state.sessionId) { RoomBrowser() }
+    val roomSelection = remember(state.sessionId) { mutableStateOf<String?>(null) }
     val host = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val muted = stringResource(R.string.microphone_denied_muted)
@@ -106,7 +130,7 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                 } else false
                 fun navigate(next: Page) {
                     if (page == next || changingPreset || next == Page.Audio && releasing) return
-                    if (next == Page.Call || next == Page.Chat) browser.selected.value = null
+                    if (next == Page.Call || next == Page.Chat) roomSelection.value = null
                     if (next == Page.Audio) {
                         previousAudio = page
                         audioEntry = call.entryID
@@ -129,7 +153,7 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                         else -> Page.Home
                     }
                 }
-                val selectedRoom = browser.selected.value.takeIf { page == Page.Home && section == Home.Rooms }
+                val selectedRoom = roomSelection.value.takeIf { page == Page.Home && section == Home.Rooms }
                 LaunchedEffect(state.sessionId, selectedRoom) { model.roomSelection(state.sessionId, selectedRoom) }
                 BackHandler(page != Page.Home || section != Home.Rooms, ::back)
                 LaunchedEffect(state.openedEntry, call.entryID, call.phase, changingPreset, expiredAudio) {
@@ -138,7 +162,7 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                     if (changingPreset) return@LaunchedEffect
                     if (state.openedEntry != null && state.openedEntry == call.entryID && signed != null && !releasing) {
                         selected = Home.Rooms
-                        browser.selected.value = null
+                        roomSelection.value = null
                         page = Page.Call
                         model.entryShown()
                     } else if (expiredAudio && releasing && audioEntry != null && audioEntry == call.entryID &&
@@ -150,7 +174,7 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                         val source = if (expiredAudio) previousAudio else page
                         if (source == Page.Call || source == Page.Chat) {
                             selected = Home.Rooms
-                            browser.selected.value = call.leftRoom?.takeIf { id ->
+                            roomSelection.value = call.leftRoom?.takeIf { id ->
                                 signed?.lobby?.rooms?.any { it.id == id } == true
                             }
                         }
@@ -173,11 +197,11 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                     mutableStateOf(pendingSite != null && page != Page.Home)
                 }
                 if (pendingSite != null && offerReview) {
-                    val message = stringResource(R.string.review_incoming_site)
+                    val incomingText = stringResource(R.string.review_incoming_site)
                     val review = stringResource(R.string.check_site)
                     LaunchedEffect(pendingSite, page == Page.Home) {
                         if (page != Page.Home) {
-                            val result = host.showSnackbar(message, actionLabel = review, withDismissAction = true,
+                            val result = host.showSnackbar(incomingText, actionLabel = review, withDismissAction = true,
                                 duration = SnackbarDuration.Long)
                             if (result == SnackbarResult.ActionPerformed) navigate(Page.Home)
                         }
@@ -197,9 +221,7 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                         // covers the remaining distance from the top of the keyboard to the content.
                         Scaffold(Modifier.weight(1f).fillMaxHeight(), contentWindowInsets = WindowInsets(0),
                             bottomBar = {
-                                // The keyboard may cover normal navigation, never a live mute
-                                // action or a pending verification. Children consume this inset
-                                // through the scaffold padding, including the chat composer.
+                                // Keep return and verification reachable above the IME.
                                 val navigation = main && !rail && !WindowInsets.isImeVisible
                                 val strip = comparison?.takeIf { minimized }
                                 Column(if (showCall || strip != null) Modifier.imePadding() else Modifier) {
@@ -210,44 +232,64 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                                     }
                                     if (showCall) {
                                         ReturnToCall(call, bottom = !navigation,
-                                            navigationEnabled = !changingPreset, open = ::navigate)
+                                            navigationEnabled = !changingPreset) { navigate(Page.Call) }
                                     }
                                     if (navigation) HomeNavigation(section, signed, rail = false) { selected = it }
                                 }
                             },
                         ) { bars ->
                             Box(Modifier.fillMaxSize().padding(bars).consumeWindowInsets(bars)) {
-                                when (page) {
-                                    Page.Home -> if (signed == null) Welcome(activity, state, model, ::navigate) else when (section) {
-                                        Home.Rooms -> Rooms(state, call, model, browser, { manage(AdminPage.Rooms) }) { navigate(Page.Call) }
-                                        Home.Friends -> Friends(state, model) { selected = Home.Rooms }
-                                        Home.Account -> Account(activity, state, model, ::navigate, inCall = call.room != null,
-                                            closingAudio = if (releasing) call.status() else null) {
-                                            manage(AdminPage.Requests)
+                                AnimatedContent(
+                                    targetState = page,
+                                    transitionSpec = { pageTransition(initialState, targetState) },
+                                    label = "Chirp page",
+                                ) { activePage ->
+                                    when (activePage) {
+                                        Page.Home -> if (signed == null) Welcome(activity, state, model, ::navigate) else {
+                                            AnimatedContent(
+                                                targetState = section,
+                                                transitionSpec = {
+                                                    (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = .985f)) togetherWith
+                                                        fadeOut(tween(130))
+                                                },
+                                                label = "Home tab",
+                                            ) { activeTab ->
+                                                when (activeTab) {
+                                                    Home.Rooms -> Rooms(state, call, model, roomSelection, { manage(AdminPage.Rooms) }) { navigate(Page.Call) }
+                                                    Home.Friends -> Friends(state, model, inCall = call.room != null) { selected = Home.Rooms }
+                                                    Home.Account -> Account(activity, state, model, ::navigate, inCall = call.room != null,
+                                                        closingAudio = if (releasing) call.status() else null)
+                                                    Home.Admin -> AdministrationScreen(state, model, administration, ::manage)
+                                                }
+                                            }
                                         }
-                                        Home.Admin -> AdministrationScreen(state, model, administration, ::manage)
-                                    }
-                                    Page.Register, Page.Recover, Page.Pair -> if (state.siteReady) key(state.site?.key) {
-                                        if (page == Page.Pair) NewDevice(state, model, ::back)
-                                        else Setup(activity, page == Page.Register, state, model, back = ::back)
-                                    }
-                                    Page.LocalSettings -> LocalPreferences(activity, state, model, ::navigate, ::back)
-                                    Page.Profile -> EditProfile(activity, state, model, ::back)
-                                    Page.Devices -> Devices(activity, state, model, ::back)
-                                    Page.Logs -> LogSettings(activity, back = ::back)
-                                    Page.Storage -> StorageSettings(model, ::back)
-                                    Page.Licenses -> LicensesScreen(::back)
-                                    Page.Audio -> if (!expiredAudio) AudioSettings(activity, call, model, ::back)
-                                    Page.Call, Page.Chat -> if (call.room != null && signed != null) key(call.entryID) {
-                                        RoomScreen(activity, state, call, model, page == Page.Chat, ::navigate, ::back,
-                                            comparing = comparison != null && !minimized,
-                                            snackbars = host)
+                                        Page.Register, Page.Recover, Page.Pair -> if (state.siteReady) key(state.site?.key) {
+                                            if (activePage == Page.Pair) NewDevice(state, model, ::back)
+                                            else Setup(activity, activePage == Page.Register, state, model, back = ::back)
+                                        }
+                                        Page.LocalSettings -> LocalPreferences(activity, state, model, ::navigate, ::back)
+                                        Page.Profile -> EditProfile(activity, state, model, ::back)
+                                        Page.Devices -> Devices(activity, state, model, ::back)
+                                        Page.Logs -> LogSettings(activity, back = ::back)
+                                        Page.Storage -> StorageSettings(model, ::back)
+                                        Page.Licenses -> LicensesScreen(::back)
+                                        Page.Audio -> if (!expiredAudio) AudioSettings(activity, call, model, ::back)
+                                        Page.Call, Page.Chat -> if (call.room != null && signed != null) key(call.entryID) {
+                                            RoomScreen(activity, state, call, model, activePage == Page.Chat, ::navigate, ::back,
+                                                comparing = comparison != null && !minimized,
+                                                snackbars = host)
+                                        }
                                     }
                                 }
                                 // Keep messages above the measured home, call and verification bars.
                                 // In the room the shared frame measures feedback above the composer.
                                 if (page != Page.Call && page != Page.Chat) {
-                                    SnackbarHost(host, Modifier.align(Alignment.BottomCenter).safeDrawingPadding().imePadding())
+                                    SnackbarHost(
+                                        hostState = host,
+                                        modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding().imePadding(),
+                                    ) { data ->
+                                        Snackbar(data, shape = RoundedCornerShape(16.dp))
+                                    }
                                 }
                             }
                         }
@@ -283,12 +325,15 @@ private fun ChirpContent(activity: ComponentActivity, state: MainState, call: Ca
                 val retryInPicker = page in setOf(Page.Call, Page.Chat) && signed != null && call.room != null &&
                     call.entryID != null && call.chatVisible && call.phase != CallPhase.Leaving
                 val inlineError = page == Page.Home && section == Home.Rooms &&
-                    state.entryDenialFor(browser.selected.value, call) != null
+                    state.entryDenialFor(roomSelection.value, call) != null
                 val failure = if (inlineError) null else state.failure ?:
                     call.failure?.takeUnless { retryInPicker && it.code == "AUDIO_ROUTE_UNAVAILABLE" }
                 if (failure != null && state.idle && state.reviewTarget == null) {
                     val dismiss = { if (state.failure != null) model.clearFeedback() else controller.clearError() }
-                    if (failure.code == "MICROPHONE_PERMISSION") {
+                    val saved = state.savedSignInTarget
+                    if (saved != null) {
+                        LoginConfirmDialog(saved.site, saved.slot, state, model, dismiss)
+                    } else if (failure.code == "MICROPHONE_PERMISSION") {
                         MicrophoneSettingsDialog(failure, dismiss)
                     } else ReadOnlyDialog(stringResource(R.string.attention), dismiss, icon = R.drawable.ic_notice) {
                         val clockIssue = failure.code == "CLOCK_OFFSET" || failure.code == "CLOCK_UNAVAILABLE"
@@ -343,14 +388,14 @@ private fun Progress(action: Operation, cancelling: Boolean, cancel: () -> Unit)
     ChirpDialog(
         onDismissRequest = { if (cancellable && !action.joining) cancel() },
         title = { Text(label, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) },
-        text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+        text = { LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape)) },
         confirmButton = { if (cancellable) TextButton(cancel) { Text(stringResource(R.string.cancel)) } },
         icon = when (action) {
             Operation.Connecting, Operation.OpeningSavedSite -> R.drawable.ic_link
-            Operation.Unlocking, Operation.Recovering, Operation.Confirming -> R.drawable.ic_fingerprint
+            Operation.Unlocking, Operation.Recovering, Operation.Confirming -> R.drawable.ic_lock
             Operation.Backup, Operation.Reading -> R.drawable.ic_key
             Operation.ClearingFiles -> R.drawable.ic_attach
-            Operation.RefreshingRooms, Operation.Checking -> R.drawable.ic_search
+            Operation.RefreshingRooms, Operation.Checking -> R.drawable.ic_refresh
             Operation.Submitting -> R.drawable.ic_send
             Operation.SigningOut -> R.drawable.ic_logout
             Operation.Clearing -> R.drawable.ic_account
@@ -375,88 +420,128 @@ private fun HomeNavigation(section: Home, user: SignedIn, rail: Boolean, choose:
     val renewal = certificateReminder(user) != null
     val palette = MaterialTheme.colorScheme
     val container = palette.surfaceContainerLow
+    val view = LocalView.current
     // A labeled Material destination can clear the icon's semantics. Announce the
     // status on the selectable item so it is also read when a keyboard focuses it.
     val certificate = stringResource(R.string.cert_renew)
     fun badgeState(item: Home) = Modifier.semantics {
         if (item == Home.Admin && renewal) stateDescription = certificate
     }
+    fun select(item: Home) {
+        if (item != section) view.chirpHaptic()
+        choose(item)
+    }
     if (!rail) {
         val colors = NavigationBarItemDefaults.colors(
-            indicatorColor = palette.primary, selectedIconColor = palette.onPrimary, selectedTextColor = palette.primary)
-        NavigationBar(tonalElevation = 0.dp, containerColor = container) {
-            for (item in items) NavigationBarItem(section == item, { choose(item) },
-                { HomeIcon(item, section == item, renewal) }, modifier = badgeState(item),
-                label = { Text(stringResource(item.label)) }, colors = colors)
+            indicatorColor = palette.primaryContainer,
+            selectedIconColor = palette.primary,
+            selectedTextColor = palette.primary,
+            unselectedIconColor = palette.onSurfaceVariant,
+            unselectedTextColor = palette.onSurfaceVariant,
+        )
+        Column {
+            HorizontalDivider(color = palette.outlineVariant.copy(alpha = .55f))
+            NavigationBar(tonalElevation = 0.dp, containerColor = container) {
+                for (item in items) NavigationBarItem(
+                    selected = section == item,
+                    onClick = { select(item) },
+                    icon = { HomeIcon(item, section == item, renewal) },
+                    modifier = badgeState(item),
+                    label = {
+                        Text(
+                            stringResource(item.label),
+                            fontWeight = if (section == item) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    },
+                    colors = colors,
+                )
+            }
         }
         return
     }
     val colors = NavigationRailItemDefaults.colors(
-        indicatorColor = palette.primary, selectedIconColor = palette.onPrimary, selectedTextColor = palette.primary)
-    NavigationRail(containerColor = container) {
-        Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
-            if (!compactWindowHeight()) {
-                Spacer(Modifier.height(20.dp))
-                ChirpAppIcon()
-                Spacer(Modifier.height(36.dp))
+        indicatorColor = palette.primaryContainer,
+        selectedIconColor = palette.primary,
+        selectedTextColor = palette.primary,
+        unselectedIconColor = palette.onSurfaceVariant,
+        unselectedTextColor = palette.onSurfaceVariant,
+    )
+    Row {
+        NavigationRail(containerColor = container) {
+            Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
+                if (!compactWindowHeight()) {
+                    Spacer(Modifier.height(20.dp))
+                    ChirpAppIcon()
+                    Spacer(Modifier.height(36.dp))
+                }
+                for (item in items) NavigationRailItem(
+                    selected = section == item,
+                    onClick = { select(item) },
+                    icon = { HomeIcon(item, section == item, renewal) },
+                    modifier = badgeState(item),
+                    label = {
+                        Text(
+                            stringResource(item.label),
+                            fontWeight = if (section == item) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    },
+                    colors = colors,
+                )
             }
-            for (item in items) NavigationRailItem(section == item, { choose(item) },
-                { HomeIcon(item, section == item, renewal) }, modifier = badgeState(item),
-                label = { Text(stringResource(item.label)) }, colors = colors)
         }
+        VerticalDivider(color = palette.outlineVariant.copy(alpha = .55f))
     }
 }
 
 @Composable
-internal fun ReturnToCall(call: CallState, bottom: Boolean, navigationEnabled: Boolean = true, open: (Page) -> Unit) {
+internal fun ReturnToCall(call: CallState, bottom: Boolean, navigationEnabled: Boolean = true, open: () -> Unit) {
     val room = call.room ?: return
-    val attention = call.wantsMic && (!call.listening || !call.live)
-    val status = call.microphoneNotice?.let { stringResource(it) } ?: when {
-        call.held -> stringResource(R.string.held_call)
-        call.admitted && !call.chatVisible && call.phase != CallPhase.Leaving -> stringResource(R.string.connecting_media)
-        !call.chatVisible -> stringResource(call.returnLabel)
-        !call.live -> call.status()
-        !call.listening -> stringResource(R.string.listening_paused)
-        call.micOn -> stringResource(R.string.microphone_on)
-        call.micRequested -> stringResource(R.string.mic_starting)
-        else -> stringResource(R.string.microphone_off)
-    }
-    val colors = MaterialTheme.colorScheme
-    Surface(color = if (call.highlightReturn) roomCaution().first else colors.primaryContainer,
-        contentColor = if (call.highlightReturn) roomCaution().second else colors.onPrimaryContainer,
-        modifier = Modifier.fillMaxWidth()) {
-        Row(Modifier.then(if (bottom) Modifier.navigationBarsPadding() else Modifier)
+    val tones = LocalChirpTones.current
+    val highlight = call.highlightReturn
+    val bg = if (highlight) roomCaution().first else tones.mint.container
+    val fg = if (highlight) roomCaution().second else tones.mint.ink
+    val border = if (highlight) tones.amber.border else tones.mint.border
+    val actionLabel = stringResource(if (call.chatVisible) R.string.back_to_room else call.returnLabel)
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .then(if (bottom) Modifier.navigationBarsPadding() else Modifier)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-            .padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f).clickable(enabled = navigationEnabled, onClickLabel = stringResource(call.returnLabel)) { open(Page.Call) }
-                .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Glyph(when {
-                    attention -> R.drawable.ic_notice
-                    !call.live -> R.drawable.ic_waveform
-                    call.wantsMic -> R.drawable.ic_mic
-                    else -> R.drawable.ic_mic_off
-                })
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (call.admitted && call.phase != CallPhase.Leaving)
-                            Text(stringResource(R.string.back_to_room), style = MaterialTheme.typography.labelLarge)
-                        Text(room.title(), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleSmall)
-                    }
-                    Text(status, maxLines = if (attention) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.bodySmall)
-                }
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            onClick = open,
+            enabled = navigationEnabled,
+            modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth().heightIn(min = 50.dp),
+            shape = RoundedCornerShape(18.dp),
+            color = bg,
+            contentColor = fg,
+            border = BorderStroke(1.dp, border.copy(alpha = .85f)),
+            shadowElevation = 2.dp,
+        ) {
+            Row(
+                Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(Modifier.size(9.dp).clip(CircleShape).background(fg))
+                Glyph(R.drawable.ic_waveform, Modifier.size(18.dp), tint = fg)
+                Text(
+                    room.title(),
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    actionLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                )
+                Glyph(R.drawable.ic_chevron, Modifier.size(16.dp), tint = fg)
             }
-            if (call.chatVisible && call.chat.unread > 0) {
-                val unread = stringResource(R.string.unread_count, call.chat.unread)
-                IconButton({ open(Page.Chat) }, Modifier.semantics { stateDescription = unread }, enabled = navigationEnabled) {
-                    BadgedBox(badge = { Badge { Text(call.chat.unread.toString()) } }) {
-                        Glyph(R.drawable.ic_chat, label = stringResource(R.string.room_chat))
-                    }
-                }
-            }
-            MuteCallButton()
         }
     }
 }

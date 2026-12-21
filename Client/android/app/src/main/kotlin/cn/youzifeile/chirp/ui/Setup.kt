@@ -10,6 +10,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
@@ -17,6 +19,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
@@ -49,6 +52,12 @@ internal class BackupRecheck {
     fun matches(form: SetupState): Boolean {
         val owner = original ?: return false
         return !form.checked && owner.ref == form.ref && owner.request == form.request
+    }
+
+    fun canReadBackOnSave(form: SetupState): Boolean {
+        val key = form.keyFile?.uri ?: return false
+        val pass = form.passwordFile?.uri ?: return false
+        return key != pass && !form.needsManualReadBack && matches(form)
     }
 
     fun copyForPasswordExport(form: SetupState): ByteArray {
@@ -94,7 +103,7 @@ internal fun Setup(
     var typePasswordMode by remember(draft?.request?.id) { mutableStateOf(false) }
     val password = remember(draft?.ref, draft?.exported, typePasswordMode) { TextFieldState() }
     var warnPasswordExport by remember(draft?.request?.id) { mutableStateOf(false) }
-    var submit by remember { mutableStateOf(false) }
+    var submit by remember(draft?.request?.id, draft?.ref) { mutableStateOf(false) }
     var cancel by remember { mutableStateOf(false) }
     // Keep account/device/request identifiers process-local in ViewModel; never write them to savedInstanceState.
     val ui = model.setupUi
@@ -120,7 +129,7 @@ internal fun Setup(
         ui.exportingKey = null
         syncBusy()
         if (uri != null && draft != null && draft.request.id == request && !draft.checked) {
-            model.exportKeyBackup(uri, backupName, draft)
+            model.exportKeyBackup(uri, backupName, draft, recheck)
         }
     }
     val createPassword = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
@@ -192,7 +201,7 @@ internal fun Setup(
     val bytes = password.text.utf8Length(1024)
     val validRecoveryPassword = bytes in 16..1024
 
-    // 5-second safekeeping reminder countdown on Step 4 (monotonic clock).
+    // Start the reminder after both saved files have been verified.
     var countdown by remember(draft?.request?.id, draft?.checked) {
         mutableIntStateOf(if (registering && draft?.checked == true) REGISTRATION_REMINDER_SECONDS else 0)
     }
@@ -209,38 +218,27 @@ internal fun Setup(
         }
     }
 
+    val currentStep = when {
+        !registering -> 0
+        draft == null -> 1
+        !draft.exported -> 2
+        !draft.checked -> 3
+        else -> 4
+    }
+
     SettingsPage(if (registering) stringResource(R.string.register) else stringResource(R.string.recover), close) {
         state.site?.let { site ->
-            Note(R.drawable.ic_lock, site.authority)
+            StatusPill(site.authority, ChirpTone.Neutral, icon = R.drawable.ic_lock)
+        }
+        if (registering && !state.accountsUnavailable) {
+            RegistrationStepBar(currentStep)
         }
         if (state.accountsUnavailable) {
             AccountReadNotice(state, model)
             return@SettingsPage
         }
-        if (registering) {
-            val current = when {
-                draft == null -> 1
-                !draft.exported -> 2
-                !draft.checked -> 3
-                else -> 4
-            }
-            Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(R.string.step_number, current, 4), style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    repeat(4) { index ->
-                        Surface(Modifier.weight(1f).height(6.dp), shape = MaterialTheme.shapes.extraSmall,
-                            color = if (index < current) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.surfaceContainerHighest) {}
-                    }
-                }
-            }
-        }
-
         if (draft == null) {
             if (registering) {
-                ItemHeading(stringResource(R.string.new_identity), stringResource(R.string.backup_intro))
                 FieldsWithActions(14.dp) {
                     SettingsCard {
                         NicknameField(name, visibilityHint = true) { name = it }
@@ -251,7 +249,6 @@ internal fun Setup(
                     }
                 }
             } else {
-                ItemHeading(stringResource(R.string.choose_recovery), stringResource(R.string.recovery_intro))
                 Notice(stringResource(R.string.recovery_prefer_pairing), icon = R.drawable.ic_qr)
                 FieldsWithActions(14.dp) {
                     SettingsCard {
@@ -292,29 +289,32 @@ internal fun Setup(
                             title = stringResource(R.string.recovery_key_file_label),
                             filename = draft.keyFile?.name ?: backupName,
                             saved = draft.keyFile != null,
+                            tone = ChirpTone.Blue,
                         )
-                        Detail(stringResource(R.string.backup_filename_hint))
                         if (draft.keyFile == null) {
                             WideButton(stringResource(R.string.save_key_file), R.drawable.ic_key, enabled = state.idle && !busyPicker, click = saveKey)
                         } else {
-                            OutlinedButton(saveKey, Modifier.fillMaxWidth(), enabled = state.idle && !busyPicker) {
+                            OutlinedButton(saveKey, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(14.dp), enabled = state.idle && !busyPicker) {
                                 Text(stringResource(R.string.save_key_again))
                             }
                         }
                     }
                     SettingsCard {
                         BackupFileRow(
-                            icon = R.drawable.ic_file_chirpkey,
+                            icon = R.drawable.ic_shield,
                             title = stringResource(R.string.recovery_password_file_label),
                             filename = draft.passwordFile?.name ?: passwordName,
                             saved = draft.passwordFile != null,
+                            tone = ChirpTone.Amber,
                         )
                         Detail(stringResource(R.string.password_file_separate_hint))
                         val openWarning = { warnPasswordExport = true }
                         if (draft.passwordFile == null) {
                             WideButton(stringResource(R.string.save_password_file), R.drawable.ic_shield, enabled = state.idle && !busyPicker, click = openWarning)
                         } else {
-                            OutlinedButton(openWarning, Modifier.fillMaxWidth(), enabled = state.idle && !busyPicker) {
+                            OutlinedButton(openWarning, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(14.dp), enabled = state.idle && !busyPicker) {
                                 Text(stringResource(R.string.save_password_again))
                             }
                         }
@@ -332,10 +332,10 @@ internal fun Setup(
                 )
                 SettingsCard {
                     BackupFileRow(R.drawable.ic_key, stringResource(R.string.recovery_key_file_label),
-                        draft.keyFile?.name ?: backupName, saved = true)
-                    HorizontalDivider()
-                    BackupFileRow(R.drawable.ic_file_chirpkey, stringResource(R.string.recovery_password_file_label),
-                        draft.passwordFile?.name ?: passwordName, saved = true)
+                        draft.keyFile?.name ?: backupName, saved = true, tone = ChirpTone.Blue)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+                    BackupFileRow(R.drawable.ic_shield, stringResource(R.string.recovery_password_file_label),
+                        draft.passwordFile?.name ?: passwordName, saved = true, tone = ChirpTone.Amber)
                 }
                 if (draft.needsManualReadBack) {
                     Notice(stringResource(R.string.provider_no_readback_notice))
@@ -351,10 +351,10 @@ internal fun Setup(
                     SettingsCard {
                         BackupChoice(manualKeyUri) { pickFile("key") }
                         if (!typePasswordMode) {
-                            HorizontalDivider()
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
                             PasswordFileChoice(manualPasswordUri) { pickFile("password", "text/*") }
                         } else {
-                            HorizontalDivider()
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
                             PasswordField(
                                 password,
                                 R.string.backup_password,
@@ -408,10 +408,10 @@ internal fun Setup(
             if (registering) {
                 SettingsCard {
                     BackupFileRow(R.drawable.ic_key, stringResource(R.string.recovery_key_file_label),
-                        draft.keyFile?.name ?: backupName, saved = true)
-                    HorizontalDivider()
-                    BackupFileRow(R.drawable.ic_file_chirpkey, stringResource(R.string.recovery_password_file_label),
-                        draft.passwordFile?.name ?: passwordName, saved = true)
+                        draft.keyFile?.name ?: backupName, saved = true, tone = ChirpTone.Blue)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+                    BackupFileRow(R.drawable.ic_shield, stringResource(R.string.recovery_password_file_label),
+                        draft.passwordFile?.name ?: passwordName, saved = true, tone = ChirpTone.Amber)
                 }
                 Notice(
                     stringResource(R.string.keep_both_files_safe_title) + "\n" +
@@ -419,16 +419,9 @@ internal fun Setup(
                     icon = R.drawable.ic_shield,
                 )
             }
-            SettingsCard {
-                draft.request.name?.let { Text(it, style = MaterialTheme.typography.titleLarge) }
+            if (!registering) SettingsCard {
                 CopyValue(stringResource(R.string.request_id), draft.request.id)
                 IdentityDetails(draft.ref)
-            }
-            if (draft.replacingActive != null) {
-                Notice(stringResource(R.string.active_identity_notice))
-            }
-            if (draft.replacing != null) {
-                Banner(stringResource(R.string.pending_here), stringResource(R.string.replace_local), warning = true)
             }
             val submitLabel = if (registering) {
                 if (countdown > 0) stringResource(R.string.submit_registration_countdown, countdown)
@@ -436,8 +429,9 @@ internal fun Setup(
             } else {
                 stringResource(R.string.submit_review)
             }
-            WideButton(submitLabel, R.drawable.ic_fingerprint, enabled = state.idle && (!registering || countdown == 0)) {
-                submit = true
+            WideButton(submitLabel, R.drawable.ic_send, enabled = state.idle && (!registering || countdown == 0)) {
+                if (draft.replacing != null || draft.replacingActive != null) submit = true
+                else model.submit(draft)
             }
         }
     }
@@ -480,7 +474,7 @@ internal fun Setup(
         },
         enabled = state.idle && (!registering || countdown == 0),
         danger = draft.replacing != null,
-        icon = R.drawable.ic_fingerprint,
+        icon = R.drawable.ic_send,
     ) {
         Text(stringResource(R.string.stage_first))
         draft.replacingActive?.let {
@@ -496,23 +490,54 @@ internal fun Setup(
 }
 
 @Composable
-private fun BackupFileRow(icon: Int, title: String, filename: String, saved: Boolean) {
+private fun RegistrationStepBar(step: Int) {
+    val tones = LocalChirpTones.current
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().clearAndSetSemantics {},
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (i in 1..4) {
+            val active = i == step
+            val completed = i < step
+            Box(
+                Modifier
+                    .weight(1f)
+                    .height(5.dp)
+                    .clip(CircleShape)
+                    .background(
+                        when {
+                            completed -> tones.mint.ink
+                            active -> colors.primary
+                            else -> colors.surfaceContainerHighest
+                        },
+                    ),
+            )
+        }
+    }
+}
+
+@Composable
+private fun BackupFileRow(
+    icon: Int,
+    title: String,
+    filename: String,
+    saved: Boolean,
+    tone: ChirpTone = ChirpTone.Blue,
+) {
     Row(
         Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Glyph(
-            if (saved) R.drawable.ic_check else icon,
-            tint = if (saved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        SettingIcon(if (saved) R.drawable.ic_check else icon, tone = if (saved) ChirpTone.Mint else tone)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             Text(filename, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (saved) {
-            Text(stringResource(R.string.file_saved_badge), style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary)
+            StatusPill(stringResource(R.string.file_saved_badge), ChirpTone.Mint)
         }
     }
 }
@@ -549,19 +574,32 @@ private fun RecoveryPassword(value: TextFieldState, bytes: Int) {
 @Composable
 private fun BackupChoice(file: Uri?, select: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Image(painterResource(R.drawable.ic_file_chirpkey), null, Modifier.size(54.dp))
-        Text(if (file != null) stringResource(R.string.file_selected) else stringResource(R.string.select_backup), Modifier.weight(1f))
+        Image(painterResource(R.drawable.ic_file_chirpkey), null, Modifier.size(48.dp))
+        Text(
+            if (file != null) stringResource(R.string.file_selected) else stringResource(R.string.select_backup),
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Medium,
+        )
+        if (file != null) StatusPill(stringResource(R.string.file_saved_badge), ChirpTone.Mint)
     }
-    OutlinedButton(select, Modifier.fillMaxWidth()) { Text(if (file == null) stringResource(R.string.choose_file) else stringResource(R.string.choose_again)) }
+    OutlinedButton(select, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(14.dp)) {
+        Text(if (file == null) stringResource(R.string.choose_file) else stringResource(R.string.choose_again))
+    }
 }
 
 @Composable
 private fun PasswordFileChoice(file: Uri?, select: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Glyph(R.drawable.ic_key, Modifier.size(36.dp))
-        Text(if (file != null) stringResource(R.string.password_file_selected) else stringResource(R.string.select_password_file), Modifier.weight(1f))
+        SettingIcon(R.drawable.ic_key, tone = if (file != null) ChirpTone.Mint else ChirpTone.Amber)
+        Text(
+            if (file != null) stringResource(R.string.password_file_selected) else stringResource(R.string.select_password_file),
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Medium,
+        )
     }
-    OutlinedButton(select, Modifier.fillMaxWidth()) {
+    OutlinedButton(select, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(14.dp)) {
         Text(if (file == null) stringResource(R.string.choose_password_file) else stringResource(R.string.choose_again))
     }
 }

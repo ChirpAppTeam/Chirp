@@ -18,6 +18,8 @@ import cn.youzifeile.chirp.ChirpApplication
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.ClientFailure
 import cn.youzifeile.chirp.media.AudioDevice
+import cn.youzifeile.chirp.media.CallPhase
+import cn.youzifeile.chirp.media.speakerVolume
 import java.util.UUID
 import org.junit.Rule
 import org.junit.Test
@@ -58,7 +60,22 @@ class RoomOutputTest {
         check(permissions.none { it.startsWith("android.permission.BLUETOOTH") })
     }
 
-    @Test fun theSecondRoomControlIsAudioOutputEvenWhenListeningIsPaused() {
+    @Test fun volumeKeysFollowOnlyTheActiveConfirmedLoudspeaker() {
+        val external = AudioDevice(7, "Speaker", AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+        val connected = initial.copy(endpoint = speaker)
+        check(connected.speakerVolume(external))
+        check(connected.copy(endpoint = null).speakerVolume(external))
+        check(!connected.speakerVolume(null))
+        check(!connected.speakerVolume(AudioDevice(8, "Buds", AudioDeviceInfo.TYPE_BLUETOOTH_SCO)))
+        check(!initial.speakerVolume(external))
+        check(!connected.copy(endpoint = headset).speakerVolume(external))
+        check(!connected.copy(routeChanging = true).speakerVolume(external))
+        check(!connected.copy(held = true).speakerVolume(external))
+        check(!connected.copy(phase = CallPhase.Leaving).speakerVolume(external))
+        check(!connected.copy(admitted = false).speakerVolume(external))
+    }
+
+    @Test fun fourRoomControlsKeepAudioOutputSecondWithNoSettingsShortcut() {
         val activity = compose.activity
         val app = activity.application as ChirpApplication
         val state = previewCall().first
@@ -72,8 +89,8 @@ class RoomOutputTest {
             check(controls.zipWithNext().all { (a, b) -> a.right <= b.left && a.center.y == b.center.y })
         }
         checkPosition()
-        compose.runOnIdle { call.value = initial.copy(listening = false) }
-        checkPosition()
+        action(R.string.audio_settings).assertDoesNotExist()
+        action(R.string.resume_audio).assertDoesNotExist()
     }
 
     @Test fun tapChangesOnlyOutputAndLongPressOpensAllRoutes() {
@@ -81,13 +98,13 @@ class RoomOutputTest {
         action(R.string.audio_use_speaker).performClick()
         compose.runOnIdle {
             check(chosen == listOf(speaker) && call.value == initial.copy(endpoint = speaker))
-            call.value = call.value.copy(listening = false, endpoints = initial.endpoints + headset)
+            call.value = call.value.copy(endpoints = initial.endpoints + headset)
         }
         action(R.string.audio_use_earpiece).performClick()
-        compose.runOnIdle { check(chosen == listOf(speaker, ear) && !call.value.listening) }
+        compose.runOnIdle { check(chosen == listOf(speaker, ear) && call.value.live) }
         action(R.string.audio_use_speaker).performTouchInput { longClick() }
         compose.onNodeWithText(headset.name.toString()).assertIsDisplayed().performClick()
-        compose.runOnIdle { check(chosen == listOf(speaker, ear, headset) && !call.value.listening) }
+        compose.runOnIdle { check(chosen == listOf(speaker, ear, headset) && call.value.live) }
         action(R.string.audio_output_device).assertIsDisplayed()
     }
 
@@ -125,8 +142,7 @@ class RoomOutputTest {
         compose.onNodeWithText(compose.activity.getString(R.string.audio_duplicate_endpoint)).assertDoesNotExist()
     }
 
-    @Test fun aRejectedQuickSwitchOpensOnePickerAndRetryLeavesListeningPaused() {
-        compose.runOnIdle { call.value = initial.copy(listening = false) }
+    @Test fun aRejectedQuickSwitchOpensOnePickerAndRetryKeepsTheCallLive() {
         compose.setContent {
             ChirpTheme {
                 Row {
@@ -145,7 +161,7 @@ class RoomOutputTest {
         compose.onNodeWithText(label).assertDoesNotExist()
         compose.runOnIdle {
             check(chosen == listOf(speaker, speaker))
-            check(call.value == initial.copy(endpoint = speaker, listening = false))
+            check(call.value == initial.copy(endpoint = speaker))
         }
     }
 

@@ -65,7 +65,7 @@ internal class CaptureHandoff {
     val receivingFreshAudio get() = fresh?.let { it === boundary } == true &&
         System.nanoTime() - lastRead in 0 until 500_000_000L
     private val stamp = AudioTimestamp()
-    internal class Decision(val owner: CaptureCursor, val time: Long) {
+    internal class Decision(val owner: CaptureCursor, val time: Long, val hasListener: Boolean) {
         val ready = CompletableDeferred<Boolean>()
         var stamp = 0L
         var position = 0L
@@ -94,9 +94,9 @@ internal class CaptureHandoff {
 
     /** The old sender keeps running while the ordered, validated decision
      * reaches the read cursor. No raw samples are queued or replayed. */
-    suspend fun prepare(): Decision? {
+    suspend fun prepare(hasListener: Boolean): Decision? {
         if (!receivingFreshAudio) return null
-        val mark = Decision(cursor, System.nanoTime())
+        val mark = Decision(cursor, System.nanoTime(), hasListener)
         observer?.fence()
         preparing = mark
         try {
@@ -238,7 +238,7 @@ internal class CaptureHandoff {
                     mark.stamp = stamp.nanoTime
                     mark.position = stamp.framePosition
                 }
-                if (mark.stamp > 0L && cursor.consumed >= mark.position) {
+                if (mark.stamp > 0L && cursor.readyForRotation(mark.position, System.nanoTime() - mark.time, mark.hasListener)) {
                     mark.drained = cursor.consumed
                     mark.drainedAt = SystemClock.elapsedRealtime()
                     mark.ready.complete(true)

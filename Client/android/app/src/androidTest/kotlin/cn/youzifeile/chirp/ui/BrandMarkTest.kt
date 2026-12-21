@@ -174,6 +174,7 @@ class BrandMarkTest {
                             checkInk(tag, "header", onPrimaryContainer, primaryContainer)
                             checkInk(tag, "control", onSecondaryContainer, secondaryContainer)
                             checkInk(tag, "warning", onTertiaryContainer, tertiaryContainer)
+                            checkInk(tag, "room invitation", onTertiaryFixed, tertiaryFixedDim)
                             checkInk(tag, "account detail", onSurfaceVariant, primaryContainer)
                             checkInk(tag, "speaking member", onSurfaceVariant, secondaryContainer)
                             checkInk(tag, "active room action", primary, primaryContainer)
@@ -217,6 +218,7 @@ class BrandMarkTest {
                 checkInk(tag, "authorization warning", tertiary, surfaceContainerLow)
                 checkInk(tag, "header", onPrimaryContainer, primaryContainer)
                 checkInk(tag, "warning", onTertiaryContainer, tertiaryContainer)
+                checkInk(tag, "room invitation", onTertiaryFixed, tertiaryFixedDim)
                 checkInk(tag, "error", onErrorContainer, errorContainer)
                 checkInk(tag, "leave", onError, error)
             }

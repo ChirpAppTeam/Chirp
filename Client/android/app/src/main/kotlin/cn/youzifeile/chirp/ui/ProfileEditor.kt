@@ -11,17 +11,18 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.*
@@ -81,26 +82,20 @@ internal fun EditProfile(activity: ComponentActivity, state: MainState, model: M
         }
     }
     val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia(), receive)
-    val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), receive)
     SettingsPage(stringResource(R.string.edit_profile), ::close) {
         SettingsCard(title = stringResource(R.string.avatar)) {
             ProfilePreview(user.me, name, draft, state.images)
-            if (reading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            Detail(stringResource(R.string.avatar_detail))
-            Actions {
-                OutlinedButton({
-                    try { file.launch(arrayOf("image/jpeg", "image/png", "image/heic", "image/heif")) }
-                    catch (_: Exception) { model.report("DOCUMENT_UNAVAILABLE") }
-                }, Modifier.heightIn(min = 48.dp), enabled = idle) { Text(stringResource(R.string.choose_photo_file)) }
-                FilledTonalButton({
-                    try { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
-                    catch (_: Exception) { model.report("DOCUMENT_UNAVAILABLE") }
-                }, Modifier.heightIn(min = 48.dp), enabled = idle) {
-                    Glyph(R.drawable.ic_image)
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.pick_photo))
-                }
+            if (reading) LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
+            FilledTonalButton({
+                try { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                catch (_: Exception) { model.report("DOCUMENT_UNAVAILABLE") }
+            }, Modifier.align(Alignment.CenterHorizontally).heightIn(min = 48.dp), shape = RoundedCornerShape(14.dp), enabled = idle) {
+                Glyph(R.drawable.ic_image, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.pick_photo))
             }
+            Text(stringResource(R.string.avatar_detail), Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (draft.changesAvatar) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Detail(stringResource(if (draft.removing) R.string.remove_photo_detail else R.string.new_avatar),
@@ -109,7 +104,7 @@ internal fun EditProfile(activity: ComponentActivity, state: MainState, model: M
                 }
             }
             if (user.me.avatarRevision != null && !draft.removing) {
-                TextButton({ edit(draft.stage(remove = true)) }, Modifier.heightIn(min = 48.dp), enabled = idle,
+                TextButton({ edit(draft.stage(remove = true)) }, Modifier.align(Alignment.CenterHorizontally).heightIn(min = 48.dp), enabled = idle,
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
                     Text(stringResource(R.string.remove_photo))
                 }
@@ -150,20 +145,17 @@ private fun ProfilePreview(profile: Profile, name: String, draft: ProfileDraft, 
     val shown = if (draft.removing) null else draft.replacement?.preview ?: bitmap
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (shown == null) Avatar(profile.id, name.trim().takeIf(::validName) ?: profile.name, null, null, 104.dp)
+        val size = 112.dp
+        if (shown == null) Avatar(profile.id, name.trim().takeIf(::validName) ?: profile.name, null, null, size)
         else {
-            // Keep the four corners visible. The PNG sent to the site is square.
-            val image = shown.asImageBitmap()
-            Box(Modifier.size(120.dp)) {
-                val description = if (draft.replacement != null) R.string.preview_avatar else R.string.avatar
-                Image(image, stringResource(description), Modifier.fillMaxSize(), alpha = .50f)
-                Image(image, null, Modifier.fillMaxSize().clip(CircleShape).border(1.dp, Color.White.copy(alpha = .8f), CircleShape))
-            }
+            val description = if (draft.replacement != null) R.string.preview_avatar else R.string.avatar
+            Image(shown.asImageBitmap(), stringResource(description),
+                Modifier.size(size).clip(CircleShape).border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape))
         }
         val previewName = name.trim()
         if (previewName.isNotEmpty() && previewName != profile.name && validName(previewName)) {
             Text(previewName, style = MaterialTheme.typography.titleMedium,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                textAlign = TextAlign.Center)
         }
         if (status != 0 && !draft.changesAvatar) {
             Detail(stringResource(status), Modifier.semantics { liveRegion = LiveRegionMode.Polite },

@@ -25,16 +25,13 @@ class CallLabelsTest {
     }
 
     @Test fun notificationCannotOfferAnUnmuteAndDistinguishesAPendingRequestFromLiveCapture() {
-        val paused = call.copy(listening = false)
-        val pending = paused.copy(micRequested = true, micChanging = true)
+        val pending = call.copy(micRequested = true, micChanging = true)
         val live = pending.copy(micOn = true, micChanging = false)
         assertEquals(CallNotice(R.string.microphone_off, false), call.notification())
-        assertEquals(CallNotice(R.string.listening_paused, false), paused.notification())
-        assertEquals(CallNotice(R.string.mic_starting_paused, true), pending.notification())
-        assertEquals(CallNotice(R.string.mic_still_on, true), live.notification())
-        assertEquals(CallNotice(R.string.microphone_on, true), live.copy(listening = true).notification())
+        assertEquals(CallNotice(R.string.mic_starting, true), pending.notification())
+        assertEquals(CallNotice(R.string.microphone_on, true), live.notification())
         assertEquals(CallNotice(R.string.mic_return_notice, true), live.copy(phase = CallPhase.Securing, micOn = false).notification())
-        assertEquals(CallNotice(R.string.held_paused, false), live.interrupted().notification())
+        assertEquals(CallNotice(R.string.held_call, false), live.interrupted().notification())
         assertEquals(CallNotice(R.string.leaving_room, false), live.copy(phase = CallPhase.Leaving).notification())
         assertEquals(CallNotice(R.string.cancelling_join, false),
             live.copy(phase = CallPhase.Leaving, leftRoom = "studio").notification())

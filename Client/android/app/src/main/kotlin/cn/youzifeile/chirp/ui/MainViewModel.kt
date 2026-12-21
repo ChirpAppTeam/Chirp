@@ -107,6 +107,12 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                     autoSignIn = saved?.autoSignIn ?: false)
             }
         }
+        // NTP may finish before the vault opens. Recheck once the initial command
+        // releases its slot instead of waiting for the next two-second clock tick.
+        viewModelScope.launch {
+            state.first { it.busy != Operation.Loading }
+            tryLaunchLogin()
+        }
         viewModelScope.launch {
             app.settings.dynamicColorFlow.catch { report("SETTINGS_FAILED") }.collect { enable ->
                 mutable.update { it.copy(dynamicColor = enable) }
@@ -238,7 +244,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             return
         }
         val ready = prompt != null && snapshot.idle && !snapshot.connected && account == null &&
-            snapshot.proposed == null && !snapshot.choosingSite && snapshot.siteInput.isBlank() &&
+            snapshot.proposed == null && !snapshot.choosingSite && snapshot.siteInput == null &&
             snapshot.failure == null && snapshot.clock.ready
         if (launchGate.take(elapsed(), ready)) continueSaved(saved, automatic = true)
     }
@@ -291,8 +297,6 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         if (!threshold.isFinite()) return
         audioChanges.trySend(Triple(preset, activation, threshold))
     }
-    fun setInputVolume(value: Int) = calls.setInputVolume(value)
-    fun setPlaybackVolume(value: Int) = calls.setPlaybackVolume(value)
     fun membershipSounds(enable: Boolean) {
         viewModelScope.launch {
             try { app.settings.saveMembershipSounds(enable) }
@@ -373,17 +377,23 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         editSite()
         mutable.update { it.copy(choosingSite = show, proposed = null, failure = null) }
     }
-    fun manualSite(raw: String) {
+    fun manualSite(raw: String?) {
         if (!current.idle || current.connected || current.proposed != null || account != null) return
-        if (raw.utf8Length(4096) < 0) return report("INVALID_CODE")
+        if (raw != null && raw.utf8Length(4096) < 0) return report("INVALID_CODE")
         editSite()
         mutable.update { it.copy(siteInput = raw, failure = null) }
     }
-    fun reviewSaved(site: Site) {
+    fun reviewSaved(site: Site): Boolean {
         if (!current.idle || current.connected || (site !in current.sites && current.site != site) ||
-            current.proposed != null || account != null) return
+            current.proposed != null || account != null) return false
         editSite()
         mutable.update { it.copy(proposed = site, failure = null) }
+        return true
+    }
+    fun selectEnteredSite(raw: String): Site? {
+        if (current.siteInput != raw || !current.idle || current.proposed != null || account != null) return null
+        offerSite(raw)
+        return current.proposed
     }
     fun receiveSiteLink(raw: String) {
         val launching = launchGate.isArmed
@@ -398,7 +408,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             current.busy !in listOf(null, Operation.Loading)) return report("FINISH_SESSION_FIRST")
         try {
             val candidate = Site.parse(raw)
-            mutable.update { it.copy(proposed = candidate, siteInput = "", failure = null) }
+            mutable.update { it.copy(proposed = candidate, siteInput = null, failure = null) }
         } catch (_: Exception) { report("INVALID_CODE") }
     }
     fun cancelSite() {
@@ -445,7 +455,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             }
             currentCoroutineContext().ensureActive()
             verify(tunnel === next && next.isOpen, "TUNNEL_CLOSED")
-            mutable.update { it.copy(connected = true, proposed = null, siteInput = "", choosingSite = false) }
+            mutable.update { it.copy(connected = true, proposed = null, siteInput = null, choosingSite = false) }
         } catch (e: Throwable) {
             detach(next)
             mutable.update { it.copy(connected = false) }
@@ -557,7 +567,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             password.utf8().using { pass -> LogEvent.restoreIdentity.measure { createDraft { Enrollment.recover(it, file, pass) } } }
         }
     }
-    fun exportKeyBackup(uri: Uri, suggestedName: String, expected: SetupState) = perform(Operation.Saving) {
+    fun exportKeyBackup(uri: Uri, suggestedName: String, expected: SetupState, recheck: BackupRecheck) = perform(Operation.Saving) {
         val draft = enrollment ?: invalid("BACKUP_INVALID")
         verify(current.setup == expected && expected.request.registering && !expected.checked &&
             expected.ref == draft.device.ref && expected.request == draft.device.application, "BACKUP_REQUIRED")
@@ -566,10 +576,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         val file = draft.backup?.copyOf() ?: invalid("BACKUP_INVALID")
         file.using { app.contentResolver.saveDocument(uri, it) }
         val display = app.contentResolver.documentDisplayName(uri, suggestedName)
-        mutable.update {
-            it.copy(setup = it.setup?.takeIf { s -> s == expected }?.copy(
-                keyFile = SavedBackupFile(uri, display), checked = false, needsManualReadBack = false))
-        }
+        savedBackup(expected, expected.copy(keyFile = SavedBackupFile(uri, display)), recheck)
     }
     fun exportPasswordBackup(uri: Uri, suggestedName: String, expected: SetupState, recheck: BackupRecheck) = perform(Operation.Saving) {
         val draft = enrollment ?: invalid("BACKUP_INVALID")
@@ -579,46 +586,55 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         verify(recheck.matches(expected), "BACKUP_PASSWORD_LOST")
         recheck.copyForPasswordExport(expected).using { pass -> app.contentResolver.saveDocument(uri, pass) }
         val display = app.contentResolver.documentDisplayName(uri, suggestedName)
-        mutable.update {
-            it.copy(setup = it.setup?.takeIf { s -> s == expected }?.copy(
-                passwordFile = SavedBackupFile(uri, display), checked = false, needsManualReadBack = false))
-        }
+        savedBackup(expected, expected.copy(passwordFile = SavedBackupFile(uri, display)), recheck)
     }
+    // A completed picker belongs to one exact draft. Keep both documents on
+    // read failure so providers without read-back can use the manual flow.
+    private suspend fun savedBackup(expected: SetupState, saved: SetupState, recheck: BackupRecheck) {
+        verify(current.setup == expected, "BACKUP_REQUIRED")
+        val form = saved.copy(needsManualReadBack = false)
+        mutable.update { if (it.setup == expected) it.copy(setup = form) else it }
+        if (recheck.canReadBackOnSave(form)) readBack(form, recheck, null, null)
+    }
+
     fun verifyBackups(expected: SetupState, recheck: BackupRecheck, keyUri: Uri? = null, passwordUri: Uri? = null) =
-        perform(Operation.Reading) {
-            val draft = enrollment ?: invalid("BACKUP_INVALID")
-            val site = current.site ?: invalid()
-            val actualKey = keyUri ?: expected.keyFile?.uri ?: invalid("BACKUP_REQUIRED")
-            val actualPass = passwordUri ?: expected.passwordFile?.uri ?: invalid("BACKUP_REQUIRED")
-            verify(current.setup == expected && expected.exported && !expected.checked &&
-                draft.device.ref == expected.ref && draft.device.application == expected.request, "BACKUP_REQUIRED")
-            verify(actualKey != actualPass, "BACKUP_SAME_FILE")
-            val automatic = keyUri == null && passwordUri == null
-            try {
-                app.contentResolver.readPasswordFile(actualPass).using { pass ->
-                    if (recheck.matches(expected)) {
-                        recheck.copyForVerify(expected).using { known ->
-                            verify(java.security.MessageDigest.isEqual(known, pass), "BACKUP_PASSWORD_MISMATCH")
-                        }
-                    }
-                    app.contentResolver.readBackup(actualKey).using { file ->
-                        LogEvent.verifyBackup.measure {
-                            withContext(Dispatchers.Default) { NativeCore(site).use { draft.readBack(it, file, pass) } }
-                        }
+        perform(Operation.Reading) { readBack(expected, recheck, keyUri, passwordUri) }
+
+    private suspend fun readBack(expected: SetupState, recheck: BackupRecheck, keyUri: Uri?, passwordUri: Uri?) {
+        val draft = enrollment ?: invalid("BACKUP_INVALID")
+        val site = current.site ?: invalid()
+        val actualKey = keyUri ?: expected.keyFile?.uri ?: invalid("BACKUP_REQUIRED")
+        val actualPass = passwordUri ?: expected.passwordFile?.uri ?: invalid("BACKUP_REQUIRED")
+        verify(current.setup == expected && expected.exported && !expected.checked &&
+            draft.device.ref == expected.ref && draft.device.application == expected.request, "BACKUP_REQUIRED")
+        verify(actualKey != actualPass, "BACKUP_SAME_FILE")
+        val automatic = keyUri == null && passwordUri == null
+        try {
+            app.contentResolver.readPasswordFile(actualPass).using { pass ->
+                if (recheck.matches(expected)) {
+                    recheck.copyForVerify(expected).using { known ->
+                        verify(java.security.MessageDigest.isEqual(known, pass), "BACKUP_PASSWORD_MISMATCH")
                     }
                 }
-            } catch (e: ChirpException) {
-                if (automatic && e.code == "DOCUMENT_UNAVAILABLE") {
-                    mutable.update {
-                        it.copy(setup = it.setup?.takeIf { s -> s == expected }?.copy(needsManualReadBack = true))
+                app.contentResolver.readBackup(actualKey).using { file ->
+                    LogEvent.verifyBackup.measure {
+                        withContext(Dispatchers.Default) { NativeCore(site).use { draft.readBack(it, file, pass) } }
                     }
                 }
-                throw e
             }
-            verify(enrollment === draft && current.setup == expected && draft.checked, "BACKUP_REQUIRED")
-            recheck.clear()
-            mutable.update { it.copy(setup = expected.copy(checked = true, needsManualReadBack = false)) }
+        } catch (e: ChirpException) {
+            if (automatic && e.code == "DOCUMENT_UNAVAILABLE") {
+                mutable.update {
+                    if (it.setup == expected) it.copy(setup = expected.copy(needsManualReadBack = true)) else it
+                }
+            }
+            throw e
         }
+        verify(enrollment === draft && current.setup == expected && draft.checked, "BACKUP_REQUIRED")
+        recheck.clear()
+        mutable.update { it.copy(setup = expected.copy(checked = true, needsManualReadBack = false)) }
+    }
+
     fun verifyBackupsWithTypedPassword(keyUri: Uri, expected: SetupState, typedPassword: String, recheck: BackupRecheck) =
         perform(Operation.Reading) {
             val draft = enrollment ?: invalid("BACKUP_INVALID")
@@ -857,14 +873,19 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                 val device = vault.unlock(api.core, saved.slot, auth, requireSelected = true)
                 local = device
                 requireClock()
-                val result = try { api.login(device, LoginMode.OnlyIfIdle, ::requireClock) }
-                catch (e: ChirpException) {
-                    if (e.code == "DENIED") invalid("SAVED_LOGIN_DENIED")
-                    throw e
-                }
+                val previous = vault.savedLoginMarker(saved, device)
+                val result = try {
+                    resumeAfterUnlock(previous) { mode -> api.login(device, mode, ::requireClock) }
+                } catch (_: ConditionalLoginDenied) {
+                    // Taking over another login requires explicit consent and a fresh unlock.
+                    device.close()
+                    publishAccounts(saved.site, index, resetForm = true)
+                    mutable.update { it.copy(connected = true, failure = ClientFailure("SAVED_LOGIN_DENIED")) }
+                    return@perform
+                } finally { previous?.fill(0) }
                 activate(api, device, result, saved.slot, paired = null, rememberAutoSignIn = null)
             } catch (e: Throwable) {
-                if (account?.local === local) return@perform
+                if (local != null && account?.local === local) return@perform
                 local?.close()
                 detach(api)
                 throw e
@@ -876,7 +897,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         launchGate.disarm()
         setupUi.clear()
         clearRecovery()
-        signIn(slot, LoginMode.Manual, rememberAutoSignIn = rememberAutoSignIn)
+        signIn(slot, rememberAutoSignIn = rememberAutoSignIn)
     }
 
     fun loginPaired(attempt: PairingAttempt, expected: IdentitySlot, rememberAutoSignIn: Boolean) = perform(Operation.Unlocking) {
@@ -885,14 +906,14 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         val pairing = PairedLogin(site, current.choice, attempt, expected)
         pairing.check(site, vault.accountIndex(site))
         launchGate.disarm()
-        signIn(expected, LoginMode.Manual, paired = pairing, rememberAutoSignIn = rememberAutoSignIn)
+        signIn(expected, paired = pairing, rememberAutoSignIn = rememberAutoSignIn)
     }
 
     fun setAutoSignIn(enabled: Boolean) = perform(Operation.Saving) {
         val s = active()
-        val updated = vault.setLaunchEnabled(s.api.site, s.local.ref, enabled)
+        vault.setAutoSignIn(s.api.site, s.local.ref, enabled)
         ensure(s)
-        mutable.update { it.copy(autoSignIn = updated) }
+        mutable.update { it.copy(autoSignIn = enabled) }
         refreshSavedOverview()
     }
 
@@ -907,15 +928,13 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
     }
     private suspend fun signIn(
         slot: IdentitySlot,
-        mode: LoginMode,
         restoring: Recovery? = null,
         paired: PairedLogin? = null,
         rememberAutoSignIn: Boolean? = null,
-    ) = LogEvent.signIn.measure(started = true) { unlockAndLogin(slot, mode, restoring, paired, rememberAutoSignIn) }
+    ) = LogEvent.signIn.measure(started = true) { unlockAndLogin(slot, restoring, paired, rememberAutoSignIn) }
 
     private suspend fun unlockAndLogin(
         slot: IdentitySlot,
-        mode: LoginMode,
         restoring: Recovery?,
         paired: PairedLogin?,
         rememberAutoSignIn: Boolean?,
@@ -924,7 +943,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
         if (paired == null) {
             verify(current.canSignIn(slot), "IDENTITY_CHANGED")
         } else {
-            verify(mode == LoginMode.Manual && restoring == null && current.site == paired.site && slot.sameIdentity(paired.slot),
+            verify(restoring == null && current.site == paired.site && slot.sameIdentity(paired.slot),
                 "IDENTITY_CHANGED")
             paired.check(paired.site, AccountIndex(current.accounts, current.selected, current.attempt, current.pickup))
         }
@@ -939,12 +958,12 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             suspend fun finish() {
                 requireClock()
                 opened = unsigned()
-                if (restoring != null) {
+                val result = if (restoring != null) {
                     verify(local.ref == restoring.ref && local.application == null && opened.site == restoring.site &&
-                        mode !is LoginMode.Manual && checkedSlot(restoring).sameIdentity(slot), "IDENTITY_CHANGED")
-                }
-                val result = try {
-                    opened.login(local, mode, ::requireClock) { r ->
+                        checkedSlot(restoring).sameIdentity(slot), "IDENTITY_CHANGED")
+                    resumeAfterUnlock(restoring.previous) { mode -> opened.login(local, mode, ::requireClock) }
+                } else try {
+                    opened.login(local, LoginMode.Manual, ::requireClock) { r ->
                         recordReceipt(opened.site, r, slot, checked = true, showDialog = false)
                     }
                 } catch (e: ChirpException) {
@@ -954,9 +973,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                             state.copy(missing = slot, receipts = if (key != null) state.receipts - key else state.receipts)
                         }
                     }
-                    // A lost continuity marker permits this retry only after a new local unlock.
-                    if (restoring == null || e.code != "REUNLOCK_IDLE" || mode !is LoginMode.Resume) throw e
-                    opened.login(local, LoginMode.OnlyIfIdle, ::requireClock)
+                    throw e
                 }
                 activate(opened, local, result, slot, paired, rememberAutoSignIn)
             }
@@ -1026,7 +1043,8 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             var savedOverview: Pair<List<Site>, SavedLogin?>? = null
             withContext(NonCancellable) {
                 vault.selectSite(api.site)
-                val index = vault.recordLogin(api.site, local.ref, snapshot.me.name, snapshot.me.avatarRevision, rememberAutoSignIn)
+                val index = vault.recordLogin(api.site, local.ref, login.continuity, snapshot.me.name,
+                    snapshot.me.avatarRevision, rememberAutoSignIn)
                 savedOverview = vault.sites() to vault.lastLogin(app.pins, ::isValidStoredAvatar)
                 if (tunnel === api) publishAccounts(api.site, index)
             }
@@ -1211,7 +1229,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                     checkedSlot(expected)
                 }
             }
-            signIn(slot, expected.previous?.let { LoginMode.Resume(it) } ?: LoginMode.OnlyIfIdle, expected)
+            signIn(slot, restoring = expected)
             mutable.update(expected::restored)
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
@@ -1226,7 +1244,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
     private fun clearLaunch(site: Site) {
         app.taskCleanup.launch {
             runCatching {
-                vault.disableLaunch(site)
+                vault.clearLaunchSession(site)
                 val saved = vault.lastLogin(app.pins, ::isValidStoredAvatar)
                 mutable.update { it.copy(lastLogin = saved, autoSignIn = saved?.autoSignIn ?: false) }
             }
@@ -1245,7 +1263,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
             val failure = withContext(NonCancellable) {
                 // Neither a failed preference write nor a slow room release should skip sign-out.
                 val cleared = async {
-                    runCatching { vault.disableLaunch(retiring.site) }.isSuccess
+                    runCatching { vault.clearLaunchSession(retiring.site) }.isSuccess
                 }
                 val confirmed = try {
                     exit.awaitRelease()
@@ -1686,9 +1704,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
 
     fun reviewVerification(choice: VerificationChoice?) {
         if (choice != null && (current.blocking || choice !in current.roomChoices(calls.state.value))) return
-        val id = choice?.invitation?.id
-        mutable.update { it.copy(roomReview = choice,
-            reviewedInvitations = if (id == null) it.reviewedInvitations else it.reviewedInvitations + id) }
+        mutable.update { it.withRoomReview(choice) }
     }
 
     fun startVerification(shown: VerificationChoice, decline: Boolean = false) = perform(Operation.Preparing) {
@@ -1711,7 +1727,7 @@ internal class MainViewModel(private val app: ChirpApplication) : ViewModel() {
                 it.target == shown.target && it.invitation == e.offer
             } ?: invalid("VERIFICATION_ENDED")
             // A crossed open is never consent to join.
-            mutable.update { it.copy(roomReview = reverse, reviewedInvitations = it.reviewedInvitations + e.offer.id) }
+            mutable.update { it.withRoomReview(reverse) }
             return@perform
         }
         if (account !== session || calls.group !== group || exchange != null) {

@@ -2,13 +2,17 @@
 
 package cn.youzifeile.chirp.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
@@ -19,11 +23,24 @@ import cn.youzifeile.chirp.media.*
 @Composable
 internal fun WaitingSummary(manage: (() -> Unit)?) {
     val label = stringResource(R.string.someone_joining)
-    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().heightIn(min = 48.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
-            style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (manage != null) TextButton(manage) { Text(stringResource(R.string.manage_waiting)) }
+    val amber = LocalChirpTones.current.amber
+    Surface(
+        Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = amber.container.copy(alpha = .7f),
+        contentColor = amber.ink,
+        border = BorderStroke(1.dp, amber.border.copy(alpha = .75f)),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 14.dp, vertical = 6.dp).fillMaxWidth().heightIn(min = 44.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Glyph(R.drawable.ic_clock, Modifier.size(18.dp), tint = amber.ink)
+            Text(label, Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.titleSmall, color = amber.ink)
+            if (manage != null) TextButton(manage) { Text(stringResource(R.string.manage_waiting)) }
+        }
     }
 }
 
@@ -35,11 +52,15 @@ internal fun WaitingSheet(state: MainState, call: CallState, model: MainViewMode
     if (!call.admitted || call.phase == CallPhase.Leaving) return
     val sheet = rememberBottomSheetState(initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
-    ModalBottomSheet(onDismissRequest = close, sheetState = sheet, sheetMaxWidth = 560.dp) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+    ModalBottomSheet(
+        onDismissRequest = close,
+        sheetState = sheet,
+        sheetMaxWidth = 560.dp,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.manage_waiting), Modifier.weight(1f).semantics { heading() },
                 style = MaterialTheme.typography.titleLarge)
-            MuteCallButton()
             IconButton(close) { Glyph(R.drawable.ic_close, label = stringResource(R.string.close)) }
         }
         LazyColumn(contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
@@ -71,7 +92,7 @@ internal fun WaitingCard(request: WaitingRequest, call: CallState) {
     SettingsCard(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Text(stringResource(R.string.your_request), style = MaterialTheme.typography.titleMedium)
         if (remaining > 0L) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
+            LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
             Text(stringResource(when (request.status) {
                 WaitingStatus.checking -> when {
                     request.pairs.isEmpty() -> R.string.waiting_first_member

@@ -23,6 +23,9 @@
 -keepclassmembers class livekit.org.webrtc.audio.WebRtcAudioRecord {
     android.media.AudioRecord audioRecord;
 }
+-keepclassmembers class livekit.org.webrtc.audio.WebRtcAudioTrack {
+    android.media.AudioTrack audioTrack;
+}
 # Ensure JNI native method names and descriptors are preserved (Java -> native).
 -keepclasseswithmembernames,includedescriptorclasses class livekit.org.webrtc.** {
     native <methods>;

@@ -28,20 +28,9 @@ internal data class Maintenance(val revision: Long, val active: Boolean, val sta
 }
 internal data class RoomPerson(val entry: String, val account: String, val name: String)
 
-internal enum class RoomFilter {
-    All, Occupied, Available, Open;
-
-    fun accepts(room: LobbyRoom) = when (this) {
-        All -> true
-        Occupied -> room.occupied > 0
-        Available -> room.canRequestPlace
-        Open -> !room.passwordRequired
-    }
-}
-
 /** Only display text is folded. Account IDs, entry IDs and fingerprints remain literal. */
 internal class DirectorySearch(input: String) {
-    val text = input.trim()
+    private val text = input.trim()
     private val folded = fold(text)
     private fun fold(value: String) = Normalizer.normalize(value, Normalizer.Form.NFD)
         .filterNot { it.category == CharCategory.NON_SPACING_MARK }
@@ -49,13 +38,6 @@ internal class DirectorySearch(input: String) {
     fun label(value: String) = value.contains(text, true) ||
         folded.isNotEmpty() && fold(value).contains(folded, true)
     fun identifier(value: String) = value.contains(text, true)
-    fun rooms(values: List<LobbyRoom>, defaultTitle: String, filter: RoomFilter = RoomFilter.All): List<LobbyRoom> {
-        if (text.isEmpty() && filter == RoomFilter.All) return values
-        return values.filter { room ->
-            filter.accepts(room) && (text.isEmpty() || identifier(room.id) || label(room.name) || label(room.description) ||
-                room.usesDefaultTitle && label(defaultTitle) || room.members.any { label(it.name) })
-        }
-    }
 }
 
 internal data class LobbyRoom(val id: String, val name: String, val description: String, val passwordRequired: Boolean,

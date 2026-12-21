@@ -1,5 +1,10 @@
 package cn.youzifeile.chirp.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.*
@@ -28,8 +33,10 @@ internal fun RoomEditor(room: LobbyRoom?, state: MainState, model: MainViewModel
     SettingsGroup {
         if (room != null) SettingRow(if (room.passwordRequired) R.drawable.ic_lock else R.drawable.ic_waveform, room.title(),
             listOfNotNull(if (room.isDefault) stringResource(R.string.default_room_label) else null, room.id).joinToString(" · "),
-            onClick = { expanded = !expanded }, expanded = expanded)
-        if (expanded) Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            onClick = { expanded = !expanded }, expanded = expanded,
+            tone = if (room.passwordRequired) ChirpTone.Amber else ChirpTone.Blue)
+        AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!fresh) Detail(stringResource(R.string.refresh_required), error = true)
             if (room == null) Detail(stringResource(R.string.room_create_help))
             val op = if (room == null) RoomOp.Create else RoomOp.Rename
@@ -80,6 +87,7 @@ internal fun RoomEditor(room: LobbyRoom?, state: MainState, model: MainViewModel
                 if (!room.isDefault) TextButton({ prepare(RoomOp.Delete) }, Modifier.heightIn(min = 48.dp), enabled = enabled) {
                     Text(RoomOp.Delete.title(), color = MaterialTheme.colorScheme.error)
                 }
+            }
             }
         }
     }

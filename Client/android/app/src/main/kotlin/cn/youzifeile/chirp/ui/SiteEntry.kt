@@ -2,28 +2,34 @@ package cn.youzifeile.chirp.ui
 
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.LineBreak
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import cn.youzifeile.chirp.R
 import cn.youzifeile.chirp.data.Site
 
-// Site, verification and pairing links contain case-sensitive, URL-safe values.
-internal val codeKeyboardOptions = KeyboardOptions(
+// Site connection codes are case-sensitive.
+private val codeKeyboardOptions = KeyboardOptions(
     capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false,
     keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done,
 )
@@ -57,31 +63,56 @@ internal fun Connect(activity: ComponentActivity, state: MainState, model: MainV
             Text(stringResource(R.string.back_to_saved_login))
         }
     }
-    ItemHeading(stringResource(R.string.connect_title), stringResource(R.string.connect_help))
+    Column(
+        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(stringResource(R.string.connect_title), Modifier.semantics { heading() },
+            style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
+        Text(stringResource(R.string.connect_help), style = MaterialTheme.typography.bodyLarge.copy(lineBreak = LineBreak.Heading),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        ScanButtons(activity, stringResource(R.string.scan_site), state.idle, model::offerSite,
+            onBegin = model::editSite, onEnterCode = { model.manualSite("") })
+    }
+    Box(Modifier.fillMaxWidth().padding(top = 12.dp), contentAlignment = Alignment.Center) {
+        Note(R.drawable.ic_shield, stringResource(R.string.room_encryption))
+    }
+    // Only an explicit tap (or the IME action) may start a connection.
+    // Scanned codes and incoming links still open the review screen.
+    fun connectSelection(candidate: Site) {
+        if (!candidate.needsLocalAccess || activity.hasLocalAccess()) model.useSite(candidate)
+    }
+    fun savedSite(candidate: Site) {
+        if (model.reviewSaved(candidate)) connectSelection(candidate)
+    }
     val knownSites = state.sites.ifEmpty { listOfNotNull(state.site) }
     if (knownSites.isNotEmpty()) {
         val recent = knownSites.first()
         SettingsGroup(stringResource(R.string.recent_server)) {
-            SettingRow(R.drawable.ic_lock, recent.authority, recent.rootFingerprint.take(18) + "…",
-                { model.reviewSaved(recent) }, enabled = state.idle)
+            SettingRow(R.drawable.ic_shield, recent.authority, stringResource(R.string.verified_site),
+                { savedSite(recent) }, enabled = state.idle, tone = ChirpTone.Mint)
         }
         if (knownSites.size > 1) {
             SettingsGroup {
-                SettingsDisclosure(R.drawable.ic_link, stringResource(R.string.other_servers), null) {
+                SettingsDisclosure(R.drawable.ic_link, stringResource(R.string.other_servers), null, tone = ChirpTone.Neutral) {
                     knownSites.drop(1).forEachIndexed { index, saved ->
                         if (index > 0) SettingsDivider()
-                        SettingRow(R.drawable.ic_lock, saved.authority, saved.rootFingerprint.take(18) + "…",
-                            { model.reviewSaved(saved) }, enabled = state.idle)
+                        SettingRow(R.drawable.ic_shield, saved.authority, stringResource(R.string.verified_site),
+                            { savedSite(saved) }, enabled = state.idle, tone = ChirpTone.Mint)
                     }
                 }
             }
         }
     }
-    ConnectionCodeEntry(
+    if (state.siteInput != null) ConnectionCodeDialog(
         input = state.siteInput,
         enabled = state.idle,
         edit = model::manualSite,
-        submit = model::offerSite,
+        dismiss = { model.manualSite(null) },
+        submit = { raw -> model.selectEnteredSite(raw)?.let(::connectSelection) },
         paste = {
             val text = runCatching {
                 val clip = activity.getSystemService(android.content.ClipboardManager::class.java).primaryClip
@@ -90,33 +121,34 @@ internal fun Connect(activity: ComponentActivity, state: MainState, model: MainV
             if (text == null) model.report("INVALID_CODE") else model.manualSite(text)
         },
     )
-    ScanButtons(activity, stringResource(R.string.scan_site), state.idle, model::offerSite, model::editSite)
-    Column(Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Note(R.drawable.ic_lock, stringResource(R.string.room_encryption))
-        Note(R.drawable.ic_shield, stringResource(R.string.post_quantum_encryption))
-    }
 }
 
 @Composable
-internal fun ConnectionCodeEntry(
+private fun ConnectionCodeDialog(
     input: String,
     enabled: Boolean,
     edit: (String) -> Unit,
+    dismiss: () -> Unit,
     submit: (String) -> Unit,
     paste: () -> Unit,
 ) {
-    val focus = LocalFocusManager.current
-    val entry = remember { FocusRequester() }
-    val keyboard = LocalSoftwareKeyboardController.current
-    val valid = remember(input) { input.isNotBlank() && runCatching { Site.parse(input) }.isSuccess }
+    val candidate = remember(input) { runCatching { Site.parse(input) }.getOrNull() }
+    val valid = candidate != null
     val incorrect = input.isNotBlank() && !valid
     fun inspect() {
-        if (valid && enabled) {
-            focus.clearFocus()
-            submit(input)
-        }
+        if (valid && enabled) submit(input)
     }
-    FieldsWithActions(12.dp) {
+    Decision(
+        title = stringResource(R.string.enter_connection_code),
+        action = stringResource(R.string.check_site),
+        dismiss = dismiss,
+        confirm = ::inspect,
+        enabled = enabled && valid,
+        icon = R.drawable.ic_link,
+    ) {
+        val entry = remember { FocusRequester() }
+        val keyboard = LocalSoftwareKeyboardController.current
+        LaunchedEffect(entry) { entry.requestFocus() }
         OutlinedTextField(
             value = input,
             onValueChange = edit,
@@ -125,7 +157,7 @@ internal fun ConnectionCodeEntry(
             placeholder = { Text("chirp://connect?…") },
             minLines = 2,
             maxLines = 4,
-            shape = MaterialTheme.shapes.large,
+            shape = MaterialTheme.shapes.medium,
             enabled = enabled,
             isError = incorrect,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
@@ -143,23 +175,35 @@ internal fun ConnectionCodeEntry(
                 }
             },
         )
-        WideButton(stringResource(R.string.check_site), R.drawable.ic_link, enabled = enabled && valid) { inspect() }
+        if (candidate != null) key(candidate) {
+            SettingsGroup {
+                SettingsDisclosure(R.drawable.ic_info, stringResource(R.string.check_root), candidate.authority, tone = ChirpTone.Neutral) {
+                    SiteDetails(candidate)
+                }
+            }
+        }
     }
 }
 
 @Composable
 internal fun SitePreview(site: Site, enabled: Boolean, change: () -> Unit, localAccessDenied: Boolean = false, connect: () -> Unit) {
+    val blue = LocalChirpTones.current.blue
     ItemHeading(stringResource(R.string.check_site), stringResource(R.string.confirm_origin))
-    SettingsCard(containerColor = MaterialTheme.colorScheme.primaryContainer) {
-        Note(R.drawable.ic_link, stringResource(R.string.site_address))
-        SelectionContainer { Text(site.authority, style = MaterialTheme.typography.titleLarge) }
+    SettingsCard(
+        containerColor = MaterialTheme.colorScheme.primaryContainer,
+        border = BorderStroke(1.dp, blue.border.copy(alpha = .75f)),
+    ) {
+        Note(R.drawable.ic_link, stringResource(R.string.site_address), color = blue.ink)
+        SelectionContainer {
+            Text(site.authority, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        }
         if (site.origin != "https://${site.authority}") {
             SelectionContainer { Detail(site.origin) }
         }
     }
     SettingsGroup {
-        SettingsDisclosure(R.drawable.ic_fingerprint, stringResource(R.string.check_root), null) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SettingsDisclosure(R.drawable.ic_info, stringResource(R.string.check_root), null, tone = ChirpTone.Neutral) {
+            Column(Modifier.padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Detail(stringResource(R.string.root_value_help))
                 CopyValue(stringResource(R.string.root_pin), site.rootFingerprint, grouped = false)
                 CopyValue(stringResource(R.string.site_id), site.invitationID, grouped = false)

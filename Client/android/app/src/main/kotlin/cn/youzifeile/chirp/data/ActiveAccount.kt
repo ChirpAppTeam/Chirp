@@ -526,8 +526,9 @@ internal class ActiveAccount(
     suspend fun trustUsage(): TrustUsage = updates.withLock {
         preview = null
         check()
-        sync.read(::publish)
-        usage()
+        val fresh = sync.read(::publish)
+        val eligible = usage()
+        withContext(Dispatchers.Default) { eligible.measured(fresh, local.ref) }
     }
 
     suspend fun previewForget(version: Long, selected: List<SeenDevice>): ForgetPreview = updates.withLock {

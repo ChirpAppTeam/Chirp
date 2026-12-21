@@ -4,12 +4,21 @@ package cn.youzifeile.chirp.ui
 
 import android.graphics.Bitmap
 import androidx.activity.ComponentActivity
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -67,7 +76,7 @@ internal fun FileReview(call: CallState, selection: AttachmentSelection, result:
         enabled = enabled && !changed && call.canSendFile && fits, icon = R.drawable.ic_attach) {
         if (result == null) {
             Detail(stringResource(R.string.file_reading))
-            LinearProgressIndicator(Modifier.fillMaxWidth())
+            LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
         }
         (result?.exceptionOrNull() as? Exception)?.let { ErrorNote(it.clientFailure("DOCUMENT_UNAVAILABLE")) }
         files?.forEach { file ->
@@ -85,7 +94,12 @@ internal fun FileReview(call: CallState, selection: AttachmentSelection, result:
             call.files.senderBusy || call.chat.pending -> Detail(stringResource(R.string.file_prepare_busy))
         }
         if (!changed && call.dataReady && call.files.senderBusy) TransferPolicyNotice(call.files)
-        if (!changed && call.audience != null) AudienceList(call)
+        if (!changed && call.audience != null) {
+            if (call.recipients.isNullOrEmpty()) AudienceList(call)
+            else SettingsDisclosure(R.drawable.ic_group_outlined, stringResource(R.string.recipient_list), null, tone = ChirpTone.Blue) {
+                AudienceList(call)
+            }
+        }
     }
 }
 
@@ -104,10 +118,8 @@ internal fun attachmentSymbol(name: String, image: Boolean): Int {
 @Composable
 private fun FileHeading(name: String, image: Boolean, summary: String) {
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface) {
-            Glyph(attachmentSymbol(name, image), Modifier.padding(10.dp).size(22.dp), tint = MaterialTheme.colorScheme.primary)
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        SettingIcon(attachmentSymbol(name, image), tone = if (image) ChirpTone.Mint else ChirpTone.Blue)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             SensitiveSelection { Text(name, style = MaterialTheme.typography.titleSmall) }
             Detail(summary)
         }
@@ -148,12 +160,15 @@ internal fun TransferList(
 ) {
     val data = call.files.items.values.toList().asReversed()
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Surface(Modifier.safeDrawingPadding().widthIn(max = 610.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 24.dp),
-            shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surface) {
+        Surface(
+            Modifier.safeDrawingPadding().widthIn(max = 610.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 24.dp),
+            shape = MaterialTheme.shapes.extraLarge,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .7f)),
+        ) {
             Column(Modifier.padding(16.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(R.string.transfers), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                    MuteCallButton()
                     IconButton(close) { Glyph(R.drawable.ic_close, label = stringResource(R.string.close)) }
                 }
                 if (call.dataReady) TransferPolicyNotice(call.files)
@@ -167,17 +182,20 @@ internal fun TransferList(
                 }
                 LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), contentPadding = PaddingValues(vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    item { Detail(stringResource(R.string.file_lifetime)) }
                     if (data.isEmpty() && !call.files.preparing) item { Detail(stringResource(R.string.no_files)) }
                     items(data, key = { it.info.id }) { row ->
-                        Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer) {
+                        Surface(
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .7f)),
+                        ) {
                             Column {
                                 val author = row.scope.author
                                 TextButton({ close(); inspect(row.scope, row.unpublished) }) {
-                                    Glyph(R.drawable.ic_fingerprint, label = stringResource(R.string.message_details))
+                                    Glyph(R.drawable.ic_info, Modifier.size(18.dp), label = stringResource(R.string.message_details))
                                     Spacer(Modifier.width(8.dp))
-                                    Text(author.title() + " · " + author.platformName() + " · " + author.statusLabel(),
-                                        maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                    Text(author.title() + " · " + author.platformName(),
+                                        maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                 }
                                 TransferCard(row, call, controller, open, save)
                             }
@@ -258,10 +276,10 @@ internal fun TransferCard(
         }
         FileHeading(info.displayName, info.isImage, "$bytes · ${row.label()}")
         if (phase == TransferPhase.Downloading && !row.waitingForUpload || phase == TransferPhase.Sending) {
-            LinearProgressIndicator({ row.progress / 100f }, Modifier.fillMaxWidth())
+            LinearProgressIndicator({ row.progress / 100f }, Modifier.fillMaxWidth().clip(CircleShape))
             Text("${row.progress}%", style = MaterialTheme.typography.labelSmall)
         } else if (phase in setOf(TransferPhase.Verifying, TransferPhase.Reserving)) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
+            LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape))
         }
         if (row.unpublished && !finished) Detail(stringResource(R.string.not_shared))
         if (row.remote == FileState.expired && row.cached) Detail(stringResource(R.string.local_only))
@@ -290,7 +308,8 @@ internal fun TransferCard(
                 (!row.isUpload && phase == TransferPhase.Waiting && !row.canOpen) ||
                 row.pendingReceipt && row.error != null) {
                 val canRetry = if (row.pendingReceipt) call.dataReady else call.canQueueTransfer
-                FilledTonalButton({ controller.retry(row) }, enabled = canRetry && (!row.isUpload || !call.files.senderBusy)) {
+                FilledTonalButton({ controller.retry(row) }, enabled = canRetry && (!row.isUpload || !call.files.senderBusy),
+                    shape = RoundedCornerShape(12.dp)) {
                     Text(when {
                         row.pendingReceipt -> stringResource(R.string.retry_receipt)
                         row.isUpload -> stringResource(R.string.retry_upload)
@@ -300,13 +319,13 @@ internal fun TransferCard(
                 }
             }
             if (row.canOpen) {
-                if (info.isImage) FilledTonalButton(startPreview, enabled = enabled) {
+                if (info.isImage) FilledTonalButton(startPreview, enabled = enabled, shape = RoundedCornerShape(12.dp)) {
                     Text(stringResource(if (row.cached) R.string.preview else R.string.preview_after_download))
                 }
                 OutlinedButton({
                     controller.prepareExport(info)
                     pendingAction = FileAction.Save
-                }, enabled = enabled && call.canExport) {
+                }, enabled = enabled && call.canExport, shape = RoundedCornerShape(12.dp)) {
                     Text(stringResource(if (row.cached) R.string.save_as else R.string.save_after_download))
                 }
             }
@@ -359,21 +378,24 @@ private fun TransferReport(row: TransferState, controller: CallController) {
     val colors = MaterialTheme.colorScheme
     var expanded by remember(row.info.id) { mutableStateOf(false) }
     val status = stringResource(if (expanded) R.string.settings_expanded else R.string.settings_collapsed)
+    val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(180), label = "Transfer report arrow")
     Row(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable { expanded = !expanded }
         .semantics { stateDescription = status }.heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(stringResource(R.string.receipt_summary, report.received, report.total, report.pending, report.skipped),
             Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = colors.primary)
-        Glyph(R.drawable.ic_expand_more, Modifier.rotate(if (expanded) 180f else 0f), tint = colors.primary)
+        Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp).rotate(rotation), tint = colors.primary)
     }
-    if (expanded) {
-        Detail(stringResource(R.string.receipt_limit))
-        val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
-        if (focused && row.remote?.ended == true) {
-            val scope = rememberCoroutineScope()
-            LifecycleResumeEffect(row.info.id) {
-                val read = scope.launch { controller.inspectDelivery(row.info) }
-                onPauseOrDispose { read.cancel() }
+    AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Detail(stringResource(R.string.receipt_limit))
+            val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+            if (focused && row.remote?.ended == true) {
+                val scope = rememberCoroutineScope()
+                LifecycleResumeEffect(row.info.id) {
+                    val read = scope.launch { controller.inspectDelivery(row.info) }
+                    onPauseOrDispose { read.cancel() }
+                }
             }
         }
     }
@@ -430,7 +452,6 @@ internal fun ImageViewerContent(row: TransferState, image: Bitmap?, error: Boole
     Dialog(close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         FullScreenDialogBars()
         Scaffold(topBar = { ScreenBar(info.displayName, close, actions = {
-            MuteCallButton()
             TextButton(save, enabled = canExport) { Text(stringResource(R.string.save_as)) }
         }) }, bottomBar = {
             if (image != null) Surface(color = MaterialTheme.colorScheme.surfaceContainer) {

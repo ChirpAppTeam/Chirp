@@ -54,7 +54,7 @@ internal data class SavedAvatar(val revision: String, val png: ByteArray) {
 
 /**
  * Launch preference stored inside protected vault metadata. Identifies one exact
- * promoted device on a site. No continuity marker or login proof is ever written to disk.
+ * promoted device on a site. The UI never receives the continuity marker or a login proof.
  */
 internal data class LaunchChoice(
     val siteKey: String,
@@ -94,6 +94,39 @@ internal data class LaunchChoice(
         val saved = avatar ?: return null
         if (!digestPattern.matches(saved.revision) || saved.png.size !in 1..SavedAvatar.MAX_AVATAR_BYTES) return null
         return saved.png.takeIf(isValidPng)
+    }
+}
+
+/**
+ * The switch controls when to prompt. Both automatic and user-initiated sign-in
+ * need the same marker to resume after a disconnect. Signing out clears it.
+ */
+internal class LaunchRecord private constructor(val choice: LaunchChoice, val previous: ByteArray?) : AutoCloseable {
+    override fun close() { previous?.fill(0) }
+
+    fun markerFor(saved: SavedLogin, ref: DeviceRef): ByteArray? {
+        verify(choice.matches(saved.site, saved.slot) && choice.matches(saved.site, ref) &&
+            choice.enabled == saved.autoSignIn, "IDENTITY_CHANGED")
+        return previous?.copyOf()
+    }
+
+    companion object {
+        fun encode(choice: LaunchChoice, continuity: ByteArray?): ByteArray = with(choice) {
+            Cbor.encode(listOf(
+                siteKey.unhex(48), account.unhex(), device.unhex(), fingerprint.unhex(48),
+                enabled, avatar?.revision, avatar?.png, continuity?.bytes(32),
+            ))
+        }
+
+        fun decode(data: ByteArray): LaunchRecord {
+            val row = Cbor.decode(data).array(8)
+            val revision = row[5]?.str()
+            val png = row[6]?.bytes()
+            val avatar = if (revision != null && png != null) runCatching { SavedAvatar(revision, png) }.getOrNull() else null
+            val choice = LaunchChoice(row[0].bytes(48).hex(), row[1].bytes(32).hex(), row[2].bytes(32).hex(),
+                row[3].bytes(48).hex(), row[4].bool(), avatar)
+            return LaunchRecord(choice, row[7]?.bytes(32))
+        }
     }
 }
 
