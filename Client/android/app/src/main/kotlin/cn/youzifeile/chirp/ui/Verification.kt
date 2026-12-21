@@ -194,11 +194,13 @@ private fun ComparisonDigits(code: String, inRoom: Boolean = false) {
             val tiles: @Composable (Modifier) -> Unit = { tile ->
                 groups.forEachIndexed { index, segment ->
                     val group = stringResource(R.string.sas_group, index + 1)
+                    val highContrast = LocalChirpPalette.current.highContrast
                     Surface(
                         tile,
-                        shape = RoundedCornerShape(if (inRoom) 12.dp else 16.dp),
-                        color = if (inRoom) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.primaryContainer,
-                        border = if (inRoom) null else BorderStroke(1.dp, LocalChirpTones.current.blue.border.copy(alpha = .75f)),
+                        shape = RoundedCornerShape(if (inRoom) 14.dp else 16.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        border = if (highContrast) BorderStroke(1.dp, LocalChirpTones.current.blue.border) else null,
                     ) {
                         Column(Modifier.padding(vertical = if (inRoom) 12.dp else 8.dp).clearAndSetSemantics {
                             contentDescription = group + ", " + segment.toList().joinToString(" ")
@@ -363,22 +365,27 @@ internal fun InvitationNotice(
 @Composable
 internal fun VerificationOverlay(hinges: List<HingeInfo>, dismiss: () -> Unit, content: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val palette = LocalChirpPalette.current
     val hide by rememberUpdatedState(dismiss)
+    val overlayShape = RoundedCornerShape(26.dp)
     Box(Modifier.fillMaxSize()) {
-        Box(Modifier.matchParentSize().background(colors.scrim.copy(alpha = .26f))
+        Box(Modifier.matchParentSize().background(colors.scrim.copy(alpha = .32f))
             .pointerInput(Unit) { detectTapGestures { hide() } })
         FormPane(hinges) {
             BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 val compact = maxHeight < 340.dp
                 val inset = if (maxWidth < 360.dp) 12.dp else 20.dp
                 Surface(
-                    modifier = Modifier.padding(horizontal = inset, vertical = if (compact) 4.dp else 16.dp)
-                        .widthIn(max = 432.dp).fillMaxWidth().semantics { isTraversalGroup = true },
-                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .padding(horizontal = inset, vertical = if (compact) 4.dp else 16.dp)
+                        .widthIn(max = 432.dp)
+                        .fillMaxWidth()
+                        .chirpShadow(overlayShape, elevation = 14.dp)
+                        .semantics { isTraversalGroup = true },
+                    shape = overlayShape,
                     color = colors.surfaceContainerLow,
                     contentColor = colors.onSurface,
-                    border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .65f)),
-                    shadowElevation = 8.dp,
+                    border = palette.cardBorder,
                 ) {
                     Column(
                         Modifier.padding(horizontal = inset).dialogScroll(colors.surfaceContainerLow)
@@ -430,7 +437,7 @@ private fun VerificationPeer(
         StatusPill(author.statusLabel(), author.statusTone())
         author.Identifiers()
         if (invitation != null) CopyValue(stringResource(R.string.sas_invitation_id), invitation)
-        if (actions == null) HorizontalDivider(color = colors.outlineVariant)
+        if (actions == null) HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
     }
 }
 
@@ -491,7 +498,7 @@ internal fun RoomComparison(
             }
         }
     }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(title, Modifier.weight(1f).semantics { heading(); liveRegion = LiveRegionMode.Polite },
             style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -507,6 +514,7 @@ internal fun RoomComparison(
             shown.note, { edit(shown, it, false) }, Modifier.fillMaxWidth(), singleLine = true,
             label = { Text(stringResource(R.string.private_label)) }, isError = !valid,
             shape = MaterialTheme.shapes.medium,
+            colors = chirpInputColors(),
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
             supportingText = if (valid) null else ({ Text(stringResource(R.string.label_help)) }),
         )
@@ -514,9 +522,8 @@ internal fun RoomComparison(
     if (compare) {
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
             verticalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton({ model.mismatch(shown) }, enabled = ready,
-                modifier = Modifier.heightIn(min = 48.dp), shape = MaterialTheme.shapes.medium,
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+            ChirpSoftButton({ model.mismatch(shown) }, enabled = ready, danger = true,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
                 Text(stringResource(R.string.sas_mismatch))
             }
             Button({ model.confirmFriend(shown) }, modifier = Modifier.weight(1f).heightIn(min = 48.dp),

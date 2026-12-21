@@ -119,7 +119,7 @@ internal fun RoomAuthor.IdentityDisclosure() {
 @Composable
 internal fun RecipientDetails(recipients: List<RoomAuthor>) {
     for (person in recipients) {
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+        HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
         person.Summary()
         person.IdentityDisclosure()
     }

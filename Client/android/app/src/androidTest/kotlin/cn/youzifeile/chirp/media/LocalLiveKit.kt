@@ -37,7 +37,7 @@ private class SilentPeer(private val context: Context, scope: CoroutineScope, pr
     private var sample: ReceptionSample? = null
     private var call = CallState(phase = CallPhase.Connected, entryID = group.place.entry, systemMuted = true)
     private val audio = AudioControl(context, busy = { true })
-    private val monitor = RoomAudioMonitor(context, { failure = "playback interrupted" }, { failure = "audio takeover" })
+    private val monitor = RoomAudioMonitor(context, audio.state, { failure = "playback interrupted" }, { failure = "audio takeover" })
     private val media = RoomMedia(context, group, scope, audio, monitor,
         warning = WarningGate(scope, SystemClock::elapsedRealtime, { group.security.scope }) {},
         fault = { failure = it },

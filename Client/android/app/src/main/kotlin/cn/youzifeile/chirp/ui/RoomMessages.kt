@@ -98,7 +98,8 @@ internal fun ChatPanel(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 240.dp
         Scaffold(contentWindowInsets = WindowInsets(0), bottomBar = {
-            Column(Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
+                HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                 // Include feedback in the measured composer. An overlay could hide
                 // the newest bubble while the transcript still marks it as read.
                 if (snackbars != null) {
@@ -203,6 +204,7 @@ internal fun ChatPanel(
         } else {
             val canPick = visible && !blocked && call.canSelectFile && !targets.isNullOrEmpty()
             SettingRow(R.drawable.ic_image, stringResource(R.string.pick_photos), onClick = { pick(true) }, enabled = canPick, tone = ChirpTone.Mint)
+            SettingsDivider(inset = 66.dp)
             SettingRow(R.drawable.ic_attach, stringResource(R.string.choose_file), onClick = { pick(false) }, enabled = canPick, tone = ChirpTone.Blue)
         }
     }
@@ -266,7 +268,6 @@ internal fun ChatEditor(
         composition(field.composition != null)
     }
     val invalid = chat.draft.isNotBlank() && !validChatText(chat.draft)
-    val colors = MaterialTheme.colorScheme
     OutlinedTextField(field, { next ->
         if (next.text != field.text) edit(next.text)
         if (next.text.utf8Length(MAX_CHAT_TEXT) >= 0) {
@@ -294,11 +295,7 @@ internal fun ChatEditor(
     },
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
         shape = RoundedCornerShape(24.dp),
-        colors = OutlinedTextFieldDefaults.colors(
-            unfocusedContainerColor = colors.surfaceContainerLow,
-            focusedContainerColor = colors.surfaceContainerLow,
-            unfocusedBorderColor = colors.outlineVariant.copy(alpha = .75f),
-        ),
+        colors = chirpInputColors(onCard = false),
         placeholder = { Text(stringResource(R.string.write_message), maxLines = 1) },
         isError = chat.rejected || invalid)
 }
@@ -316,7 +313,8 @@ internal fun MessageTranscript(
         BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             if (maxHeight < 200.dp) Text(stringResource(R.string.first_message),
                 style = MaterialTheme.typography.titleSmall)
-            else EmptyState(R.drawable.ic_chat, stringResource(R.string.first_message), stringResource(R.string.ephemeral))
+            else EmptyState(R.drawable.ic_chat, stringResource(R.string.first_message), stringResource(R.string.ephemeral),
+                gull = GullPose.Music)
         }
         return
     }
@@ -372,9 +370,9 @@ internal fun MessageTranscript(
                 Column(Modifier.padding(top = if (continuation) 4.dp else 14.dp)) {
                     if (marker) Row(Modifier.fillMaxWidth().padding(vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.primary.copy(alpha = .35f))
+                        HorizontalDivider(Modifier.weight(1f), thickness = 0.5.dp, color = MaterialTheme.colorScheme.primary.copy(alpha = .35f))
                         StatusPill(stringResource(R.string.unread_start), ChirpTone.Blue)
-                        HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.primary.copy(alpha = .35f))
+                        HorizontalDivider(Modifier.weight(1f), thickness = 0.5.dp, color = MaterialTheme.colorScheme.primary.copy(alpha = .35f))
                     }
                     if (index == reversed.lastIndex && chat.trimmed)
                         Detail(stringResource(R.string.chat_history_limit, MAX_CHAT_ITEMS))
@@ -409,6 +407,7 @@ private fun MessageBubble(
 ) {
     val own = message.own
     val colors = MaterialTheme.colorScheme
+    val palette = LocalChirpPalette.current
     val context = LocalContext.current
     val stamp = DateFormat.getTimeFormat(context).format(Date(message.time))
     val author = message.author
@@ -421,18 +420,19 @@ private fun MessageBubble(
         else RoundedCornerShape(top, 18.dp, 18.dp, bottom)
     val bubbleColor = when {
         info != null -> colors.surfaceContainerLow
-        own -> colors.primary
+        own -> palette.ownChatBubble
         else -> colors.surfaceContainerLow
     }
     val bubbleContentColor = when {
         info != null -> colors.onSurface
-        own -> colors.onPrimary
+        own -> palette.onOwnChatBubble
         else -> colors.onSurface
     }
     val bubbleBorder = when {
-        info != null || !own -> BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .7f))
+        info != null || !own -> palette.cardBorder
         else -> null
     }
+    val bubbleShadow = if (info != null || !own) palette.cardElevation else 0.dp
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
         // Give every bubble the same text column. The opposite margin mirrors the avatar slot.
         Box(Modifier.width(34.dp).padding(top = 2.dp)) {
@@ -458,15 +458,18 @@ private fun MessageBubble(
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (!own && author.confirmed) {
-                        PlatformBadge(author.platform)
+                        PlatformBadge(author.platform, subtle = true)
                     }
                     Text(stamp, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                    Glyph(R.drawable.ic_info, Modifier.size(15.dp), label = detailsLabel,
-                        tint = colors.onSurfaceVariant.copy(alpha = .75f))
+                    Glyph(R.drawable.ic_info, Modifier.size(14.dp), label = detailsLabel,
+                        tint = colors.onSurfaceVariant.copy(alpha = .5f))
                 }
             }
             Surface(
-                Modifier.widthIn(max = 500.dp).clip(bubbleShape)
+                Modifier
+                    .widthIn(max = 500.dp)
+                    .chirpShadow(bubbleShape, elevation = bubbleShadow)
+                    .clip(bubbleShape)
                     .clickable(onClickLabel = detailsLabel, onClick = inspect),
                 shape = bubbleShape,
                 color = bubbleColor,

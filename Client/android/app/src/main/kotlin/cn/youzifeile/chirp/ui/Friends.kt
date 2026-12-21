@@ -58,8 +58,15 @@ internal fun Friends(
         return
     }
     if (current != null) {
+        val dialogShape = MaterialTheme.shapes.extraLarge
+        val palette = LocalChirpPalette.current
         BasicAlertDialog(onDismissRequest = { usage = null }) {
-            Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            Surface(
+                modifier = Modifier.chirpShadow(dialogShape, elevation = 14.dp),
+                shape = dialogShape,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = palette.cardBorder,
+            ) {
                 Column(Modifier.padding(horizontal = 22.dp, vertical = 18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(R.string.manage_seen), Modifier.weight(1f).semantics { heading() },
@@ -76,19 +83,23 @@ internal fun Friends(
     }
     fun freeSpace() = loadUsage { usage = it }
     val nearTrustLimit = signed.trustUsed >= (TRUST_LIMIT * 3L) / 4L
+    val bottomPad = floatingBottomPadding(24.dp)
     FormPane {
-        Scaffold(topBar = {
-            Column {
-                ScreenBar(stringResource(R.string.friends_tab), actions = {
-                    if (!blacklist) {
-                        TextButton(::freeSpace, enabled = !state.blocking) {
-                            Text(stringResource(R.string.manage_seen))
+        Scaffold(
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
+            topBar = {
+                Column {
+                    ScreenBar(stringResource(R.string.friends_tab), largeTitle = true, actions = {
+                        if (!blacklist) {
+                            TextButton(::freeSpace, enabled = !state.blocking) {
+                                Text(stringResource(R.string.manage_seen))
+                            }
                         }
-                    }
-                })
-                FriendsSegmentBar(blacklist = blacklist, onSelect = { blacklist = it })
-            }
-        }) { inner ->
+                    })
+                    FriendsSegmentBar(blacklist = blacklist, onSelect = { blacklist = it })
+                }
+            },
+        ) { inner ->
             AnimatedContent(
                 targetState = blacklist,
                 transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
@@ -96,7 +107,7 @@ internal fun Friends(
             ) { showingBlacklist ->
                 LazyColumn(
                     Modifier.padding(inner).consumeWindowInsets(inner).fillMaxSize(),
-                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
+                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, bottomPad),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (state.maintenance.active) item("maintenance") { MaintenanceNotice(state.maintenance) }
@@ -106,7 +117,7 @@ internal fun Friends(
                         }
                         if (blocked.isEmpty()) item("blocked-empty") {
                             EmptyState(R.drawable.ic_group_outlined, stringResource(R.string.blacklist_empty),
-                                stringResource(R.string.no_denials))
+                                stringResource(R.string.no_denials), gull = GullPose.Friends)
                         }
                         for ((id, rows) in blocked) {
                             item("blocked-head-$id") {
@@ -125,11 +136,11 @@ internal fun Friends(
                             Detail(stringResource(R.string.friend_count, accounts.size, signed.friends.entries.size))
                         }
                         if (accounts.isEmpty()) item("friends-empty") {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 EmptyState(R.drawable.ic_group_outlined, stringResource(R.string.no_friends),
-                                    stringResource(if (inCall) R.string.trust_in_room else R.string.trust_explanation))
-                                if (!inCall) OutlinedButton(rooms, Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                    shape = RoundedCornerShape(14.dp)) {
+                                    stringResource(if (inCall) R.string.trust_in_room else R.string.trust_explanation),
+                                    gull = GullPose.Friends)
+                                if (!inCall) ChirpSoftButton(rooms, Modifier.fillMaxWidth()) {
                                     Text(stringResource(R.string.browse_rooms))
                                 }
                             }
@@ -155,10 +166,10 @@ internal fun Friends(
                             if (id in expanded) {
                                 item("edit-$id") {
                                     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
-                                        FilledTonalButton(
+                                        ChirpSoftButton(
                                             onClick = { editing = account.devices.first() },
                                             enabled = !state.blocking,
-                                            shape = RoundedCornerShape(12.dp),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                         ) {
                                             Text(stringResource(R.string.edit_note))
                                         }
@@ -210,6 +221,7 @@ internal fun Friends(
             OutlinedTextField(text, { if (it.length <= NOTE_DRAFT_LIMIT) text = it }, Modifier.fillMaxWidth().focusRequester(focus),
                 label = { Text(stringResource(R.string.private_label)) }, singleLine = true,
                 shape = MaterialTheme.shapes.medium,
+                colors = chirpInputColors(),
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
                 isError = text.isNotEmpty() && !valid, supportingText = { Text(stringResource(R.string.label_help)) })
             if (!known) ErrorNote("TRUST_CHANGED")
@@ -232,13 +244,16 @@ internal fun Friends(
 @Composable
 private fun FriendsSegmentBar(blacklist: Boolean, onSelect: (Boolean) -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val palette = LocalChirpPalette.current
     val view = LocalView.current
+    val trackColor = if (palette.dark) colors.surfaceContainerLow else colors.surfaceContainer
     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
         Surface(
             Modifier.fillMaxWidth(),
             shape = CircleShape,
-            color = colors.surfaceContainer,
-            border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .6f)),
+            color = trackColor,
+            border = if (palette.highContrast) BorderStroke(1.dp, colors.outlineVariant)
+                else if (palette.dark) palette.cardBorder else null,
         ) {
             Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 SegmentTab(
@@ -261,13 +276,17 @@ private fun FriendsSegmentBar(blacklist: Boolean, onSelect: (Boolean) -> Unit) {
 @Composable
 private fun SegmentTab(label: String, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val palette = LocalChirpPalette.current
+    val activeFill = if (palette.dark) colors.surfaceContainerHighest else colors.surfaceContainerLow
     Surface(
         onClick = onClick,
-        modifier = modifier.heightIn(min = 40.dp).semantics { this.selected = selected },
+        modifier = modifier
+            .heightIn(min = 40.dp)
+            .then(if (selected) Modifier.chirpShadow(CircleShape, elevation = if (palette.dark) 0.dp else 2.dp) else Modifier)
+            .semantics { this.selected = selected },
         shape = CircleShape,
-        color = if (selected) colors.surfaceContainerLow else androidx.compose.ui.graphics.Color.Transparent,
+        color = if (selected) activeFill else androidx.compose.ui.graphics.Color.Transparent,
         contentColor = if (selected) colors.primary else colors.onSurfaceVariant,
-        shadowElevation = if (selected) 1.dp else 0.dp,
     ) {
         Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
             Text(
@@ -299,14 +318,19 @@ private fun AccountHeader(
     toggle: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val palette = LocalChirpPalette.current
+    val shape = MaterialTheme.shapes.large
     val description = stringResource(if (expanded) R.string.settings_expanded else R.string.settings_collapsed)
     val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(200), label = "Friend arrow")
     Surface(
         onClick = toggle,
-        modifier = Modifier.fillMaxWidth().semantics { stateDescription = description },
-        shape = MaterialTheme.shapes.large,
+        modifier = Modifier
+            .fillMaxWidth()
+            .chirpShadow(shape)
+            .semantics { stateDescription = description },
+        shape = shape,
         color = colors.surfaceContainerLow,
-        border = BorderStroke(1.dp, if (expanded) colors.primary.copy(alpha = .45f) else colors.outlineVariant.copy(alpha = .7f)),
+        border = if (expanded) BorderStroke(1.dp, colors.primary.copy(alpha = .45f)) else palette.cardBorder,
     ) {
         Row(
             Modifier.padding(14.dp),
@@ -324,7 +348,7 @@ private fun AccountHeader(
                 tone = if (isBlocked) ChirpTone.Rose else ChirpTone.Mint,
                 icon = if (isBlocked) R.drawable.ic_notice else R.drawable.ic_shield,
             )
-            Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp).rotate(rotation), tint = colors.onSurfaceVariant)
+            Glyph(R.drawable.ic_expand_more, Modifier.size(18.dp).rotate(rotation), tint = colors.onSurfaceVariant.copy(alpha = .55f))
         }
     }
 }
@@ -339,7 +363,7 @@ private fun TrustSpace(used: Int, reclaimable: Int?) {
                 Text(fileSizeLabel(used.toLong()), style = MaterialTheme.typography.titleLarge, color = colors.primary,
                     fontWeight = FontWeight.SemiBold)
             }
-            VerticalDivider(color = colors.outlineVariant)
+            VerticalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
             Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stringResource(R.string.trust_reclaimable), style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
                 Text(reclaimable?.let { fileSizeLabel(it.toLong()) } ?: "—", style = MaterialTheme.typography.titleLarge,
@@ -401,10 +425,13 @@ internal fun ManageSeen(
                             item { Detail(stringResource(R.string.select_seen)) }
                             items(usage.devices, key = { it.id }) { row ->
                                 val checked = row in selected
+                                val itemShape = MaterialTheme.shapes.large
+                                val colors = MaterialTheme.colorScheme
                                 Surface(
-                                    shape = MaterialTheme.shapes.large,
-                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .7f)),
+                                    modifier = Modifier.chirpShadow(itemShape),
+                                    shape = itemShape,
+                                    color = if (checked) colors.primaryContainer.copy(alpha = .4f) else colors.surfaceContainerLow,
+                                    border = if (checked) BorderStroke(1.2.dp, colors.primary) else LocalChirpPalette.current.cardBorder,
                                 ) {
                                     Row(Modifier.fillMaxWidth().toggleable(checked, enabled, Role.Checkbox) {
                                         selected = if (it) selected + row else selected - row

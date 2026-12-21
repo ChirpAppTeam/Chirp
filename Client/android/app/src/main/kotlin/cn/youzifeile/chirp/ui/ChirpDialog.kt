@@ -112,10 +112,9 @@ internal fun ChirpDialog(
             val symbol: @Composable (Modifier) -> Unit = { modifier ->
                 Surface(
                     modifier = modifier,
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = iconSwatch.container,
                     contentColor = iconSwatch.ink,
-                    border = BorderStroke(1.dp, iconSwatch.border.copy(alpha = .7f)),
                 ) { Glyph(icon, Modifier.padding(if (inlineTitle) 9.dp else 12.dp).size(22.dp)) }
             }
             // Always keep the decision title and its actions visible while reviewing
@@ -145,13 +144,17 @@ internal fun ChirpDialog(
                 dismissButton?.invoke()
                 confirmButton()
             }
+            val palette = LocalChirpPalette.current
+            val dialogShape = MaterialTheme.shapes.extraLarge
             Surface(
-                Modifier.widthIn(max = if (side) 560.dp else 420.dp).fillMaxWidth(),
-                shape = MaterialTheme.shapes.extraLarge,
+                Modifier
+                    .widthIn(max = if (side) 560.dp else 420.dp)
+                    .fillMaxWidth()
+                    .chirpShadow(dialogShape, elevation = 14.dp),
+                shape = dialogShape,
                 color = colors.surfaceContainerHigh,
                 contentColor = colors.onSurface,
-                border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = .65f)),
-                shadowElevation = 6.dp,
+                border = palette.cardBorder,
             ) {
                 val inset = Modifier.padding(horizontal = if (condensed) 16.dp else 24.dp, vertical = if (condensed) 6.dp else 22.dp)
                 if (side) {
@@ -253,6 +256,7 @@ internal fun PasswordField(
         state, modifier.fillMaxWidth(),
         enabled = enabled, isError = isError,
         shape = MaterialTheme.shapes.medium,
+        colors = chirpInputColors(),
         keyboardOptions = KeyboardOptions(
             keyboardType = KeyboardType.Password,
             imeAction = imeAction,

@@ -22,6 +22,12 @@ val prepareTide = tasks.register<Sync>("prepareTide") {
         inputs.file(painting)
         from(painting) { into("artwork") }
     }
+    val windowsArt = rootProject.file("../windows/Chirp/Assets/Art")
+    for (name in listOf("Coast.jpg", "Gulls.png", "SettingsGulls.png")) {
+        val painting = windowsArt.resolve(name)
+        inputs.file(painting)
+        from(painting) { into("artwork") }
+    }
     into(tideAssets)
 }
 
@@ -89,9 +95,9 @@ android {
         minSdk = 35
         targetSdk = 37
         // Android upgrades use versionCode. Chirp displays and reports the build within each versionName.
-        versionCode = 46
+        versionCode = 51
         versionName = "2026.12.22"
-        buildConfigField("int", "CLIENT_BUILD", "6")
+        buildConfigField("int", "CLIENT_BUILD", "11")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake.arguments += "-DCHIRP_RNNOISE_DIR=${rnnoiseDirectory.get().asFile}"
     }

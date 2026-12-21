@@ -74,9 +74,16 @@ internal data class AudioState(
             else -> outputs.singleOrNull { it.id == preferredOutput }
         }
 
-    fun acceptsInput(id: Int, previous: Int?): Boolean {
-        if (id <= 0 || previous != null && previous != id || input != 0 && input != id) return false
+    fun acceptsInput(id: Int?, previous: Int?): Boolean {
+        if (id == null || id <= 0 || input != 0 && input != id) return false
         val source = inputs.singleOrNull { it.id == id } ?: return false
+        // Some handsets route voice through different built-in microphones for
+        // the earpiece and speaker. The input callback can precede the output.
+        if (previous != null && previous != id) {
+            return input == 0 && actualOutput?.builtInOutput == true &&
+                source.type == AudioDeviceInfo.TYPE_BUILTIN_MIC &&
+                inputs.singleOrNull { it.id == previous }?.type == AudioDeviceInfo.TYPE_BUILTIN_MIC
+        }
         // A Bluetooth call must not silently fall back to the handset mic.
         return !actualOutput.isBluetooth() || source.isBluetooth()
     }
@@ -344,13 +351,14 @@ internal class AudioControl(
     // The system can already be playing audio while Telecom is still missing its
     // first endpoint callback. Observe the route, but never select one by AudioManager
     // ID during a call. Only this call's own Telecom endpoints are actionable.
-    suspend fun observeCallOutput(changed: () -> Unit) {
-        var previous: Int? = null
+    suspend fun observeCallOutput(changed: (AudioDevice, AudioDevice?) -> Unit) {
+        var previous: AudioDevice? = null
         fun updateOutput(device: AudioDeviceInfo?) {
-            val moved = previous != null && previous != device?.id
-            previous = device?.id
+            val old = previous
+            val next = device?.display()
+            previous = next
             mutable.update { it.copy(output = device?.id ?: 0) }
-            if (moved) changed()
+            if (old != null && (old.id != next?.id || old.type != next.type)) changed(old, next)
         }
         val call = currentCoroutineContext()
         val listener = AudioManager.OnCommunicationDeviceChangedListener { if (call.isActive) updateOutput(it) }

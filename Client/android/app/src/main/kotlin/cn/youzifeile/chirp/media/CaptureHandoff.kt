@@ -132,10 +132,10 @@ internal class CaptureHandoff {
     fun owns(owner: CaptureCursor) = owner === cursor && owner === boundary?.owner &&
         recorder != null && recorder === module?.let(ChirpAudioDeviceRoutes::recordingSource)
 
-    fun stillRecording(owner: CaptureCursor, input: Int): Boolean {
+    fun stillRecording(owner: CaptureCursor, input: Int, devices: AudioState): Boolean {
         val source = recorder ?: return false
         return owns(owner) && source.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
-            source.routedDevice?.id == input
+            devices.acceptsInput(source.routedDevice?.id, input)
     }
 
     /** M150 clears the native buffer address on StopSend. A retained recorder

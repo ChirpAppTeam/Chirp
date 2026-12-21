@@ -158,6 +158,7 @@ private fun ConnectionCodeDialog(
             minLines = 2,
             maxLines = 4,
             shape = MaterialTheme.shapes.medium,
+            colors = chirpInputColors(),
             enabled = enabled,
             isError = incorrect,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
@@ -191,7 +192,7 @@ internal fun SitePreview(site: Site, enabled: Boolean, change: () -> Unit, local
     ItemHeading(stringResource(R.string.check_site), stringResource(R.string.confirm_origin))
     SettingsCard(
         containerColor = MaterialTheme.colorScheme.primaryContainer,
-        border = BorderStroke(1.dp, blue.border.copy(alpha = .75f)),
+        border = if (LocalChirpPalette.current.highContrast) BorderStroke(1.dp, blue.border) else null,
     ) {
         Note(R.drawable.ic_link, stringResource(R.string.site_address), color = blue.ink)
         SelectionContainer {

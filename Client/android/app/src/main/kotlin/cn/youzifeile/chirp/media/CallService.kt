@@ -77,7 +77,7 @@ class CallService : Service() {
         val job = jobs.launch(start = CoroutineStart.LAZY) {
             var error: ClientFailure? = null
             try {
-                val audio = RoomAudioMonitor(this@CallService,
+                val audio = RoomAudioMonitor(this@CallService, calls.audio.state,
                     playbackInterrupted = { calls.interruptAudio(join) },
                     takenOver = { calls.interruptAudio(join, AUDIO_TAKEN_OVER) },
                     captureSilenced = { calls.captureSilenced(join) })
@@ -164,7 +164,11 @@ class CallService : Service() {
                 if (activation is CallControlResult.Error) throw CallException(activation.errorCode)
                 if (!current() || remoteEnd) return@withTelecomCall
                 coroutineScope {
-                    launch { calls.audio.observeCallOutput { if (current()) calls.outputChanged(join) } }
+                    launch {
+                        calls.audio.observeCallOutput { previous, output ->
+                            if (current()) calls.outputChanged(join, previous, output)
+                        }
+                    }
                     launch { active.availableEndpoints.collect { calls.setEndpoints(join, it) } }
                     launch { active.currentCallEndpoint.collect { calls.setEndpoint(join, it) } }
                     launch { active.isMuted.collect { calls.setSystemMute(join, it) } }

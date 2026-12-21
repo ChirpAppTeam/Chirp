@@ -1,11 +1,11 @@
 <resources>
-    <color name="chirp_canvas_light">#F4F7FB</color>
-    <color name="chirp_canvas_dark">#0C1620</color>
-    <color name="chirp_accent_light">#0F62A5</color>
-    <color name="chirp_accent_dark">#7EC4FA</color>
+    <color name="chirp_canvas_light">#EEF2F7</color>
+    <color name="chirp_canvas_dark">#0C1520</color>
+    <color name="chirp_accent_light">#155EB2</color>
+    <color name="chirp_accent_dark">#8AC5FF</color>
     <color name="chirp_welcome_sky_light">#D8ECFC</color>
     <color name="chirp_welcome_sky_dark">#133550</color>
-    <color name="chirp_icon_ink_light">#112233</color>
+    <color name="chirp_icon_ink_light">#122338</color>
     <color name="chirp_icon_ink_dark">#FAFCFF</color>
     <color name="chirp_welcome_sky">@color/chirp_welcome_sky_light</color>
     <color name="chirp_welcome_surface">@color/chirp_canvas_light</color>

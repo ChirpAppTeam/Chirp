@@ -29,6 +29,42 @@ class AudioControlTest {
         assertFalse(automatic.copy(inputs = listOf(phone)).acceptsInput(headset.id, headset.id))
     }
 
+    @Test fun systemMayMoveBetweenTheBottomAndRearMicsBeforeOrAfterTheHandsetOutputChanges() {
+        val bottom = AudioDevice(22, "Phone", AudioDeviceInfo.TYPE_BUILTIN_MIC)
+        val rear = AudioDevice(23, "Phone", AudioDeviceInfo.TYPE_BUILTIN_MIC)
+        val usb = AudioDevice(24, "Phone", AudioDeviceInfo.TYPE_USB_HEADSET)
+        val automatic = AudioState(inputs = listOf(bottom, rear, usb, headset), outputs = outputs + headset)
+        for ((before, after) in listOf(bottom to rear, rear to bottom)) {
+            for (out in outputs) {
+                val state = automatic.copy(output = out.id)
+                assertTrue(state.acceptsInput(after.id, before.id))
+                assertTrue(state.acceptsInput(before.id, before.id))
+                assertFalse(state.copy(input = before.id).acceptsInput(after.id, before.id))
+                assertFalse(state.copy(input = after.id).acceptsInput(after.id, before.id))
+                assertFalse(state.copy(inputs = listOf(after)).acceptsInput(after.id, before.id))
+                assertFalse(state.acceptsInput(null, before.id))
+                assertFalse(state.acceptsInput(usb.id, before.id))
+                assertFalse(state.acceptsInput(after.id, usb.id))
+            }
+            assertFalse(automatic.acceptsInput(after.id, before.id))
+            assertFalse(automatic.copy(output = headset.id).acceptsInput(after.id, before.id))
+        }
+    }
+
+    @Test fun switchingBetweenHandsetOutputsKeepsTheInputButLosingOrReplacingADeviceDoesNot() {
+        assertTrue(earpiece.sameCaptureRouteAs(speaker))
+        assertTrue(speaker.sameCaptureRouteAs(earpiece))
+        assertTrue(headset.sameCaptureRouteAs(headset))
+        for (device in outputs) {
+            assertFalse(device.sameCaptureRouteAs(null))
+            assertFalse(null.sameCaptureRouteAs(device))
+            assertFalse(device.sameCaptureRouteAs(headset))
+            assertFalse(headset.sameCaptureRouteAs(device))
+            assertFalse(headset.copy(id = device.id).sameCaptureRouteAs(device))
+        }
+        assertFalse(headset.copy(id = 42).sameCaptureRouteAs(headset))
+    }
+
     @Test fun observingTheActualRouteDoesNotOverwriteAnExplicitSystemChoice() {
         val automatic = AudioState(preferredOutput = 0).observedDevices(emptyList(), outputs, earpiece.id)
         assertEquals(0, automatic.preferredOutput)

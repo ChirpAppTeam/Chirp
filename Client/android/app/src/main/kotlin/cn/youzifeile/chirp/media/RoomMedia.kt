@@ -139,7 +139,6 @@ internal class RoomMedia(
     private var warningUntil = 0L
     private var recording = false
     private var keepPublication = false
-    private var inputId: Int? = null
     private val module: JavaAudioDeviceModule
     var connected = false
         private set
@@ -527,7 +526,6 @@ internal class RoomMedia(
         publishing = null
         module.setAudioRecordEnabled(false)
         audioMonitor.stopObservingInput()
-        inputId = null
         capture.stop()
         if (recording) denoiser.resetCapture()
         recording = false
@@ -559,29 +557,23 @@ internal class RoomMedia(
         }
     }
 
-    private fun inputMatches(): Boolean {
-        val input = audioMonitor.recordingInput() ?: return false
-        val devices = audio.state.value
-        if (!devices.acceptsInput(input, inputId)) return false
-        inputId = input
-        return true
-    }
+    private fun inputMatches() = audioMonitor.boundInput() != null
 
     private class RotationPlan(
         val decision: CaptureHandoff.Decision, val track: LocalAudioTrack, val alias: String,
-        val input: Int, val session: Int, val route: Int, val selection: CaptureSettings.Selection,
+        val input: Int, val session: Int, val route: AudioDevice, val selection: CaptureSettings.Selection,
     )
 
     suspend fun prepareRotation(): GroupSession.PreparedCapture? {
         val previous = request.current ?: return null
         if (warningUntil != 0L || appliedIntent?.microphone != true ||
             !canCarryMicrophone() || rotationJob?.isActive == true) return null
-        val route = audio.currentCallOutput()?.id ?: return null
+        val route = audio.currentCallOutput() ?: return null
         val settings = audio.settings.selected
         val track = microphone() ?: return null
         if (!audioMonitor.checkCapture()) return null
         val sender = synchronized(txLock) { tx } ?: return null
-        val input = inputId ?: return null
+        val input = audioMonitor.boundInput() ?: return null
         val session = capture.sessionId ?: return null
         val alias = localAlias ?: return null
         // Only current reports affect pacing. They never grant access to audio.
@@ -601,7 +593,7 @@ internal class RoomMedia(
             try {
                 if (request.current === previous && synchronized(txLock) { tx === sender } &&
                     group.continuousFrom == previous.round && micOn && warningUntil == 0L && available && !held &&
-                    inputId == input && !audio.state.value.changingPreset && settings == audio.settings.selected &&
+                    audioMonitor.boundInput() == input && !audio.state.value.changingPreset && settings == audio.settings.selected &&
                     microphone() === track && captureAllowed()) rotateCapture(plan, cut)
             } finally {
                 capture.finish(proof)
@@ -649,9 +641,9 @@ internal class RoomMedia(
             if (!continuing) intent()
             val old = plan?.track ?: microphone()
             val selection = plan?.selection ?: audio.settings.selected
-            val route = plan?.route ?: audio.currentCallOutput()?.id
+            val route = plan?.route ?: audio.currentCallOutput()
             fun sameInput() = authorized() && recording && inputMatches() && microphone() === old &&
-                route != null && audio.currentCallOutput()?.id == route && !audio.state.value.changingPreset &&
+                audio.currentCallOutput().sameCaptureRouteAs(route) && !audio.state.value.changingPreset &&
                 selection == audio.settings.selected && audioMonitor.checkCapture()
             var owner: CaptureCursor? = null
             var fresh: CompletableDeferred<Unit>? = null
@@ -674,8 +666,8 @@ internal class RoomMedia(
                     fun live(cursor: CaptureCursor) = !retired && !transportClosed &&
                         request.current === attempt && publishing === attempt &&
                         gate.micAllowed && !gate.systemMuted && gate.remaining() > 0 &&
-                        capture.stillRecording(cursor, plan.input) && microphonePermitted &&
-                        selection == audio.settings.selected && audio.currentCallOutput()?.id == route &&
+                        capture.stillRecording(cursor, plan.input, audio.state.value) && microphonePermitted &&
+                        selection == audio.settings.selected && audio.currentCallOutput().sameCaptureRouteAs(route) &&
                         deviceSafe() && audioMonitor.permitsRecording(plan.session)
                     owner = capture.withRecorder(old, proof, cut, gate.remaining(), ::sameInput) { cursor, sender ->
                         verify(live(cursor), "MICROPHONE_UNAVAILABLE")

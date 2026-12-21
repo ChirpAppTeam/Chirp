@@ -42,19 +42,33 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
     val data = state.adminData
     val refresh = PageRefresh(state, !state.blocking && state.failure == null, model::loadAdmin)
     RefreshOnEntry(state.sessionId, refresh)
+    val bottomPad = floatingBottomPadding(28.dp)
     FormPane {
-        Scaffold(topBar = {
-            ScreenBar(stringResource(R.string.administration), actions = {
-                TextButton(refresh.action, Modifier.heightIn(min = 48.dp), enabled = refresh.enabled) {
-                    Glyph(R.drawable.ic_refresh, Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(stringResource(R.string.refresh))
-                }
-            })
-        }) { padding ->
+        Scaffold(
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
+            topBar = {
+                ScreenBar(stringResource(R.string.administration), largeTitle = true, actions = {
+                    TextButton(
+                        onClick = refresh.action,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        enabled = refresh.enabled,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Glyph(R.drawable.ic_refresh, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.refresh))
+                    }
+                })
+            },
+        ) { padding ->
             PageContent(padding, refresh) {
                 Column(Modifier.widthIn(max = 800.dp).fillMaxHeight().fillMaxWidth()) {
-                    SecondaryScrollableTabRow(selected.ordinal, edgePadding = 6.dp) {
+                    SecondaryScrollableTabRow(
+                        selectedTabIndex = selected.ordinal,
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        edgePadding = 12.dp,
+                        divider = { HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline) },
+                    ) {
                         AdminPage.entries.forEach { page ->
                             val count = when (page) {
                                 AdminPage.Requests -> data?.requests?.size
@@ -83,7 +97,7 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                         label = "Admin tab",
                     ) { activeAdminTab ->
                         // Keep partially scrolled rows and their touch targets below the fixed tabs.
-                        LazyColumn(Modifier.fillMaxWidth().clipToBounds(), contentPadding = PaddingValues(18.dp, 10.dp, 18.dp, 32.dp),
+                        LazyColumn(Modifier.fillMaxWidth().clipToBounds(), contentPadding = PaddingValues(18.dp, 10.dp, 18.dp, bottomPad),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             val staleWindow = data.maintenance != state.maintenance
                             if (state.adminNeedsRefresh || activeAdminTab == AdminPage.Site && staleWindow) item("stale") {
@@ -104,9 +118,8 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                                 if (data.open) stringResource(R.string.registration_open) else stringResource(R.string.registration_closed),
                                                 stringResource(R.string.registration_effect),
                                             )
-                                            OutlinedButton(
+                                            ChirpSoftButton(
                                                 { model.prepareAdmin(AdminAction.Registration(!data.open)) },
-                                                Modifier.heightIn(min = 48.dp),
                                                 enabled = state.canManage,
                                             ) {
                                                 Text(if (data.open) stringResource(R.string.close_registration) else stringResource(R.string.open_registration))
@@ -114,7 +127,8 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                         }
                                     }
                                     if (data.requests.isEmpty()) item("empty") {
-                                        EmptyState(R.drawable.ic_check, stringResource(R.string.no_requests), stringResource(R.string.approval_hint))
+                                        EmptyState(R.drawable.ic_check, stringResource(R.string.no_requests),
+                                            stringResource(R.string.approval_hint), gull = GullPose.Mail)
                                     } else {
                                         item("search") { SearchField(filter, stringResource(R.string.search_admin_requests)) { filter = it } }
                                         val query = DirectorySearch(filter)
@@ -125,7 +139,7 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                         if (matches.isEmpty()) item("no-match") {
                                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                                 EmptyState(R.drawable.ic_search, stringResource(R.string.no_match),
-                                                    stringResource(R.string.change_search))
+                                                    stringResource(R.string.change_search), gull = GullPose.Search)
                                                 if (filter.isNotEmpty()) TextButton({ filter = "" }, Modifier.heightIn(min = 48.dp)) {
                                                     Text(stringResource(R.string.clear_search))
                                                 }
@@ -148,7 +162,7 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                     if (matches.isEmpty()) item("empty") {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                             EmptyState(R.drawable.ic_search, stringResource(R.string.no_match),
-                                                stringResource(R.string.change_search))
+                                                stringResource(R.string.change_search), gull = GullPose.Search)
                                             if (filter.isNotEmpty()) TextButton({ filter = "" }, Modifier.heightIn(min = 48.dp)) {
                                                 Text(stringResource(R.string.clear_search))
                                             }
@@ -168,7 +182,7 @@ internal fun AdministrationScreen(state: MainState, model: MainViewModel, select
                                     if (data.rooms.isNotEmpty() && matches.isEmpty()) item("no-match") {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                             EmptyState(R.drawable.ic_search, stringResource(R.string.no_match),
-                                                stringResource(R.string.change_search))
+                                                stringResource(R.string.change_search), gull = GullPose.Search)
                                             if (filter.isNotEmpty()) TextButton({ filter = "" }, Modifier.heightIn(min = 48.dp)) {
                                                 Text(stringResource(R.string.clear_search))
                                             }
@@ -245,14 +259,13 @@ private fun AdminDevice(row: RegisteredDevice, state: MainState, model: MainView
         AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
             Column(Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))
+                HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                 CopyValue(stringResource(R.string.account_id), row.account)
                 CopyValue(stringResource(R.string.device_id), row.id)
                 CopyValue(stringResource(R.string.device_fingerprint), row.fingerprint)
                 Actions {
-                    OutlinedButton(
+                    ChirpSoftButton(
                         { model.prepareAdmin(AdminAction.Member(row, MemberOp.Reset)) },
-                        Modifier.heightIn(min = 48.dp),
                         enabled = state.canManage,
                     ) {
                         Text(MemberOp.Reset.title())
@@ -295,6 +308,8 @@ private fun WindowEditor(window: Maintenance, state: MainState, model: MainViewM
         FieldsWithActions {
             OutlinedTextField(input, { if (it.length <= 4 && it.all(Char::isDigit)) input = it }, Modifier.fillMaxWidth(),
                 enabled = state.canManage,
+                shape = MaterialTheme.shapes.medium,
+                colors = chirpInputColors(),
                 isError = minutes == null || minutes !in 1..1440,
                 supportingText = { Text(stringResource(if (window.active) R.string.maintenance_update_range else R.string.maintenance_range)) },
                 label = { Text(stringResource(R.string.duration_minutes)) }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
@@ -302,7 +317,7 @@ private fun WindowEditor(window: Maintenance, state: MainState, model: MainViewM
             fun schedule() { minutes?.let { model.prepareAdmin(AdminAction.Window(window.revision, it)) } }
             Actions {
                 if (window.active) {
-                    OutlinedButton(::schedule, Modifier.heightIn(min = 48.dp), enabled = valid) {
+                    ChirpSoftButton(::schedule, enabled = valid) {
                         Text(stringResource(R.string.maintenance_update))
                     }
                     Button({ model.prepareAdmin(AdminAction.Window(window.revision, 0)) }, Modifier.heightIn(min = 48.dp),

@@ -178,7 +178,7 @@ internal fun PairingCameraDialog(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (failed) {
                 Notice(stringResource(R.string.scan_camera_unavailable), icon = R.drawable.ic_camera)
-                if (retry != null) OutlinedButton(retry, Modifier.fillMaxWidth()) {
+                if (retry != null) ChirpSoftButton(retry, Modifier.fillMaxWidth()) {
                     Text(stringResource(R.string.scan_camera_retry))
                 }
             } else {

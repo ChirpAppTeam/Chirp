@@ -31,10 +31,14 @@ internal fun RoomEditor(room: LobbyRoom?, state: MainState, model: MainViewModel
     fun edit(value: RoomDraft) = model.editRoom(state.sessionId, id, value)
     fun prepare(op: RoomOp, value: String = "") = model.prepareAdmin(AdminAction.Room(room, op, value))
     SettingsGroup {
-        if (room != null) SettingRow(if (room.passwordRequired) R.drawable.ic_lock else R.drawable.ic_waveform, room.title(),
+        if (room != null) SettingRow(
+            if (room.passwordRequired) R.drawable.ic_lock else R.drawable.ic_waveform,
+            room.title(),
             listOfNotNull(if (room.isDefault) stringResource(R.string.default_room_label) else null, room.id).joinToString(" · "),
-            onClick = { expanded = !expanded }, expanded = expanded,
-            tone = if (room.passwordRequired) ChirpTone.Amber else ChirpTone.Blue)
+            onClick = { expanded = !expanded },
+            expanded = expanded,
+            avatar = { RoomThumbnail(coastSceneFor(room.id), size = 40.dp) },
+        )
         AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
             Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!fresh) Detail(stringResource(R.string.refresh_required), error = true)
@@ -44,6 +48,7 @@ internal fun RoomEditor(room: LobbyRoom?, state: MainState, model: MainViewModel
                 OutlinedTextField(name, { value ->
                     if (value.length <= 512) edit(draft.copy(name = value.takeUnless { it == room?.name.orEmpty() }))
                 }, Modifier.fillMaxWidth(), singleLine = true, isError = nameError, enabled = state.idle,
+                    shape = MaterialTheme.shapes.medium, colors = chirpInputColors(),
                     label = { Text(stringResource(if (room == null) R.string.new_room_name else R.string.room_name)) })
                 if (nameError) Detail(stringResource(R.string.room_name_hint), error = true)
                 Button({ nextName?.let { prepare(op, it) } }, Modifier.align(Alignment.End).heightIn(min = 48.dp),
@@ -56,17 +61,18 @@ internal fun RoomEditor(room: LobbyRoom?, state: MainState, model: MainViewModel
                     OutlinedTextField(description, { value ->
                         if (value.length <= 1120) edit(draft.copy(description = value.takeUnless { it == room.description }))
                     }, Modifier.fillMaxWidth(), isError = next == null, enabled = state.idle,
+                        shape = MaterialTheme.shapes.medium, colors = chirpInputColors(),
                         label = { Text(stringResource(R.string.room_description)) }, minLines = 2, maxLines = 6)
                     if (next == null) Detail(errorMessage(ClientFailure("INVALID_DESCRIPTION")), error = true)
                     else if (next.isEmpty()) Detail(stringResource(R.string.default_description))
-                    OutlinedButton({ next?.let { prepare(RoomOp.Describe, it) } }, Modifier.align(Alignment.End).heightIn(min = 48.dp),
+                    ChirpSoftButton({ next?.let { prepare(RoomOp.Describe, it) } }, Modifier.align(Alignment.End),
                         enabled = enabled && next != null && next != room.description) { Text(RoomOp.Describe.title()) }
                 }
-                HorizontalDivider()
+                HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                 key(room.id, room.name, room.passwordRequired, fresh) {
                     RoomPassword(room, state.passwordChange, enabled, ::prepare)
                 }
-                HorizontalDivider()
+                HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                 val people = view?.members.orEmpty()
                 SectionHeading(stringResource(R.string.room_members), trailing = people.size.toString())
                 if (people.isEmpty()) Detail(stringResource(R.string.no_current_members))
@@ -119,8 +125,7 @@ private fun RoomPassword(room: LobbyRoom, changed: RoomPasswordChange?, enabled:
             if (room.passwordRequired) TextButton({ prepare(RoomOp.Clear, "") }, Modifier.heightIn(min = 48.dp), enabled = enabled) {
                 Text(RoomOp.Clear.title(), color = MaterialTheme.colorScheme.error)
             }
-            FilledTonalButton({ prepare(RoomOp.Password, password.text.toString()) },
-                Modifier.heightIn(min = 48.dp),
+            ChirpSoftButton({ prepare(RoomOp.Password, password.text.toString()) },
                 enabled = enabled && valid && match) { Text(RoomOp.Password.title()) }
         }
     }

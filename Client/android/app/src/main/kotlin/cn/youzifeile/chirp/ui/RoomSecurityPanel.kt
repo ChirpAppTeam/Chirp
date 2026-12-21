@@ -71,11 +71,12 @@ private fun RoomSecurity.icon() = when (level) {
 @Composable
 internal fun SecurityBar(view: RoomSecurity, open: () -> Unit) {
     val swatch = view.swatch()
+    val highContrast = LocalChirpPalette.current.highContrast
     val background by animateColorAsState(swatch.container, tween(220), label = "Security bar bg")
     val ink by animateColorAsState(swatch.ink, tween(220), label = "Security bar ink")
     val border by animateColorAsState(swatch.border, tween(220), label = "Security bar border")
     val action = stringResource(R.string.security_details)
-    Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
         Surface(
             onClick = open,
             modifier = Modifier.fillMaxWidth().semantics {
@@ -85,19 +86,19 @@ internal fun SecurityBar(view: RoomSecurity, open: () -> Unit) {
             shape = RoundedCornerShape(14.dp),
             color = background,
             contentColor = ink,
-            border = BorderStroke(1.dp, border.copy(alpha = .75f)),
+            border = if (highContrast) BorderStroke(1.dp, border) else null,
         ) {
             BoxWithConstraints {
                 val narrow = maxWidth / LocalDensity.current.fontScale < 285.dp
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 6.dp),
+                    Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(horizontal = 12.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Glyph(view.icon(), Modifier.size(18.dp))
-                    Text(view.title(), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    if (!narrow) Text(action, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                    Glyph(R.drawable.ic_chevron, Modifier.size(15.dp), label = if (narrow) action else null)
+                    Glyph(view.icon(), Modifier.size(17.dp))
+                    Text(view.title(), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                    if (!narrow) Text(action, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+                    Glyph(R.drawable.ic_chevron, Modifier.size(14.dp), label = if (narrow) action else null)
                 }
             }
         }
@@ -189,8 +190,13 @@ internal fun SecuritySheet(call: CallState, state: MainState, rows: List<Verific
                 }
             }
             items(tasks, key = { it.author.entry }) { row ->
-                Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .65f))) {
+                val itemShape = RoundedCornerShape(18.dp)
+                Surface(
+                    modifier = Modifier.chirpShadow(itemShape),
+                    shape = itemShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = LocalChirpPalette.current.cardBorder,
+                ) {
                     Box(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
                         CheckRow(row, name(row.author), state, verify)
                     }
@@ -203,7 +209,7 @@ internal fun SecuritySheet(call: CallState, state: MainState, rows: List<Verific
                 SettingsGroup {
                     SettingsDisclosure(R.drawable.ic_check, stringResource(R.string.security_completed, verified.size), null, tone = ChirpTone.Mint) {
                         verified.forEachIndexed { index, row ->
-                            if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .6f))
+                            if (index > 0) HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                             CheckRow(row, name(row.author), state, verify)
                         }
                     }
@@ -248,7 +254,7 @@ private fun CheckRow(row: VerificationRow, name: String, state: MainState, verif
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(name, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        PlatformBadge(row.author.platform)
+                        PlatformBadge(row.author.platform, subtle = true)
                     }
                     Text(detail, style = MaterialTheme.typography.bodySmall,
                         color = if (row.folded) LocalChirpTones.current.mint.ink else MaterialTheme.colorScheme.onSurfaceVariant)

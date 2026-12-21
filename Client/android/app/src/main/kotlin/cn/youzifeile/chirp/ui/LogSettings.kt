@@ -39,7 +39,8 @@ internal fun LogScreen(event: LogEvent) {
 
 @Composable
 internal fun LogSettingsRow(open: () -> Unit) {
-    SettingRow(R.drawable.ic_info, stringResource(R.string.log_management), stringResource(R.string.log_management_detail), open, tone = ChirpTone.Neutral)
+    SettingRow(R.drawable.ic_info, stringResource(R.string.log_management), stringResource(R.string.log_management_detail),
+        open, tone = ChirpTone.Neutral, gull = SettingsGullPose.Journal)
 }
 
 /** Only the current process can deliver the exact private snapshot that opened the picker. */

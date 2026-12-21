@@ -5,11 +5,13 @@ package cn.youzifeile.chirp.ui
 import android.content.res.AssetManager
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -79,17 +81,33 @@ internal fun LicensesScreen(back: () -> Unit) {
 
     SettingsPage(stringResource(R.string.open_source_licenses), back) {
         SettingsCard(title = stringResource(R.string.license_components)) {
+            val colors = MaterialTheme.colorScheme
+            val highContrast = LocalChirpPalette.current.highContrast
             FlowRow(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 LicenseBundle.entries.forEach { bundle ->
+                    val isSelected = selected == bundle
                     FilterChip(
-                        selected = selected == bundle,
+                        selected = isSelected,
                         onClick = { selected = bundle },
                         label = { Text(stringResource(bundle.label)) },
-                        modifier = Modifier.heightIn(min = 48.dp),
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = colors.surfaceContainer,
+                            selectedContainerColor = colors.primaryContainer,
+                            selectedLabelColor = colors.primary,
+                            selectedLeadingIconColor = colors.primary,
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = isSelected,
+                            borderColor = if (highContrast) colors.outlineVariant else Color.Transparent,
+                            selectedBorderColor = if (highContrast) colors.primary else Color.Transparent,
+                        ),
                     )
                 }
             }
@@ -111,23 +129,21 @@ internal fun LicensesScreen(back: () -> Unit) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        OutlinedButton(
+                        ChirpSoftButton(
                             onClick = { if (safeIndex > 0) index = safeIndex - 1 },
                             enabled = safeIndex > 0,
-                            modifier = Modifier.heightIn(min = 48.dp),
                         ) { Text(stringResource(R.string.license_previous)) }
                         Text(
                             stringResource(R.string.license_page, safeIndex + 1, pages.size),
                             style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                             color = MaterialTheme.colorScheme.primary,
                         )
-                        OutlinedButton(
+                        ChirpSoftButton(
                             onClick = { if (safeIndex + 1 < pages.size) index = safeIndex + 1 },
                             enabled = safeIndex + 1 < pages.size,
-                            modifier = Modifier.heightIn(min = 48.dp),
                         ) { Text(stringResource(R.string.license_next)) }
                     }
-                    HorizontalDivider()
+                    HorizontalDivider(thickness = 0.5.dp, color = LocalChirpPalette.current.hairline)
                 }
                 SelectionContainer {
                     Text(
