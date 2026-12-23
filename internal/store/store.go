@@ -39,6 +39,7 @@ type Store struct {
 	db      *sql.DB
 	path    string
 	changes Changes
+	demo    *demoRecovery // immutable after startup, nil for ordinary sites
 	// Only the serving instance issues pickups. ResetRuntime clears
 	// leftover boxes before serving again.
 	pairUntil sync.Map // SHA-384 claim digest ([48]byte) -> time.Time

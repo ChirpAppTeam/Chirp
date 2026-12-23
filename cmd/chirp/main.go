@@ -33,12 +33,14 @@ import (
 var version = "0.14.0-dev"
 
 const usage = `chirp init --origin https://host [--root server-root.chirproot]
+chirp init-demo --origin https://host --out NEW_OFFLINE_DIR
 chirp invite
 chirp admin bootstrap --request ID
 chirp rotate-online-key [--root server-root.chirproot]
-chirp serve | healthcheck | version
+chirp serve [--demo] | healthcheck | version
 
 CHIRP_DATABASE_PATH selects the local SQLite file (default data/chirp.db).
+Use init-demo and serve --demo only on a separate, disposable demo host.
 Keep server-root.chirproot offline. Passwords are read from the terminal or
 one line of standard input. Stop chirp before rotation and restart afterwards.
 After interruption or backup restore, follow deploy/README.md to verify the
@@ -112,7 +114,8 @@ func run(args []string, in io.Reader, out io.Writer) (result error) {
 	op := args[0]
 	args = args[1:]
 	fs := flag.NewFlagSet(op, flag.ContinueOnError)
-	var origin, root, request string
+	var origin, root, request, output string
+	var demo bool
 	switch op {
 	case "init", "rotate-online-key":
 		fs.StringVar(&root, "root", "server-root.chirproot", "offline backup path")
@@ -125,14 +128,20 @@ func run(args []string, in io.Reader, out io.Writer) (result error) {
 		}
 		args = args[1:]
 		fs.StringVar(&request, "request", "", "registration request ID")
-	case "invite", "serve":
+	case "init-demo":
+		fs.StringVar(&origin, "origin", "", "isolated demo HTTPS origin")
+		fs.StringVar(&output, "out", "", "new offline directory for root backup and demo credentials")
+	case "serve":
+		fs.BoolVar(&demo, "demo", false, "enable recovery for the accounts created by init-demo")
+	case "invite":
 	default:
 		return errors.New(usage)
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || op == "admin" && request == "" || op == "init" && origin == "" {
+	if fs.NArg() != 0 || op == "admin" && request == "" || op == "init" && origin == "" ||
+		op == "init-demo" && (origin == "" || output == "") {
 		return errors.New(usage)
 	}
 	ctx := context.Background()
@@ -140,10 +149,29 @@ func run(args []string, in io.Reader, out io.Writer) (result error) {
 	if err != nil {
 		return err
 	}
-	if op != "init" {
+	if op != "init" && op != "init-demo" {
 		if _, err = os.Stat(path); err != nil {
 			return err
 		}
+	}
+	var p []byte
+	switch op {
+	case "init", "init-demo", "rotate-online-key":
+		p, err = password(in, op != "rotate-online-key")
+		if err != nil {
+			return err
+		}
+		defer clear(p)
+		if len(p) < 16 || len(p) > 1024 {
+			return errors.New("password must be 16 to 1024 bytes")
+		}
+	}
+	if op == "init-demo" {
+		if err = authorization.InitDemo(ctx, path, origin, output, p); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "Initialized isolated demo at %s. Keep %s offline. Share only Chirp-Demo.zip and the review fields in Chirp-App-Review.txt. Start with chirp serve --demo.\n", path, output)
+		return err
 	}
 	db, err := store.Open(ctx, path)
 	if err != nil {
@@ -152,14 +180,6 @@ func run(args []string, in io.Reader, out io.Writer) (result error) {
 	defer func() { result = errors.Join(result, db.Close()) }()
 	switch op {
 	case "init", "rotate-online-key":
-		p, err := password(in, op == "init")
-		if err != nil {
-			return err
-		}
-		defer clear(p)
-		if len(p) < 16 || len(p) > 1024 {
-			return errors.New("password must be 16 to 1024 bytes")
-		}
 		if op == "init" {
 			if _, err = authorization.Init(ctx, db, origin, root, p); err != nil {
 				return err
@@ -173,6 +193,9 @@ func run(args []string, in io.Reader, out io.Writer) (result error) {
 		_, err = fmt.Fprintln(out, "Online key rotated. Restart chirp and return the backup offline.")
 		return err
 	case "serve":
+		if err = authorization.ConfigureDemo(ctx, db, demo); err != nil {
+			return err
+		}
 		ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return serve(ctx, db)

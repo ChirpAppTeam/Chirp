@@ -14,3 +14,8 @@ $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/LiveKit_LiveKit.bundle/
 $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/LiveKit_LiveKit.bundle/Contents/_CodeSignature/CodeRequirements
 $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/LiveKit_LiveKit.bundle/Contents/_CodeSignature/CodeResources
 $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/LiveKit_LiveKit.bundle/Contents/_CodeSignature/CodeSignature
+$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/swift-nio_NIOPosix.bundle/Contents/_CodeSignature
+$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/swift-nio_NIOPosix.bundle/Contents/_CodeSignature/CodeDirectory
+$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/swift-nio_NIOPosix.bundle/Contents/_CodeSignature/CodeRequirements
+$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/swift-nio_NIOPosix.bundle/Contents/_CodeSignature/CodeResources
+$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/swift-nio_NIOPosix.bundle/Contents/_CodeSignature/CodeSignature

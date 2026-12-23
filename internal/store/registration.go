@@ -106,6 +106,9 @@ func (s *Store) Apply(ctx context.Context, site identity.Site, kind string, a Ap
 	if !errors.Is(err, sql.ErrNoRows) {
 		return zero, err
 	}
+	// Only certificates signed by a pre-provisioned demo account root
+	// qualify. Never use an invite, nickname or client flag as authority.
+	demoRecovery := kind == "recover" && s.demo.allows(site, a.Root)
 	switch kind {
 	case "register":
 		if err := rejectRetired(ctx, tx, dev, a.Root); err != nil {
@@ -119,6 +122,15 @@ func (s *Store) Apply(ctx context.Context, site identity.Site, kind string, a Ap
 			return zero, ErrDenied
 		}
 	case "recover":
+		if demoRecovery {
+			// The first device and activation must commit together. The
+			// authorization directory rejects active accounts without devices.
+			if _, err = tx.ExecContext(ctx, `UPDATE members SET active=1
+				WHERE id=? AND root=? AND enabled AND NOT active
+				AND NOT EXISTS(SELECT 1 FROM devices WHERE member_id=members.id)`, id, a.Root); err != nil {
+				return zero, err
+			}
+		}
 		if err = tx.QueryRowContext(ctx, "SELECT display_name FROM members WHERE id=? AND root=? AND enabled AND active", id, a.Root).Scan(&name); err != nil {
 			return zero, missing(err)
 		}
@@ -136,6 +148,12 @@ func (s *Store) Apply(ctx context.Context, site identity.Site, kind string, a Ap
 	r, err := request(ctx, tx, a.ID)
 	if err != nil {
 		return zero, err
+	}
+	if demoRecovery {
+		if err = decideRequest(ctx, tx, site, r, true, false); err != nil {
+			return zero, err
+		}
+		r.State = "approved"
 	}
 	return r, tx.Commit()
 }
@@ -196,6 +214,14 @@ func (s *Store) decide(ctx context.Context, site identity.Site, login, id, finge
 	if r.State != "pending" || fingerprint != r.Fingerprint {
 		return ErrConflict
 	}
+	if err = decideRequest(ctx, tx, site, r, approve, bootstrap); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func decideRequest(ctx context.Context, tx *sql.Tx, site identity.Site, r Request, approve, bootstrap bool) error {
+	var err error
 	if bootstrap {
 		if r.Kind != "register" {
 			return ErrDenied
@@ -208,7 +234,7 @@ func (s *Store) decide(ctx context.Context, site identity.Site, login, id, finge
 	if approve {
 		state = "approved"
 		var root, cert []byte
-		if err = tx.QueryRowContext(ctx, "SELECT root,cert FROM requests WHERE id=?", id).Scan(&root, &cert); err != nil {
+		if err = tx.QueryRowContext(ctx, "SELECT root,cert FROM requests WHERE id=?", r.ID).Scan(&root, &cert); err != nil {
 			return err
 		}
 		memberID := hex.EncodeToString(r.Account)
@@ -245,10 +271,7 @@ func (s *Store) decide(ctx context.Context, site identity.Site, login, id, finge
 			return err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE requests SET state=? WHERE id=?", state, id); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return changed(tx.ExecContext(ctx, "UPDATE requests SET state=? WHERE id=? AND state='pending'", state, r.ID))
 }
 
 func (s *Store) Pending(ctx context.Context) ([]Request, error) {

@@ -18,6 +18,9 @@ Client/apple/MLS/native/*
 !Client/apple/MLS/native/src
 **/*.chirproot
 **/*.chirpkey
+**/Chirp-Demo.zip
+**/Chirp-App-Review.txt
+**/demo-recovery
 deploy/.env
 deploy/.livekit.env
 deploy/data

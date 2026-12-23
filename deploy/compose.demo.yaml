@@ -1,0 +1,5 @@
+# Copy as compose.override.yaml ONLY in an isolated demo deployment.
+name: chirp-review
+services:
+  app:
+    command: ["serve", "--demo"]

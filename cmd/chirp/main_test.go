@@ -8,9 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -220,4 +222,89 @@ func TestBootstrapRequiresLocalFingerprint(t *testing.T) {
 		t.Fatal("fingerprint not displayed")
 	}
 	command(t, false, fp, args...)
+}
+
+func TestDemoCLIIsolationAndHandoff(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const pw = "isolated demo offline password"
+	const origin = "https://review.example.org"
+	const path = "review/data/chirp.db"
+	t.Setenv("CHIRP_DATABASE_PATH", path)
+	t.Setenv("CHIRP_PUBLIC_ORIGIN", "https://unrelated.example.org")
+	t.Setenv("CHIRP_LISTEN_ADDR", "invalid") // A broken guard must not hang this test.
+	command(t, false, pw, "init-demo", "--out", "offline")
+	command(t, false, pw, "init-demo", "--origin", origin)
+	command(t, false, "short", "init-demo", "--origin", origin, "--out", "offline")
+	command(t, false, pw, "init-demo", "--origin", origin, "--out", "review/data/private")
+	ok(t, os.Mkdir("existing", 0700))
+	command(t, false, pw, "init-demo", "--origin", origin, "--out", "existing")
+	args := []string{"init-demo", "--origin", origin, "--out", "offline"}
+	msg := command(t, true, pw, args...)
+	link, _, _ := strings.Cut(command(t, true, "", "invite"), "\n")
+	u, err := url.Parse(link)
+	ok(t, err)
+	if len(u.Query()) != 4 || u.Query().Get("origin") != origin {
+		t.Fatal("demo does not use the ordinary pinned connection code")
+	}
+	const marker = "review/data/keys/demo-recovery"
+	for _, file := range []string{marker, "offline/server-root.chirproot", "offline/Chirp-Demo.zip", "offline/Chirp-App-Review.txt"} {
+		info, err := os.Lstat(file)
+		ok(t, err)
+		if !privatefile.IsPrivate(file, info) {
+			t.Error("unsafe file", file)
+		}
+	}
+	notes := string(read(t, "offline/Chirp-App-Review.txt"))
+	if !strings.Contains(notes, link) || len(notes) > 4000 || strings.Contains(notes+msg, pw) {
+		t.Fatal("wrong review notes or exposed root password")
+	}
+	policy := read(t, marker)
+	if strings.Contains(msg, link) || !bytes.HasPrefix(policy, []byte(link+"\n")) {
+		t.Fatal("unexpected demo output")
+	}
+	credentials := regexp.MustCompile(`(?m)^Password +([A-Z2-7]{26,})$`).FindAllStringSubmatch(notes, -1)
+	if len(credentials) != 3 || credentials[0][1] == credentials[1][1] || credentials[0][1] == credentials[2][1] || credentials[1][1] == credentials[2][1] {
+		t.Fatal("expected three independent passwords")
+	}
+	for _, match := range credentials {
+		for _, content := range [][]byte{[]byte(msg), policy, read(t, path), read(t, "offline/Chirp-Demo.zip")} {
+			if bytes.Contains(content, []byte(match[1])) {
+				t.Fatal("demo password outside the offline instructions")
+			}
+		}
+	}
+	command(t, false, pw, "init-demo", "--origin", origin, "--out", "another")
+	assertStartupError := func(want string, args ...string) {
+		t.Helper()
+		if err := run(args, strings.NewReader(""), io.Discard); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%v: expected %q, got %v", args, want, err)
+		}
+	}
+	assertStartupError("requires serve --demo", "serve")
+	db, err := store.Open(t.Context(), path)
+	ok(t, err)
+	ok(t, authorization.ConfigureDemo(t.Context(), db, true))
+	ok(t, db.Close())
+	// The invite and administrator are unchanged. A validly formatted
+	// replacement of only the second fingerprint must also fail closed.
+	edited := bytes.Clone(policy)
+	copy(edited[len(link)+1+97:], strings.Repeat("a", 96))
+	ok(t, os.WriteFile(marker, edited, 0600))
+	assertStartupError("invalid demo recovery signature", "serve", "--demo")
+	t.Setenv("CHIRP_DATABASE_PATH", "ordinary/chirp.db")
+	command(t, true, pw, "init", "--origin", origin)
+	ordinary := command(t, true, "", "invite")
+	command(t, false, pw, "init-demo", "--origin", origin, "--out", "another")
+	assertStartupError("demo-recovery", "serve", "--demo")
+	// Same hostname, different SID and root. An unclaimed normal site
+	// cannot be converted by copying a demo policy or passing a switch.
+	f, err := privatefile.Create("ordinary/keys/demo-recovery")
+	ok(t, err)
+	_, err = f.Write(policy)
+	ok(t, err)
+	ok(t, f.Close())
+	assertStartupError("does not match", "serve", "--demo")
+	if command(t, true, "", "invite") != ordinary || strings.HasPrefix(ordinary, link) {
+		t.Fatal("changed the ordinary site")
+	}
 }
