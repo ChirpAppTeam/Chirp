@@ -400,10 +400,10 @@ final class LiveKitAudioHardware: CallAudioHardware {
     }
     #endif
 
-    func finishTest(playSample: Bool) async throws {
+    func finishTest(playSample: Bool, playbackPercent: Int = 100) async throws {
         player?.stop(); player = nil; releasePlayback?(); releasePlayback = nil
         sampleData.resetBytes(in: 0..<sampleData.count); sampleData = Data()
-        var sample = probe?.sample.finish(includeSample: playSample)
+        var sample = probe?.sample.finish(includeSample: playSample, playbackPercent: playbackPercent)
         defer {
             if var bytes = sample { bytes.resetBytes(in: 0..<bytes.count) }; sample = nil
             if player == nil { releasePlayback?(); releasePlayback = nil }

@@ -64,6 +64,7 @@ enum CallMediaEvent: Sendable {
     var isMicrophoneEnabled: Bool { get }
     func connect(api: APIClient, admission: RoomAdmission) async throws
     func update(_ group: GroupSession) throws
+    func suppressMicrophone(until deadline: ContinuousClock.Instant?)
     func invalidate()
     func stop() async
     func applyAudioPreset(_ next: AudioPreset, microphoneEnabled: Bool) async throws

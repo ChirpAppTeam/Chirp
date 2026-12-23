@@ -5,6 +5,10 @@ import Synchronization
 
 final class AttachmentTransport: AttachmentServing {
     static let chunkBytes = 1024 * 1024
+    // A full disk read and authentication pass is synchronous. Serialize
+    // just those passes off the cooperative pool, leaving range transfers,
+    // thumbnail requests and user-selected files independent.
+    private static let verification = DispatchQueue(label: "cn.youzifeile.chirp.attachment-verification", qos: .utility)
     let api: APIClient
     let admission: RoomAdmission
     let bandwidth: AttachmentBandwidth
@@ -129,7 +133,9 @@ final class AttachmentTransport: AttachmentServing {
         try lease.check(); try await authorized(authorize, until: deadline)
         // Never re-encrypt on retry. Validate this exact sealed file and compare
         // every server-committed prefix hash before skipping a single byte.
-        try await attachmentWork { try AttachmentCrypto.validateCiphertext(info: info, lease: lease) }
+        try await attachmentWork(on: Self.verification) {
+            try AttachmentCrypto.validateCiphertext(info: info, lease: lease)
+        }
         let remote = try await status(info); try remote.requireActive()
         let file = try FileHandle(forReadingFrom: lease.url(info.id)); defer { try? file.close() }
         let hashes = remote.chunk_sha384 ?? []
@@ -242,7 +248,9 @@ final class AttachmentTransport: AttachmentServing {
         }
         try output.synchronize()
         do {
-            try await attachmentWork { try AttachmentCrypto.validateCiphertext(info: info, lease: lease, source: partial) }
+            try await attachmentWork(on: Self.verification) {
+                try AttachmentCrypto.validateCiphertext(info: info, lease: lease, source: partial)
+            }
         } catch {
             try lease.check()
             try? FileManager.default.removeItem(at: partial)

@@ -22,8 +22,10 @@ private extension AttachmentTransferState {
         case .downloading: "正在下载"
         case .verifying: "正在校验附件"
         case .completed:
-            if remoteState == .delivered { "分发已结束，本地仍可用" }
-            else if remoteState == .expired { "服务器副本已过期，本地仍可用" }
+            if remoteState == .expired { "服务器副本已过期，本地仍可用" }
+            else if remoteState == .delivered || receipt == .unavailable { "分发已结束，本地仍可用" }
+            else if receipt == .sending { "本机已收到，正在发送回执" }
+            else if receipt == .retry { "本机已收到，回执未确认" }
             else { "附件已就绪" }
         case .retryableFailure: "传输中断，可以继续"
         case .failed: "附件校验或权限检查失败"
@@ -80,7 +82,7 @@ private struct AttachmentTransferActions: View {
     @ObservedObject var attachments: RoomAttachmentController
     private var state: AttachmentTransferState? { attachments.states[info.id] }
     private var hasActions: Bool {
-        attachments.canRetry(info) || attachments.canCancel(info) || (state?.outgoing != true && state?.busy == true)
+        attachments.canRetry(info) || attachments.canCancel(info) || (state?.pendingUpload != true && state?.busy == true)
     }
     var body: some View {
         if hasActions {
@@ -99,7 +101,8 @@ private struct AttachmentTransferActions: View {
     @ViewBuilder private var buttons: some View {
         if attachments.canRetry(info) {
             Button { attachments.retry(info) } label: {
-                MessageLabel(state?.outgoing == true ? "重试上传" : "继续下载", systemImage: "arrow.clockwise").attachmentActionLabel()
+                let action: LocalizedMessage = state?.receipt == .retry ? "重试回执" : state?.pendingUpload == true ? "重试上传" : "继续下载"
+                MessageLabel(action, systemImage: "arrow.clockwise").attachmentActionLabel()
             }
         }
         if attachments.canCancel(info) {
@@ -107,7 +110,7 @@ private struct AttachmentTransferActions: View {
                 MessageLabel(state?.phase == .cancelling ? "重试取消" : "取消上传", systemImage: "xmark").attachmentActionLabel()
             }
         }
-        if state?.outgoing != true, state?.busy == true {
+        if state?.pendingUpload != true, state?.busy == true {
             Button { attachments.pauseDownload(info) } label: { MessageLabel("暂停下载", systemImage: "pause").attachmentActionLabel() }
         }
     }
@@ -154,9 +157,8 @@ struct AttachmentThumbnailButton: View {
         Image(systemName: "arrow.up.left.and.arrow.down.right")
             .font(.caption2.weight(.semibold))
             .foregroundStyle(ChirpTheme.ink)
-            .frame(width: 26, height: 26)
-            .background(ChirpTheme.raised, in: .circle)
-            .overlay { Circle().strokeBorder(ChirpTheme.border) }
+            .frame(width: 28, height: 28)
+            .glassEffect(.regular, in: .circle)
             .padding(8)
             .accessibilityHidden(true)
     }
@@ -243,12 +245,13 @@ struct RoomAttachmentRow: View {
                 let completedReady = state.phase == .completed && attachments.available(info)
                 MessageText(state.title)
                     .font(detailFont)
-                    .foregroundStyle(state.failed ? ChirpTheme.danger.foreground : (completedReady ? ChirpTheme.success.foreground : ChirpTheme.secondary))
+                    .foregroundStyle(state.receipt == .retry ? ChirpTheme.warning.foreground :
+                        state.failed ? ChirpTheme.danger.foreground : (completedReady ? ChirpTheme.success.foreground : ChirpTheme.secondary))
                 if state.busy, state.phase != .cancelling {
                     VStack(alignment: .leading, spacing: 5) {
                         ProgressView(value: state.progress)
                             .tint(ChirpTheme.accent)
-                        MessageText(state.outgoing ? "本机上传 · \(number)%" : "传输中 · \(number)%")
+                        MessageText(state.pendingUpload ? "本机上传 · \(number)%" : "传输中 · \(number)%")
                             #if os(macOS)
                             .font(detailFont.monospacedDigit())
                             #else

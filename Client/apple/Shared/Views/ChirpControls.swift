@@ -363,3 +363,335 @@ struct ChirpInteractiveCardStyle: ButtonStyle {
     }
 }
 #endif
+
+// MARK: - Unified Status Pills, Cover Badges & Liquid Glass Chrome
+
+struct ChirpStatusPill: View {
+    let text: Text
+    var symbol: String? = nil
+    let tone: ChirpTheme.Status
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    init(_ title: LocalizedStringKey, symbol: String? = nil, tone: ChirpTheme.Status = ChirpTheme.info) {
+        self.text = Text(title)
+        self.symbol = symbol
+        self.tone = tone
+    }
+
+    init(message: LocalizedMessage, symbol: String? = nil, tone: ChirpTheme.Status = ChirpTheme.info) {
+        self.text = Text(verbatim: "")
+        self.symbol = symbol
+        self.tone = tone
+        self.localizedMessage = message
+    }
+
+    init(verbatim: String, symbol: String? = nil, tone: ChirpTheme.Status = ChirpTheme.info) {
+        self.text = Text(verbatim: verbatim)
+        self.symbol = symbol
+        self.tone = tone
+    }
+
+    private var localizedMessage: LocalizedMessage?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.caption2.weight(.semibold))
+                    .accessibilityHidden(true)
+            }
+            Group {
+                if let localizedMessage { MessageText(localizedMessage) } else { text }
+            }
+            .font(.caption.weight(.semibold))
+            .monospacedDigit()
+            .lineLimit(1)
+        }
+        .foregroundStyle(tone.foreground)
+        .padding(.horizontal, 9).padding(.vertical, 4)
+        .background(tone.background, in: .capsule)
+        .overlay {
+            if contrast == .increased {
+                Capsule().strokeBorder(tone.border, lineWidth: 0.75).allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+/// Translucent frosted badge worn inside dark coastal photography cards.
+struct ChirpCoverBadge: View {
+    let title: Text
+    var symbol: String? = nil
+
+    init(_ title: LocalizedStringKey, symbol: String? = nil) {
+        self.title = Text(title)
+        self.symbol = symbol
+    }
+
+    init(verbatim: String, symbol: String? = nil) {
+        self.title = Text(verbatim: verbatim)
+        self.symbol = symbol
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.caption2.weight(.semibold))
+                    .accessibilityHidden(true)
+            }
+            title
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 10).padding(.vertical, 4.5)
+        .background(.white.opacity(0.16), in: .capsule)
+        .overlay {
+            Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.75).allowsHitTesting(false)
+        }
+    }
+}
+
+/// Circular Liquid Glass icon button shared across login, media, and overlays.
+struct ChirpGlassCircleStyle: ButtonStyle {
+    var side: CGFloat = 40
+    var tint: Color? = nil
+    var foreground: Color = ChirpTheme.ink
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let highlight = enabled && (hovered || configuration.isPressed)
+        let activeTint = tint ?? (highlight ? ChirpTheme.accent.opacity(configuration.isPressed ? 0.20 : 0.10) : nil)
+        configuration.label
+            .labelStyle(.iconOnly)
+            .foregroundStyle(enabled ? foreground : ChirpTheme.disabledForeground)
+            .frame(width: side, height: side)
+            .glassEffect(.regular.tint(activeTint), in: .circle)
+            .overlay {
+                Circle()
+                    .strokeBorder(contrast == .increased ? ChirpTheme.border : ChirpTheme.separator.opacity(0.65),
+                                  lineWidth: contrast == .increased ? 1 : 0.6)
+                    .allowsHitTesting(false)
+            }
+            #if os(macOS)
+            .contentShape([.interaction, .focusEffect], Circle())
+            #else
+            .contentShape(Circle())
+            #endif
+            .onHover { hovered = $0 }
+    }
+}
+
+/// Liquid Glass capsule button for floating pills, pagination, and dock actions.
+struct ChirpGlassCapsuleStyle: ButtonStyle {
+    var tint: Color? = nil
+    var foreground: Color = ChirpTheme.ink
+    var horizontalPadding: CGFloat = 14
+    var minHeight: CGFloat = 38
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let highlight = enabled && (hovered || configuration.isPressed)
+        let activeTint = tint ?? (highlight ? ChirpTheme.accent.opacity(configuration.isPressed ? 0.20 : 0.10) : nil)
+        configuration.label
+            .foregroundStyle(enabled ? foreground : ChirpTheme.disabledForeground)
+            .padding(.horizontal, horizontalPadding)
+            .frame(minHeight: minHeight)
+            .glassEffect(.regular.tint(activeTint), in: .capsule)
+            .overlay {
+                Capsule()
+                    .strokeBorder(contrast == .increased ? ChirpTheme.border : ChirpTheme.separator.opacity(0.65),
+                                  lineWidth: contrast == .increased ? 1 : 0.6)
+                    .allowsHitTesting(false)
+            }
+            #if os(macOS)
+            .contentShape([.interaction, .focusEffect], Capsule())
+            #else
+            .contentShape(Capsule())
+            #endif
+            .onHover { hovered = $0 }
+    }
+}
+
+/// Translucent frosted capsule action worn inside dark coastal hero cards.
+struct ChirpCoverButtonStyle: ButtonStyle {
+    var prominent = false
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let fill: Color = prominent
+            ? (configuration.isPressed ? ChirpTheme.accentActive : hovered ? ChirpTheme.accentHover : ChirpTheme.accent)
+            : ChirpTheme.sea.opacity(configuration.isPressed ? 0.66 : hovered ? 0.56 : 0.46)
+        let ink: Color = prominent ? ChirpTheme.onAccent : .white
+        configuration.label
+            .foregroundStyle(ink.opacity(enabled ? 1 : 0.55))
+            .padding(.horizontal, 14)
+            .frame(minHeight: 38)
+            .background(fill, in: .capsule)
+            .overlay {
+                Capsule()
+                    .strokeBorder(.white.opacity(prominent ? 0.24 : 0.36), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            #if os(macOS)
+            .contentShape([.interaction, .focusEffect], Capsule())
+            #else
+            .contentShape(Capsule())
+            #endif
+            .onHover { hovered = $0 }
+    }
+}
+
+// MARK: - Cross-Platform Device Marks (matching Windows & Android vectors)
+
+struct PlatformMarkShape: Shape {
+    enum Platform { case windows, android, ios, macos }
+    let platform: Platform
+
+    func path(in rect: CGRect) -> Path {
+        let sx = rect.width / 24
+        let sy = rect.height / 24
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+        }
+        func r(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
+            CGRect(x: rect.minX + x * sx, y: rect.minY + y * sy, width: w * sx, height: h * sy)
+        }
+        var path = Path()
+        switch platform {
+        case .windows:
+            // Perspective 4-pane window mark (matches Android ic_platform_windows.xml)
+            path.move(to: p(3.7, 5.6))
+            path.addLine(to: p(11.4, 4.5))
+            path.addLine(to: p(11.4, 11.2))
+            path.addLine(to: p(3.7, 11.2))
+            path.closeSubpath()
+
+            path.move(to: p(12.9, 4.2))
+            path.addLine(to: p(20.3, 3.2))
+            path.addLine(to: p(20.3, 11.2))
+            path.addLine(to: p(12.9, 11.2))
+            path.closeSubpath()
+
+            path.move(to: p(3.7, 12.8))
+            path.addLine(to: p(11.4, 12.8))
+            path.addLine(to: p(11.4, 19.5))
+            path.addLine(to: p(3.7, 18.4))
+            path.closeSubpath()
+
+            path.move(to: p(12.9, 12.8))
+            path.addLine(to: p(20.3, 12.8))
+            path.addLine(to: p(20.3, 20.8))
+            path.addLine(to: p(12.9, 19.8))
+            path.closeSubpath()
+
+        case .android:
+            // Android robot head with antennae and eye cutouts (matches Windows DevicePlatform.cs & Android ic_platform_android.xml)
+            path.move(to: p(2, 18))
+            path.addQuadCurve(to: p(6.5, 9.8), control: p(2.5, 12))
+            path.addLine(to: p(4, 5.5))
+            path.addLine(to: p(5.4, 4.7))
+            path.addLine(to: p(8, 9))
+            path.addQuadCurve(to: p(16, 9), control: p(12, 7.4))
+            path.addLine(to: p(18.6, 4.7))
+            path.addLine(to: p(20, 5.5))
+            path.addLine(to: p(17.5, 9.8))
+            path.addQuadCurve(to: p(22, 18), control: p(21.5, 12))
+            path.closeSubpath()
+            path.addEllipse(in: r(6.9, 12.9, 2.2, 2.2))
+            path.addEllipse(in: r(14.9, 12.9, 2.2, 2.2))
+
+        case .ios:
+            // Rounded iPhone bezel with inner cutout, earpiece, and home indicator
+            path.addRoundedRect(in: r(6, 2, 12, 20), cornerSize: CGSize(width: 3 * sx, height: 3 * sy))
+            path.addRoundedRect(in: r(8, 4, 8, 16), cornerSize: CGSize(width: 1.2 * sx, height: 1.2 * sy))
+            path.addRoundedRect(in: r(10, 5.2, 4, 1.4), cornerSize: CGSize(width: 0.7 * sx, height: 0.7 * sy))
+            path.addRoundedRect(in: r(10, 17.5, 4, 1.4), cornerSize: CGSize(width: 0.7 * sx, height: 0.7 * sy))
+
+        case .macos:
+            // Desktop monitor bezel with screen cutout and tapered stand
+            path.addRoundedRect(in: r(2, 2, 20, 15), cornerSize: CGSize(width: 2 * sx, height: 2 * sy))
+            path.addRect(r(4, 4, 16, 9))
+            path.move(to: p(10, 17))
+            path.addLine(to: p(14, 17))
+            path.addLine(to: p(15, 20))
+            path.addLine(to: p(17, 20))
+            path.addLine(to: p(17, 21))
+            path.addLine(to: p(7, 21))
+            path.addLine(to: p(7, 20))
+            path.addLine(to: p(9, 20))
+            path.closeSubpath()
+        }
+        return path
+    }
+}
+
+struct PlatformBadge: View {
+    let platform: String
+    var compact = false
+    var subtle = false
+
+    private var mark: PlatformMarkShape.Platform? {
+        switch platform.lowercased() {
+        case "windows": .windows
+        case "android": .android
+        case "ios": .ios
+        case "macos": .macos
+        default: nil
+        }
+    }
+
+    private var name: LocalizedStringKey {
+        switch platform.lowercased() {
+        case "android": "Android"
+        case "ios": "iOS"
+        case "macos": "Mac"
+        case "windows": "Windows"
+        default: "未知平台"
+        }
+    }
+
+    var body: some View {
+        if subtle && compact {
+            if mark != nil || !platform.isEmpty {
+                icon(size: 15)
+                    .foregroundStyle(ChirpTheme.secondary.opacity(0.82))
+                    .accessibilityLabel(Text(name))
+                    .help(Text(name))
+            }
+        } else {
+            HStack(spacing: 5) {
+                icon(size: compact ? 14 : 13)
+                if !compact {
+                    Text(name)
+                        .font(.caption.weight(.semibold))
+                        .fixedSize()
+                }
+            }
+            .foregroundStyle(ChirpTheme.selectedForeground)
+            .padding(.horizontal, compact ? 6 : 9).padding(.vertical, 4)
+            .background(ChirpTheme.accentSubtle, in: .capsule)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(name))
+            .help(Text(name))
+        }
+    }
+
+    @ViewBuilder private func icon(size: CGFloat) -> some View {
+        if let mark {
+            PlatformMarkShape(platform: mark)
+                .fill(style: FillStyle(eoFill: true))
+                .frame(width: size, height: size)
+        } else {
+            Text(verbatim: "?")
+                .font(.caption2.weight(.bold))
+                .frame(width: size, height: size)
+        }
+    }
+}

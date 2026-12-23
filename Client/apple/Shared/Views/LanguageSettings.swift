@@ -1,14 +1,37 @@
 import SwiftUI
 
+enum AppAppearance: String, CaseIterable {
+    case system, light, dark
+    static let preferenceKey = "appAppearance"
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+
+    var title: LocalizedMessage {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+}
+
 /// Resolves only presentation state. Never changes the identity of the app,
 /// login session, room watcher, call controller, sheets, or authentication task.
-private struct AppLanguageModifier: ViewModifier {
+private struct PresentationPreferences: ViewModifier {
+    @AppStorage(AppAppearance.preferenceKey) private var appearance = AppAppearance.system
     @AppStorage(AppLanguage.preferenceKey) private var language = AppLanguage.defaultLanguage
     @Environment(\.scenePhase) private var scenePhase
     @State private var preferredLanguages = Locale.preferredLanguages
 
     func body(content: Content) -> some View {
         content
+            .preferredColorScheme(appearance.colorScheme)
             .environment(\.locale, language.resolved(preferredLanguages: preferredLanguages).locale)
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { preferredLanguages = Locale.preferredLanguages }
@@ -20,7 +43,7 @@ private struct AppLanguageModifier: ViewModifier {
 }
 
 extension View {
-    func withAppLanguage() -> some View { modifier(AppLanguageModifier()) }
+    func withPresentationPreferences() -> some View { modifier(PresentationPreferences()) }
     func messageHelp(_ message: LocalizedMessage) -> some View { modifier(MessageModifier(message: message, kind: .help)) }
     func messageAccessibilityLabel(_ message: LocalizedMessage) -> some View { modifier(MessageModifier(message: message, kind: .label)) }
     func messageAccessibilityValue(_ message: LocalizedMessage) -> some View { modifier(MessageModifier(message: message, kind: .value)) }
@@ -43,6 +66,28 @@ private struct MessageModifier: ViewModifier {
         case .hint: content.accessibilityHint(text)
         case .title: content.navigationTitle(text)
         }
+    }
+}
+
+struct AppearancePicker: View {
+    @AppStorage(AppAppearance.preferenceKey) private var appearance = AppAppearance.system
+
+    var body: some View {
+        Picker(selection: $appearance) {
+            ForEach(AppAppearance.allCases, id: \.self) { option in
+                MessageText(option.title).tag(option)
+            }
+        } label: {
+            MessageLabel("外观", systemImage: "circle.lefthalf.filled")
+                #if os(iOS)
+                .labelStyle(PhoneSectionIcon(colors: ChirpTheme.teal))
+                #endif
+        }
+        .pickerStyle(.menu)
+        #if os(iOS)
+        .frame(minHeight: 44)
+        #endif
+        .accessibilityIdentifier("app-appearance-picker")
     }
 }
 

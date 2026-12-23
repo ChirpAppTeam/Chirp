@@ -13,6 +13,24 @@ import ChirpMLS
 
 private let audience = RoomAudience(sid: Data(repeating: 9, count: 32), session: Data(repeating: 8, count: 32), members: [])
 
+@Test func attachmentVerificationUsesItsQueueAndHonorsCancellationBeforeIO() async throws {
+    let queue = DispatchQueue(label: "test.attachment.verification")
+    let marker = DispatchSpecificKey<Bool>()
+    queue.setSpecific(key: marker, value: true)
+    let onQueue = try await attachmentWork(on: queue) { DispatchQueue.getSpecific(key: marker) }
+    #expect(onQueue == true)
+    let independent = try await attachmentWork { DispatchQueue.getSpecific(key: marker) }
+    #expect(independent == nil)
+
+    let cancelled = Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        try await attachmentWork(on: queue) {
+            _ = Issue.record("A cancelled verification started reading the file")
+        }
+    }
+    await #expect(throws: CancellationError.self) { try await cancelled.value }
+}
+
 private func attachmentInfo(id: String = String(repeating: "a", count: 32), size: Int64) -> AttachmentInfo {
     AttachmentInfo(audience: audience, id: id, roomID: "friends", sender: String(repeating: "a", count: 64), name: "example.bin",
         mimeType: "application/octet-stream", size: size, digest: String(repeating: "0", count: 96), hasThumbnail: false)
@@ -452,6 +470,11 @@ private final class PendingPhotoProvider: @unchecked Sendable {
     private var remote: RemoteAttachment?
     var incoming = [RemoteAttachment]()
     var downloads = [String: Int]()
+    var completeDownload = false
+    var downloadedFile: URL?
+    var uploadedFile: URL?
+    var receiptAttempts = 0
+    var onReceipt: (Int) async throws -> RemoteAttachmentState = { _ in throw MLSError.invalid }
 
     func report(_ info: AttachmentInfo, _ state: RemoteAttachmentState) -> RemoteAttachment {
         let now = Int64(Date().timeIntervalSince1970)
@@ -477,6 +500,7 @@ private final class PendingPhotoProvider: @unchecked Sendable {
                 progress: @escaping @Sendable (Double) async -> Void) async throws -> RemoteAttachment {
         try await authorize()
         try AttachmentCrypto.validateCiphertext(info: info, lease: lease)
+        uploadedFile = try lease.url(info.id)
         uploads.append(info.id)
         if uploads.count == 1 { throw URLError(.timedOut) }
         return report(info, .completed)
@@ -490,10 +514,19 @@ private final class PendingPhotoProvider: @unchecked Sendable {
         return AttachmentEventSubscription(events: pipe.stream, cancel: { pipe.continuation.finish() })
     }
     func status(_ info: AttachmentInfo) async throws -> RemoteAttachment { throw MLSError.invalid }
-    func received(_ info: AttachmentInfo) async throws -> RemoteAttachment { throw MLSError.invalid }
+    func received(_ info: AttachmentInfo) async throws -> RemoteAttachment {
+        receiptAttempts += 1
+        return try await report(info, onReceipt(receiptAttempts))
+    }
     func download(_ info: AttachmentInfo, lease: AttachmentLease, authorize: @escaping @Sendable () async throws -> Void,
                   progress: @escaping @Sendable (Double) async -> Void) async throws {
         downloads[info.id, default: 0] += 1
+        if completeDownload {
+            let file = try lease.url(info.id)
+            try Data(count: Int(info.ciphertextSize)).write(to: file)
+            downloadedFile = file
+            return
+        }
         try await Task.sleep(for: .seconds(60))
     }
     func pause(_ id: String) async {}
@@ -501,7 +534,7 @@ private final class PendingPhotoProvider: @unchecked Sendable {
     nonisolated func close() {}
 }
 
-@MainActor @Test(.serialized, arguments: ["selection", "preparation", "reserveDenied", "reserved", "lostAnnouncement", "resume",
+@MainActor @Test(.serialized, arguments: ["selection", "preparation", "reserveDenied", "reserved", "lostAnnouncement", "resume", "refetch",
                            "maintenanceSelection", "maintenancePreparation", "maintenanceAfterReserve"])
 func attachmentKeepsConfirmedDevicesAcrossChanges(_ stage: String) async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -593,9 +626,135 @@ func attachmentKeepsConfirmedDevicesAcrossChanges(_ stage: String) async throws 
     try await waitFor { !controller.isSending }
     #expect(controller.states[info.id]?.phase == .completed && relay.uploads == [info.id, info.id])
     #expect(relay.reserved == ["first"] && announced.count == 1 && relay.cancelled == 0)
+    if stage == "refetch" {
+        let file = try #require(relay.uploadedFile)
+        try FileManager.default.removeItem(at: file)
+        let saving = Task { await controller.download(info) }
+        try await waitFor { relay.downloads[info.id] == 1 }
+        #expect(controller.states[info.id]?.pendingUpload == false)
+        controller.pauseDownload(info)
+        _ = await saving.value
+        try #require(controller.canRetry(info))
+        relay.completeDownload = true
+        controller.retry(info)
+        try await waitFor { controller.states[info.id]?.cached == true }
+        #expect(relay.downloads[info.id] == 2 && relay.uploads.count == 2 && relay.receiptAttempts == 0)
+    }
     if stage == "resume" {
         let rows = try fixture.rows(await fixture.log.export(), "SELECT event FROM attachment WHERE event LIKE 'retry%'")
         #expect(rows == [["retryUpload"]])
+    }
+}
+
+@MainActor private final class ReceiptGrant {
+    var allowed = true
+    var checks = 0
+    func check() throws {
+        checks += 1
+        if !allowed { throw ClientFailure(.groupStateChanged) }
+    }
+}
+
+@MainActor @Test(arguments: ["manual", "automatic", "removed", "truncated", "symlink", "permit", "leave",
+                             "catalogEnded", "delivered", "slowReceipt"])
+func receiptRetryUsesTheVerifiedCacheAndOriginalAdmission(_ mode: String) async throws {
+    let fixture = try ClientLogFixture(enabled: false), relay = AttachmentRelay(), grant = ReceiptGrant()
+    let controller = RoomAttachmentController(cache: AttachmentCache(directory: fixture.root.appending(path: "cache")),
+                                              log: fixture.log, makeTransport: { _, _, _ in relay })
+    let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { _, _, _ in throw MLSError.invalid }
+    defer { controller.end(); api.close() }
+    let admission = RoomAdmission(roomID: "friends", entry: Data(repeating: 1, count: 32))
+    controller.begin(login: api, admission: admission, authorize: { try await grant.check() },
+                     audience: { throw MLSError.invalid }, announce: { _ in throw MLSError.invalid })
+    let info = attachmentInfo(size: 100)
+    relay.completeDownload = true
+    relay.incoming = [relay.report(info, .completed)]
+    var first: CheckedContinuation<Void, Never>?
+    defer { first?.resume() }
+    relay.onReceipt = { count in
+        if count == 1 {
+            if mode == "slowReceipt" {
+                await withCheckedContinuation { first = $0 }
+                throw URLError(.timedOut)
+            }
+            if mode == "automatic" { throw URLError(.timedOut) }
+            if mode == "leave" { controller.end(); return .delivered }
+            throw ClientFailure(.groupStateChanged)
+        }
+        return .delivered
+    }
+    defer { relay.onReceipt = { _ in throw MLSError.invalid } }
+    try #require(try controller.receive(AttachmentDescriptor(info: info, key: Data(repeating: 3, count: 32), thumbnail: nil)))
+    if mode == "leave" {
+        try await wait { relay.receiptAttempts == 1 && controller.states.isEmpty }
+        #expect(!controller.canRetry(info))
+        return
+    }
+    if mode == "slowReceipt" {
+        try await wait { first != nil }
+        let url = try #require(relay.downloadedFile)
+        try FileManager.default.removeItem(at: url)
+        try await controller.ensureDownloaded(info)
+        try await wait { relay.receiptAttempts == 2 }
+        first?.resume(); first = nil
+        try await wait { controller.states[info.id]?.remoteState == .delivered }
+        #expect(relay.downloads[info.id] == 2 && !controller.canRetry(info))
+        return
+    }
+    if mode != "automatic" {
+        try await wait { controller.canRetry(info) }
+        #expect(controller.states[info.id]?.receipt == .retry)
+        #expect(controller.states[info.id]?.cached == true && controller.states[info.id]?.phase == .completed)
+        let file = try #require(relay.downloadedFile)
+        switch mode {
+        case "catalogEnded":
+            let next = attachmentInfo(id: String(repeating: "b", count: 32), size: 100)
+            relay.incoming = [relay.report(next, .reserved)]
+            try #require(try controller.receive(AttachmentDescriptor(info: next, key: Data(repeating: 4, count: 32), thumbnail: nil)))
+            try await wait { controller.states[info.id]?.receipt == .unavailable }
+            try await controller.ensureDownloaded(info)
+            try FileManager.default.removeItem(at: file)
+            #expect(await controller.download(info) == false)
+            #expect(controller.states[info.id]?.phase == .expired && !controller.available(info))
+            #expect(relay.receiptAttempts == 1 && relay.downloads[info.id] == 1 && !controller.canRetry(info))
+            return
+        case "removed": try FileManager.default.removeItem(at: file)
+        case "truncated": try Data([0]).write(to: file)
+        case "symlink":
+            let other = file.appendingPathExtension("other")
+            try FileManager.default.moveItem(at: file, to: other)
+            try FileManager.default.createSymbolicLink(at: file, withDestinationURL: other)
+        case "permit": grant.allowed = false
+        default:
+            try await controller.ensureDownloaded(info)
+            #expect(relay.receiptAttempts == 1)
+        }
+        controller.retry(info)
+        controller.retry(info)
+        if ["removed", "truncated", "symlink"].contains(mode) {
+            try await wait { controller.states[info.id]?.phase == .retryableFailure }
+            #expect(controller.states[info.id]?.cached == false && controller.canRetry(info))
+            #expect(relay.receiptAttempts == 1 && relay.downloads[info.id] == 1)
+            return
+        }
+        if mode == "permit" {
+            try await wait { controller.states[info.id]?.receipt == .retry }
+            #expect(relay.receiptAttempts == 1)
+            grant.allowed = true
+            controller.retry(info)
+        }
+    }
+    try await wait(timeout: .seconds(6)) { controller.states[info.id]?.remoteState == .delivered }
+    #expect(relay.downloads[info.id] == 1 && relay.receiptAttempts == 2)
+    #expect(grant.checks >= 2 && !controller.canRetry(info))
+    try await controller.ensureDownloaded(info)
+    #expect(controller.states[info.id]?.cached == true && relay.receiptAttempts == 2)
+    if mode == "delivered" {
+        let url = try #require(relay.downloadedFile)
+        try FileManager.default.removeItem(at: url)
+        #expect(await controller.download(info) == false)
+        #expect(controller.states[info.id]?.phase == .expired && !controller.available(info))
+        #expect(!controller.canRetry(info) && relay.downloads[info.id] == 1)
     }
 }
 

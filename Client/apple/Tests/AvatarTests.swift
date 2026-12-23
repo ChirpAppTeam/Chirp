@@ -141,10 +141,9 @@ struct AvatarTests {
     @Test func pendingRoomIdentitiesNeverUseDirectoryPhotos() {
         let own = Data(count: 32), other = Data(repeating: 1, count: 32)
         #expect(RoomIdentity.own.avatarAccount(own: own) == own)
-        for needsVerification in [true, false] {
-            let identity = RoomIdentity.pending(account: other, needsVerification: needsVerification)
-            #expect(identity.avatarAccount(own: own) == nil)
-        }
+        #expect(RoomIdentity.pending(account: other).avatarAccount(own: own) == nil)
+        let guest = RoomIdentity.guest(name: "Guest", fingerprint: Data(count: 48), account: other, newDevice: false)
+        #expect(guest.avatarAccount(own: own) == other)
         let friend = RoomIdentity.friend(label: "Same name", fingerprint: Data(count: 48), account: other)
         #expect(friend.avatarAccount(own: own) == other)
     }
@@ -165,6 +164,52 @@ struct AvatarTests {
             try #require(ContinuousClock.now < end)
             try await Task.sleep(for: .milliseconds(5))
         }
+    }
+
+    @Test func signInPreviewUsesOnlyTheVerifiedOwnImageAndInvalidatesOnRevisionChange() async throws {
+        let core = try v6Core(), local = try v6Device(core)
+        let own = try TrustedDevice(local.bundle, core.verify(local.bundle))
+        let site = try ServerConnection(invite: v6Invite())
+        let png = try AvatarFixture.solid(0.2), other = try AvatarFixture.solid(0.8)
+        let profileA = try profile(1, image: png, id: own.account)
+        let profileB = try profile(1, image: other)
+        let cache = MemberAvatars()
+        var previews = [SignInPortrait]()
+        cache.sync([profileB, profileA], own: own.account, savePortrait: { previews.append($0) }) { ref in
+            ref.account == own.account ? png : other
+        }
+        try await wait { cache.image(for: account) != nil && !previews.isEmpty }
+        try #require(previews.count == 1 && previews[0].revision == profileA.avatarRevision)
+        let image = try await AvatarImage.openPortrait(previews[0])
+        #expect(image.width == image.height && image.width <= 96)
+        var saved = SavedSignIn(site: site, own: own, name: "Guest", enabled: true)
+        saved.portrait = previews[0]
+        saved.refresh(profileB)
+        #expect(saved.name == "Guest" && saved.portrait == previews.first)
+        saved.refresh(profileA)
+        #expect(saved.name == profileA.name && saved.portrait == previews.first)
+        let stored = try SavedSignIn(saved.data)
+        #expect(stored == saved && stored.data.count < 4096)
+        saved.refresh(try profile(2, image: other, id: own.account))
+        #expect(saved.portrait == nil)
+        saved = stored
+        saved.refresh(try profile(3, image: nil, id: own.account))
+        #expect(saved.portrait == nil)
+        cache.reset()
+        cache.sync([profileA], own: own.account, savePortrait: { _ in Issue.record("Unverified image saved") }) { _ in other }
+        try await wait { cache.failure(for: own.account) != nil }
+        #expect(cache.image(for: own.account) == nil)
+    }
+
+    @Test func malformedPortraitCannotChangeTheSelectedDeviceOrRequireUnboundedDecoding() async throws {
+        let revision = Data(count: 48)
+        #expect(SignInPortrait(revision: revision, jpeg: Data(count: SignInPortrait.limit + 1)) == nil)
+        #expect(SignInPortrait(revision: Data(count: 47), jpeg: Data([0])) == nil)
+        let invalid = try #require(SignInPortrait(revision: revision, jpeg: Data([0, 1])))
+        await #expect(throws: ClientFailure(.avatarInvalid)) { try await AvatarImage.openPortrait(invalid) }
+        let photo = try AvatarImage.prepare(AvatarFixture.photo()).image
+        let preview = await AvatarImage.portrait(from: photo, revision: revision)
+        #expect(preview != nil && (preview?.jpeg.count ?? 0) <= SignInPortrait.limit)
     }
 
     @Test func cachesByRevisionRetriesAndDropsRemovedMembers() async throws {

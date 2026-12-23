@@ -73,7 +73,14 @@ public final class MLSClient: Sendable {
                 return invoke(n + 1)
             }
         }
-        let status = invoke(0)
+        // Keep the edit window local to the two synchronous permit calls.
+        // In particular it never covers the network round trip or consent.
+        let status: Int32
+        if (op == CHIRP_PERMIT_BEGIN || op == CHIRP_PERMIT_FINISH), let session = voice.withLock({ $0 }) {
+            status = session.withPermitUpdate { invoke(0) }
+        } else {
+            status = invoke(0)
+        }
         guard status == 0 else {
             chirp_mls_buffer_free(output)
             if status == -2 { voice.withLock { $0 }?.internalFailure() }

@@ -7,10 +7,10 @@ private func levelFrame(_ db: Double, rate: Int = 48_000) -> [Float] {
 }
 
 private func capture(_ samples: inout [Float], using pipeline: CaptureAudioPipeline,
-                     enabled: Bool = true, threshold: Double = -45) -> VoiceActivationResult? {
+                     enabled: Bool = true, threshold: Double = -45, inputPercent: Int = 100) -> VoiceActivationResult? {
     let count = samples.count
     return samples.withUnsafeMutableBufferPointer { buffer in
-        pipeline.process(frames: count, channels: 1, enabled: enabled, thresholdDBFS: threshold,
+        pipeline.process(frames: count, channels: 1, enabled: enabled, thresholdDBFS: threshold, inputPercent: inputPercent,
                          channelData: { _ in buffer.baseAddress! })
     }
 }
@@ -23,6 +23,22 @@ func quietAudioIsSilencedButMeterSeesTheInput(rate: Int) throws {
     #expect(!reading.isOpen)
     #expect(abs(reading.inputDBFS + 60) < 0.01)
     #expect(frame.allSatisfy { $0 == 0 })
+}
+
+@Test func inputLevelAffectsActivationAndClipsToThePCMRange() throws {
+    let pipeline = try #require(CaptureAudioPipeline(sampleRate: 48_000, channels: 1, usesRNNoise: false))
+    var soft = levelFrame(-49)
+    let boosted = try #require(capture(&soft, using: pipeline, inputPercent: 200))
+    #expect(boosted.isOpen && abs(boosted.inputDBFS + 43) < 0.1)
+    var silent = levelFrame(-20)
+    let zero = try #require(capture(&silent, using: pipeline, inputPercent: 0))
+    #expect(zero.inputDBFS == -96 && silent.allSatisfy { $0 == 0 })
+    var loud = levelFrame(-1)
+    loud[1] = -loud[0]
+    #expect(capture(&loud, using: pipeline, enabled: false, inputPercent: 200) != nil)
+    #expect(loud[0] == 32_767 && loud[1] == -32_768)
+    #expect(capture(&loud, using: pipeline, inputPercent: 201) == nil)
+    #expect(loud.allSatisfy { $0 == 0 })
 }
 
 @Test func activationUsesHysteresisAndAQuarterSecondHold() throws {

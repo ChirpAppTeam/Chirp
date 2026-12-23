@@ -25,32 +25,37 @@
  // AdmitRound is called after unanimous confirmation, even for the first
 --- a/internal/group/round.go
 +++ b/internal/group/round.go
-@@ -262,6 +262,7 @@
+@@ -285,6 +285,7 @@
  		if c.readyCount != n {
  			return nil, nil
  		}
 +		println("Baseline all_ready_us", time.Since(store.JoinMeasurementOrigin).Microseconds(), "kind", c.kind, "members", n, "prepare_us", c.progress.Sub(c.start).Microseconds())
  		stage = readyStage
  	case "readies":
- 		return c.inbox(e, true)
+ 		if (q.Challenge != nil) != (c.kind == "rotate") || !q.validFields(op) {
 --- a/internal/group/hub.go
 +++ b/internal/group/hub.go
-@@ -716,6 +716,7 @@
- 				return nil, err
- 			}
- 		}
-+		beginWrite := time.Now()
- 		if err := h.db.AdmitRound(ctx, q.Room, c.members, r.commitDeadline(c)); err != nil {
- 			if errors.Is(err, store.ErrAdmissionChanged) {
- 				// A newer SQL roster superseded this candidate during acceptance.
-@@ -723,7 +724,9 @@
- 			}
- 			return nil, err
+@@ -819,11 +819,14 @@
+ // roster, so permit, chat and departures can proceed during the writer wait.
+ func (h *Hub) admitAndCommit(ctx context.Context, name string, r *room, c *candidate) error {
+ 	end := r.commitDeadline(c)
++	beginWrite := time.Now()
+ 	if c.kind != "rotate" {
+ 		if err := h.db.AdmitRound(ctx, name, c.members, end); err != nil {
+ 			return err
  		}
 -		r.commit(c, time.Now())
 +		committed := time.Now()
 +		println("Baseline commit_us", committed.Sub(store.JoinMeasurementOrigin).Microseconds(), "kind", c.kind, "members", len(c.members), "transaction_us", committed.Sub(beginWrite).Microseconds())
 +		r.commit(c, committed)
- 		return out, nil
+ 		return nil
  	}
+ 	c.committing = true
+@@ -845,6 +848,7 @@
+ 	if !now.Before(end) {
+ 		return store.ErrAdmissionChanged
+ 	}
++	println("Baseline commit_us", now.Sub(store.JoinMeasurementOrigin).Microseconds(), "kind", c.kind, "members", len(c.members), "transaction_us", now.Sub(beginWrite).Microseconds())
+ 	r.commit(c, now)
+ 	return nil
  }

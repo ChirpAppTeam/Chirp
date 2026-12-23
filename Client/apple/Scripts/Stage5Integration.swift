@@ -15,6 +15,8 @@ import Testing
         let record: () -> Void
         init(record: @escaping () -> Void) { self.record = record }
         var isPlaying: Bool { false }
+        var volume: Float = 1
+        var hasAudibleSamples: Bool { true }
         func playFromStart() -> Bool { record(); return true }
         func stop() {}
         func setOutputDeviceID(_ id: String?) {}
@@ -34,6 +36,8 @@ struct Fixture {
     var extended: Bool { has("rotations") }
     var participantCount: Int {
         if physical { return 5 }
+        if has("steady"), let number = try? String(contentsOf: dir.appending(path: "steady"), encoding: .utf8),
+           let count = Int(number) { return count }
         if has("waiting-only") { return 4 }
         if has("baseline"), let value = try? String(contentsOf: dir.appending(path: "originals"), encoding: .utf8),
            let originals = Int(value) { return originals + 1 }
@@ -78,12 +82,16 @@ final class ProbeAudioSink: NSObject, AudioRenderer, @unchecked Sendable {
     private var last: ContinuousClock.Instant?
     private var intervals = [(ContinuousClock.Instant, Duration)]()
     private var worst = Duration.zero
+    private var worstEnd: Instant?
+    func worstInterval(relativeTo start: Instant) -> (from: Duration, to: Duration)? {
+        lock.withLock { worstEnd.map { (start.duration(to: $0 - worst), start.duration(to: $0)) } }
+    }
     private var interruptions = 0
     var continuity: (Duration, Int) { lock.withLock { (worst, interruptions) } }
     // Keep the last sample so a gap crossing the start is still measured.
     // The rolling interval history alone cannot cover two full rotations.
     func beginContinuityCheck() {
-        lock.withLock { worst = .zero; interruptions = 0 }
+        lock.withLock { worst = .zero; worstEnd = nil; interruptions = 0 }
     }
     func sample(_ window: ClosedRange<Instant>) throws -> ToneWindow {
         try ToneWindow(lock.withLock { intervals }, window)
@@ -106,6 +114,14 @@ final class ProbeAudioSink: NSObject, AudioRenderer, @unchecked Sendable {
     }
     #if CHIRP_JOIN_TIMING
     let renderTimes = Mutex([UInt64]())
+    private let levels = Mutex([(time: Instant, meanSquare: Double)]())
+    func reportLevels(_ series: String, _ number: Int, _ path: String, _ window: ClosedRange<Instant>) throws {
+        let history = levels.withLock { $0 }
+        let powers = history.compactMap { window.contains($0.time) ? $0.meanSquare : nil }
+        let lowest = try #require(powers.min())
+        print("Measured", series, number, path, "observed_blocks", powers.count, "zero_blocks", powers.count { $0 == 0 },
+              "quiet_blocks", powers.count { $0 < 1e-8 }, "minimum_dbfs", Int(10 * log10(max(lowest, 1e-16))))
+    }
     #endif
     private var firstSignal: ContinuousClock.Instant?
     init(threshold: Float = 0.025, frequency: Double? = nil, historyLimit: Int = 4096) {
@@ -139,6 +155,12 @@ final class ProbeAudioSink: NSObject, AudioRenderer, @unchecked Sendable {
                 earlier = previous; previous = next
             }
             let n = Double(count), power = previous * previous + earlier * earlier - coefficient * previous * earlier
+            #if CHIRP_JOIN_TIMING
+            levels.withLock {
+                if $0.count >= 16384 { $0.removeFirst(8192) }
+                $0.append((.now, energy / n))
+            }
+            #endif
             return energy > n * Double(threshold * threshold) && 2 * power > 0.6 * n * energy
         }
         let detected: Bool
@@ -153,7 +175,7 @@ final class ProbeAudioSink: NSObject, AudioRenderer, @unchecked Sendable {
                 let now = ContinuousClock.now
                 if let last {
                     let gap = last.duration(to: now)
-                    worst = max(worst, gap)
+                    if gap > worst { worst = gap; worstEnd = now }
                     if gap >= .milliseconds(100) { interruptions += 1 }
                     intervals.append((now, gap))
                 }
@@ -208,9 +230,8 @@ func syntheticVoice(amplitude: Float = 0.3, frequency: Double = 528,
     var lostAt: ContinuousClock.Instant?
     var retired = false
     var oldKeyAfterRemoval = false
-    var holdTrust = false
+    var incompleteDirectory = false
     var withheld = Set<Data>()
-    var sawVerification = false
 
     init(_ n: Int, _ api: APIClient, _ local: LocalDevice, media: LiveKitCallMedia = .init(preset: .appleOnly)) {
         self.n = n; self.api = api; self.local = local
@@ -232,6 +253,12 @@ func syntheticVoice(amplitude: Float = 0.3, frequency: Double = 528,
         return s
     }
 
+    func makeGroup(_ admission: RoomAdmission, trust: RoomTrust) throws -> GroupSession {
+        let group = try GroupSession(api: api, admission: admission, local: local, trust: trust)
+        try FixturePins(api, local).install(group)
+        return group
+    }
+
     func pair(with other: Int, repeatInRoom: Bool = false, attempt: String = "",
               comparing: ((String) async throws -> Void)? = nil) async throws {
         let first = n < other
@@ -242,14 +269,22 @@ func syntheticVoice(amplitude: Float = 0.3, frequency: Double = 528,
         let signed = try await status(bundle.account, cert.id, bundle.root)
         try #require(!signed.banned && !signed.revoked && signed.bundle == bundle)
         let core = try MLSClient(sid: api.site.sid, origin: api.site.origin)
+        let session = try #require(group)
+        let verifiedPeer = TrustedDevice(bundle, cert)
+        try await until("formal peer for in-room verification") {
+            try self.check()
+            return session.permitted && session.verificationTargets.contains { $0.peer == verifiedPeer }
+        }
+        let target = try #require(session.verificationTargets.first { $0.peer == verifiedPeer })
         let id: Data
         if first {
-            id = try await api.post("/sas/open", ["target": .bytes(bundle.account)]).blob
+            id = try await api.post("/sas/open", ["target": .bytes(bundle.account),
+                                                   "target_device": .bytes(cert.id), "room_context": target.outgoing.wire]).blob
             try fixture.put("out-invite-" + label, id)
         } else {
             id = try await fixture.get("out-invite-" + label)
             guard id.count == 32 else { throw Timeout(step: "Incomplete fixture invitation") }
-            let wire = try await api.post("/sas/join", ["id": .bytes(id)]).blob
+            let wire = try await api.post("/sas/join", ["id": .bytes(id), "room_context": target.incoming.wire]).blob
             try #require(try DeviceBundle(CBOR.decode(wire)) == bundle)
         }
         func send(_ wire: Data, _ kind: String = "flight") async throws {
@@ -280,6 +315,7 @@ func syntheticVoice(amplitude: Float = 0.3, frequency: Double = 528,
         try await send(core.confirmSAS(code), "tag")
         let verified = try await core.finishSAS(next("tag"))
         try #require(verified == cert.fingerprint)
+        try #require(session.verificationTargets.contains(target))
         if repeatInRoom {
             try #require(friends.contains { $0.device == TrustedDevice(bundle, cert) })
         } else {
@@ -291,20 +327,29 @@ func syntheticVoice(amplitude: Float = 0.3, frequency: Double = 528,
         let start = ContinuousClock.now
         let own = try TrustedDevice(local.bundle, api.native.verify(local.bundle))
         let result = try await AuthorizationRefresh.read(own: own, core: api.native,
-            targets: { try await self.api.post("/status/targets") }, status: status)
+            targets: {
+                let directory = try await self.api.statusTargets(own: own)
+                // Model a temporarily incomplete directory to exercise a
+                // real reservation, without tying eligibility to verification.
+                return self.incompleteDirectory ? directory.filter { $0.account == own.account } : directory
+            }, status: status)
         let all = FriendList(version: 0, devices: friends)
         let peers = result.verified(in: all)
         let expiry = min(start + .seconds(60), .now + .seconds(Double(result.expires) - Date().timeIntervalSince1970))
-        try #require(peers.count == fixture.participantCount - 1 && expiry > .now)
+        if incompleteDirectory {
+            try #require(peers.isEmpty)
+            return RoomTrust(result, friends: .init(version: 0, devices: []), pins: .init(), expires: expiry)
+        }
+        try #require(peers.count == friends.count && expiry > .now)
         if !withheld.isEmpty {
             // Only the local friend list changes. Use the same verification
             // against signed device status as a normal trust refresh.
             let local = FriendList(version: 0, devices: friends.filter { !withheld.contains($0.id) })
             let verified = result.verified(in: local)
             try #require(verified.count == peers.count - withheld.count && withheld.isDisjoint(with: verified.keys))
-            return RoomTrust(result, friends: local, expires: expiry)
+            return RoomTrust(result, friends: local, pins: .init(), expires: expiry)
         }
-        return RoomTrust(result, friends: holdTrust ? FriendList(version: 0, devices: []) : all, expires: expiry)
+        return RoomTrust(result, friends: all, pins: .init(), expires: expiry)
     }
 
     func renewTrust() async throws {
@@ -315,13 +360,11 @@ func syntheticVoice(amplitude: Float = 0.3, frequency: Double = 528,
     func join(_ room: String) async throws {
         let currentTrust = try await authorization()
         let admission = try await api.reserve(room: room, password: "room pass")
-        let g = try GroupSession(api: api, admission: admission, local: local, trust: currentTrust)
+        let g = try makeGroup(admission, trust: currentTrust)
         group = g
-        sawVerification = false
         chat.begin(admission)
         g.changed = { [weak self, weak g] in
             guard let self, let g else { throw CancellationError() }
-            if g.awaitingVerification { self.sawVerification = true }
             try self.media.update(g)
             if !self.retired, let old = self.fullRound, self.switches.last?.0 == old, g.active == nil {
                 self.retired = true
@@ -402,10 +445,17 @@ func syntheticVoice(amplitude: Float = 0.3, frequency: Double = 528,
         try await track.mute()
         let measured = fixture.extended
         if measured { await track.set(reportStatistics: true) }
-        let options = AudioPublishOptions(encoding: measured ? AudioEncoding(maxBitrate: 24_000) : nil,
-                                          dtx: measured, red: false)
+        let defaults = LiveKitCallMedia.publishOptions
+        let dtx = fixture.has("dtx-on") || (!fixture.has("dtx-off") && defaults.dtx)
+        let options = dtx == defaults.dtx ? defaults : AudioPublishOptions(encoding: defaults.encoding, dtx: dtx, red: defaults.red)
         if measured { print("Preparing measured publisher", n) }
-        let publication = try await room.localParticipant.publish(audioTrack: track, options: options)
+        let publication: LocalTrackPublication
+        do {
+            publication = try await room.localParticipant.publish(audioTrack: track, options: options)
+        } catch {
+            if measured { print("Measured publish failed", n, "code", (error as NSError).code) }
+            throw error
+        }
         if measured { print("Published measured track", n) }
         let manager = try #require(room.e2eeManager)
         let me = try #require(room.localParticipant.identity)
@@ -473,7 +523,7 @@ private extension Peer {
         let room = try await fixture.text("out-cue-room")
         let entry = try await api.reserve(room: room, password: "")
         let currentTrust = try await authorization()
-        var session: GroupSession? = try GroupSession(api: api, admission: entry, local: local, trust: currentTrust)
+        var session: GroupSession? = try makeGroup(entry, trust: currentTrust)
         session?.start()
         _ = try await fixture.get("out-cue-heard")
         try await until("visitor has an active permit", seconds: 5) { session?.permitted == true }
@@ -490,7 +540,7 @@ private extension Peer {
         let open = try #require(rooms.first { !$0.passwordRequired })
         let entry = try await api.reserve(room: open.id, password: "")
         let currentTrust = try await authorization()
-        let session = try GroupSession(api: api, admission: entry, local: local, trust: currentTrust)
+        let session = try makeGroup(entry, trust: currentTrust)
         let audio = LiveKitCallMedia(preset: .appleOnly)
         let cache = AttachmentCache(directory: fixture.dir.appending(path: "solo-cache"))
         let cues = RoomCueProbe()
@@ -498,7 +548,7 @@ private extension Peer {
         audio.event = { [weak call] event in call?.event(event) }
         var failure: ClientFailure?
         call.onEnd = { failure = $0 }
-        call.start(session)
+        call.start(session, openMicrophone: false)
         do {
             try await until("production call") {
                 if let failure { throw failure }
@@ -946,7 +996,7 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
             _ = try await f.get("out-join-\(i)")
             let currentTrust = try await main.authorization()
             let entry = try await main.api.reserve(room: room, password: "room pass")
-            let g = try GroupSession(api: main.api, admission: entry, local: main.local, trust: currentTrust)
+            let g = try main.makeGroup(entry, trust: currentTrust)
             let media = LiveKitCallMedia(preset: .appleOnly)
             let cues = RoomCueProbe()
             let call = CallController(media: media,
@@ -954,22 +1004,28 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
             media.event = { [weak call] in call?.event($0) }
             var ended: ClientFailure?
             call.onEnd = { ended = $0 }
-            call.start(g)
+            call.start(g, openMicrophone: false)
             if i == 0 {
-                try await until("C sees only the missing pair") { g.members.count == 2 && g.verificationPeers.count == 1 }
-                try #require(cues.events.isEmpty && call.phase == .verifying && !g.permitted && !call.canSendAttachment)
-                call.setChatDraft("blocked", entryID: entry.entryID)
-                try #require(!call.sendChat(to: call.chatAudience) && call.chat.messages.isEmpty)
-                try f.put("out-c-waiting")
+                main.group = g
+                try await until("C is talking before verifying B") {
+                    if let ended { throw ended }
+                    return call.isConnected && g.entries.count == 3 && g.security.level == .limited
+                }
+                try #require(g.security.mine.count { $0.status == .waiting } == 1 && call.canSendAttachment)
+                call.setChatDraft("before verification", entryID: entry.entryID)
+                try #require(call.sendChat(to: call.chatAudience))
+                try f.put("out-c-limited")
                 _ = try await f.get("out-verify-b-c")
                 try await main.pair(with: 2, repeatInRoom: true)
+                try await until("C sees mutual verification") { g.security.level == .verified }
+                main.group = nil
             }
             try await until("C ready") {
                 if let ended { throw ended }
                 return call.isConnected && g.entries.count == 3
             }
-            try await until("one cue after verification") { cues.events.last == .joined }
-            try #require(cues.events == [.joined] && call.canSendAttachment)
+            try await until("one entry cue") { cues.events.contains(.joined) }
+            try #require(cues.events.filter { $0 == .joined }.count == 1 && call.canSendAttachment)
             try #require(!call.chat.messages.contains { $0.text == "before-reservation" })
             if i == 0 {
                 let sender = try await DeviceBundle(CBOR.decode(f.get("out-device-0")))
@@ -1129,36 +1185,31 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
     for i in 0..<attempts {
         let before = try #require(ga.active)
         if i == 0 {
-            // Seal just before C reserves, then submit while B still lacks
-            // trust. This also exercises a send racing the roster event.
-            a.chat.setDraft("before-reservation", entryID: ga.admission.entryID)
-            let (id, text) = try a.chat.prepare(core: ga.core)
-            try f.put("out-join-0")
-            _ = try await f.get("out-c-waiting")
-            try await until("asymmetric trust") {
-                ga.requests.first?.status == .verification && gb.verificationPeers.count == 1
-            }
-            try #require(ga.verificationPeers.isEmpty)
-            for p in pair {
-                let g = try #require(p.group)
-                try #require(!g.awaitingVerification && g.permitted && g.active == before && g.members.count == 2)
-                try #require(g.audience != nil && p.chat.isReady && g.rotationStatus != .verifying)
-            }
-            _ = try await a.api.group(ga.admission, "chat", round: before, fields: ["data": .bytes(text)])
-            a.chat.finish(id, succeeded: true)
+            try await a.send("before-reservation")
             try await until("B receives the pre-reservation message") {
                 b.chat.messages.contains { $0.text == "before-reservation" && $0.delivery == .received }
+            }
+            try f.put("out-join-0")
+            _ = try await f.get("out-c-limited")
+            try await until("A sees B and C still need to verify") {
+                ga.security.others.first?.status == .incomplete && gb.security.mine.contains { $0.status == .checkDevice }
+            }
+            try #require(ga.security.mine.allSatisfy { $0.status == .complete })
+            for p in pair {
+                let g = try #require(p.group)
+                try #require(g.permitted && g.active != before && g.members.count == 3 && g.audience != nil && p.chat.isReady)
+                try await until("C's unverified text is readable") { p.chat.messages.last?.text == "before verification" }
             }
             var fields = ga.admission.fields
             fields["id"] = .text(String(repeating: "1", count: 32))
             var reserve = fields
-            reserve["round"] = .text(before)
+            reserve["round"] = .text(try #require(ga.active))
             reserve["size"] = .uint(32)
             reserve["sha384"] = .text(String(repeating: "2", count: 96))
             try await a.api.post("/files/reserve", reserve)
             try await a.api.post("/files/cancel", fields)
             let frames = sink.voicedBuffers
-            try await until("A and B keep talking while C waits") { sink.voicedBuffers > frames + 25 }
+            try await until("A and B keep talking during verification") { sink.voicedBuffers > frames + 25 }
             try #require(ga.permitted && gb.permitted)
             try f.put("out-verify-b-c")
             try await b.pair(with: 1, repeatInRoom: true)
@@ -1175,7 +1226,7 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
         let three = try #require(ga.active)
         let threeSession = try #require(ga.audience?.session)
         try #require(three != before && a.media.isConnected && b.media.isConnected)
-        try #require(!b.chat.messages.contains { $0.text == "blocked" })
+        try await until("three members verified") { ga.security.level == .verified && gb.security.level == .verified }
         let confirmation = try #require(ga.confirmation)
         for p in pair { p.fullRound = three; p.retired = false }
         let count = sink.voicedBuffers
@@ -1201,7 +1252,7 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
         try #require(pair.allSatisfy { $0.retired && !$0.oldKeyAfterRemoval && $0.media.isConnected })
         try #require(ga.active != three && ga.graceUntil <= .now && gb.graceUntil <= .now)
         try #require(ga.confirmation != confirmation)
-        try await denied { _ = try await a.api.permit(ga.admission, session: threeSession, round: three, boxes: .array([])) }
+        try await denied { _ = try await a.api.permit(ga.admission, session: threeSession, round: three, boxes: .array([]), trustBoxes: .array([])) }
         try await denied { _ = try await b.api.group(gb.admission, "chat", round: three, fields: ["data": .bytes(stale)]) }
         #expect(throws: MLSError.self) { try ga.core.openChat(stale, from: gb.admission.entry) }
         let resumed = sink.voicedBuffers
@@ -1209,7 +1260,7 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
             sink.voicedBuffers > resumed + 25 && b.media.lastAuthenticatedVoiceNS(for: alias) != nil
         }
         try await exchange("after-\(i)")
-        if i == 0 { print("PASS A and B remain active while C waits, then all three receive the new round") }
+        if i == 0 { print("PASS A, B and C exchange encrypted messages before and after verification") }
         print("PASS three to two", i, "zero grace, fresh key, encrypted voice and two-way text")
     }
     try f.put("out-recovered")
@@ -1226,6 +1277,78 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
 
 // All three callers share one clock. Separate normal renewals (old lease
 // still running) from the first grant after each scheduled activation.
+// Observe every publication, including those between polls. An audible
+// stream alone cannot demonstrate that the UI and send gate stayed usable.
+@MainActor private final class RotationTrace {
+    private let entries: [Data]
+    private let audio: [String: RoomAudioStatus]?
+    private let level: RoomSecurity.Level
+    private var round: String
+    private(set) var activations = [Instant]()
+    private var interrupted = 0
+    private var disruption: Instant?
+    private var levelChanges = 0
+    private var audioChanges = 0
+    private var observing = true
+
+    init(_ group: GroupSession) throws {
+        entries = group.entries
+        audio = group.memberAudio
+        level = group.security.level
+        round = try #require(group.active)
+        try #require(group.permitted && (level == .verified || level == .limited))
+        let changed = group.changed, securityChanged = group.securityChanged
+        group.changed = { [weak self, weak group] in
+            try changed()
+            guard let self, observing, let group else { return }
+            let permitted = group.permitted, same = group.entries == entries
+            let current = group.security, reports = group.memberAudio
+            let now = Instant.now
+            if !permitted || !same || current.level != level {
+                interrupted += 1
+                if disruption == nil {
+                    disruption = now
+                    print("Measured status gap slot", entries.firstIndex(of: group.admission.entry) ?? -1,
+                          "switches", activations.count, "since_switch_us", activations.last.map { us($0.duration(to: now)) } ?? -1,
+                          "permitted", permitted, "same_roster", same, "level", current.level,
+                          "completed_pairs", current.done, "reports", reports?.count ?? -1)
+                }
+            } else if let start = disruption {
+                print("Measured status recovery slot", entries.firstIndex(of: group.admission.entry) ?? -1,
+                      "observed_gap_us", us(start.duration(to: now)))
+                disruption = nil
+            }
+            if let audio, !audio.isEmpty, reports != audio { audioChanges += 1 }
+            if let next = group.active, next != round {
+                if group.continuousFrom != round {
+                    print("Measured discontinuous activation", activations.count + 1)
+                    interrupted += 1
+                }
+                activations.append(.now)
+                round = next
+            }
+        }
+        group.securityChanged = { [weak self] level in
+            if let self, observing { levelChanges += 1 }
+            securityChanged(level)
+        }
+    }
+
+    func finish(expected: Int) throws {
+        observing = false
+        print("Measured same roster", entries.count, "switches", activations.count, "interruptions", interrupted,
+              "warnings or restores", levelChanges, "audio report changes", audioChanges)
+        try #require(activations.count == expected && interrupted == 0 && levelChanges == 0 && audioChanges == 0)
+    }
+}
+
+@MainActor private func rotationTraces(_ groups: [GroupSession]) async throws -> [RotationTrace] {
+    try await until("all reports before scheduled rotation") {
+        groups.allSatisfy { $0.permitted && $0.security.level == .verified }
+    }
+    return try groups.map(RotationTrace.init)
+}
+
 @MainActor private final class WaitingPermits {
     private var request: Instant?
     private var expiry: Instant?
@@ -1301,7 +1424,7 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
                 continue
             }
             let d = copy(originals[0])
-            d.holdTrust = true
+            d.incompleteDirectory = true
             try await d.join(room)
             let g = try #require(d.group)
             let update = g.changed
@@ -1312,11 +1435,14 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
                 try #require(g.members.allSatisfy { $0.alias == nil })
                 try #require(g.requests.allSatisfy { $0.id == g.admission.entry })
             }
-            try await until("three missing pairs") { try d.check(); return g.verificationPeers.count == 3 }
+            try await until("waiting for three eligibility checks") {
+                try d.check()
+                return g.requests.first?.pairs.count { $0.waitingResult == .unavailable } == 3
+            }
             try f.put("out-wait-present-\(attempt)")
             _ = try await f.get("out-wait-end-\(attempt)")
             try d.check()
-            try #require(g.awaitingVerification && g.requests.map(\.id) == [g.admission.entry])
+            try #require(g.verificationTargets.isEmpty && g.requests.map(\.id) == [g.admission.entry])
             try #require(d.chat.messages.isEmpty && d.file == nil)
             d.refresh?.cancel()
             if attempt == 0 { try #require(try await g.withdraw().value == .reservation) }
@@ -1392,6 +1518,7 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
         }
     }
     for (_, _, sink) in paths { sink.beginContinuityCheck() }
+    let traces = try await rotationTraces(groups)
     let permits = groups.map(WaitingPermits.init)
     let start = Instant.now
     defer { for (i, trace) in permits.enumerated() { trace.report(i, from: start) } }
@@ -1399,8 +1526,8 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
         try f.put("out-wait-start-\(attempt)")
         _ = try await f.get("out-wait-present-\(attempt)")
         if !control {
-            try await until("each caller sees the missing pair") {
-                groups.allSatisfy { $0.requests.count == 1 && $0.verificationPeers.count == 1 }
+            try await until("each caller sees the waiting device") {
+                groups.allSatisfy { $0.requests.count == 1 && $0.verificationTargets.count == 2 }
             }
         }
         let expected: [Data] = control ? [] : [try #require(groups[0].requests.first?.id)]
@@ -1451,6 +1578,7 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
             try path.2.sample(window).report(label, relativeTo: activation, series: "waiting switch")
         }
     }
+    for trace in traces { try trace.finish(expected: 2) }
     try #require(permits.allSatisfy { $0.renewed })
     try #require(paths.allSatisfy { $0.2.continuity.0 < .milliseconds(100) })
     tone.cancel()
@@ -1477,7 +1605,14 @@ private final class EngineStartsAndStops: AudioEngineObserver, @unchecked Sendab
 
 // Aggregate WebRTC counters only. These exclude lower-layer headers and
 // control traffic. A renderer interval is not an acoustic latency sample.
-private func reportContinuity(_ label: String, _ sinks: [ProbeAudioSink]) {
+private func reportContinuity(_ label: String, _ sinks: [ProbeAudioSink], from start: Instant? = nil) {
+    if let start {
+        for (index, sink) in sinks.enumerated() {
+            if let gap = sink.worstInterval(relativeTo: start) {
+                print("Measured largest interval", label, index, "from us", us(gap.from), "to us", us(gap.to))
+            }
+        }
+    }
     let counts = sinks.map(\.continuity)
     print("Measured continuity", label, "paths", sinks.count, "maximum gap", counts.map(\.0).max() ?? .zero,
           "gaps >= 100 ms", counts.reduce(0) { $0 + $1.1 })
@@ -1596,6 +1731,8 @@ private func reportContinuity(_ label: String, _ sinks: [ProbeAudioSink]) {
     try await first.listen(second.n, sinks[0])
     try await second.listen(first.n, sinks[1])
     try await until("two remaining speakers") { sinks.allSatisfy { $0.voicedBuffers > 25 } }
+    let traces = try await rotationTraces(peers.map { try #require($0.group) })
+    for sink in sinks { sink.beginContinuityCheck() }
     let measuredFrom = ContinuousClock.now
     reportRTP("two start", peers, since: measuredFrom)
     var start = try #require(first.switches.last)
@@ -1619,14 +1756,16 @@ private func reportContinuity(_ label: String, _ sinks: [ProbeAudioSink]) {
         let next = try #require(first.switches.last)
         let elapsed = start.1.duration(to: next.1)
         try #require(elapsed > .seconds(58) && elapsed < .seconds(64))
-        try await Task.sleep(for: .milliseconds(1100))
-        let gap = try #require(sinks.map { try $0.gap(around: next.1) }.max())
+        try await Task.sleep(until: next.1 + .milliseconds(5150), clock: .continuous)
+        let window = (next.1 - .seconds(5))...(next.1 + .seconds(5))
+        let gap = try #require(sinks.map { try $0.sample(window).worst.length }.max())
         worst = max(worst, gap)
         print("Measured two rotation", n, elapsed, "maximum decoded tone gap at switch", gap)
         start = next
     }
     reportRTP("two end", peers, since: measuredFrom)
-    reportContinuity("two", sinks)
+    reportContinuity("two", sinks, from: measuredFrom)
+    for trace in traces { try trace.finish(expected: rotations) }
     try #require(worst < .milliseconds(100))
 }
 
@@ -1679,10 +1818,10 @@ private func reportContinuity(_ label: String, _ sinks: [ProbeAudioSink]) {
         }
         try #require(entry.entry != previous)
         previous = entry.entry
-        let g = try GroupSession(api: p.api, admission: entry, local: p.local, trust: currentTrust)
+        let g = try p.makeGroup(entry, trust: currentTrust)
         let call = CallController(media: LiveKitCallMedia(preset: .appleOnly),
             cache: AttachmentCache(directory: f.dir.appending(path: "visit-cache")), sounds: RoomCueProbe().player())
-        call.start(g)
+        call.start(g, openMicrophone: false)
         try await until("fifth member connected") {
             if let error = call.error { throw error }
             return call.isConnected && g.entries.count == 5
@@ -1806,6 +1945,8 @@ func us(_ duration: Duration) -> Int64 {
 struct ToneWindow {
     struct MissingSamples: Error {}
     let worst: Gap
+    let median: Duration
+    let p95: Duration
     let over: [Gap]
     let buffers: Int
 
@@ -1815,6 +1956,9 @@ struct ToneWindow {
         let spans = intervals.filter { $0.end >= window.lowerBound && $0.end - $0.length <= window.upperBound }
         guard let maximum = spans.max(by: { $0.length < $1.length }) else { throw MissingSamples() }
         worst = maximum
+        let sorted = spans.map { $0.length }.sorted()
+        median = sorted[(sorted.count - 1) / 2]
+        p95 = sorted[(sorted.count * 95 - 1) / 100]
         over = spans.filter { $0.length >= .milliseconds(100) }
         buffers = spans.count { window.contains($0.end) }
     }
@@ -1945,7 +2089,10 @@ private extension ReceiptClock {
 private final class CaptureTicks: NSObject, AudioRenderer, @unchecked Sendable {
     let ticks = Mutex([UInt64]())
     func render(pcmBuffer: AVAudioPCMBuffer) {
-        ticks.withLock { $0.append(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) }
+        ticks.withLock {
+            if $0.count >= 32768 { $0.removeFirst(16384) }
+            $0.append(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))
+        }
     }
 }
 
@@ -1979,6 +2126,7 @@ private final class OriginalTrackEvents: NSObject, RoomDelegate, @unchecked Send
     func invalidate() { media.invalidate() }
     func stop() async { await media.stop() }
     func revokeMicrophone() { media.revokeMicrophone() }
+    func suppressMicrophone(until deadline: Instant?) { media.suppressMicrophone(until: deadline) }
     func setMicrophone(enabled: Bool, authorized: @escaping @MainActor () -> Bool) async throws {
         if enabled {
             try #require(authorized())
@@ -2090,15 +2238,14 @@ private final class JoiningAudio: NSObject, RoomDelegate, @unchecked Sendable {
             trace.mark("reserved")
             try #require(entry.entry != previous)
             previous = entry.entry
-            let group = try GroupSession(api: p.api, admission: entry, local: p.local, trust: trust)
+            let group = try p.makeGroup(entry, trust: trust)
             p.group = group
             trace.observe(group)
-            call.start(group)
+            call.start(group, openMicrophone: false)
             let changed = group.changed
             group.changed = { [weak group] in
                 if let req = group?.requests.first(where: { $0.id == entry.entry }) {
                     switch req.status {
-                    case .verification: trace.mark("decision")
                     case .queued, .preparing: trace.mark("decision"); trace.mark("qualified")
                     case .checking: break
                     }
@@ -2106,12 +2253,10 @@ private final class JoiningAudio: NSObject, RoomDelegate, @unchecked Sendable {
                 try changed()
             }
             if kind == "verified" {
-                try await until("both reports for missing pair") {
+                try await until("admitted before comparing codes") {
                     try p.check()
-                    return group.requests.first?.pairs.contains { $0.member.device == partnerID &&
-                        $0.memberResult == .missing && $0.waitingResult == .missing } == true
+                    return call.isConnected && group.permitted && group.security.mine.contains { $0.status == .checkDevice }
                 }
-                try #require(group.active == nil && !group.permitted && group.stagedRound == nil)
                 try f.put("out-compare-" + label)
                 try await p.pair(with: partner, repeatInRoom: true, attempt: "-\(i)") { _ in
                     trace.mark("humanStart")
@@ -2163,12 +2308,12 @@ private final class JoiningAudio: NSObject, RoomDelegate, @unchecked Sendable {
         peer = p
         let trust = try await p.authorization()
         let entry = try await p.api.reserve(room: room, password: "room pass")
-        group = try GroupSession(api: p.api, admission: entry, local: p.local, trust: trust)
+        group = try p.makeGroup(entry, trust: trust)
         p.group = group
         let call = measuredCall(p, media: SyntheticMicrophone(peer: p))
         self.call = call
         p.media.event = { [weak call] in call?.event($0) }
-        call.start(group)
+        call.start(group, openMicrophone: false)
         let changed = group.changed
         group.changed = { [weak self] in
             if let self, !group.permitted {
@@ -2263,6 +2408,273 @@ private final class JoiningAudio: NSObject, RoomDelegate, @unchecked Sendable {
         } else { try #require(trace.candidates == 0 && trace.times["paused"] == nil) }
         return failures
     }
+}
+
+// Sample SDK counters on the control thread. Their reporting interval is
+// about a second. Only the audio callback can resolve individual PCM blocks.
+@MainActor private final class DecoderCounters {
+    private let track: RemoteAudioTrack
+    private struct Sample {
+        let when: Instant
+        let timestamp: Double
+        let samples: UInt64
+        let concealed: UInt64
+        let silent: UInt64
+        let events: UInt64
+        let lost: Int64
+    }
+    private var samples = [Sample]()
+
+    init(_ track: RemoteAudioTrack) { self.track = track }
+    func record() {
+        guard let report = track.statistics?.inboundRtpStream.first,
+              report.timestamp != samples.last?.timestamp,
+              let received = report.totalSamplesReceived, let concealed = report.concealedSamples,
+              let silent = report.silentConcealedSamples, let events = report.concealmentEvents,
+              let lost = report.packetsLost else { return }
+        if samples.count >= 256 { samples.removeFirst(128) }
+        samples.append(Sample(when: .now, timestamp: report.timestamp, samples: received, concealed: concealed,
+                              silent: silent, events: events, lost: lost))
+    }
+    func report(_ series: String, _ number: Int, _ path: String, _ window: ClosedRange<Instant>) {
+        guard let begin = samples.last(where: { $0.when <= window.lowerBound }),
+              let end = samples.last(where: { $0.when <= window.upperBound }),
+              begin.when.duration(to: window.lowerBound) < .seconds(2),
+              end.when.duration(to: window.upperBound) < .seconds(2),
+              begin.samples < end.samples, begin.concealed <= end.concealed,
+              begin.silent <= end.silent, begin.events <= end.events else {
+            print("Measured", series, number, path, "decoder_counters_unavailable", samples.count)
+            return
+        }
+        print("Measured", series, number, path, "stats_span_us", us(begin.when.duration(to: end.when)),
+              "samples", end.samples - begin.samples, "concealed", end.concealed - begin.concealed,
+              "silent_concealed", end.silent - begin.silent, "concealment_events", end.events - begin.events,
+              "reported_loss", end.lost - begin.lost)
+    }
+}
+
+// All hosts use the same live admission, reporting hooks, controls and frame
+// transformer as normal calls. Only the microphone input is synthetic. Local
+// clocks never cross hosts, and no packet contents enter the timing logs.
+@MainActor private func measureSteady(_ peers: [Peer], room: String, rotations: Int,
+                                     barrier: (String) async throws -> Void) async throws {
+    let f = Fixture(), count = f.participantCount
+    let scene = try await f.text("scene")
+    let expected: RoomSecurity.Level = scene == "limited" ? .limited : .verified
+    let audio = AudioManager.shared, engine = EngineStartsAndStops(), capture = CaptureTicks()
+    try audio.setManualRenderingMode(true)
+    audio.set(engineObservers: [engine, audio.mixer])
+    audio.add(localAudioRenderer: capture)
+    defer { audio.remove(localAudioRenderer: capture); audio.set(engineObservers: [audio.mixer]) }
+    // The last microphone on each host owns its single synthetic mixer.
+    let speakers = (0..<count).filter { n in
+        (count <= 3 || n == 1 || n == count - 1) && !(n == 0 && scene == "muted")
+    }
+    var calls = [OriginalCall]()
+    for n in 0..<count {
+        if let p = peers.first(where: { $0.n == n }) {
+            if scene == "limited" && n == 0 { p.withheld.insert(try #require(p.friends.first?.id)) }
+            let c = try await OriginalCall(p, room: room)
+            calls.append(c)
+            try await until("confirmed admission before rotation test") {
+                try p.check()
+                return c.call.isConnected && c.group.entries.count == n + 1
+            }
+            try f.put("out-entry-\(n)", c.group.admission.entry)
+        }
+        try await barrier("steady-\(n)")
+    }
+    let clock = ReceiptClock()
+    func listening(_ n: Int) -> Bool { !(scene == "listening-off" && n == 1) }
+    func frequency(_ n: Int) -> Double { n == 1 ? 880 : 528 }
+    // The last admission can still be changing the other clients' rosters.
+    // Start the steady-state experiment after all have the same trust view.
+    try await until("steady roster before opening microphones") {
+        for c in calls { try c.peer.check() }
+        return calls.allSatisfy {
+            $0.call.isConnected && $0.group.security.level == expected && $0.call.members.count == count
+        }
+    }
+    try await barrier("steady-roster")
+    let source = try syntheticVoice(frequency: frequency(peers[0].n), lead: .milliseconds(150))
+    defer { source.cancel() }
+    for c in calls {
+        if !listening(c.peer.n) { c.call.toggleListening() }
+        let muteBeforeRotation = scene == "muted" && c.peer.n == 0
+        if speakers.contains(c.peer.n) || muteBeforeRotation {
+            c.call.toggleMicrophone()
+            try await until("steady microphone open") {
+                try c.peer.check()
+                if let error = c.call.error { throw error }
+                return c.call.isMicrophoneEnabled && !c.call.isChangingMicrophone
+            }
+            if muteBeforeRotation {
+                c.call.muteIfNeeded()
+                try await until("steady microphone muted after publishing") {
+                    try c.peer.check()
+                    if let error = c.call.error { throw error }
+                    return c.call.isMuted && !c.call.isMicrophoneEnabled && !c.call.isChangingMicrophone
+                }
+            }
+        }
+    }
+    try await barrier("steady-published")
+    struct Path {
+        let name: String
+        let times: DeliveryTimes
+        let sink: ProbeAudioSink?
+        let counters: DecoderCounters?
+    }
+    var paths = [[Path]]()
+    for c in calls {
+        let media = c.peer.media
+        let adapter = try #require(media.room.e2eeManager?.options?.encodedAudio as? VoiceAdapter)
+        var row = [Path]()
+        for n in speakers {
+            let local = n == c.peer.n
+            if !local && !listening(c.peer.n) { continue }
+            let entry = try await f.get("out-entry-\(n)")
+            let alias = try #require(c.group.activeMembers.first(where: { $0.entry == entry })?.alias)
+            let sink = local ? nil : ProbeAudioSink(threshold: 0.004, frequency: frequency(n), historyLimit: 8192)
+            var counters: DecoderCounters?
+            if let sink {
+                try await c.peer.listen(alias: alias, sink)
+                let participant = media.room.remoteParticipants[Participant.Identity(from: alias)]
+                let track = try #require(participant?.trackPublications.values.first?.track as? RemoteAudioTrack)
+                await track.set(reportStatistics: true)
+                counters = DecoderCounters(track)
+            }
+            // The SDK exposes a subscription before the first encoded frame
+            // registers its receiver with the transform.
+            try await until("steady audio transform") {
+                try c.peer.check()
+                return !adapter.times(for: alias).isEmpty
+            }
+            let tracks = adapter.times(for: alias)
+            try #require(tracks.count == 1)
+            row.append(Path(name: local ? "tx-\(n)" : "\(n)->\(c.peer.n)", times: tracks[0], sink: sink, counters: counters))
+        }
+        paths.append(row)
+    }
+    let sinks = paths.flatMap { $0.compactMap(\.sink) }
+    let counters = paths.flatMap { $0.compactMap(\.counters) }
+    let sampleCounters = Task {
+        while !Task.isCancelled {
+            for c in counters { c.record() }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+    }
+    defer { sampleCounters.cancel() }
+    try await until("complete authorization and audio reports") {
+        for c in calls { try c.peer.check() }
+        return calls.allSatisfy { c in
+            c.group.security.level == expected && c.group.memberAudio?.count == count - 1 &&
+                c.call.members.count == count && c.call.members.allSatisfy { $0.audio != nil }
+        } && sinks.allSatisfy { $0.voicedBuffers >= 100 }
+    }
+    try await barrier("steady-reports")
+    let changes = engine.changes.withLock { $0 }
+    let traces = try calls.map { c in
+        c.observeControls()
+        return try RotationTrace(c.group)
+    }
+    let initial = calls.map { $0.call.members.map(\.audio) }
+    var rounds = calls.map { $0.group.active }
+    var failures = 0
+    for sink in sinks { sink.beginContinuityCheck() }
+    let start = Instant.now
+    for n in 1...rotations {
+        try await until("scheduled cycle \(n)", seconds: 80) {
+            for c in calls { try c.peer.check() }
+            return calls.indices.allSatisfy { i in
+                calls[i].group.active != rounds[i] && traces[i].activations.count == n
+            }
+        }
+        let centers = try traces.map { try #require($0.activations.last) }
+        try await Task.sleep(until: try #require(centers.max()) + .milliseconds(5600), clock: .continuous)
+        try #require(engine.changes.withLock { $0 } == changes)
+        for i in calls.indices {
+            let c = calls[i], center = centers[i]
+            try c.peer.check()
+            try #require(c.call.isConnected && c.call.security.level == expected && c.call.members.map(\.audio) == initial[i])
+            try #require(c.switches == 0 && c.trackEvents.changes.withLock { $0 } == 0)
+            try #require(c.call.isMuted == !speakers.contains(c.peer.n) && c.call.listening == listening(c.peer.n))
+            let timing = try #require(c.group.rotationSample)
+            let activated = timing.activated
+            print("Measured activation", n, "member", c.peer.n,
+                  "challenge_age_us", us(timing.challenge.duration(to: activated)),
+                  "frozen_age_us", us(timing.frozen.duration(to: activated)),
+                  "decision_age_us", us(timing.decision.duration(to: activated)),
+                  "native_us", us(c.group.cutover.duration(to: activated)),
+                  "publish_us", us(activated.duration(to: center)),
+                  "old_grant_us", us(activated.duration(to: timing.previousEnd)),
+                  "new_grant_us", timing.grantedUntil.map { us(activated.duration(to: $0)) } ?? 0,
+                  "proof_us", timing.proofUntil.map { us(activated.duration(to: $0)) } ?? 0)
+            for event in c.group.earlyPermits {
+                print("Measured renewal", n, "member", c.peer.n, event.request ? "request_us" : "grant_us",
+                      us(activated.duration(to: event.instant)))
+            }
+            guard case let .current(info, seconds) = c.group.rotationStatus else { throw MLSError.rejected }
+            try #require(info.number == n + 1 && info.members == count && info.reason == .scheduled && seconds > 0)
+            for offset in [-15, 0] {
+                let mid = center + .seconds(offset)
+                let window = (mid - .seconds(5))...(mid + .seconds(5))
+                let series = offset == 0 ? "cutover" : "control"
+                for path in paths[i] {
+                    let (input, accepted, _, _, _) = path.times.read()
+                    let before = try clock.sample(input, window), after = try clock.sample(accepted, window)
+                    let crossing = try clock.sample(accepted, mid...mid)
+                    let copies = path.times.rejectedCopies().count { window.contains(clock.instant($0)) }
+                    print("Measured", series, n, path.name, "transform_us", us(before.worst.length),
+                          "authorized_us", us(after.worst.length), "frames", after.buffers,
+                          "across_center_us", us(crossing.worst.length),
+                          "first_after_us", us(mid.duration(to: crossing.worst.end)),
+                          "copy_rejected", copies, "worst_end_us", us(center.duration(to: after.worst.end)))
+                    if let sink = path.sink {
+                        let missing = path.times.missedFrames().filter { window.contains(clock.instant($0.when)) }
+                        print("Measured", series, n, path.name, "rx_invalid", missing.count { $0.invalid },
+                              "rx_ignored", missing.count { !$0.invalid })
+                        let renders = try clock.sample(sink.renderTimes.withLock { $0 }, window)
+                        let wave = try sink.sample(window)
+                        let middle = try sink.sample(mid...mid)
+                        print("Measured", series, n, path.name, "render_us", us(renders.worst.length),
+                              "tone_p50_us", us(wave.median), "tone_p95_us", us(wave.p95),
+                              "tone_max_us", us(wave.worst.length), "over", wave.over.count,
+                              "tone_center_us", us(middle.worst.length),
+                              "worst_end_us", us(center.duration(to: wave.worst.end)))
+                        try sink.reportLevels(series, n, path.name, window)
+                        path.counters?.report(series, n, path.name, window)
+                        failures += wave.over.count
+                    } else {
+                        let pcm = try clock.sample(capture.ticks.withLock { $0 }, window)
+                        print("Measured", series, n, path.name, "capture_us", us(pcm.worst.length))
+                        let packets = path.times.packets().filter { window.contains(clock.instant($0.when)) }
+                        let rejected = packets.filter { $0.reason != 0 }
+                        print("Measured", series, n, path.name, "rejected", rejected.count,
+                              "gate_unavailable", rejected.count { $0.reason == 1 },
+                              "old_source", rejected.count { $0.reason == 2 },
+                              "after_gate", rejected.count { $0.reason == 3 },
+                              "max_age_ms", packets.map(\.ageMS).max() ?? 0)
+                    }
+                }
+            }
+        }
+        print("Measured steady round", n, "members", count, "scene", scene,
+              "install spread us", us(try #require(centers.min()).duration(to: #require(centers.max()))))
+        rounds = calls.map { $0.group.active }
+        try await barrier("steady-report-\(n)")
+    }
+    reportContinuity("steady", sinks, from: start)
+    reportRTP("steady", peers, since: start)
+    for trace in traces { try trace.finish(expected: rotations) }
+    try await barrier("steady-done")
+    for c in calls.reversed() {
+        c.peer.refresh?.cancel()
+        c.call.leave()
+        await c.call.cleanup?.value
+        c.peer.api.close()
+    }
+    try #require(failures == 0)
 }
 
 @MainActor private func measureBaseline(_ peers: [Peer], room: String, cycles: Int) async throws {
@@ -2414,7 +2826,7 @@ private final class JoiningAudio: NSObject, RoomDelegate, @unchecked Sendable {
 }
 #endif
 
-// The driver writes the rotations fixture only for extended runs (up to 30 switches per room).
+// The driver writes the rotations fixture only for extended and continuous runs.
 // Each host owns only its local clients. Synchronize observations before
 // the visitor leaves so even a fast commit cannot hide an intermediate roster.
 @MainActor private func checkAdmissionPaths(_ peers: [Peer], room: String, visitor: Int, missing: [Int],
@@ -2457,18 +2869,13 @@ private final class JoiningAudio: NSObject, RoomDelegate, @unchecked Sendable {
             let remaining = Set(missing[i...].compactMap { devices[$0] })
             try await until("only outstanding device pairs need verification") {
                 try d.check()
-                guard let request = g.requests.first, request.id == originalEntry else { return false }
-                return request.pairs.count == visitor && Set(request.pairs.filter(\.needsVerification).map(\.member.device)) == remaining
-                    && request.pairs.filter(\.complete).count == visitor - remaining.count
-                    && request.pairs.filter(\.needsVerification).allSatisfy {
-                        $0.waitingResult == .missing && $0.memberResult == (oneSided ? .trusted : .missing)
-                    }
+                let entries = Set(g.members.filter { remaining.contains($0.device) }.map(\.entry))
+                let unmatched = g.security.mine.filter { $0.status == .checkDevice }
+                return g.permitted && g.entries.count == visitor + 1 && Set(unmatched.map(\.second)) == entries
+                    && unmatched.count == remaining.count && g.security.mine.count { $0.status == .complete } == visitor - remaining.count
             }
-            try #require(g.active == nil && g.stagedRound == nil && !g.permitted)
-            if i == 0 {
-                let repeated = try await d.api.reserve(room: room, password: "room pass")
-                try #require(repeated.entry == originalEntry)
-            }
+            try #require(g.requests.isEmpty && g.security.level == .limited && g.verificationTargets.count == visitor)
+            if i == 0 { try await d.send("before verification \(visitor)") }
             try f.put(name)
         }
         _ = try await f.get(name)
@@ -2484,8 +2891,11 @@ private final class JoiningAudio: NSObject, RoomDelegate, @unchecked Sendable {
     }
     try await ready(joined, count: visitor + 1)
     if let d {
-        try #require(d.group?.admission.entry == originalEntry && d.sawVerification)
+        try #require(d.group?.admission.entry == originalEntry)
         try await d.send("joined after verification \(visitor)")
+    }
+    try await until("mutual verification without a second admission") {
+        joined.allSatisfy { $0.group?.security.level == .verified }
     }
     try await until("callers receive the visitor's new-round text") {
         callers.allSatisfy { $0.chat.messages.contains { $0.text == "joined after verification \(visitor)" && $0.delivery == .received } }
@@ -2502,18 +2912,20 @@ private final class JoiningAudio: NSObject, RoomDelegate, @unchecked Sendable {
     try await d?.join(room)
     try await ready(joined, count: visitor + 1)
     if let d {
-        try #require(d.group?.admission.entry != originalEntry && !d.sawVerification && d.group?.requests.isEmpty == true)
+        try #require(d.group?.admission.entry != originalEntry && d.group?.requests.isEmpty == true)
+        try await until("verified on return") { d.group?.security.level == .verified }
     }
     try await observed("trusted")
-    print("PASS admission", visitor, "->", visitor + 1, "after verification and fully trusted rejoin")
+    print("PASS admission", visitor, "->", visitor + 1, "before verification, then verified rejoin")
 }
 
-@MainActor @Test(.timeLimit(Fixture().extended || Fixture().physical || Fixture().has("baseline") ? .minutes(83) : .minutes(18)))
+@MainActor @Test(.timeLimit(Fixture().has("steady") ? .minutes(130) : (Fixture().extended || Fixture().physical || Fixture().has("baseline") ? .minutes(83) : .minutes(18))))
 func roomThroughDocker() async throws {
     let f = Fixture()
     let extended = f.extended
     let rotations = extended ? Int(try await f.text("rotations")) ?? 0 : 2
-    try #require((1...30).contains(rotations))
+    let limit = f.has("steady") ? 100 : 30
+    try #require((1...limit).contains(rotations))
     let site = try await ServerConnection(invite: f.text("invite"))
     let host = f.physical ? try #require(URL(string: site.origin)?.host) : "localhost"
     let trust = try await FixtureTrust(f.get("anchor.der"), host: host)
@@ -2575,11 +2987,30 @@ func roomThroughDocker() async throws {
     }
     print("Registered and authenticated", indices)
     let room = try await f.text("out-room")
-    if f.physical || f.has("baseline") || f.has("waiting-only") {
-        // With few accounts the Mac can reach the first status lookup
-        // before the visitor has activated its registration by logging in.
-        try f.put("out-authenticated-\(main.n)")
-        for n in hosts where n != main.n { _ = try await f.get("out-authenticated-\(n)") }
+    // Even test accounts can only compare codes as formal members of the
+    // same room. No SFU publication is necessary in this setup round.
+    func barrier(_ step: String) async throws {
+        let file = "out-setup-\(step)-"
+        try f.put(file + String(main.n))
+        for other in hosts where other != main.n { _ = try await f.get(file + String(other)) }
+    }
+    try await barrier("authenticated")
+    for n in 0..<count {
+        if let p = peers.first(where: { $0.n == n }) {
+            let trust = try await p.authorization()
+            let entry = try await p.api.reserve(room: room, password: "room pass")
+            let g = try p.makeGroup(entry, trust: trust)
+            p.group = g
+            g.failed = { [weak p] in p?.error = $0 }
+            g.start()
+            p.refreshTrustPeriodically()
+            try await until("setup admission \(n)") { try p.check(); return g.permitted && g.entries.count == n + 1 }
+        }
+        try await barrier("joined-\(n)")
+    }
+    try await until("all setup members confirmed") {
+        for p in peers { try p.check() }
+        return peers.allSatisfy { $0.group?.verificationTargets.count == count - 1 && $0.group?.permitted == true }
     }
     for a in 0..<(count - 1) {
         for b in (a + 1)..<count {
@@ -2587,15 +3018,35 @@ func roomThroughDocker() async throws {
                 Task { try await p.pair(with: p.n == a ? b : a) }
             }
             for job in jobs { try await job.value }
-            // A host with no endpoint in this pair can reach the next invite
-            // while its target is still completing this exchange on the relay.
-            let completed = "out-paired-\(a)-\(b)-"
-            try f.put(completed + String(main.n))
-            for n in hosts where n != main.n { _ = try await f.get(completed + String(n)) }
+            try await barrier("paired-\(a)-\(b)")
         }
     }
-    for p in peers { try #require(p.friends.count == count - 1) }
-    print("PASS pairwise PQ-SAS and signed status", indices)
+    for p in peers {
+        try #require(p.friends.count == count - 1)
+        try await p.renewTrust()
+    }
+    try await until("all pairs mutually verified") {
+        for p in peers { try p.check() }
+        return peers.allSatisfy { $0.group?.security.level == .verified && $0.group?.security.done == count * (count - 1) / 2 }
+    }
+    try await barrier("confirmed")
+    // Release in reverse order. Wait for each remaining roster to reform
+    // before starting the next removal, including on physical test hosts.
+    for n in (0..<count).reversed() {
+        if let p = peers.first(where: { $0.n == n }) {
+            p.refresh?.cancel()
+            let g = try #require(p.group)
+            try #require(try await g.withdraw().value == .admission)
+            p.group = nil
+        }
+        try await barrier("left-\(n)")
+        try await until("setup release \(n)") {
+            for p in peers { try p.check() }
+            return peers.filter { $0.n < n }.allSatisfy { $0.group?.entries.count == n && $0.group?.permitted == true }
+        }
+        try await barrier("released-\(n)")
+    }
+    print("PASS pairwise in-room PQ-SAS, signed status and full trust reports", indices)
     if f.physical {
         #if DEBUG
         try await checkDeviceRoom(peers, room: room)
@@ -2603,6 +3054,15 @@ func roomThroughDocker() async throws {
         return
         #else
         throw Timeout(step: "Device room checks need Debug stage timestamps")
+        #endif
+    }
+    if f.has("steady") {
+        #if CHIRP_JOIN_TIMING
+        try await measureSteady(peers, room: room, rotations: rotations, barrier: barrier)
+        print("PASS Stage 5 steady", indices)
+        return
+        #else
+        throw Timeout(step: "Build the isolated rotation measurement scheme")
         #endif
     }
     if f.has("waiting-only") {
@@ -2689,7 +3149,7 @@ func roomThroughDocker() async throws {
         }
         listener.media.setPlayback(mix)
     }
-    let tone = try syntheticVoice(frequency: main.n == 0 ? 528 : 880)
+    let tone = try syntheticVoice(frequency: main.n == 0 ? 528 : 880, lead: .milliseconds(150))
     defer { tone.cancel() }
     try await main.publishVoice()
     var paths = [(Peer, String, ProbeAudioSink)]()
@@ -2716,8 +3176,13 @@ func roomThroughDocker() async throws {
         peers.allSatisfy { p in p.chat.messages.contains { $0.text == "ChirpChatV6 \(other) 🌲" && $0.delivery == .received } }
     }
     print("PASS encrypted bidirectional tone playback and text", indices)
-    let transfers = peers.map { p in Task { if p.n == 0 { try await p.upload() } else { try await p.download() } } }
+    let traces = try await rotationTraces(peers.map { try #require($0.group) })
+    for sink in sinks { sink.beginContinuityCheck() }
     let measuredFrom = ContinuousClock.now
+    let transfers = peers.map { p in Task {
+        if p.n == 0 { try await p.upload() } else { try await p.download() }
+        print("Measured transfer complete", p.n, "at us", us(measuredFrom.duration(to: .now)))
+    } }
     reportRTP("ten start", peers, since: measuredFrom)
     var worst = Duration.zero
     for number in 1...rotations {
@@ -2738,15 +3203,17 @@ func roomThroughDocker() async throws {
         let nextConfirmation = try #require(g.confirmation)
         try #require(nextConfirmation.count == 48 && nextConfirmation != previous)
         previous = nextConfirmation
-        try await Task.sleep(for: .milliseconds(1100))
-        let gap = try #require(sinks.map { try $0.gap(around: next.1) }.max())
+        try await Task.sleep(until: next.1 + .milliseconds(5150), clock: .continuous)
+        let window = (next.1 - .seconds(5))...(next.1 + .seconds(5))
+        let gap = try #require(sinks.map { try $0.sample(window).worst.length }.max())
         worst = max(worst, gap)
         for (alias, gain) in expectedGains { try await requireGain(gain, for: alias, in: peers[1].media) }
         print("Measured rotation", elapsed, "maximum decoded tone gap at switch", gap)
         start = next
     }
     reportRTP("ten end", peers, since: measuredFrom)
-    reportContinuity("ten", sinks)
+    reportContinuity("ten", sinks, from: measuredFrom)
+    for trace in traces { try trace.finish(expected: rotations) }
     try #require(worst < .milliseconds(100))
     if main.n == 0 {
         peers[1].media.setPlayback(CallPlayback())
@@ -2789,7 +3256,7 @@ func roomThroughDocker() async throws {
         try #require(g.rotationStatus == .unavailable)
         #expect(throws: MLSError.self) { try g.core.mediaSession().bind(entry: g.admission.entry, transmit: true) }
         #expect(g.stagedRound == nil)
-        do { _ = try await main.api.permit(g.admission, session: beforeSession, round: before, boxes: .array([])); throw MLSError.rejected }
+        do { _ = try await main.api.permit(g.admission, session: beforeSession, round: before, boxes: .array([]), trustBoxes: .array([])); throw MLSError.rejected }
         catch let e as ClientFailure { try #require([403, 404, 409].contains(e.httpStatus ?? 0)) }
         try f.put("out-kicked")
         print("PASS kicked iOS entry denied, keys and chat cleared")

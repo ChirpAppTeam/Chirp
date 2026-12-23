@@ -32,9 +32,6 @@ struct RoomRotationDetails: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             switch status {
-            case .verifying:
-                notice("等待核验", symbol: "hourglass",
-                       detail: "所有设备完成核验并建立安全连接后，这里会显示换钥明细。")
             case .establishing:
                 notice("正在连接", symbol: "key",
                        detail: "正在为当前成员建立安全连接，新密钥尚未启用。")

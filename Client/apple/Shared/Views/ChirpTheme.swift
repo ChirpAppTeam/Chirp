@@ -356,11 +356,12 @@ struct ChirpProgressNotice: View {
         HStack(spacing: 10) {
             ProgressView().controlSize(.small).accessibilityHidden(true)
             Text(connecting ? "正在连接服务器…" : "正在处理，请稍候…")
-                .font(.callout)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(ChirpTheme.ink)
         }
-        .padding(.horizontal, 18).padding(.vertical, 12)
+        .padding(.horizontal, 18).padding(.vertical, 11)
         .fixedSize(horizontal: false, vertical: true)
-        .chirpNotice(ChirpTheme.info, radius: 16)
+        .glassEffect(.regular.tint(ChirpTheme.accent.opacity(0.08)), in: .capsule)
         .shadow(color: ChirpTheme.shadow, radius: 8, y: 3)
         .accessibilityElement(children: .combine)
         .padding(8)

@@ -39,8 +39,9 @@ public final class CaptureAudioPipeline {
     /// No allocations, locks, or asynchronous work on the successful frame path.
     /// A failed stream stays silent until its owner creates a new pipeline.
     public func process(frames: Int, channels: Int, enabled: Bool, thresholdDBFS: Double,
+                        inputPercent: Int = 100,
                         channelData: (Int) -> UnsafeMutablePointer<Float>) -> VoiceActivationResult? {
-        if !failed, frames == self.frames, channels == self.channels {
+        if !failed, (0...200).contains(inputPercent), frames == self.frames, channels == self.channels {
             var denoised = true
             if let denoiser {
                 for channel in 0..<channels {
@@ -51,7 +52,7 @@ public final class CaptureAudioPipeline {
                 }
             }
             if denoised, let result = gate.process(frames: frames, channels: channels, enabled: enabled,
-                                                   thresholdDBFS: thresholdDBFS, channelData: channelData) {
+                                                   thresholdDBFS: thresholdDBFS, inputPercent: inputPercent, channelData: channelData) {
                 return result
             }
         }
@@ -80,9 +81,12 @@ private struct VoiceActivationGate {
         isOpen = false; quietSamples = 0; gain = 0; wasEnabled = false
     }
 
-    mutating func process(frames: Int, channels: Int, enabled: Bool, thresholdDBFS: Double,
+    mutating func process(frames: Int, channels: Int, enabled: Bool, thresholdDBFS: Double, inputPercent: Int,
                           channelData: (Int) -> UnsafeMutablePointer<Float>) -> VoiceActivationResult? {
         guard thresholdDBFS.isFinite else { return nil }
+        // Use the level after noise reduction and input adjustment for
+        // both the meter and voice activation. Keep unity bit-transparent.
+        let scale = Float(inputPercent) / 100
         var energy = 0.0
         // Link channels using the loudest RMS; opposite phases never cancel,
         // and an unused stereo channel cannot halve the activation level.
@@ -91,6 +95,7 @@ private struct VoiceActivationGate {
             var channelEnergy = 0.0
             for index in 0..<frames {
                 guard samples[index].isFinite else { return nil }
+                if inputPercent != 100 { samples[index] = min(32_767, max(-32_768, samples[index] * scale)) }
                 let sample = Double(samples[index]) / 32_768
                 channelEnergy += sample * sample
             }

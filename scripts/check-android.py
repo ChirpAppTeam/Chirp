@@ -170,8 +170,37 @@ def without_comments(source):
                   lambda m: m[0] if m[0].startswith('"') else " ", source, flags=re.S)
 
 
+def buffer_count(rest, apple, where):
+    """Direct Swift calls take one array. Kotlin uses a vararg after the operation."""
+    rest = rest.lstrip()
+    if rest.startswith(")"):
+        return 0
+    opening = re.match(r",\s*\[" if apple else r",", rest)
+    require(opening, f"{where}: expected a direct buffer list")
+    stack = ["]" if apple else ")"]
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    count, item = 0, False
+    # Skip nested arrays, calls (e.g. min(a, b)), closures and quoted commas.
+    for token in re.compile(r'"(?:\\.|[^"\\])*"|\S').finditer(rest, opening.end()):
+        value = token[0]
+        if value in ")]}":
+            require(value == stack.pop(), f"{where}: unmatched delimiter")
+            if not stack:
+                require(not apple or rest[token.end():].lstrip().startswith(")"),
+                        f"{where}: unexpected argument after buffer list")
+                return count + int(item)
+        elif value == "," and len(stack) == 1:
+            require(item, f"{where}: missing argument")
+            count, item = count + 1, False
+        else:
+            item = True
+            if value in pairs:
+                stack.append(pairs[value])
+    require(False, f"{where}: unterminated buffer list")
+
+
 def room_buffers():
-    # Count top-level buffers in direct Kotlin calls. Contents are checked by vectors and JNI.
+    # Contents are checked separately by vectors and cross-client room tests.
     counts = {"ROOM_ENTER": 4, "PAIR_START": 4, "PAIR_REPLY": 5, "PAIR_FINISH": 3,
               "PREPARE": 2, "CONSENT": 2, "BUILD": 3, "SWITCH_BEGIN": 1, "ACTIVATE": 4,
               "SUSPEND": 2, "DISCARD": 1, "REMOVE": 1, "RETIRE": 0, "ROOM_LEAVE": 0,
@@ -179,28 +208,25 @@ def room_buffers():
               "ROUND_START": 3, "TRUST_SET": 2, "TRUST_READY": 1, "VERIFY_READY": 4,
               "TRUST_CHECK": 1, "TRUST_VIEW": 1, "PERMIT_BEGIN": 2, "PERMIT_FINISH": 6,
               "ROTATE_CHALLENGE": 1, "ROTATE_REPORT": 3, "ROTATE_ACTIVATE": 5}
-    seen = set()
-    for file in PKG.rglob("*.kt"):
-        code = without_comments(file.read_text(encoding="utf-8"))
-        for call in re.finditer(r"\bcall(?:Empty)?\(\s*Op\.(\w+)\b", code):
-            name = call[1]
-            if name not in counts:
-                continue
-            depth = buffers = 0
-            for token in re.finditer(r'"(?:\\.|[^"\\])*"|[(),]', code[call.end():]):
-                if token[0] == "(":
-                    depth += 1
-                elif token[0] == ")":
-                    if not depth:
-                        break
-                    depth -= 1
-                elif token[0] == "," and not depth:
-                    buffers += 1
-            unit = "buffer" if counts[name] == 1 else "buffers"
-            require(buffers == counts[name], f"{file.name} {name} needs {counts[name]} {unit}, got {buffers}")
-            seen.add(name)
-    require(seen == counts.keys(), f"missing room ABI calls {counts.keys() - seen}")
-    return len(seen)
+    swift = ROOT / "Client/apple/MLS/Sources/ChirpMLS"
+    for platform, files, pattern in (
+        ("Android", PKG.rglob("*.kt"), r"\bcall(?:Empty)?\(\s*Op\.(\w+)\b"),
+        ("Apple", swift.glob("*.swift"), r"\b(?:call|scalar)\(\s*CHIRP_([A-Z_]+)\b"),
+    ):
+        seen = set()
+        for file in files:
+            code = without_comments(file.read_text(encoding="utf-8"))
+            for call in re.finditer(pattern, code):
+                name = call[1]
+                if name not in counts:
+                    continue
+                where = f"{file.name} {name}"
+                buffers = buffer_count(code[call.end():], platform == "Apple", where)
+                unit = "buffer" if counts[name] == 1 else "buffers"
+                require(buffers == counts[name], f"{where} needs {counts[name]} {unit}, got {buffers}")
+                seen.add(name)
+        require(seen == counts.keys(), f"missing {platform} room ABI calls {counts.keys() - seen}")
+    return len(counts)
 
 
 def native():
@@ -213,6 +239,13 @@ def native():
     operations = without_comments(source).split("enum class Op(", 1)[-1].split("}", 1)[0]
     provided = dict(re.findall(r"\b([A-Z_]+)\((\d+)\)", operations))
     require(provided == expected, f"ABI op mismatch {provided.items() ^ expected.items()}")
+    swift = ROOT / "Client/apple/MLS/Sources/ChirpMLS"
+    calls = set()
+    for file in swift.glob("*.swift"):
+        code = without_comments(file.read_text(encoding="utf-8"))
+        calls.update(re.findall(r"\b(?:call|scalar)\(\s*CHIRP_([A-Z_]+)\b", code))
+    require(calls == expected.keys(), f"Apple ABI calls missing {sorted(expected.keys() - calls)}, "
+                                      f"unexpected {sorted(calls - expected.keys())}")
     voice = (MAIN / "cpp/voice_receiver.cpp").read_text(encoding="utf-8")
     require("#define CHIRP_FRAME_ABI 2" in header and "static_assert(CHIRP_FRAME_ABI == 2)" in voice, "voice ABI")
     signatures = 0
@@ -222,7 +255,7 @@ def native():
         ("media/RNNoiseProcessor", "rnnoise_jni.c", None),
     ]:
         signatures += jni_signatures(kt, cpp, prefix)
-    print(f"PASS {len(provided)} operation IDs, buffer counts for {room_buffers()} room operations, "
+    print(f"PASS {len(provided)} Android operation IDs and Apple calls, buffer counts for {room_buffers()} Android and Apple room operations, "
           f"{signatures} JNI declarations and frame ABI")
 
 
@@ -264,8 +297,7 @@ def server_routes():
 
 def client_routes(sources, *, apple):
     """Read production request expressions, excluding log mappings, tests and fixtures."""
-    if not apple:
-        sources = {name: without_comments(source) for name, source in sources.items()}
+    sources = {name: without_comments(source) for name, source in sources.items()}
     code = "\n".join(sources.values())
     routes = set(re.findall(r'\b(?:post|request|events|open)\(\s*"((?:/[a-z-]+)+)"', code))
     for expr in re.findall(r'\bpost\(([^,\n]+),', sources["IdentitySetup"]):
@@ -275,7 +307,26 @@ def client_routes(sources, *, apple):
     routes.update("/room/group/" + op for op in re.findall(r'\brequest\("([a-z]+)"', group))
     routes.update("/files/" + op for op in re.findall(r'\bfile\("([a-z]+)"', sources["AttachmentTransport"]))
     if apple:
+        tunnel = sources["APIClient"]
+        directory = sources["StatusDirectory"]
+        constants = dict(re.findall(r'\bstatic let (\w+)\s*=\s*"([^"]+)"', directory))
+        require(constants.get("profile") == PROFILE and constants.get("profilePath") == PROFILE_PATH and
+                'CBOR.map(["profile": .text(profile)])' in directory, "Apple application profile")
+        require(re.search(r'\bawait api\.declareProfile\(\)', tunnel) and
+                re.search(r'\brequest\(\s*ChirpProtocol\.profilePath,\s*ChirpProtocol\.declaration,', tunnel) and
+                'h2.request(authority:' in tunnel and '(":method", "POST")' in sources["HTTP2"],
+                f"missing Apple production POST {PROFILE_PATH}")
+        require(constants.get("directoryPath") == "/status/targets" and
+                re.search(r'\brequest\(\s*ChirpProtocol\.directoryPath,\s*deadline: \w+,\s*onEvent:', directory) and
+                'directory.finish()' in directory and 'api.statusTargets(' in sources["ApplicationSession"],
+                "expected finite Apple POST /status/targets")
+        for name in re.findall(r'\brequest\(\s*ChirpProtocol\.(\w+)', code):
+            require(name in constants, f"unresolved Apple path ChirpProtocol.{name}")
+            routes.add(constants[name])
         admin = sources["NativeAdminView"]
+        require('post(path).items.map(parse)' in sources["NativeAdministration"], "review Apple admin list requests")
+        for expr in re.findall(r'\badminList\(([^,\n]+),', code):
+            routes.update(re.findall(r'"(/[a-z/-]+)"', expr))
         routes.update("/admin/" + op for op in re.findall(r'\bAdminAction\("([a-z-]+(?:/[a-z-]+)*)"', admin))
         routes.update("/admin/room/" + op for op in re.findall(r'\bedit\("([a-z-]+)"', admin))
         if '(":path", "/room/signal")' in sources["HTTP2"]:
@@ -412,20 +463,15 @@ def routes():
     android = production_sources(path for path in PKG.rglob("*.kt") if path.stem != "LogEvent")
     for label, sources in (("Android", android), ("Apple", apple)):
         actual = client_routes(sources, apple=label == "Apple")
-        target = expected if label == "Android" else expected - {PROFILE_PATH}
-        require(actual == target, f"{label} call sites missing {sorted(target - actual)}, "
-                                  f"unexpected {sorted(actual - target)}")
+        require(actual == expected, f"{label} call sites missing {sorted(expected - actual)}, "
+                                    f"unexpected {sorted(actual - expected)}")
         tunnel = sources["APIClient" if label == "Apple" else "ChirpHttp"]
         require(all(f'+ "{path}"' in tunnel for path in ("/.well-known/chirp/v6", "/v6/tunnel")),
                 f"{label} discovery and tunnel URLs")
         transport = sources["AttachmentTransport"]
         require(re.search(r'/v6/transfers/[^"/]+/chunks/', transport) and
                 all(f'"{method}"' in transport for method in ("GET", "PUT")), f"{label} transfer requests")
-        if label == "Android":
-            print(f"PASS {len(actual)} Go/Android tunnel paths including {PROFILE_PATH}, discovery, tunnel and chunks")
-        else:
-            print(f"BASELINE Apple legacy V6 has {len(actual)} paths, discovery, tunnel and chunks. "
-                  f"Missing {PROFILE_PATH}. No {PROFILE} support")
+        print(f"PASS {len(actual)} Go/{label} tunnel paths including {PROFILE_PATH}, discovery, tunnel and chunks")
 
 
 def dependencies():

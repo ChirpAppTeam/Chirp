@@ -109,6 +109,8 @@ enum AttachmentTransferPhase: Equatable, Sendable {
     var busy: Bool { [.reserving, .uploading, .waitingForUpload, .downloading, .verifying, .cancelling].contains(self) }
 }
 struct AttachmentTransferState: Equatable {
+    enum Receipt: Equatable { case idle, sending, retry, acknowledged, unavailable }
+    var receipt: Receipt = .idle
     var phase: AttachmentTransferPhase = .waiting
     var progress: Double = 0
     var cached = false
@@ -118,6 +120,7 @@ struct AttachmentTransferState: Equatable {
     var expiresAt: Int64?
     var delivery: AttachmentDelivery?
     var outgoing = false
+    var pendingUpload: Bool { outgoing && remoteState?.isUploaded != true && remoteState?.isTerminal != true }
     var busy: Bool { phase.busy }
     var failed: Bool { phase == .retryableFailure || phase == .failed }
 }

@@ -2,11 +2,25 @@ import ChirpMLS
 import Foundation
 import Observation
 
-private let voiceProfile = CBOR.text("chirp-voice-tree-v1")
+private let voiceProfile = CBOR.text(ChirpProtocol.voice)
 
 struct RoomAdmission: Equatable, Sendable {
     let roomID: String
     let entry: Data
+    static func validID(_ value: String) -> Bool {
+        (1...64).contains(value.utf8.count) && value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95 || $0 == 45
+        }
+    }
+    var eventFields: [String: CBOR] {
+        var result = fields
+        #if os(iOS)
+        result["platform"] = .text("ios")
+        #else
+        result["platform"] = .text("macos")
+        #endif
+        return result
+    }
     var entryID: String { entry.hexString }
     var fields: [String: CBOR] { ["room": .text(roomID), "entry_id": .text(entryID)] }
 }
@@ -17,7 +31,7 @@ struct RoomSwitchRequest {
     let password: String
 
     var confirmationMessage: LocalizedMessage {
-        "离开会清空本房聊天和草稿，并停止附件传输。随后会申请静音加入「\(target.name)」。若目标房满员、密码更改或服务器开始维护，可能无法加入。离开后即使取消申请，返回原房也需重新加入。"
+        "离开会清空本房聊天和草稿，并停止附件传输。随后会申请开麦加入「\(target.name)」。若目标房满员、密码更改或服务器开始维护，可能无法加入。离开后即使取消申请，返回原房也需重新加入。"
     }
 
     func validate(current: RoomAdmission?, destination: LobbyRoom?, maintenance: Bool) throws {
@@ -70,9 +84,10 @@ extension APIClient {
 
     /// This request never reserves a place, even while the caller is still in another room.
     func preflight(room: String, password: String) async throws -> RoomPreflight {
+        guard RoomAdmission.validID(room) else { throw MLSError.invalid }
         var request: [String: CBOR] = ["room": .text(room), "voice_profile": voiceProfile]
         if !password.isEmpty { request["password"] = .text(password) }
-        try await post("/room/preflight", request)
+        guard try await post("/room/preflight", request) == .map([:]) else { throw MLSError.invalid }
         try Task.checkCancellation()
         return RoomPreflight(connection: self, room: room, fields: request)
     }
@@ -97,18 +112,17 @@ extension APIClient {
 }
 
 enum TrustResult: String, Sendable {
-    case trusted, missing, unavailable
+    case eligible, unavailable, blocked
 }
 
 struct WaitingRequest: Identifiable, Equatable, Sendable {
-    enum Status: String, Sendable { case checking, verification, queued, preparing }
+    enum Status: String, Sendable { case checking, queued, preparing }
 
     struct Pair: Equatable, Sendable {
         let member: RoomMember
         let memberResult: TrustResult?
         let waitingResult: TrustResult?
-        var needsVerification: Bool { memberResult == .missing || waitingResult == .missing }
-        var complete: Bool { memberResult == .trusted && waitingResult == .trusted }
+        var complete: Bool { memberResult == .eligible && waitingResult == .eligible }
 
         init(_ row: CBOR, members: [RoomMember]) throws {
             let entry = try Data(hex: row.field("peer").string, count: 32)
@@ -119,7 +133,7 @@ struct WaitingRequest: Identifiable, Equatable, Sendable {
             self.member = member
             func result(_ key: String) throws -> TrustResult? {
                 guard let value = fields[key] else { return nil }
-                guard let result = try TrustResult(rawValue: value.string) else { throw MLSError.invalid }
+                guard let result = try TrustResult(rawValue: value.string), result != .blocked else { throw MLSError.invalid }
                 return result
             }
             memberResult = try result("member_result")
@@ -148,18 +162,15 @@ struct WaitingRequest: Identifiable, Equatable, Sendable {
         expiring = try row.field("expiring").flag
     }
 
-    // A formal recipient sees just its own pair. The aggregate can reflect
-    // missing trust elsewhere, but cannot contradict the visible results.
+    // A formal recipient can see only its own pair.
     func validate(visible: [RoomMember], total: Int, preparing: Bool) throws {
         guard pairs.count == visible.count, zip(pairs, visible).allSatisfy({ $0.member.sameDevice(as: $1) }),
               (status == .preparing) == preparing else { throw MLSError.invalid }
-        let missing = pairs.contains(where: \.needsVerification)
         let complete = total > 0 && pairs.allSatisfy(\.complete)
         switch status {
         case .preparing: guard total == 0 || complete else { throw MLSError.invalid }
-        case .verification: guard missing || visible.count < total else { throw MLSError.invalid }
         case .queued: guard complete else { throw MLSError.invalid }
-        case .checking: guard !missing, !complete || visible.count < total else { throw MLSError.invalid }
+        case .checking: guard !complete || visible.count < total else { throw MLSError.invalid }
         }
     }
 }
@@ -171,30 +182,13 @@ extension WaitingRequest {
     // aggregate status, so they cannot infer a count or name other participants.
     var delayReason: LocalizedMessage? {
         switch status {
-        case .queued: "已完成核验，正在排队等待房间开始协商。"
+        case .queued: "设备检查已完成，正在排队加入。"
         case .checking where pairs.isEmpty: "正在等待首位成员加入。"
         case .checking where pairs.contains(where: { $0.memberResult == .unavailable || $0.waitingResult == .unavailable }):
             "设备授权暂不可用，正在等待更新。"
         case .checking: "正在等待成员回应"
-        case .verification, .preparing: nil
+        case .preparing: nil
         }
-    }
-}
-
-extension WaitingRequest.Pair {
-    func detail(forApplicant: Bool) -> LocalizedMessage {
-        if complete { return forApplicant ? "双方已完成核验" : "你已完成，等待其他成员" }
-        func result(_ value: TrustResult?) -> LocalizedMessage {
-            switch value {
-            case .trusted: "已信任"
-            case .missing: "需核验"
-            case .unavailable: "授权暂不可用"
-            case nil: "未回应"
-            }
-        }
-        let mine = result(forApplicant ? waitingResult : memberResult)
-        let theirs = result(forApplicant ? memberResult : waitingResult)
-        return "本机 \(mine) · 对方 \(theirs)"
     }
 }
 
@@ -212,6 +206,8 @@ struct GroupSnapshot {
     let active: String
     let hash: Data?
     let verifyReady: Bool
+    private(set) var challenges: [Data]?
+    private(set) var rotationInit: CBOR?
     // Only an ordered decision carries this value. Even zero is distinct
     // from a snapshot, which cannot authorize activation.
     let switchGrace: Duration?
@@ -219,7 +215,7 @@ struct GroupSnapshot {
     private static func formalMembers(_ value: CBOR) throws -> [RoomMember] {
         try value.field("members").items.map { row in
             guard case .map(let fields) = row,
-                  Set(fields.keys).isSubset(of: ["entry_id", "account", "device", "admitted", "alias"])
+                  Set(fields.keys).isSubset(of: ["entry_id", "account", "device", "admitted", "alias", "platform"])
             else { throw MLSError.invalid }
             let member = try RoomMember(row)
             guard member.admitted else { throw MLSError.invalid }
@@ -230,13 +226,15 @@ struct GroupSnapshot {
     init(switchEvent event: CBOR, after previous: GroupSnapshot) throws {
         guard case .map(let fields) = event, fields["kind"] == .text("switch"),
               Set(fields.keys).isSubset(of: ["kind", "session", "roster_revision", "round", "candidate_kind",
-                                             "target", "members", "hash", "base", "old_receive_ms"]),
+                                             "target", "members", "hash", "base", "old_receive_ms", "rotate_init"]),
               let kind = previous.kind, previous.verifyReady,
               fields["candidate_kind"] == .text(kind.rawValue), fields["round"] == .text(previous.candidate),
               fields["session"] == .bytes(previous.session),
               fields["base"] == (previous.active.isEmpty ? nil : .text(previous.active)),
               fields["target"] == .array(previous.target.map { .text($0.entry.hexString) })
         else { throw MLSError.rejected }
+        guard (kind == .rotate) == (fields["rotate_init"] != nil) else { throw MLSError.rejected }
+        rotationInit = fields["rotate_init"]
         let ms = try fields["old_receive_ms"]?.number
         let digest = try event.field("hash").blob
         let formal = try Self.formalMembers(event)
@@ -271,7 +269,7 @@ struct GroupSnapshot {
         guard case .map(let fields) = value, fields["voice_profile"] == voiceProfile,
               Set(fields.keys).isSubset(of: ["voice_profile", "session", "roster_revision", "members", "waiting",
                                              "active", "hash", "candidate", "candidate_kind",
-                                             "target", "creator", "base", "verify_ready"]) else { throw MLSError.invalid }
+                                             "target", "creator", "base", "verify_ready", "rotate_challenges"]) else { throw MLSError.invalid }
         session = try value.field("session").blob
         revision = try value.field("roster_revision").number
         let formal = try Self.formalMembers(value)
@@ -302,7 +300,7 @@ struct GroupSnapshot {
         switchGrace = nil
 
         guard let id = try fields["candidate"]?.string else {
-            guard ["candidate_kind", "creator", "target", "base", "verify_ready"].allSatisfy({ fields[$0] == nil })
+            guard ["candidate_kind", "creator", "target", "base", "verify_ready", "rotate_challenges"].allSatisfy({ fields[$0] == nil })
             else { throw MLSError.invalid }
             candidate = ""
             kind = nil
@@ -317,7 +315,7 @@ struct GroupSnapshot {
         let base = try fields["base"]?.string
         kind = try Kind(rawValue: value.field("candidate_kind").string)
         switch kind {
-        case .first where members.isEmpty && reservations.count == 1 && base == nil:
+        case .first where revision == 1 && members.isEmpty && reservations.count == 1 && base == nil:
             target = reservations
         case .rebuild where active.isEmpty && base == nil:
             target = members
@@ -328,6 +326,14 @@ struct GroupSnapshot {
             guard selected.count == 1 else { throw MLSError.invalid }
             target = (members + [selected[0].applicant]).sorted { $0.entry.lexicographicallyPrecedes($1.entry) }
         default: throw MLSError.invalid
+        }
+        if let row = fields["rotate_challenges"] {
+            let challenges = try row.items.map { try $0.blob }
+            guard kind == .rotate, verifyReady, challenges.count == target.count,
+                  challenges.allSatisfy({ $0.count == 32 }), Set(challenges).count == target.count else {
+                throw MLSError.invalid
+            }
+            self.challenges = challenges
         }
         guard id != active, let first = target.first, try value.field("creator").string == first.entry.hexString,
               try value.field("target").items == target.map({ .text($0.entry.hexString) }) else { throw MLSError.invalid }
@@ -342,7 +348,7 @@ struct GroupSnapshot {
             return me
         }
         guard requests.count == 1, let request = requests.first, request.id == entry,
-              active.isEmpty, members.allSatisfy({ $0.alias == nil }),
+              active.isEmpty, members.allSatisfy({ $0.alias == nil && !$0.hasPlatformField }),
               target.isEmpty || target.contains(request.applicant) else { throw MLSError.rejected }
         try request.validate(visible: members, total: members.count, preparing: !target.isEmpty)
         return request.applicant

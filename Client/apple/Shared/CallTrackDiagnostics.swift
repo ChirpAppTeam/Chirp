@@ -63,7 +63,11 @@ struct CallReceptionSample: Sendable, Equatable {
 @MainActor @Observable final class CallReception {
     private(set) var sample: CallReceptionSample?
     private(set) var delayed = Set<String>()
-    @ObservationIgnored private var waitingSince = [String: ContinuousClock.Instant]()
+    private struct Publication: Hashable {
+        let entry: String
+        let track: String
+    }
+    @ObservationIgnored private var waitingSince = [Publication: ContinuousClock.Instant]()
     @ObservationIgnored private var expiry: Task<Void, Never>?
 
     func reset() {
@@ -73,26 +77,29 @@ struct CallReceptionSample: Sendable, Equatable {
         updateDelayed([])
     }
 
-    func record(_ next: CallReceptionSample) {
+    func record(_ next: CallReceptionSample, continuingFrom previous: String? = nil) {
         guard next != sample else { return }
-        if let sample, sample.round == next.round {
+        // Preserve the wait only for a fresh observation of the very same
+        // entry and publication across a confirmed continuous rotation.
+        if let sample, sample.round == next.round || (previous != nil && sample.round == previous) {
             guard next.sampledAt >= sample.sampledAt else { return }
             if !sample.isCurrent(at: next.sampledAt) { waitingSince.removeAll() }
         } else { waitingSince.removeAll() }
         sample = next
-        var pending = [String: ContinuousClock.Instant]()
+        var pending = [Publication: ContinuousClock.Instant]()
         for track in next.tracks where !track.muted && (!track.subscribed || !track.playable) {
-            pending[track.entryID] = waitingSince[track.entryID] ?? next.sampledAt
+            let key = Publication(entry: track.entryID, track: track.id)
+            pending[key] = waitingSince[key] ?? next.sampledAt
         }
         waitingSince = pending
         let affected = Set(pending.compactMap { id, start in
-            next.sampledAt >= start + .seconds(3) ? id : nil
+            next.sampledAt >= start + .seconds(3) ? id.entry : nil
         })
         updateDelayed(affected)
     }
 
     func retrying(_ entries: Set<String>) {
-        for id in entries { waitingSince[id] = nil }
+        waitingSince = waitingSince.filter { !entries.contains($0.key.entry) }
         updateDelayed(delayed.subtracting(entries))
     }
 

@@ -15,6 +15,8 @@ import Observation
 
     private var images = [Data: (revision: Data, image: CGImage)]()
     private var failures = [Reference: Failure]()
+    @ObservationIgnored private var savePortrait: ((SignInPortrait) -> Void)?
+    @ObservationIgnored private var local: Reference?
     @ObservationIgnored private var pending = [Reference]()
     @ObservationIgnored private var active: Reference?
     @ObservationIgnored private var worker: Task<Void, Never>?
@@ -31,13 +33,18 @@ import Observation
         images = [:]
         failures = [:]
         edge = AvatarImage.size
+        savePortrait = nil
+        local = nil
     }
 
-    func sync(_ profiles: [MemberChoice], own: Data, fetch: @escaping Fetch) {
+    func sync(_ profiles: [MemberChoice], own: Data, savePortrait: ((SignInPortrait) -> Void)? = nil,
+              fetch: @escaping Fetch) {
         let wanted = profiles.compactMap { profile in
             profile.avatarRevision.map { Reference(account: profile.id, revision: $0) }
         }
         let valid = Set(wanted)
+        local = wanted.first { $0.account == own }
+        self.savePortrait = savePortrait
         // Bound decoded thumbnail pixels across large directories. Only shrink
         // within a login so small changes around a threshold don't churn the cache.
         let previousEdge = edge
@@ -74,6 +81,11 @@ import Observation
                 guard !Task.isCancelled else { return }
                 self?.images[ref.account] = (ref.revision, image)
                 self?.failures[ref] = nil
+                if self?.local == ref, self?.savePortrait != nil,
+                   let preview = await AvatarImage.portrait(from: image, revision: ref.revision) {
+                    guard !Task.isCancelled else { return }
+                    if self?.local == ref { self?.savePortrait?(preview) }
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.failures[ref] = (error as? ClientFailure) == ClientFailure(.avatarInvalid) ? .invalid : .retry

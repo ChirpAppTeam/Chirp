@@ -78,8 +78,7 @@ final class RoomAttachmentController: ObservableObject {
     private var refreshRequested = false
     private var lastCatalog: (revision: UInt64, started: ContinuousClock.Instant)?
     private var hiddenSince: [String: ContinuousClock.Instant] = [:]
-    private var receipts: [String: Task<Void, Never>] = [:]
-    private var acknowledged: Set<String> = []
+    private var receipts: [String: (job: UUID, task: Task<Void, Never>)] = [:]
 
     var unpublished: [AttachmentInfo] {
         outgoing.values.filter(\.unpublished).map(\.info).sorted { $0.id < $1.id }
@@ -133,7 +132,7 @@ final class RoomAttachmentController: ObservableObject {
         watcher?.cancel(); watcher = nil; subscription?.cancel(); subscription = nil
         refresh?.cancel(); refresh = nil; refreshRequested = false
         lastCatalog = nil; hiddenSince.removeAll()
-        for receipt in receipts.values { receipt.cancel() }; receipts.removeAll(); acknowledged.removeAll()
+        for receipt in receipts.values { receipt.task.cancel() }; receipts.removeAll()
         infos.removeAll(); outgoing.removeAll(); states.removeAll()
         preview = nil; isSending = false; error = nil; revision = UUID(); selectionRevision = UUID()
     }
@@ -359,11 +358,19 @@ final class RoomAttachmentController: ObservableObject {
     }
 
     func canRetry(_ info: AttachmentInfo) -> Bool {
-        guard available(info), states[info.id]?.phase == .retryableFailure || states[info.id]?.phase == .downloadPaused else { return false }
+        guard infos[info.id] == info, available(info), let state = states[info.id] else { return false }
+        if state.receipt == .retry { return state.cached && receipts[info.id] == nil }
+        guard state.phase == .retryableFailure || state.phase == .downloadPaused else { return false }
         return outgoing[info.id] != nil ? !isSending : downloads[info.id] == nil
     }
     func retry(_ info: AttachmentInfo) {
         guard canRetry(info) else { return }
+        if states[info.id]?.receipt == .retry {
+            // The verified local file remains usable. This path never starts
+            // or joins a download and does not claim a transfer slot.
+            sendReceipt(info)
+            return
+        }
         error = nil
         guard outgoing[info.id] != nil else {
             log.record(.attachment, "retryDownload")
@@ -441,17 +448,34 @@ final class RoomAttachmentController: ObservableObject {
         states[info.id]?.phase = .downloadPaused
     }
 
-    func ensureDownloaded(_ info: AttachmentInfo) async throws {
-        guard let lease, let transport, let authorize, available(info) else { throw ClientFailure(.attachmentUnavailable) }
-        if states[info.id]?.cached == true {
-            let url = try lease.url(info.id)
-            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-            if (attributes?[.size] as? NSNumber)?.int64Value == info.ciphertextSize {
-                try lease.check(); sendReceipt(info); return
-            }
-            states[info.id]?.cached = false
+    // Between verification and an acknowledgement the OS can evict a cache
+    // file. Never acknowledge a missing file, partial write or symbolic link.
+    private func stillCached(_ info: AttachmentInfo, lease: AttachmentLease) throws -> Bool {
+        try lease.check()
+        guard infos[info.id] == info, let state = states[info.id], state.cached else { return false }
+        let url = try lease.url(info.id)
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        if attributes?[.type] as? FileAttributeType == .typeRegular,
+           (attributes?[.size] as? NSNumber)?.int64Value == info.ciphertextSize { return true }
+        receipts.removeValue(forKey: info.id)?.task.cancel()
+        states[info.id]?.cached = false
+        states[info.id]?.progress = 0
+        let ended = state.remoteState?.distributionEnded == true || state.receipt == .unavailable
+        states[info.id]?.phase = ended ? .expired : .retryableFailure
+        if state.receipt != .acknowledged { states[info.id]?.receipt = .idle }
+        if ended {
+            lease.discard(info)
+            if preview?.id == info.id { preview = nil }
         }
-        guard states[info.id]?.remoteState?.isTerminal != true, states[info.id]?.remoteState != .delivered else {
+        return false
+    }
+
+    func ensureDownloaded(_ info: AttachmentInfo) async throws {
+        guard let lease, let transport, let authorize, infos[info.id] == info, available(info) else {
+            throw ClientFailure(.attachmentUnavailable)
+        }
+        if try stillCached(info, lease: lease) { return }
+        guard let state = states[info.id], state.phase != .expired, state.remoteState?.distributionEnded != true else {
             throw ClientFailure(states[info.id]?.remoteState == .cancelled ? .attachmentCancelled : .attachmentExpired)
         }
         // An outgoing incomplete file must never be downloaded over itself.
@@ -522,6 +546,10 @@ final class RoomAttachmentController: ObservableObject {
         }
         state.expiresAt = remote.expires_at
         state.remoteState = remote.state; state.remoteRevision = remote.revision; state.completedAt = remote.completed_at
+        if remote.state.distributionEnded {
+            receipts.removeValue(forKey: info.id)?.task.cancel()
+            state.receipt = .idle
+        }
         if remote.state == .cancelled || (remote.state == .expired && (!state.cached || remote.completed_at == 0))
             || (remote.state == .delivered && !state.cached) {
             state.phase = remote.state == .cancelled ? .cancelled : .expired
@@ -533,7 +561,9 @@ final class RoomAttachmentController: ObservableObject {
             downloads.removeValue(forKey: info.id)?.task.cancel()
             lease?.discard(info); outgoing[info.id] = nil
             if preview?.id == info.id { preview = nil }
-        } else if remote.state.isUploaded, state.outgoing {
+        } else if remote.state.isUploaded, state.outgoing, state.cached {
+            // A sender can also be downloading after local cache eviction.
+            // A server-side upload status cannot complete that download.
             state.phase = .completed; state.progress = 1; outgoing[info.id] = nil
         } else if outgoing[info.id]?.cancellationRequested == true {
             state.phase = .cancelling
@@ -599,9 +629,15 @@ final class RoomAttachmentController: ObservableObject {
             // A previously visible object cannot return after access ends.
             // Fence detail and list requests already in flight when it vanished.
             forgetReport(id)
-            guard outgoing[id] == nil, states[id]?.remoteState != nil, states[id]?.cached != true else { continue }
-            states[id]?.phase = .expired
-            lease?.discard(info)
+            guard outgoing[id] == nil, states[id]?.remoteState != nil else { continue }
+            receipts.removeValue(forKey: id)?.task.cancel()
+            if states[id]?.cached == true {
+                states[id]?.receipt = .unavailable
+            } else {
+                downloads.removeValue(forKey: id)?.task.cancel()
+                states[id]?.phase = .expired
+                lease?.discard(info)
+            }
         }
         scheduleAutomaticDownloads()
         return catalog
@@ -623,26 +659,46 @@ final class RoomAttachmentController: ObservableObject {
     }
 
     private func sendReceipt(_ info: AttachmentInfo) {
-        guard info.sender != admission?.entryID, states[info.id]?.cached == true,
-              !acknowledged.contains(info.id), receipts[info.id] == nil, let transport, let lease else { return }
-        let token = revision
-        receipts[info.id] = Task { [weak self] in
+        let id = info.id
+        guard let state = states[id], !state.outgoing, state.cached, info.sender != admission?.entryID,
+              state.remoteState?.distributionEnded != true, state.receipt == .idle || state.receipt == .retry,
+              receipts[id] == nil, let transport, let lease, let authorize else { return }
+        let token = revision, job = UUID()
+        states[id]?.receipt = .sending
+        let task = Task { [weak self] in
             guard let self else { return }
-            defer { if revision == token { receipts[info.id] = nil } }
+            defer {
+                // A cancelled request can finish after a replacement download.
+                if revision == token, receipts[id]?.job == job {
+                    receipts[id] = nil
+                    if states[id]?.receipt == .sending { states[id]?.receipt = .retry }
+                }
+            }
             let deadline = ContinuousClock.now.advanced(by: .seconds(900))
             while !Task.isCancelled, revision == token, ContinuousClock.now < deadline {
                 do {
-                    try lease.check()
+                    try await authorize()
+                    try check(token)
+                    guard states[id]?.receipt == .sending, try stillCached(info, lease: lease) else { return }
+                    if let expiry = states[id]?.expiresAt, Date().timeIntervalSince1970 >= Double(expiry) {
+                        states[id]?.receipt = .unavailable
+                        requestSnapshot()
+                        return
+                    }
                     let remote = try await transport.received(info)
-                    try check(token); try lease.check(); try apply(remote)
+                    try check(token)
+                    try lease.check()
+                    try apply(remote)
+                    states[id]?.receipt = .acknowledged
                     requestSnapshot()
-                    acknowledged.insert(info.id); return
+                    return
                 } catch {
-                    guard revision == token, AttachmentTransport.retryable(error) else { return }
+                    guard revision == token, !Task.isCancelled, AttachmentTransport.retryable(error) else { return }
                     do { try await Task.sleep(for: .seconds(2)) } catch { return }
                 }
             }
         }
+        receipts[id] = (job, task)
     }
 
     private func requestSnapshot() {

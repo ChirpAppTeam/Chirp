@@ -39,12 +39,15 @@ public final class VoiceSession: Sendable {
     private let state = Mutex(State())
     private let authorized: @Sendable () -> Bool
     private let capture: @Sendable () -> Bool
+    private let receive: @Sendable (NativeVoiceTrack.Source) -> Bool
     private let onFailure: @Sendable () -> Void
 
     public init(authorized: @escaping @Sendable () -> Bool, capture: @escaping @Sendable () -> Bool,
+                receive: @escaping @Sendable (NativeVoiceTrack.Source) -> Bool = { _ in true },
                 onFailure: @escaping @Sendable () -> Void = {}) {
         self.authorized = authorized
         self.capture = capture
+        self.receive = receive
         self.onFailure = onFailure
     }
     public var isRetired: Bool { state.withLock { $0.retired } }
@@ -141,7 +144,17 @@ public final class VoiceSession: Sendable {
         }
         guard let binding else { return .ignored }
         let start = generation == 0 ? nil : DispatchTime.now().uptimeNanoseconds
-        switch binding.process(data, capturedRound: capturedRound, earliestCaptureMS: earliestCaptureMS) {
+        // Sample attachment and controls after any local permit write and
+        // before the final native receipt check. Never wait under state.
+        let attached: @Sendable () -> Bool = { [weak self] in
+            guard let self else { return false }
+            let current = state.withLock { s in
+                s.paths[alias]?.token === track && s.paths[alias]?.binding === binding && (track.transmit ? s.mic : s.listen)
+            }
+            return current && authorized() && (!track.transmit || capture())
+        }
+        switch binding.process(data, capturedRound: capturedRound, earliestCaptureMS: earliestCaptureMS,
+                               attached: attached, receive: receive) {
         case .internalFailure:
             clear(retire: true)
             onFailure()
@@ -149,16 +162,10 @@ public final class VoiceSession: Sendable {
         case .invalid: return .invalid
         case .ignored: return .ignored
         case let .frame(output, valid):
-            let check: @Sendable () -> Bool = { [weak self] in
-                guard let self else { return false }
-                let attached = state.withLock { $0.paths[alias]?.binding === binding && (track.transmit ? $0.mic : $0.listen) }
-                // Waiting for the host lock can consume the last of receive grace.
-                return attached && authorized() && (!track.transmit || capture()) && valid()
-            }
-            guard check() else { return .ignored }
+            guard valid() else { return .ignored }
             if !track.transmit {
                 state.withLock { s in
-                    guard s.paths[alias]?.binding === binding else { return }
+                    guard s.listen, s.paths[alias]?.token === track, s.paths[alias]?.binding === binding else { return }
                     s.paths[alias]?.last = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
                     if let start, generation == s.generation {
                         let elapsed = DispatchTime.now().uptimeNanoseconds - start
@@ -168,7 +175,7 @@ public final class VoiceSession: Sendable {
                     }
                 }
             }
-            return .audio(output, valid: check)
+            return .audio(output, valid: valid)
         }
     }
 

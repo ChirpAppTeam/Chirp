@@ -42,7 +42,12 @@ enum AttachmentImages {
     }
 }
 
-func attachmentWork<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
-    let task = Task.detached(priority: .utility, operation: operation)
+func attachmentWork<T: Sendable>(on queue: DispatchQueue? = nil,
+                                 _ operation: @escaping @Sendable () throws -> T) async throws -> T {
+    try Task.checkCancellation()
+    let task = Task.detached(executorPreference: queue, priority: .utility) {
+        try Task.checkCancellation()
+        return try operation()
+    }
     return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
 }

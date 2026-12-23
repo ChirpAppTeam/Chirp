@@ -6,6 +6,37 @@ import Synchronization
 public final class NativeVoice: @unchecked Sendable {
     private let raw: OpaquePointer
     private let failed = Atomic(false)
+
+    // Rust deliberately rejects a frame when its nonblocking reader loses
+    // to a permit writer. Give an in-flight local edit a bounded head start
+    // *before* entering the ABI. Nothing here grants or extends a lease.
+    private let permitEdit = DispatchGroup()
+    private let incomingSwitch = DispatchGroup()
+
+    func withPermitUpdate<T>(_ update: () throws -> T) rethrows -> T {
+        permitEdit.enter()
+        defer { permitEdit.leave() }
+        return try update()
+    }
+
+    public func switchingRosterKeys(_ install: () throws -> Void) rethrows {
+        incomingSwitch.enter()
+        defer { incomingSwitch.leave() }
+        try install()
+    }
+
+    fileprivate func beforePacket(transmit: Bool) {
+        if !transmit {
+            // Only encrypted inbound data can meet the local handover.
+            // Never park microphone data waiting for a new key.
+            _ = incomingSwitch.wait(timeout: .now() + .milliseconds(5))
+        }
+        beforeCheck()
+    }
+
+    fileprivate func beforeCheck() {
+        _ = permitEdit.wait(timeout: .now() + .microseconds(750))
+    }
     private let onInternalFailure: @MainActor @Sendable () -> Void
     init(_ pointer: OpaquePointer, onInternalFailure: @escaping @MainActor @Sendable () -> Void) {
         raw = pointer
@@ -37,16 +68,19 @@ public final class NativeVoice: @unchecked Sendable {
         guard entry.count == 32, let pointer = entry.withUnsafeBytes({
             chirp_voice_bind(raw, $0.bindMemory(to: UInt8.self).baseAddress, transmit ? 1 : 0)
         }) else { throw MLSError.rejected }
-        return NativeVoiceTrack(pointer, transmit, session: self)
+        return NativeVoiceTrack(pointer, transmit, session: self, entry: entry)
     }
 }
 
 public final class NativeVoiceTrack: @unchecked Sendable {
     private let raw: OpaquePointer
+    private let boundAt = ContinuousClock.now
+    private let entry: Data
     private let boundAtMS = DispatchTime.now().uptimeNanoseconds / 1_000_000
     private let transmit: Bool
     private let session: NativeVoice
-    fileprivate init(_ pointer: OpaquePointer, _ transmit: Bool, session: NativeVoice) {
+    fileprivate init(_ pointer: OpaquePointer, _ transmit: Bool, session: NativeVoice, entry: Data) {
+        self.entry = entry
         raw = pointer
         self.transmit = transmit
         self.session = session
@@ -63,7 +97,30 @@ public final class NativeVoiceTrack: @unchecked Sendable {
         if session.hasFailed { return .internalFailure }
         return status == CHIRP_FRAME_AUTH.rawValue ? .invalid : .ignored
     }
-    public func process(_ input: Data, capturedRound: Data? = nil, earliestCaptureMS: UInt64? = nil) -> Output {
+    /// Resolve each receive receipt in Rust. The wire carries no round ID,
+    /// and neither the participant alias nor the displayed round proves one.
+    public struct Source: Sendable {
+        public let round: Data
+        public let entry: Data
+        public let boundAt: ContinuousClock.Instant
+        public let expires: ContinuousClock.Instant
+    }
+
+    private func validReceive(_ receipt: ChirpFrameReceipt, allow: @Sendable (Source) -> Bool) -> Bool {
+        var round = Data(count: 32), remaining: UInt64 = 0
+        let start = ContinuousClock.now
+        let result = round.withUnsafeMutableBytes {
+            chirp_voice_valid_source(raw, receipt, $0.bindMemory(to: UInt8.self).baseAddress, &remaining)
+        }
+        if result == CHIRP_FRAME_INTERNAL.rawValue { session.internalFailure() }
+        guard result == CHIRP_FRAME_OK.rawValue, (1...3000).contains(remaining) else { return false }
+        let end = start + .milliseconds(remaining)
+        return allow(Source(round: round, entry: entry, boundAt: boundAt, expires: end)) && end > .now
+    }
+
+    public func process(_ input: Data, capturedRound: Data? = nil, earliestCaptureMS: UInt64? = nil,
+                        attached: @escaping @Sendable () -> Bool = { true },
+                        receive: @escaping @Sendable (Source) -> Bool = { _ in true }) -> Output {
         guard transmit ? capturedRound?.count == 32 : capturedRound == nil else { return .ignored }
         if let earliestCaptureMS {
             guard transmit, earliestCaptureMS > boundAtMS,
@@ -81,6 +138,7 @@ public final class NativeVoiceTrack: @unchecked Sendable {
                 }
             }
         }
+        session.beforePacket(transmit: transmit)
         let status = capturedRound.map { round in
             round.withUnsafeBytes { transform($0.bindMemory(to: UInt8.self).baseAddress) }
         } ?? transform(nil)
@@ -88,7 +146,10 @@ public final class NativeVoiceTrack: @unchecked Sendable {
         guard written == capacity else { return .invalid }
         let generation = receipt.generation, until = receipt.until
         return .frame(data, valid: { [self] in
-            chirp_voice_valid(raw, ChirpFrameReceipt(generation: generation, until: until)) == 1
+            session.beforeCheck()
+            guard attached() else { return false }
+            let token = ChirpFrameReceipt(generation: generation, until: until)
+            return transmit ? chirp_voice_valid(raw, token) == 1 : validReceive(token, allow: receive)
         })
     }
 }

@@ -22,12 +22,12 @@ TESTS = ("AuthorizationTests AvatarTests ClientLoginTests ClientStateSyncTests D
          "DevicePairingTests HTTPEventStreamTests IdentityAndFriendsTests ServerConnectionTests").split()
 
 
-def package():
+def package(build=BUILD):
     # Use the same non-UI sources as the core package now that both apps link LiveKit.
     manifest = json.loads(subprocess.check_output(["swift", "package", "--package-path", APPLE, "dump-package"]))
     core = next(t for t in manifest["targets"] if t["name"] == "ChirpCore")
     sources = {Path(core["path"]) / f for f in core["sources"]}
-    pkg = BUILD / "Package"
+    pkg = build / "Package"
     # Rebuild only the generated source links; keep the compiler's incremental cache.
     source, tests = pkg / "Sources" / "ChirpCore", pkg / "Tests" / "ChirpIdentityTests"
     for d in (source, tests):
@@ -74,7 +74,7 @@ def tls(directory, host="localhost"):
     return ctx
 
 
-async def run(directory, pkg, sim=None):
+async def run(directory, pkg, sim=None, *, ui=False):
     binary = BUILD / "chirp"
     subprocess.run(["sh", "scripts/go.sh", "build", "-o", binary, "./cmd/chirp"], cwd=ROOT, check=True)
     with socket.socket() as s:
@@ -142,7 +142,7 @@ async def run(directory, pkg, sim=None):
                 else:
                     raise RuntimeError("fixture gateway did not become healthy")
                 if sim:
-                    await hosted(directory, sim, env, binary, drop_connections)
+                    await hosted(directory, sim, env, binary, drop_connections, ui=ui)
                 else:
                     await checked(["swift", "test", "--package-path", str(pkg), "--scratch-path", str(BUILD / "swift")], env)
             finally:
@@ -163,35 +163,40 @@ async def checked(args, env, output=None):
         raise RuntimeError(f"{args[0]} exited {code}" + (f" (see {output.name})" if output else ""))
 
 
-def simctl(*args):
-    return subprocess.check_output(["xcrun", "simctl", *args], text=True).strip()
+def simctl(*args, stderr=None):
+    return subprocess.check_output(["xcrun", "simctl", *args], text=True, stderr=stderr).strip()
 
 
-async def hosted(directory, sim, env, binary, drop_connections):
+async def hosted(directory, sim, env, binary, drop_connections, *, ui):
     base = ["xcodebuild", "-project", str(APPLE / "Chirp.xcodeproj"), "-destination", "platform=iOS Simulator,id=" + sim,
             "-clonedSourcePackagesDirPath", str(ROOT / ".build/apple-packages"), "-disableAutomaticPackageResolution",
             "-derivedDataPath", str(ROOT / ".build/DerivedData-ios-sim"), "-parallel-testing-enabled", "NO"]
-    build = ROOT / ".build/DerivedData-ios-sim/Build/Products/Debug-iphonesimulator/Chirp.app"
-    with (BUILD / "ios-build.log").open("w") as log:
-        await checked(base + ["-scheme", "Chirp-iOS", "build"], env, log)
-    simctl("install", sim, str(build))
     simctl("keychain", sim, "add-root-cert", str(directory / "ca.pem"))
     simctl("spawn", sim, "notifyutil", "-s", "com.apple.BiometricKit.enrollmentChanged", "1", "-p", "com.apple.BiometricKit.enrollmentChanged")
-    def current_fixture():
+    def current_fixture(*, runner=False, polling=False):
         # CoreSimulator may relocate an app container while installing the test host.
-        return Path(simctl("get_app_container", sim, "cn.youzifeile.chirp", "data")) / "Library/Caches/ChirpIdentityChecks"
-    fixture = current_fixture()
-    if fixture.exists():
-        shutil.rmtree(fixture)
-    fixture.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(directory / "anchor.der", fixture / "anchor.der")
-    (fixture / "invite").write_text(env["CHIRP_TEST_INVITE"])
-    # Only a public receipt and the independent full fingerprint cross the
-    # simulator boundary. The first-admin approval goes through the real CLI.
+        bundle = "cn.youzifeile.chirp.tests.ui.xctrunner" if runner else "cn.youzifeile.chirp"
+        path = simctl("get_app_container", sim, bundle, "data", stderr=subprocess.PIPE if polling else None)
+        return Path(path) / "Library/Caches/ChirpIdentityChecks"
+    if not ui:
+        # Only the hosted suite requires files in the app container before
+        # it launches. The UI suite installs the app itself via Xcode.
+        build = ROOT / ".build/DerivedData-ios-sim/Build/Products/Debug-iphonesimulator/Chirp.app"
+        with (BUILD / "ios-build.log").open("w") as log:
+            await checked(base + ["-scheme", "Chirp-iOS-Identity", "build-for-testing"], env, log)
+        simctl("install", sim, str(build))
+        fixture = current_fixture()
+        if fixture.exists():
+            shutil.rmtree(fixture)
+        fixture.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(directory / "anchor.der", fixture / "anchor.der")
+        (fixture / "invite").write_text(env["CHIRP_TEST_INVITE"])
+    # The UI runner reads the two public fields from the real receipt view.
+    # Use that runner's container only for this isolated, disposable UI site.
     async def operate():
         while True:
             try:
-                fixture = await asyncio.to_thread(current_fixture)
+                fixture = await asyncio.to_thread(current_fixture, runner=ui, polling=True)
             except subprocess.CalledProcessError:
                 await asyncio.sleep(.3)
                 continue
@@ -212,16 +217,21 @@ async def hosted(directory, sim, env, binary, drop_connections):
             await asyncio.sleep(.6)
     driver = asyncio.create_task(operate())
     try:
-        for name, args in [("ios-identity-ui", ["-scheme", "Chirp-iOS-UI"]),
-                           ("ios-identity", ["-scheme", "Chirp-iOS-Identity"])]:
-            path = BUILD / (name + ".log")
-            try:
-                with path.open("w") as log:
-                    await checked(base + args + ["test"], {**env, "TEST_RUNNER_CHIRP_TEST_INVITE": env["CHIRP_TEST_INVITE"]}, log)
-            finally:
-                for line in path.read_text().splitlines():
-                    if re.search(r"error:|✘|Test run with|Executed [0-9]+ tests|\*\* TEST ", line):
-                        print(line, flush=True)
+        args = ["-scheme", "Chirp-iOS-UI"] if ui else ["-scheme", "Chirp-iOS-Identity"]
+        path = BUILD / ("ios-identity-ui.log" if ui else "ios-identity.log")
+        runner = {**env, "TEST_RUNNER_CHIRP_TEST_INVITE": env["CHIRP_TEST_INVITE"],
+                  "TEST_RUNNER_CHIRP_TEST_APPROVE_SIGNUP": "1" if ui else "0"}
+        try:
+            with path.open("w") as log:
+                await checked(base + args + ["test" if ui else "test-without-building"], runner, log)
+        finally:
+            for line in path.read_text().splitlines():
+                if re.search(r"error:|✘|Test run with|Executed [0-9]+ tests|\*\* TEST ", line):
+                    print(line, flush=True)
+        if ui:
+            if not (current_fixture(runner=True) / "approved").exists():
+                raise RuntimeError("UI registration did not reach first-admin approval")
+            return
 
         # Launch the production app with its saved invitation, in a different
         # process from the hosted tests. Observe the real gateway read-only.
@@ -303,6 +313,12 @@ async def main():
     try:
         simctl("boot", sim)
         simctl("bootstatus", sim, "-b")
+        # Both suites bootstrap a first administrator. Give each its own
+        # ephemeral site and an empty app keychain on this new simulator.
+        with tempfile.TemporaryDirectory(prefix="chirp-stage4-ui-") as tmp:
+            await run(Path(tmp), pkg, sim, ui=True)
+        simctl("uninstall", sim, "cn.youzifeile.chirp")
+        simctl("keychain", sim, "reset")
         with tempfile.TemporaryDirectory(prefix="chirp-stage4-ios-") as tmp:
             await run(Path(tmp), pkg, sim)
     finally:

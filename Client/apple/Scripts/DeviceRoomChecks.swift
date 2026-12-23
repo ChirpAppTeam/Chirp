@@ -114,7 +114,7 @@ private struct ListeningView: View {
             } else if visitor && panel.joinTapped == nil {
                 Button("加入五人试听房") { panel.joinTapped = .now }
             } else if visitor && !call.isConnected {
-                ApplicantWaitingView(call: call, title: "五人试听", app: app)
+                ProgressView("正在建立安全连接")
             } else {
                 RoomStageView(call: call, title: "五人试听", app: app)
             }
@@ -157,6 +157,11 @@ private struct ListeningView: View {
     }
 
     var isPlaying: Bool { player.isPlaying }
+    var volume: Float {
+        get { player.volume }
+        set { player.volume = newValue }
+    }
+    var hasAudibleSamples: Bool { player.hasAudibleSamples }
     func setOutputDeviceID(_ id: String?) { player.setOutputDeviceID(id) }
     func playFromStart() -> Bool {
         start = .now
@@ -200,9 +205,9 @@ private struct ListeningView: View {
     let call = deviceCall(me, media: me.media)
     let trust = try await me.authorization()
     let entry = try await me.api.reserve(room: room, password: "room pass")
-    let group = try GroupSession(api: me.api, admission: entry, local: me.local, trust: trust)
+    let group = try me.makeGroup(entry, trust: trust)
     me.group = group
-    call.start(group)
+    call.start(group, openMicrophone: false)
     me.refreshTrustPeriodically()
     try await until("physical original admitted") { try me.check(); return call.isConnected && group.entries.count == 4 }
     let panel = f.has("listening") ? ListeningPanel() : nil
@@ -320,10 +325,10 @@ private struct ListeningView: View {
     let start = panel?.joinTapped ?? Instant.now
     let entry = try await me.api.reserve(room: room, password: "room pass")
     times["reserved"] = .now
-    let group = try GroupSession(api: me.api, admission: entry, local: me.local, trust: trust)
+    let group = try me.makeGroup(entry, trust: trust)
     me.group = group
     group.measureStage = { if times[$0] == nil { times[$0] = .now } }
-    call.start(group)
+    call.start(group, openMicrophone: false)
     me.refreshTrustPeriodically()
     defer { me.refresh?.cancel() }
     let accept = group.changed
@@ -334,8 +339,10 @@ private struct ListeningView: View {
         try accept()
     }
     if needsCheck {
-        try await until("physical visitor waiting") { try me.check(); return group.requests.first?.status == .verification }
-        try #require(group.active == nil && !group.permitted && group.stagedRound == nil && !media.isConnected)
+        try await until("admitted physical visitor") {
+            try me.check()
+            return call.isConnected && group.permitted && group.security.mine.contains { $0.status == .checkDevice }
+        }
         try f.put("out-compare-" + label)
         try await me.pair(with: original, repeatInRoom: true, attempt: "-" + label) { code in
             if let panel {

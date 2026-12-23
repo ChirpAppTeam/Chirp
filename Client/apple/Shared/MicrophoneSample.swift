@@ -28,7 +28,7 @@ final class MicrophoneSample: @unchecked Sendable {
         }
     }
 
-    func finish(includeSample: Bool) -> Data? {
+    func finish(includeSample: Bool, playbackPercent: Int = 100) -> Data? {
         lock.withLock {
             guard !closed else { return nil }
             closed = true
@@ -44,7 +44,13 @@ final class MicrophoneSample: @unchecked Sendable {
             append(UInt32(sampleRate)); append(UInt32(sampleRate * 2)); append(UInt16(2)); append(UInt16(16))
             data.append(Data("data".utf8)); append(UInt32(count * 2))
             let start = count == samples.count ? writeIndex : 0
-            for index in 0..<count { append(samples[(start + index) % samples.count]) }
+            // Apply app volume only to the private replay. The capture
+            // meter and the stored input level do not depend on playback.
+            let level = min(200, max(0, playbackPercent))
+            for index in 0..<count {
+                let sample = samples[(start + index) % samples.count]
+                append(Int16(clamping: Int(sample) * level / 100))
+            }
             return data
         }
     }

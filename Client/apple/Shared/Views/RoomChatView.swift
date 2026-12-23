@@ -23,6 +23,7 @@ struct RoomChatMessageRow: View, Equatable {
     var canRestore = false
     var restore: (() -> Void)? = nil
     var isClusterContinuation = false
+    var inspect: (() -> Void)? = nil
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.message == rhs.message && lhs.isOwn == rhs.isOwn
@@ -75,11 +76,15 @@ struct RoomChatMessageRow: View, Equatable {
             VStack(alignment: isOwn ? .trailing : .leading, spacing: 5) {
                 // Keep the authenticated author inspectable even when the
                 // preceding bubble has scrolled off screen.
-                if !isClusterContinuation || !isOwn {
+                if !isClusterContinuation || !isOwn || inspect != nil {
                     ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) { author }.fixedSize(horizontal: true, vertical: false)
+                        HStack(alignment: .center, spacing: 6) { author }.fixedSize(horizontal: true, vertical: false)
                         VStack(alignment: .leading, spacing: 2) { author }
-                    }.foregroundStyle(ChirpTheme.secondary)
+                    }
+                    #if os(macOS)
+                    .frame(minHeight: 22)
+                    #endif
+                    .foregroundStyle(ChirpTheme.secondary)
                 }
                 if let info = message.attachment, let attachments {
                     RoomAttachmentRow(info: info, attachments: attachments)
@@ -87,23 +92,22 @@ struct RoomChatMessageRow: View, Equatable {
                     Text(verbatim: message.text)
                         #if os(macOS)
                         .font(.system(size: 14)).lineSpacing(3)
-                        .foregroundStyle(ChirpTheme.ink)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 14).padding(.vertical, 10)
-                        .background(ChirpTheme.surface, in: bubbleShape)
-                        .overlay {
-                            bubbleShape
-                                .strokeBorder(isOwn ? ChirpTheme.chatOwnBubble.opacity(0.4) : ChirpTheme.separator,
-                                              lineWidth: isOwn ? 1 : 0.6)
-                                .allowsHitTesting(false)
-                        }
                         #else
                         .font(.body).lineSpacing(2)
+                        #endif
                         .foregroundStyle(isOwn ? ChirpTheme.onAccent : ChirpTheme.ink)
                         .textSelection(.enabled)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .background(isOwn ? ChirpTheme.chatOwnBubble : ChirpTheme.surface, in: bubbleShape)
+                        #if os(macOS)
+                        .overlay {
+                            if !isOwn {
+                                bubbleShape
+                                    .strokeBorder(ChirpTheme.separator, lineWidth: 0.6)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                         #endif
                 }
                 if message.delivery == .sending {
@@ -136,18 +140,49 @@ struct RoomChatMessageRow: View, Equatable {
     }
 
     @ViewBuilder private var author: some View {
-        #if os(macOS)
-        RoomIdentityLabel(identity: message.identity, inlineFingerprint: true)
-            .font(.callout.weight(.semibold)).foregroundStyle(ChirpTheme.ink)
-        #else
-        RoomIdentityLabel(identity: message.identity, inlineFingerprint: true)
-            .font(.subheadline.weight(.semibold)).foregroundStyle(ChirpTheme.ink)
-        #endif
-        if !isClusterContinuation {
+        authorName
+            #if os(macOS)
+            .font(.callout.weight(.semibold))
+            #else
+            .font(.subheadline.weight(.semibold))
+            #endif
+            .foregroundStyle(ChirpTheme.ink)
+        if let person = message.scope?.author, !isOwn {
+            PlatformBadge(platform: person.platform, compact: true, subtle: true)
+        }
+        if !isClusterContinuation || isOwn {
             Text(message.time, style: .time).font(.caption)
-                #if os(macOS)
                 .monospacedDigit().foregroundStyle(ChirpTheme.muted)
-                #endif
+        }
+        if let inspect, message.scope != nil {
+            Button(action: inspect) { Label("消息详情", systemImage: "info.circle").roomActionTarget() }
+                .buttonStyle(.plain).labelStyle(.iconOnly)
+                .foregroundStyle(ChirpTheme.secondary.opacity(0.8))
+                .help("消息详情")
+                .accessibilityIdentifier("room-chat-details")
+        }
+    }
+
+    @ViewBuilder private var authorName: some View {
+        switch message.identity {
+        case .own:
+            Text("你")
+        case .pending(let account):
+            Text(verbatim: String(account.prefix(6).hexString)).monospaced()
+        case .friend(let label, _, _):
+            Text(verbatim: label)
+        case .guest(let name, let fingerprint, _, let isNew):
+            HStack(spacing: 4) {
+                if let name, !name.isEmpty {
+                    Text(verbatim: name)
+                } else {
+                    Text(verbatim: String(fingerprint.prefix(6).hexString)).monospaced()
+                }
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.caption2)
+                    .foregroundStyle(ChirpTheme.warning.foreground)
+                    .accessibilityLabel(isNew ? "新设备 · 未核验" : "未核验")
+            }
         }
     }
 }
@@ -168,10 +203,7 @@ struct ChatRecipients: View {
                 .accessibilityShowsLargeContentViewer()
             #endif
         } else {
-            let names = recipients.compactMap { member -> String? in
-                if case let .friend(label, _, _) = member.identity { return label }
-                return nil
-            }.joined(separator: " · ")
+            let names = recipients.compactMap { $0.identity.label ?? $0.identity.fingerprint?.prefix(6).hexString }.joined(separator: " · ")
             Button { showsRecipients = true } label: {
                 HStack(spacing: 6) {
                     MessageLabel("发送到 \(recipients.count) 台设备", systemImage: "person.2")
@@ -231,6 +263,7 @@ struct RoomChatComposer: View {
     @State private var showsAttachmentPicker = false
     @State private var filePicker: AttachmentSelection?
     @State private var pending: PendingAttachment?
+    @State private var review: DraftReview?
     @State private var selectionError: ClientFailure?
     @State private var selectionExpired = false
     @State private var showsRecipients = false
@@ -299,6 +332,12 @@ struct RoomChatComposer: View {
                 Label("消息包含不支持的字符，请检查粘贴的内容。", systemImage: "exclamationmark.circle")
                     .font(.callout).foregroundStyle(ChirpTheme.danger.foreground)
             }
+            if call.chat.draft.utf8.count >= 3500 {
+                MessageText("\(call.chat.draft.utf8.count)/4096 字节").font(.footnote.monospacedDigit())
+            }
+            if call.canSendChat && call.chat.draftAudience != call.chatAudience {
+                Text("发送前请核对当前房间成员。").font(.footnote).foregroundStyle(ChirpTheme.warning.foreground)
+            }
             AttachmentComposerStatus(attachments: attachments)
         }
     }
@@ -313,9 +352,6 @@ struct RoomChatComposer: View {
             .frame(maxHeight: compact ? 72 : 112, alignment: .top)
             .fixedSize(horizontal: false, vertical: true)
             let audience = call.chatAudience
-            if audience != nil {
-                ChatRecipients(recipients: call.recipients, showsRecipients: $showsRecipients)
-            }
             compose(entryID: call.chat.admission?.entryID, audience: audience)
         }
         .fileImporter(isPresented: $showsAttachmentPicker, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
@@ -344,11 +380,15 @@ struct RoomChatComposer: View {
             }
         }
         #endif
+        .sheet(item: $review) { item in
+            ReviewDraftSheet(call: call, review: item).chirpSheet()
+        }
         .sheet(item: $pending) { item in
             AttachmentReview(call: call, attachments: attachments, item: item,
                              cancel: { pending = nil }, send: { send(item) }).chirpSheet()
         }
         .onChange(of: call.chat.admission?.entryID) {
+            review = nil
             draftFocused = false
             dismissPickers()
         }
@@ -365,7 +405,7 @@ struct RoomChatComposer: View {
         }
         .background { AttachmentPreviewPresenter(attachments: call.attachments) }
         #if os(iOS)
-        .preference(key: PhoneChatCover.self, value: showsRecipients || choosingAttachment || pending != nil || attachments.preview != nil)
+        .preference(key: PhoneChatCover.self, value: showsRecipients || choosingAttachment || pending != nil || review != nil || attachments.preview != nil)
         #endif
         .privacySensitive()
     }
@@ -427,7 +467,7 @@ struct RoomChatComposer: View {
                 #if os(macOS)
                 .onKeyPress(keys: Self.returnKeys, phases: .down) { key in
                     Self.handleReturn(modifiers: key.modifiers, editor: NSApp.keyWindow?.firstResponder as? NSTextView) {
-                        call.sendChat(to: audience)
+                        post(to: audience)
                     }
                 }
                 .messageHelp("回车发送，Shift＋回车换行")
@@ -449,7 +489,7 @@ struct RoomChatComposer: View {
                 #if os(macOS)
                 guard (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return }
                 #endif
-                call.sendChat(to: audience)
+                post(to: audience)
             } label: {
                 MessageLabel("发送", systemImage: "arrow.up")
                     .font(.body.weight(.semibold))
@@ -494,12 +534,20 @@ struct RoomChatComposer: View {
         #endif
     }
 
+    private func post(to audience: RoomAudience?) {
+        guard call.canSendChat else { return }
+        if let audience, audience == call.chatAudience, call.chat.draftAudience != audience {
+            draftFocused = false
+            review = DraftReview(text: call.chat.draft, audience: audience)
+        } else {
+            call.sendChat(to: audience)
+        }
+    }
+
     private var sendingNotice: LocalizedMessage? {
         if call.showsConnectionWarning { return "安全连接就绪后即可发送消息。" }
         if attachments.maintenanceActive { return "维护中，暂停发送新附件。" }
-        #if os(macOS)
         if call.members.count == 1 { return "目前只有你。其他成员加入后才能发送附件。" }
-        #endif
         return nil
     }
 
@@ -760,6 +808,7 @@ struct PhoneChatCover: PreferenceKey {
 struct RoomChatPanel: View {
     @ObservedObject var call: CallController
     let showsTitle: Bool
+    @State private var inspected: ChatMessage?
     let compact: Bool
     @FocusState.Binding var draftFocused: Bool
 
@@ -781,9 +830,14 @@ struct RoomChatPanel: View {
             RoomChatTranscript(messages: call.chat.messages, localIdentity: call.chat.admission?.entryID, attachments: call.attachments,
                 draftIsEmpty: call.chat.draft.isEmpty, unreadCount: call.chat.unreadCount, markRead: call.markChatRead, restore: { id in
                     if let entryID = call.chat.admission?.entryID { call.restoreFailedChat(id, entryID: entryID) }
-                })
+                }, inspect: { inspected = $0 })
                 .equatable()
+                .sheet(item: $inspected) { message in
+                    if let scope = message.scope { ChatDetails(call: call, message: message, scope: scope).chirpSheet() }
+                }
+                .onChange(of: call.chat.admission?.entryID) { inspected = nil }
                 #if os(iOS)
+                .preference(key: PhoneChatCover.self, value: inspected != nil)
                 .contentShape(.rect)
                 .simultaneousGesture(TapGesture().onEnded { draftFocused = false })
                 #endif
@@ -810,6 +864,7 @@ struct RoomChatTranscript: View, Equatable {
     var unreadCount = 0
     var markRead: ((String) -> Void)? = nil
     var restore: ((UUID) -> Void)? = nil
+    var inspect: ((ChatMessage) -> Void)? = nil
     #if os(macOS)
     @Environment(\.appearsActive) private var active
     #else
@@ -836,19 +891,31 @@ struct RoomChatTranscript: View, Equatable {
         let previous = messages[index - 1]
         let current = messages[index]
         return current.sender == previous.sender
-            && current.identity == previous.identity
+            && current.identity == previous.identity && current.scope?.author == previous.scope?.author
             && abs(current.time.timeIntervalSince(previous.time)) < 120
     }
 
     var body: some View {
         ScrollViewReader { proxy in
-            transcript {
-                if let id = messages.last?.id { proxy.scrollTo(id, anchor: .bottom) }
-            }
+            transcript(
+                scrollToEnd: {
+                    if let id = messages.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+                },
+                jumpToLatest: {
+                    if let id = messages.last?.id {
+                        proxy.scrollTo(id, anchor: .bottom)
+                        Task { @MainActor in
+                            if !viewport.atEnd, let last = messages.last?.id {
+                                proxy.scrollTo(last, anchor: .bottom)
+                            }
+                        }
+                    }
+                }
+            )
         }
     }
 
-    private func transcript(scrollToEnd: @escaping () -> Void) -> some View {
+    private func transcript(scrollToEnd: @escaping () -> Void, jumpToLatest: @escaping () -> Void) -> some View {
         ScrollView {
             LazyVStack(spacing: 0) {
                 #if os(iOS)
@@ -865,7 +932,8 @@ struct RoomChatTranscript: View, Equatable {
                         attachments: attachments,
                         canRestore: draftIsEmpty,
                         restore: restore.map { restore in { restore(message.messageID) } },
-                        isClusterContinuation: continuation
+                        isClusterContinuation: continuation,
+                        inspect: inspect.map { show in { show(message) } }
                     )
                     .equatable()
                     #if os(iOS)
@@ -934,11 +1002,11 @@ struct RoomChatTranscript: View, Equatable {
         }
         #if os(macOS)
         .modifier(MacChatHistoryFooter(visible: !isNearBottom && !messages.isEmpty,
-                                       unreadCount: unreadCount, scrollToEnd: scrollToEnd))
+                                       unreadCount: unreadCount, scrollToEnd: jumpToLatest))
         #else
         .overlay(alignment: .bottom) {
             if !isNearBottom && !messages.isEmpty {
-                Button(action: scrollToEnd) {
+                Button(action: jumpToLatest) {
                     if unreadCount > 0 {
                         MessageLabel("\(unreadCount) 条新消息", systemImage: "arrow.down")
                             .accessibilityHint("回到最新消息").roomActionTarget()
@@ -975,6 +1043,7 @@ private struct MacChatHistoryFooter: ViewModifier {
                 }
                 .buttonStyle(ChirpButtonStyle(shape: Capsule(), tone: unreadCount > 0 ? .primary : .secondary,
                                               fullSize: true, compact: true))
+                .shadow(color: ChirpTheme.shadow.opacity(0.28), radius: 5, y: 1)
                 .accessibilityHint("回到最新消息")
                 .accessibilityIdentifier("room-chat-latest")
                 .padding(.vertical, 6)
@@ -989,15 +1058,7 @@ private struct MacChatHistoryFooter: ViewModifier {
 struct RoomChatEmptyState: View {
     var body: some View {
         VStack(spacing: 12) {
-            Image(systemName: "bubble.left.and.bubble.right")
-                #if os(iOS)
-                .font(.largeTitle).foregroundStyle(ChirpTheme.accent)
-                .frame(width: 76, height: 76).background(ChirpTheme.hero, in: .circle)
-                #else
-                .font(.system(size: 30, weight: .regular)).foregroundStyle(ChirpTheme.icon)
-                .symbolRenderingMode(.hierarchical)
-                #endif
-                .accessibilityHidden(true)
+            GullArtwork(pose: .music)
             MessageText("聊点什么吧").font(.headline).foregroundStyle(ChirpTheme.ink)
             MessageText("这里只显示你本次加入后收到和发出的消息。")
                 .font(.callout).foregroundStyle(ChirpTheme.secondary)

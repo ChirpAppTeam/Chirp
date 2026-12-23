@@ -3,7 +3,7 @@ import SwiftUI
 import AVKit
 #endif
 
-private struct AudioDeviceSettingsSection: View {
+struct AudioDeviceSettingsSection: View {
     @ObservedObject var audio: CallAudioController
     let disabled: Bool
     @Binding var error: ClientFailure?
@@ -88,15 +88,90 @@ private struct AudioDeviceSettingsSection: View {
     }
 }
 
-struct CallAudioSettingsSections: View {
-    @ObservedObject var call: CallController
+#if os(macOS)
+enum MacAudioSettingsTab: Hashable {
+    case devices, playback, processing
+}
+
+struct AppVolumeSection: View {
     @ObservedObject var audio: CallAudioController
-    @Binding var deviceError: ClientFailure?
+    var showMicrophone = true
+    var showPlayback = true
 
     var body: some View {
-        AudioDeviceSettingsSection(audio: audio,
-                                   disabled: call.isBusy || call.isChangingAudioPreset || call.isChangingMicrophone,
-                                   error: $deviceError)
+        Section {
+            if showMicrophone {
+                level("麦克风音量", percent: audio.inputPercent, id: "microphone-volume", set: audio.setInputVolume) {
+                    switch audio.inputPercent {
+                    case 0: Text("别人听不到你的声音。要停止采集，请将麦克风静音。")
+                    case 101...: Text("如果听到破音或底噪，请调低麦克风音量。")
+                    default: Text("调节后再检测语音激活。你可以在入房前试听。")
+                    }
+                }
+            }
+            if showPlayback {
+                level("Chirp 播放音量", percent: audio.playbackPercent, id: "playback-volume", set: audio.setPlaybackVolume) {
+                    switch audio.playbackPercent {
+                    case 0: Text("你将听不到通话、麦克风试听和提示音。")
+                    case 101...: Text("只放大通话和麦克风试听，提示音保持原音量。")
+                    default: Text("仅调节 Chirp，不改变 Mac 系统音量。")
+                    }
+                }
+                .disabled(audio.testPhase == .stopping || audio.testPhase == .playing)
+            }
+        } header: {
+            Text("音量").foregroundStyle(ChirpTheme.secondary)
+        }
+    }
+
+    private func level(_ title: LocalizedStringKey, percent: Int, id: String,
+                       set: @escaping @MainActor @Sendable (Double) -> Void,
+                       @ViewBuilder hint: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title).font(.headline)
+                Text(Double(percent) / 100, format: .percent)
+                    .monospacedDigit().foregroundStyle(ChirpTheme.accent)
+                Spacer()
+                Button("恢复 100%") { set(100) }.disabled(percent == 100)
+            }
+            Slider(value: Binding(get: { Double(percent) }, set: set), in: MemberVolume.range, step: MemberVolume.step) {
+                Text(title)
+            } minimumValueLabel: {
+                Text(0.0, format: .percent)
+            } maximumValueLabel: {
+                Text(2.0, format: .percent)
+            }
+            .labelsHidden()
+            .accessibilityValue(Text(Double(percent) / 100, format: .percent))
+            .accessibilityIdentifier(id)
+            hint().font(.callout)
+                .foregroundStyle(percent == 0 ? ChirpTheme.warning.foreground : ChirpTheme.secondary)
+        }
+        .padding(.vertical, 5)
+    }
+}
+#endif
+
+struct RoomCuesSettingsSection: View {
+    @ObservedObject var audio: CallAudioController
+
+    var body: some View {
+        Section {
+            Toggle("成员进出提示", isOn: Binding(get: { audio.membershipSounds }, set: { audio.setMembershipSounds($0) }))
+                .accessibilityIdentifier("room-membership-sounds")
+        } header: {
+            Text("房间提示音").foregroundStyle(ChirpTheme.secondary)
+        } footer: {
+            Text("有人加入或离开时播放语音。核验邀请和安全提醒单独播放。")
+        }
+    }
+}
+
+struct CallListeningSettingsSection: View {
+    @ObservedObject var call: CallController
+
+    var body: some View {
         if call.hasSession {
             Section(header: Text("通话声音").foregroundStyle(ChirpTheme.secondary)) {
                 Toggle(isOn: Binding(get: { call.listening }, set: { if $0 != call.listening { call.toggleListening() } })) {
@@ -133,6 +208,23 @@ struct CallAudioSettingsSections: View {
                 }
             }
         }
+    }
+}
+
+struct CallAudioSettingsSections: View {
+    @ObservedObject var call: CallController
+    @ObservedObject var audio: CallAudioController
+    @Binding var deviceError: ClientFailure?
+
+    var body: some View {
+        AudioDeviceSettingsSection(audio: audio,
+                                   disabled: call.isBusy || call.isChangingAudioPreset || call.isChangingMicrophone,
+                                   error: $deviceError)
+        #if os(macOS)
+        AppVolumeSection(audio: audio)
+        #endif
+        CallListeningSettingsSection(call: call)
+        RoomCuesSettingsSection(audio: audio)
         VoiceActivationSettingsSection(activation: audio.voiceActivation, capturing: call.isConnected && call.isMicrophoneEnabled, muted: call.isMuted)
     }
 }
@@ -168,6 +260,9 @@ struct MicrophoneTestView: View {
     @State private var request: UUID?
     @State private var owner = UUID()
     @State private var error: ClientFailure?
+    #if os(macOS)
+    @State private var tab = MacAudioSettingsTab.devices
+    #endif
 
     private var testMeter: some View {
         VoiceInputMeter(activation: activation, capturing: audio.testPhase == .measuring,
@@ -182,85 +277,40 @@ struct MicrophoneTestView: View {
     var body: some View {
         NavigationStack {
             ChirpForm {
+                #if os(macOS)
                 Section {
-                    #if os(macOS)
-                    MacPageHeading(title: "入房前声音设置", symbol: "mic")
-                    Text("说几句话，在 10 秒内点「停止并试听」，就能听到最后 3 秒。录音不会上传或保存为文件。")
-                        .foregroundStyle(ChirpTheme.secondary)
-                        .font(.callout).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
-                    testMeter
-                    #else
-                    VStack(alignment: .leading, spacing: 14) {
-                        Label("仅在本机试听", systemImage: "waveform")
-                            .font(.headline).labelStyle(PhoneSectionIcon(colors: ChirpTheme.teal))
-                        Text("说几句话，在 10 秒内点「停止并试听」回听最后 3 秒。录音不会上传，也不会存成文件。")
-                            .font(.subheadline).lineSpacing(2).foregroundStyle(ChirpTheme.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        testMeter
+                    MacPageHeading(title: "入房前声音设置", symbol: "mic").containerValue(\.macFormRole, .heading)
+                    Picker("声音设置分类", selection: $tab) {
+                        Text("设备与试音").tag(MacAudioSettingsTab.devices)
+                        Text("播放与提示音").tag(MacAudioSettingsTab.playback)
+                        Text("声音处理").tag(MacAudioSettingsTab.processing)
                     }
-                    .padding(.top, 4)
-                    .listRowSeparator(.hidden)
-                    #endif
-                    if audio.testPhase == .idle {
-                        Button {
-                            request = UUID()
-                        } label: {
-                            Label("开始麦克风测试", systemImage: "mic.fill")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .chirpPrimaryAction().controlSize(.large)
-                        .disabled(request != nil || audio.hasPendingWork)
-                        .accessibilityIdentifier("start-microphone-test")
-                        #if os(macOS)
-                        .help("仅在本机试听")
-                        #endif
-                        if request != nil { ProgressView("正在调整测试音频") }
-                    } else {
-                        if audio.testPhase == .measuring {
-                            if let testEnd {
-                                LabeledContent("正在录音") {
-                                    Text(timerInterval: testEnd.addingTimeInterval(-10)...testEnd, countsDown: true)
-                                        .monospacedDigit().multilineTextAlignment(.trailing)
-                                }.foregroundStyle(ChirpTheme.accent)
-                            }
-                            Button {
-                                audio.cancelTest(owner: owner, playSample: true)
-                            } label: {
-                                Label("停止并试听", systemImage: "play.fill")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .chirpPrimaryAction().controlSize(.large)
-                            .accessibilityIdentifier("play-microphone-test")
-                        }
-                        Button { audio.cancelTest(owner: owner) } label: {
-                            if audio.testPhase == .playing { Label("停止播放", systemImage: "stop.fill") }
-                            else { Label("停止测试", systemImage: "stop.fill") }
-                        }
-                        #if os(macOS)
-                        .macSecondaryAction()
-                        #else
-                        .phoneAction(.neutral, expand: true)
-                        #endif
-                        .accessibilityIdentifier("stop-microphone-test")
-                        if audio.testPhase == .starting || audio.testPhase == .stopping { ProgressView("正在调整测试音频") }
-                        if audio.testPhase == .playing { MessageText("正在试听本机录音").font(.callout) }
-                    }
-                    if let error = error ?? audio.error {
-                        ChirpFailureNotice(error)
-                        #if os(iOS)
-                        if error.code == ClientErrorCode.microphonePermissionRequired.rawValue {
-                            Button("打开系统设置") {
-                                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                            }
-                        }
-                        #else
-                        if error.code == ClientErrorCode.microphonePermissionRequired.rawValue {
-                            MacPermissionHelp(message: "在「隐私与安全性」→「麦克风」中允许 Chirp 访问。")
-                        }
-                        #endif
-                    }
+                    .pickerStyle(.segmented).labelsHidden()
+                    .frame(maxWidth: .infinity)
+                    .containerValue(\.macFormRole, .plain)
                 }
+                switch tab {
+                case .devices:
+                    microphoneTestSection
+                    AudioDeviceSettingsSection(audio: audio, disabled: request != nil, error: $error)
+                    AppVolumeSection(audio: audio, showMicrophone: true, showPlayback: false)
+                case .playback:
+                    AppVolumeSection(audio: audio, showMicrophone: false, showPlayback: true)
+                    RoomCuesSettingsSection(audio: audio)
+                case .processing:
+                    Section {
+                        AudioPresetPicker(selection: $preset).disabled(audio.hasPendingWork || request != nil)
+                    } header: {
+                        Text("音频预设").foregroundStyle(ChirpTheme.secondary)
+                    } footer: {
+                        Text("此预设用于下次麦克风测试和通话。")
+                    }
+                    VoiceActivationSettingsSection(activation: activation, capturing: audio.testPhase == .measuring, muted: false, testing: true)
+                }
+                #else
+                microphoneTestSection
                 AudioDeviceSettingsSection(audio: audio, disabled: request != nil, error: $error)
+                RoomCuesSettingsSection(audio: audio)
                 Section {
                     AudioPresetPicker(selection: $preset).disabled(audio.hasPendingWork || request != nil)
                 } header: {
@@ -269,6 +319,7 @@ struct MicrophoneTestView: View {
                     Text("此预设用于下次麦克风测试和通话。")
                 }
                 VoiceActivationSettingsSection(activation: activation, capturing: audio.testPhase == .measuring, muted: false, testing: true)
+                #endif
             }
             #if os(iOS)
             .messageNavigationTitle("入房前声音设置")
@@ -300,6 +351,86 @@ struct MicrophoneTestView: View {
         #if os(macOS)
         .frame(minWidth: 440, idealWidth: 520, minHeight: 420, idealHeight: 550)
         #endif
+    }
+
+    private var microphoneTestSection: some View {
+        Section {
+            #if os(macOS)
+            Text("说几句话，在 10 秒内点「停止并试听」，就能听到最后 3 秒。录音不会上传或保存为文件。")
+                .foregroundStyle(ChirpTheme.secondary)
+                .font(.callout).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+            testMeter
+            #else
+            VStack(alignment: .leading, spacing: 14) {
+                Label("仅在本机试听", systemImage: "waveform")
+                    .font(.headline).labelStyle(PhoneSectionIcon(colors: ChirpTheme.teal))
+                Text("说几句话，在 10 秒内点「停止并试听」回听最后 3 秒。录音不会上传，也不会存成文件。")
+                    .font(.subheadline).lineSpacing(2).foregroundStyle(ChirpTheme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                testMeter
+            }
+            .padding(.top, 4)
+            .listRowSeparator(.hidden)
+            #endif
+            if audio.testPhase == .idle {
+                Button {
+                    request = UUID()
+                } label: {
+                    Label("开始麦克风测试", systemImage: "mic.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .chirpPrimaryAction().controlSize(.large)
+                .disabled(request != nil || audio.hasPendingWork)
+                .accessibilityIdentifier("start-microphone-test")
+                #if os(macOS)
+                .help("仅在本机试听")
+                #endif
+                if request != nil { ProgressView("正在调整测试音频") }
+            } else {
+                if audio.testPhase == .measuring {
+                    if let testEnd {
+                        LabeledContent("正在录音") {
+                            Text(timerInterval: testEnd.addingTimeInterval(-10)...testEnd, countsDown: true)
+                                .monospacedDigit().multilineTextAlignment(.trailing)
+                        }.foregroundStyle(ChirpTheme.accent)
+                    }
+                    Button {
+                        audio.cancelTest(owner: owner, playSample: true)
+                    } label: {
+                        Label("停止并试听", systemImage: "play.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .chirpPrimaryAction().controlSize(.large)
+                    .accessibilityIdentifier("play-microphone-test")
+                }
+                Button { audio.cancelTest(owner: owner) } label: {
+                    if audio.testPhase == .playing { Label("停止播放", systemImage: "stop.fill") }
+                    else { Label("停止测试", systemImage: "stop.fill") }
+                }
+                #if os(macOS)
+                .macSecondaryAction()
+                #else
+                .phoneAction(.neutral, expand: true)
+                #endif
+                .accessibilityIdentifier("stop-microphone-test")
+                if audio.testPhase == .starting || audio.testPhase == .stopping { ProgressView("正在调整测试音频") }
+                if audio.testPhase == .playing { MessageText("正在试听本机录音").font(.callout) }
+            }
+            if let error = error ?? audio.error {
+                ChirpFailureNotice(error)
+                #if os(iOS)
+                if error.code == ClientErrorCode.microphonePermissionRequired.rawValue {
+                    Button("打开系统设置") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    }
+                }
+                #else
+                if error.code == ClientErrorCode.microphonePermissionRequired.rawValue {
+                    MacPermissionHelp(message: "在「隐私与安全性」→「麦克风」中允许 Chirp 访问。")
+                }
+                #endif
+            }
+        }
     }
 }
 

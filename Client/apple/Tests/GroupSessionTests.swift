@@ -10,14 +10,15 @@ import Testing
 @testable import Chirp
 import AVFoundation
 import ChirpVoiceAdapter
+import LiveKit
 #endif
 
 private func startPairRound(_ a: MLSClient, _ alice: LocalDevice, _ x: Data,
-                         _ b: MLSClient, _ bob: LocalDevice, _ y: Data, _ id: Data, handshake: Bool = true) throws {
+                         _ b: MLSClient, _ bob: LocalDevice, _ y: Data, _ id: Data, handshake: Bool = true, base: Data? = nil) throws {
     let members = try [(x, a.verify(alice.bundle)), (y, b.verify(bob.bundle))]
     for c in [a,b] {
         try c.authorize(until: .now + .seconds(120))
-        try c.startRound(id, members: members)
+        try c.startRound(id, members: members, kind: base == nil ? "add" : "rotate", base: base, revision: 3)
     }
     guard handshake else { return }
     let first = try a.verify(alice.bundle).id.lexicographicallyPrecedes(b.verify(bob.bundle).id)
@@ -28,14 +29,16 @@ private func startPairRound(_ a: MLSClient, _ alice: LocalDevice, _ x: Data,
     #expect(try r.finishPair(local, round: id, flight: three).isEmpty)
 }
 
-private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id: Data) throws -> (hash: Data, toA: Data, toB: Data) {
+private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id: Data) throws -> (hash: Data, toA: Data, toB: Data, boxesA: CBOR, boxesB: CBOR) {
     let left = try a.prepare(round: id, creator: x), right = try b.prepare(round: id, creator: x)
     let offers = try CBOR.array([.decode(left.offer), .decode(right.offer)])
     let ca = try a.consent(round: id, offers: offers), cb = try b.consent(round: id, offers: offers)
     let created = try a.build(round: id, consents: cb, input: CBOR.array([.bytes(right.package)]).data)
     let joined = try b.build(round: id, consents: ca, input: created.welcome)
     #expect(created.hash == joined.hash)
-    return (created.hash, joined.ready, created.ready)
+    try a.setTrust(round: id, mask: 2)
+    try b.setTrust(round: id, mask: 1)
+    return try (created.hash, joined.ready, created.ready, b.trustReady(round: id), a.trustReady(round: id))
 }
 
 @Test func audioReportsShareOnlyMicrophoneAndListeningSwitches() {
@@ -74,14 +77,18 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
     let alice = try v6Device(a), bob = try v6Device(b)
     let x = Data(repeating: 1, count: 32), y = Data(repeating: 2, count: 32)
     let roomID = "Study_2-East", session = try MLSClient.randomID()
-    func soloRound() throws -> (id: Data, hash: Data) {
+    func soloRound(rebuild: Bool = false) throws -> (id: Data, hash: Data) {
         let id = try MLSClient.randomID()
         try a.authorize(until: .now + .seconds(120))
-        try a.startRound(id, members: [(x, a.verify(alice.bundle))])
+        try a.startRound(id, members: [(x, a.verify(alice.bundle))], kind: rebuild ? "rebuild" : "first",
+                         base: nil, revision: rebuild ? 4 : 2)
         let offer = try a.prepare(round: id, creator: x)
         let consent = try a.consent(round: id, offers: .array([.decode(offer.offer)]))
         let built = try a.build(round: id, consents: consent, input: CBOR.array([]).data)
-        try a.verifyReady(round: id, hash: built.hash, tags: built.ready)
+        try a.setTrust(round: id, mask: 0)
+        #expect(try a.trustReady(round: id) == .array([]))
+        try a.verifyReady(round: id, hash: built.hash, tags: built.ready, trustBoxes: .array([]))
+        try a.checkTrust(round: id)
         try a.activate(round: id, hash: built.hash, tags: built.ready)
         return (id, built.hash)
     }
@@ -97,14 +104,29 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
     try b.enterRoom(roomID: roomID, session: session, entry: y, own: bob.bundle)
     for index in 0..<2 {
         let id = try MLSClient.randomID()
-        try startPairRound(a, alice, x, b, bob, y, id, handshake: index == 0)
+        try startPairRound(a, alice, x, b, bob, y, id, handshake: index == 0, base: index == 0 ? nil : previousID)
         let round = try buildPairRound(a, b, creator: x, id: id)
-        try a.verifyReady(round: id, hash: round.hash, tags: round.toA)
-        try b.verifyReady(round: id, hash: round.hash, tags: round.toB)
+        let challenges = try index == 1 ? [a.rotationChallenge(round: id), b.rotationChallenge(round: id)] : []
+        try a.verifyReady(round: id, hash: round.hash, tags: round.toA, trustBoxes: round.boxesA)
+        try b.verifyReady(round: id, hash: round.hash, tags: round.toB, trustBoxes: round.boxesB)
+        for core in [a,b] { try core.checkTrust(round: id) }
+        let boxes = try challenges.isEmpty ? [] : [a,b].map { try $0.rotationReport(round: id, challenges: challenges, state: 0) }
+        func activate(_ i: Int, grace: ContinuousClock.Instant = .now) throws {
+            let core = i == 0 ? a : b, tags = i == 0 ? round.toA : round.toB
+            if challenges.isEmpty {
+                try core.activate(round: id, hash: round.hash, tags: tags, graceUntil: grace)
+            } else {
+                let decision = try core.activateRotation(round: id, hash: round.hash, tags: tags, graceUntil: grace) { _ in
+                    .array([.bytes(i == 0 ? x : y), .bytes(challenges[i]), boxes[1-i],
+                            .null, .uint(1), .uint(1), .uint(0), .uint(3000), .uint(1)])
+                }
+                #expect(try decision.items[0] == .uint(0))
+            }
+        }
         if index == 0 {
             let permit = try a.beginPermit(round: solo.id, state: 0)
             #expect(permit.boxes == .array([]))
-            _ = try a.finishPermit(round: solo.id, ticket: permit.ticket, ttl: 3000, refresh: 1000, boxes: .array([]))
+            _ = try a.finishPermit(round: solo.id, ticket: permit.ticket, ttl: 3000, refresh: 1000, boxes: .array([]), trustBoxes: .array([]))
             let old = try a.sealText("solo")
             #expect(throws: MLSError.self) { try b.openChat(old, from: x) }
             #expect(throws: MLSError.self) { try b.sealText("early") }
@@ -116,10 +138,10 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
         guard case let .frame(oldFrame, oldValid) = tx.process(sample, capturedRound: previousID), oldValid() else { throw MLSError.rejected }
         let outstanding = try a.beginPermit(round: previousID, state: 0)
         let deadline = ContinuousClock.now + .seconds(1)
-        try a.activate(round: id, hash: round.hash, tags: round.toA, graceUntil: deadline)
+        try activate(0, grace: deadline)
         #expect(!oldValid() && !tx.permitted)
         if case .frame = tx.process(sample, capturedRound: id) { Issue.record("Sent before the new permit") }
-        try b.activate(round: id, hash: round.hash, tags: round.toB, graceUntil: index == 0 ? .now : deadline)
+        try activate(1, grace: index == 0 ? .now : deadline)
         if index == 0 {
             let listener = try b.mediaSession()
             listener.restrict(microphone: false, listening: true)
@@ -132,13 +154,13 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
             #expect(p.boxes == .array([.null]))
             if core === a {
                 #expect(throws: MLSError.self) {
-                    try a.finishPermit(round: previousID, ticket: outstanding.ticket, ttl: 3000, refresh: 1000, boxes: outstanding.boxes)
+                    try a.finishPermit(round: previousID, ticket: outstanding.ticket, ttl: 3000, refresh: 1000, boxes: outstanding.boxes, trustBoxes: outstanding.trustBoxes)
                 }
                 #expect(throws: MLSError.self) {
-                    try a.finishPermit(round: id, ticket: outstanding.ticket, ttl: 3000, refresh: 1000, boxes: p.boxes)
+                    try a.finishPermit(round: id, ticket: outstanding.ticket, ttl: 3000, refresh: 1000, boxes: p.boxes, trustBoxes: p.trustBoxes)
                 }
             }
-            _ = try core.finishPermit(round: id, ticket: p.ticket, ttl: 3000, refresh: 1000, boxes: .array([.null]))
+            _ = try core.finishPermit(round: id, ticket: p.ticket, ttl: 3000, refresh: 1000, boxes: .array([.null]), trustBoxes: .array([.null]))
         }
         if case let .frame(data, valid) = track.process(oldFrame) {
             #expect(index == 1 && data == sample && valid())
@@ -159,7 +181,7 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
     try a.removePeer(y)
     #expect(!tx.permitted && rx?.permitted == false)
     #expect(throws: MLSError.self) { try a.sealText("after removal") }
-    #expect(try soloRound().hash != previous)
+    #expect(try soloRound(rebuild: true).hash != previous)
     a.leaveRoom()
 }
 
@@ -175,8 +197,9 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
     let id = try MLSClient.randomID()
     try startPairRound(a, alice, x, b, bob, y, id)
     let round = try buildPairRound(a, b, creator: x, id: id)
-    try a.verifyReady(round: id, hash: round.hash, tags: round.toA)
-    try b.verifyReady(round: id, hash: round.hash, tags: round.toB)
+    try a.verifyReady(round: id, hash: round.hash, tags: round.toA, trustBoxes: round.boxesA)
+    try b.verifyReady(round: id, hash: round.hash, tags: round.toB, trustBoxes: round.boxesB)
+    for core in [a,b] { try core.checkTrust(round: id) }
     try a.activate(round: id, hash: round.hash, tags: round.toA)
     try b.activate(round: id, hash: round.hash, tags: round.toB)
 
@@ -258,31 +281,48 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
     let rejected = try MLSClient.randomID()
     try startPairRound(a, alice, x, b, bob, y, rejected)
     let bad = try buildPairRound(a, b, creator: x, id: rejected)
-    #expect(throws: MLSError.self) { try a.verifyReady(round: rejected, hash: bad.hash, tags: Data(count: 32)) }
-    #expect(throws: MLSError.self) { try a.verifyReady(round: rejected, hash: bad.hash, tags: bad.toA) }
-    try b.verifyReady(round: rejected, hash: bad.hash, tags: bad.toB)
+    #expect(throws: MLSError.self) { try a.verifyReady(round: rejected, hash: bad.hash, tags: Data(count: 32), trustBoxes: bad.boxesA) }
+    #expect(throws: MLSError.self) { try a.verifyReady(round: rejected, hash: bad.hash, tags: bad.toA, trustBoxes: bad.boxesA) }
+    try b.verifyReady(round: rejected, hash: bad.hash, tags: bad.toB, trustBoxes: bad.boxesB)
+    try b.checkTrust(round: rejected)
     #expect(throws: MLSError.self) { try b.activate(round: rejected, hash: bad.hash, tags: Data(count: 31)) }
     #expect(throws: MLSError.self) { try b.activate(round: rejected, hash: bad.hash, tags: bad.toB) }
-    var previous: Data?
+    var previous: Data?, priorRound: Data?
     for _ in 0..<2 {
         let id = try MLSClient.randomID()
-        try startPairRound(a, alice, x, b, bob, y, id, handshake: false)
+        try startPairRound(a, alice, x, b, bob, y, id, handshake: false, base: priorRound)
         let round = try buildPairRound(a, b, creator: x, id: id)
         #expect(round.hash.count == 48 && round.hash != previous)
         #expect(throws: MLSError.self) { try a.beginPermit(round: id, state: 0) }
-        try a.verifyReady(round: id, hash: round.hash, tags: round.toA)
-        try b.verifyReady(round: id, hash: round.hash, tags: round.toB)
-        try a.activate(round: id, hash: round.hash, tags: round.toA)
-        try b.activate(round: id, hash: round.hash, tags: round.toB)
+        let challenges = try priorRound != nil ? [a.rotationChallenge(round: id), b.rotationChallenge(round: id)] : []
+        try a.verifyReady(round: id, hash: round.hash, tags: round.toA, trustBoxes: round.boxesA)
+        try b.verifyReady(round: id, hash: round.hash, tags: round.toB, trustBoxes: round.boxesB)
+        for core in [a,b] { try core.checkTrust(round: id) }
+        let boxes = try challenges.isEmpty ? [] : [a,b].map { try $0.rotationReport(round: id, challenges: challenges, state: 0) }
+        func activate(_ i: Int, grace: ContinuousClock.Instant = .now) throws {
+            let core = i == 0 ? a : b, tags = i == 0 ? round.toA : round.toB
+            if challenges.isEmpty {
+                try core.activate(round: id, hash: round.hash, tags: tags, graceUntil: grace)
+            } else {
+                let decision = try core.activateRotation(round: id, hash: round.hash, tags: tags, graceUntil: grace) { _ in
+                    .array([.bytes(i == 0 ? x : y), .bytes(challenges[i]), boxes[1-i],
+                            .null, .uint(1), .uint(1), .uint(0), .uint(3000), .uint(1)])
+                }
+                #expect(try decision.items[0] == .uint(0))
+            }
+        }
+        try activate(0)
+        try activate(1)
         previous = round.hash
+        priorRound = id
         for core in [a,b] {
             let request = try core.beginPermit(round: id, state: 0)
             #expect(request.boxes == .array([.null]))
-            _ = try core.finishPermit(round: id, ticket: request.ticket, ttl: 3000, refresh: 1000, boxes: .array([.null]))
+            _ = try core.finishPermit(round: id, ticket: request.ticket, ttl: 3000, refresh: 1000, boxes: .array([.null]), trustBoxes: .array([.null]))
         }
         let probe = try b.beginPermit(round: id, state: 0)
         let first = try a.beginPermit(round: id, state: 0)
-        let initial = try a.finishPermit(round: id, ticket: first.ticket, ttl: 3000, refresh: 1000, boxes: probe.boxes)
+        let initial = try a.finishPermit(round: id, ticket: first.ticket, ttl: 3000, refresh: 1000, boxes: probe.boxes, trustBoxes: probe.trustBoxes)
         #expect(initial[0] == nil)
         for code in UInt8(5)...10 {
             #expect(throws: MLSError.invalid) { try a.beginPermit(round: id, state: code) }
@@ -291,12 +331,12 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
         var damagedBox = try status.boxes.items[0].blob
         #expect(damagedBox.count == 37)
         damagedBox[damagedBox.startIndex + 8] ^= 1
-        let bad = try b.finishPermit(round: id, ticket: probe.ticket, ttl: 3000, refresh: 1000, boxes: .array([.bytes(damagedBox)]))
+        let bad = try b.finishPermit(round: id, ticket: probe.ticket, ttl: 3000, refresh: 1000, boxes: .array([.bytes(damagedBox)]), trustBoxes: .array([.null]))
         #expect(bad[0] == nil)
         let retry = try b.beginPermit(round: id, state: 0)
-        let opened = try #require(b.finishPermit(round: id, ticket: retry.ticket, ttl: 3000, refresh: 1000, boxes: status.boxes)[0])
+        let opened = try #require(b.finishPermit(round: id, ticket: retry.ticket, ttl: 3000, refresh: 1000, boxes: status.boxes, trustBoxes: status.trustBoxes)[0])
         #expect(opened.state == 4 && opened.expires > .now && opened.expires <= .now + .seconds(5))
-        #expect(throws: MLSError.self) { try b.finishPermit(round: id, ticket: retry.ticket, ttl: 3000, refresh: 1000, boxes: status.boxes) }
+        #expect(throws: MLSError.self) { try b.finishPermit(round: id, ticket: retry.ticket, ttl: 3000, refresh: 1000, boxes: status.boxes, trustBoxes: status.trustBoxes) }
         let sender = try a.mediaSession(), receiver = try b.mediaSession()
         sender.restrict(microphone: true, listening: true)
         receiver.restrict(microphone: false, listening: true)
@@ -323,10 +363,12 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
 @Test func roomSnapshotsSeparateFormalWaitingAndTargetIdentities() throws {
     let x = Data(repeating: 1, count: 32), y = Data(repeating: 2, count: 32)
     let z = Data(repeating: 3, count: 32)
-    func member(_ entry: Data, _ device: Data, admitted: Bool = true, alias: String? = nil) -> CBOR {
+    func member(_ entry: Data, _ device: Data, admitted: Bool = true, alias: String? = nil,
+                platform: String? = nil) -> CBOR {
         var row: [String: CBOR] = ["entry_id": .text(entry.hexString), "account": .text(entry.hexString),
                                    "device": .bytes(device), "admitted": .bool(admitted)]
         row["alias"] = alias.map(CBOR.text)
+        row["platform"] = platform.map(CBOR.text)
         return .map(row)
     }
     let a = member(x, x), b = member(y, y)
@@ -339,7 +381,7 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
         return .map(row)
     }
     let d = try request([x, y])
-    var fields: [String: CBOR] = ["voice_profile": .text("chirp-voice-tree-v1"), "session": .bytes(x),
+    var fields: [String: CBOR] = ["voice_profile": .text("chirp-voice-tree-v2"), "session": .bytes(x),
                                   "roster_revision": .uint(1), "members": .array([a, b]), "waiting": .array([d])]
     func snapshot(_ key: String, _ replacement: CBOR?) throws -> GroupSnapshot {
         var changed = fields
@@ -357,7 +399,13 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
     #expect(throws: MLSError.self) { try snapshot("members", .array([b, a])) }
     #expect(throws: MLSError.self) { try snapshot("members", .array([a, member(y, x)])) }
     #expect(throws: MLSError.self) { try snapshot("members", .array([member(x, z)])) }
-    #expect(throws: MLSError.self) { try snapshot("members", .array([member(x, x, alias: y.hexString)])).recipient(z) }
+    #expect(throws: MLSError.self) { try snapshot("members", .array([member(x, x, alias: y.hexString), b])).recipient(z) }
+    for platform in ["windows", "android", "macos", "ios", "unknown", ""] {
+        let visible = try snapshot("members", .array([member(x, x, platform: platform), b]))
+        #expect(visible.members.first?.platform == TrustBook.platform(platform))
+        #expect(throws: MLSError.rejected) { try visible.recipient(z) }
+        #expect(throws: MLSError.invalid) { try RoomMember(member(z, z, admitted: false, platform: platform)) }
+    }
     #expect(throws: MLSError.self) { try snapshot("creator", .text(x.hexString)) }
     #expect(throws: MLSError.self) { try snapshot("old_receive_ms", .uint(1)) }
 
@@ -425,6 +473,8 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
     let session = Data(repeating: 81, count: 32)
     private var devices = [String: TrustedDevice]()
     private var trusted = [Data: VerifiedFriend]()
+    var known = TrustBook()
+    var unverified = Set<Data>()
     private var streams = [String: (deliver: (CBOR) throws -> Void, end: AsyncStream<Void>.Continuation)]()
     private var waiting = Set<String>()
     private var selected: String?
@@ -450,6 +500,11 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
     private var active = "", candidate = ""
     private var hash = Data()
     private var offers = [String: CBOR](), consents = [String: Data](), ready = [String: Data]()
+    private var trustReady = [String: [CBOR]]()
+    private var trustReports = [String: [String: CBOR]]()
+    private var challenges = [String: CBOR]()
+    private var rotations = [String: [CBOR]]()
+    var firstGrant = true
     private var welcome: Data?
     private(set) var accepted = Set<String>()
     private var verifying: Bool { !hold && !candidate.isEmpty && ready.count == roster.count }
@@ -475,14 +530,16 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
         let own = try #require(devices[id]), core = try v6Core()
         let allowed = trusted.filter { !unavailable.contains($0.key) }.mapValues { ($0.peer.device, $0.bundle) }
         let status = AuthorizationRefresh(sid: core.sid, origin: core.origin, expires: UInt64.max, own: own, allowed: allowed)
-        let saved = trusted.values.filter { $0.peer.id != own.id && !missing.contains($0.peer.id) }.map(\.peer)
-        return RoomTrust(status, friends: FriendList(version: 0, devices: saved), expires: expires)
+        let saved = trusted.values.filter {
+            $0.peer.id != own.id && !missing.contains($0.peer.id) && !unverified.contains($0.peer.id)
+        }.map(\.peer)
+        return RoomTrust(status, friends: FriendList(version: 0, devices: saved), pins: known, expires: expires)
     }
 
     func join(call: CallController? = nil, waiting reserve: Bool = false, waitForPermit: Bool = true,
-              number: UInt8? = nil) async throws -> GroupSession {
+              number: UInt8? = nil, openMicrophone: Bool = false, identity: LocalDevice? = nil) async throws -> GroupSession {
         let entry = Data(repeating: number ?? UInt8(groups.count + 1), count: 32), id = entry.hexString
-        let core = try v6Core(), local = try v6Device(core)
+        let core = try v6Core(), local = try identity ?? v6Device(core)
         let device = try TrustedDevice(local.bundle, core.verify(local.bundle))
         devices[id] = device
         trusted[device.id] = (try device.named("Peer"), local.bundle)
@@ -543,8 +600,9 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
         }
         let group = try GroupSession(api: api, admission: RoomAdmission(roomID: "Fixture", entry: entry),
                                      local: local, trust: trust(id))
+        group.pinBuilt = { _, check in try check() }
         groups.append(group)
-        if let call { call.start(group) } else { group.start() }
+        if let call { call.start(group, openMicrophone: openMicrophone) } else { group.start() }
         try await wait { self.streams[id] != nil }
         if reserve {
             try broadcast()
@@ -605,6 +663,9 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
         offers.removeAll()
         consents.removeAll()
         ready.removeAll()
+        trustReady.removeAll()
+        rotations.removeAll()
+        challenges.removeAll()
         accepted.removeAll()
         welcome = nil
         try broadcast()
@@ -642,7 +703,7 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
                          "device": .bytes(d.id), "admitted": .bool(admitted.contains(id))])
         }
         var fields: [String: CBOR] = [
-            "voice_profile": .text("chirp-voice-tree-v1"), "session": .bytes(session), "roster_revision": .uint(revision),
+            "voice_profile": .text("chirp-voice-tree-v2"), "session": .bytes(session), "roster_revision": .uint(revision),
             "members": .array(admitted.isEmpty ? [] : members)
         ]
         if !active.isEmpty {
@@ -655,7 +716,12 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
             fields["target"] = .array(roster.map(CBOR.text))
             fields["creator"] = .text(roster[0])
             if !active.isEmpty { fields["base"] = .text(active) }
-            if verifying { fields["verify_ready"] = .bool(true) }
+            if verifying {
+                fields["verify_ready"] = .bool(true)
+                if kind == "rotate", challenges.count == roster.count {
+                    fields["rotate_challenges"] = .array(roster.compactMap { challenges[$0] })
+                }
+            }
         }
         for id in devices.keys.sorted() {
             var view = fields
@@ -672,20 +738,17 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
                 let pairs = peers.map { peer -> CBOR in
                     var pair: [String: CBOR] = ["peer": .text(peer)]
                     if applicant == selected {
-                        pair["member_result"] = .text("trusted")
-                        pair["waiting_result"] = .text("trusted")
+                        pair["member_result"] = .text("eligible")
+                        pair["waiting_result"] = .text("eligible")
                     } else if let answer = answers[peer] {
                         pair["member_result"] = .text(answer.member.rawValue)
                         pair["waiting_result"] = .text(answer.applicant.rawValue)
                     }
-                    if applicant != selected && missing.contains(peer) { pair["member_result"] = .text("missing") }
+                    if applicant != selected && missing.contains(peer) { pair["member_result"] = .text("unavailable") }
                     return .map(pair)
                 }
-                let manual = !missing.isDisjoint(with: admitted) || answers.contains {
-                    admitted.contains($0.key) && ($0.value.member == .missing || $0.value.applicant == .missing)
-                }
-                let complete = admitted.allSatisfy { answers[$0]?.member == .trusted && answers[$0]?.applicant == .trusted }
-                let status = applicant == selected ? "preparing" : manual ? "verification" : complete ? "queued" : "checking"
+                let complete = admitted.allSatisfy { answers[$0]?.member == .eligible && answers[$0]?.applicant == .eligible }
+                let status = applicant == selected ? "preparing" : complete && missing.isDisjoint(with: admitted) ? "queued" : "checking"
                 return .map(["entry_id": .text(applicant), "account": .text(device.account.hexString),
                              "device": .bytes(device.id), "admitted": .bool(false), "status": .text(status),
                              "pairs": .array(pairs), "expires_in_ms": .uint(expiresIn), "expiring": .bool(expiresIn < 1000)])
@@ -710,6 +773,12 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
                 tags.append(row.dropFirst(slot * 32).prefix(32))
             }
             return .bytes(tags)
+        }
+        func incoming(_ rows: [String: [CBOR]], for recipient: String) throws -> CBOR {
+            try .array(roster.filter { $0 != recipient }.map { sender in
+                let index = try #require(roster.filter { $0 != sender }.firstIndex(of: recipient))
+                return try #require(rows[sender]?[index])
+            })
         }
         switch op {
         case "state":
@@ -743,6 +812,9 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
             }
             try #require(fields["round"] == .text(active))
             let others = admitted.filter { $0 != id }.sorted()
+            let trust = try q.field("trust_boxes")
+            try #require(trust.validBoxes(count: others.count, size: 42))
+            trustReports[id] = try Dictionary(uniqueKeysWithValues: zip(others, trust.items))
             let boxes = try q.field("audio_boxes").items
             try #require(boxes.count == others.count)
             if !boxes.allSatisfy({ $0 == .null }) {
@@ -768,7 +840,8 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
                 rotation["accepted"] = .uint(UInt64(accepted.count))
             }
             return (200, .map(["session": .bytes(session), "entry_id": .text(id), "round": .text(active), "ttl_ms": .uint(ttl), "refresh_ms": .uint(1000),
-                               "rotation": .map(rotation), "audio_boxes": .array(incoming)]))
+                               "rotation": .map(rotation), "audio_boxes": .array(incoming),
+                               "trust_boxes": .array(others.map { trustReports[$0]?[id] ?? .null })]))
         case "offer":
             try #require(fields["round"] == .text(candidate))
             attempts[candidate, default: 0] += 1
@@ -794,15 +867,31 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
             return (200, .bytes(welcome))
         case "ready":
             if let readyFailure { throw readyFailure }
+            let boxes = try q.field("trust_boxes")
+            try #require(boxes.validBoxes(count: others.count, size: 26))
+            trustReady[id] = try boxes.items
             ready[id] = payload
             if ready.count == roster.count { try broadcast() }
-        case "readies": return try (200, inbox(ready))
+        case "readies":
+            if kind == "rotate" {
+                let challenge = try q.field("challenge")
+                try #require(challenge.blob.count == 32)
+                if let previous = challenges[id] { try #require(previous == challenge) }
+                challenges[id] = challenge
+                if challenges.count == roster.count { try broadcast() }
+            } else { try #require(fields["challenge"] == nil) }
+            return try (200, .map(["data": inbox(ready), "trust_boxes": incoming(trustReady, for: id)]))
         case "accept":
             if decisionPending { return conflict }
             try #require(verifying)
             let confirmation = try q.field("hash").blob
             if !accepted.isEmpty { try #require(pendingHash == confirmation) }
             pendingHash = confirmation
+            if kind == "rotate" {
+                let boxes = try q.field("rotate_boxes")
+                try #require(boxes.validBoxes(count: others.count, size: 35))
+                rotations[id] = try boxes.items
+            } else { try #require(fields["rotate_boxes"] == nil) }
             accepted.insert(id)
             if accepted.count == roster.count {
                 let kind = self.kind, joining = selected
@@ -816,6 +905,7 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
                 base = active
                 active = candidate
                 audio.removeAll()
+                trustReports.removeAll()
                 candidate = ""
                 var fields: [String: CBOR] = [
                     "kind": .text("switch"), "session": .bytes(session), "roster_revision": .uint(revision),
@@ -826,7 +916,21 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
                     fields["base"] = .text(base)
                     fields["old_receive_ms"] = .uint(1000)
                 }
-                decisions = Dictionary(uniqueKeysWithValues: roster.map { ($0, .map(fields)) })
+                decisions = [:]
+                for recipient in roster {
+                    if kind == "rotate" {
+                        let schedule: CBOR = .map([
+                            "number": .uint(2), "reason": .text("scheduled_rotation"), "members": .uint(UInt64(roster.count)),
+                            "established_at_ms": .uint(1), "switched_at_ms": .uint(60_001), "server_time_ms": .uint(60_001),
+                            "interval_ms": .uint(60_000), "next_in_ms": .uint(60_000)
+                        ])
+                        let grant: CBOR = firstGrant ? .map(["ttl_ms": .uint(ttl), "refresh_ms": .uint(1000),
+                                                               "rotation": schedule]) : .null
+                        fields["rotate_init"] = try .map(["entry_id": .text(recipient), "challenge": #require(challenges[recipient]),
+                                                           "rotate_boxes": incoming(rotations, for: recipient), "grant": grant])
+                    }
+                    decisions[recipient] = .map(fields)
+                }
                 if let joining {
                     fields["base"] = nil
                     fields["old_receive_ms"] = nil
@@ -840,7 +944,7 @@ private func buildPairRound(_ a: MLSClient, _ b: MLSClient, creator x: Data, id:
             }
         default: throw MLSError.invalid
         }
-        return (200, .null)
+        return (200, .map([:]))
     }
 }
 
@@ -868,6 +972,7 @@ private func sealSample(_ tx: NativeVoiceTrack, round: String?) throws -> Data {
 // sampled exactly once and travels with these samples, even if encoded later.
 private struct CapturedTone {
     let uptimeMS: UInt64
+    var timing: AudioCaptureTime { .init(historyMS: uptimeMS, sourceMS: uptimeMS) }
     let pcm: AVAudioPCMBuffer
 
     init(_ hz: Double, processor: CaptureAudioProcessor) throws {
@@ -895,13 +1000,19 @@ private struct CapturedTone {
     }
 }
 
+@MainActor @Test func microphoneKeepsItsPacketClockAndDisablesRedundantAudio() {
+    let options = LiveKitCallMedia.publishOptions
+    #expect(!options.dtx && !options.red)
+}
+
 @MainActor @Test func delayedMicrophoneCaptureAcrossAddition() async throws {
     let relay = RoomRelay(), firstPermit = ReplyGate(), gate = MediaContentGate()
     defer { firstPermit.release(); relay.close() }
     let a = try await relay.join(), b = try await relay.join(), _ = try await relay.join()
     let d = try await relay.join(waiting: true)
     let old = try #require(a.active)
-    let sender = VoiceAdapter(authorized: { gate.permitsReceiving() }, captureRound: { gate.captureRound(at: $0) })
+    let sender = VoiceAdapter(authorized: { gate.permitsReceiving() },
+                              captureRound: { gate.captureRound(at: $0.sourceMS, historyFrom: $0.historyMS) })
     let processor = CaptureAudioProcessor.configure(for: .appleOnly, voiceActivation: VoiceActivationControl(),
                                                    reusing: nil, authorization: gate) { Issue.record($0) }
     processor.audioProcessingInitialize(sampleRate: 48_000, channels: 1)
@@ -925,9 +1036,9 @@ private struct CapturedTone {
     let rx = try #require(b.media).bind(entry: a.admission.entry, transmit: false)
     try #require(b.media?.restrict(microphone: false, listening: true) == true)
     let oldOpus = try before.encode()
-    guard case let .audio(wire, sent) = send(oldOpus, before.uptimeMS), sent(),
+    guard case let .audio(wire, sent) = send(oldOpus, before.timing), sent(),
           case let .frame(original, played) = rx.process(wire), original == oldOpus, played(),
-          case let .audio(late, _) = send(oldOpus, before.uptimeMS) else { throw MLSError.rejected }
+          case let .audio(late, _) = send(oldOpus, before.timing) else { throw MLSError.rejected }
     relay.intercept = { op, body, _ in
         if op == "permit", try body.field("round").string != old { await firstPermit.wait() }
         return nil
@@ -948,22 +1059,30 @@ private struct CapturedTone {
     if case .frame = visitorRx.process(late) { Issue.record("D opened an old packet") }
     // The old and unlicensed PCM blocks enter the encoder for the first time here.
     for queued in [heldPCM, gap] {
-        if case .audio = send(try queued.encode(), queued.uptimeMS) { Issue.record("A queued capture crossed the switch") }
+        if case .audio = send(try queued.encode(), queued.timing) { Issue.record("A queued capture crossed the switch") }
     }
     try await nextCaptureTick()
     let after = try CapturedTone(880, processor: processor), fresh = try after.encode()
     try #require(fresh != oldOpus)
-    guard case let .audio(newWire, validSend) = send(fresh, after.uptimeMS), validSend(),
+    for history in [heldPCM, gap] {
+        if case .audio = send(fresh, .init(historyMS: history.uptimeMS, sourceMS: after.uptimeMS)) {
+            Issue.record("Encoder history crossed an audience change or missing grant")
+        }
+    }
+    guard case let .audio(newWire, validSend) = send(fresh, after.timing), validSend(),
           case let .frame(opened, validPlay) = visitorRx.process(newWire), opened == fresh, validPlay()
     else { throw MLSError.rejected }
     let replacement = try #require(sender.attachSender("A"))
     #expect(!validSend())
-    if case .audio = replacement(fresh, after.uptimeMS) { Issue.record("Rebound sender claimed older capture") }
+    if case .audio = replacement(fresh, after.timing) { Issue.record("Rebound sender claimed older capture") }
     visitor.revoke()
     #expect(!validPlay())
     try await nextCaptureTick()
     let current = try CapturedTone(880, processor: processor)
-    guard case let .audio(_, deliver) = replacement(try current.encode(), current.uptimeMS), deliver() else { throw MLSError.rejected }
+    if case .audio = replacement(fresh, .init(historyMS: after.uptimeMS, sourceMS: current.uptimeMS)) {
+        Issue.record("Rebound sender claimed older encoder history")
+    }
+    guard case let .audio(_, deliver) = replacement(try current.encode(), current.timing), deliver() else { throw MLSError.rejected }
     gate.revoke()
     #expect(!deliver())
 }
@@ -1001,6 +1120,7 @@ private func decisionSample(_ name: String, live: CBOR) throws -> CBOR {
         let sampleCount = try boxes.items.count
         try #require(local.items.count == sampleCount)
         sample["audio_boxes"] = local
+        sample["trust_boxes"] = try live.field("trust_boxes")
     }
     for key in ["entry_id", "target", "candidate_kind"] { try #require(sample[key] == fresh[key]) }
     return .map(sample)
@@ -1231,6 +1351,34 @@ func latePermitReplyCannotChangeTheNewRound(status: Int?, afterGrant: Bool) asyn
     #expect(info.members == 2)
 }
 
+@MainActor @Test func admissionTrustRowsDoNotSubstituteForTheLocalPermit() async throws {
+    let relay = RoomRelay(), first = ReplyGate()
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let call = chatCall(dir)
+    defer { first.release(); call.leave(); relay.close(); try? FileManager.default.removeItem(at: dir) }
+    let a = try await relay.join(call: call), old = try #require(a.active), tx = try transmitter(a)
+    try await wait { call.isConnected && call.entry.screen == .call }
+    let core = try v6Core(), visitor = try v6Device(core)
+    let peer = try TrustedDevice(visitor.bundle, core.verify(visitor.bundle))
+    relay.unverified.insert(peer.id)
+    relay.intercept = { op, q, id in
+        if op == "permit", id == a.admission.entryID, try q.field("round").string != old {
+            await first.wait()
+        }
+        return nil
+    }
+    let b = try await relay.join(waitForPermit: false, identity: visitor)
+    try await wait { first.count == 1 && b.permitted && call.security.level == .limited }
+    #expect(a.active == b.active && a.lease == nil && !tx.permitted)
+    #expect(!call.isConnected && !call.canVerify && !call.chat.isReady && !call.canSendAttachment)
+    call.setChatDraft("keep me", entryID: a.admission.entryID)
+    #expect(!call.sendChat(to: call.chatAudience) && call.chat.draft == "keep me")
+    first.release()
+    try await wait { call.isConnected && call.chat.isReady && call.canVerify }
+    #expect(tx.permitted && call.canSendAttachment && call.security.level == .limited)
+    #expect(call.chat.draft == "keep me" && call.chat.messages.isEmpty)
+}
+
 @MainActor @Test func delayedFirstPermitShowsRecoveryAndOnlyNewAudioReports() async throws {
     let relay = RoomRelay(), delayed = ReplyGate(), retry = ReplyGate()
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1304,7 +1452,7 @@ func latePermitReplyCannotChangeTheNewRound(status: Int?, afterGrant: Bool) asyn
         case "revoked": a.api.onMemberRemoval? { $0.entry == a.admission.entry }
         case "untrusted":
             let device = try #require(a.requests.first?.applicant.device)
-            a.updateTrust(try relay.trust(id, missing: [device]))
+            a.updateTrust(try relay.trust(id, unavailable: [device]))
         default: a.updateTrust(try relay.trust(id, expires: .now))
         }
         if !["snapshot", "lost", "revoked", "untrusted", "expired"].contains(fault) {
@@ -1428,13 +1576,12 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
     #expect(a.active == nil && a.lease == nil && !tx.permitted && !valid() && !call.hasSession)
 }
 
-@MainActor @Test func additionAfterRejectedChatPreservesOtherReminderAndIgnoresLateDuplicate() async throws {
-    let relay = RoomRelay(), output = ReminderOutput(), call = output.call()
+@MainActor @Test func additionAfterRejectedChatPreservesOtherWaitingEntryAndIgnoresLateDuplicate() async throws {
+    let relay = RoomRelay(), output = TestCueOutput(), call = output.call()
     defer { call.leave(); relay.close() }
     let a = try await relay.join(call: call), old = try #require(a.active)
     relay.missing = [a.admission.entryID]
     let d = try await relay.join(waiting: true), e = try await relay.join(waiting: true)
-    call.muteReminder(e.admission.entry)
     relay.delayDecision = true
     let next = try relay.select(d)
     try await wait { relay.decisionPending }
@@ -1444,7 +1591,7 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
     relay.delayDecision = false
     try relay.deliverDecision()
     try await wait { a.active == next && a.permitted && d.permitted }
-    #expect(call.requests.map(\.id) == [e.admission.entry] && call.mutedReminders == [e.admission.entry])
+    #expect(call.requests.map(\.id) == [e.admission.entry])
     #expect(!output.playing && !e.permitted)
     let rotated = try relay.start()
     try await wait { a.active == rotated && a.permitted }
@@ -1506,10 +1653,10 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
 }
 
 @MainActor @Test func additionRetriesTemporaryFailureWithTheSameReservation() async throws {
-    let relay = RoomRelay(), output = ReminderOutput(), call = output.call()
+    let relay = RoomRelay(), output = TestCueOutput(), call = output.call()
     defer { call.leave(); relay.close() }
     let a = try await relay.join(), old = a.active, tx = try transmitter(a)
-    relay.answers[a.admission.entryID] = (.trusted, .trusted)
+    relay.answers[a.admission.entryID] = (.eligible, .eligible)
     let d = try await relay.join(call: call, waiting: true)
     var offers = 0, aborts = 0
     relay.intercept = { op, _, id in
@@ -1554,7 +1701,7 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
     let second = try relay.select(d)
     try await wait { [a,b,d].allSatisfy { $0.stagedRound == second } }
     let device = try #require(a.requests.first?.applicant.device)
-    a.updateTrust(try relay.trust(a.admission.entryID, missing: [device]))
+    a.updateTrust(try relay.trust(a.admission.entryID, unavailable: [device]))
     try await wait { relay.aborted == [bad, second] }
     #expect(a.permitted && b.permitted && tx.permitted && !d.permitted)
     a.updateTrust(try relay.trust(a.admission.entryID))
@@ -1589,6 +1736,10 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
         let receipt = try await d.withdraw().value
         #expect(receipt == (committed ? .admission : .reservation))
         relay.delayDecision = false
+        if committed {
+            // Removal follows the committed addition on the ordered stream.
+            try relay.deliver(try #require(relay.decisions[a.admission.entryID]), to: a.admission.entryID)
+        }
         try relay.remove(d)
         last.release()
         #expect(d.stopped && !d.permitted && d.active == nil)
@@ -1712,7 +1863,7 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
     try await wait { a.permitted && a.entries.count == 2 }
     #expect(relay.pairs == count)
     #expect(throws: MLSError.self) { try a.media?.bind(entry: third.admission.entry, transmit: false) }
-    a.updateTrust(try relay.trust(a.admission.entryID, missing: Set(a.members.map(\.device))))
+    a.updateTrust(try relay.trust(a.admission.entryID, unavailable: Set(a.members.filter { $0.entry != a.admission.entry }.map(\.device))))
     #expect(a.stopped && !a.permitted)
 }
 
@@ -1787,6 +1938,8 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
         suspended = false
         native?.restrict(microphone: false, listening: true)
     }
+    private(set) var fences = [ContinuousClock.Instant?]()
+    func suppressMicrophone(until deadline: ContinuousClock.Instant?) { fences.append(deadline) }
     func revokeMicrophone() {}
     func setMicrophone(enabled: Bool, authorized: @escaping @MainActor () -> Bool) async throws {
         microphoneCalls.append(enabled)
@@ -1807,11 +1960,35 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
     func setVoiceActivation(_ control: VoiceActivationControl) {}
     private(set) var audioRetries = [Set<String>]()
     func retryAudio(for entries: Set<String>) { audioRetries.append(entries) }
-    func setPlayback(_ playback: CallPlayback) {}
+    private(set) var mix = CallPlayback()
+    func setPlayback(_ playback: CallPlayback) { mix = playback }
     #if os(macOS)
     func setOutputDeviceID(_ id: String?) throws {}
     #endif
 }
+
+#if os(macOS)
+@MainActor @Test func desktopCallUsesSavedVolumeWithoutChangingEitherSwitch() throws {
+    let domain = "call-volume-" + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: domain))
+    defer { defaults.removePersistentDomain(forName: domain) }
+    let settings = CallAudioController(hardware: nil, defaults: defaults)
+    settings.setPlaybackVolume(50)
+    let audio = CallAudioController(hardware: nil, defaults: defaults)
+    let media = InterruptionMedia()
+    let call = CallController(media: media, audio: audio)
+    let initial = call.isMuted
+    #expect(media.mix.gain(for: "remote") == 0.5 && audio.volumeNotice == nil)
+    audio.setInputVolume(0)
+    audio.setPlaybackVolume(0)
+    #expect(media.mix.gain(for: "remote") == 0 && audio.volumeNotice != nil)
+    #expect(call.listening && call.isMuted == initial && media.microphoneCalls.isEmpty)
+    audio.setInputVolume(100)
+    audio.setPlaybackVolume(100)
+    #expect(media.mix.gain(for: "remote") == 1 && audio.volumeNotice == nil)
+    #expect(call.listening && call.isMuted == initial && media.microphoneCalls.isEmpty)
+}
+#endif
 
 @MainActor @Test func switchAndPermitsMatchGoBytes() async throws {
     let samples = try roomSamples("switch")
@@ -1839,7 +2016,9 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
         }
         defer { api.close() }
         return try await api.permit(RoomAdmission(roomID: "friends", entry: entry), session: member.session,
-                                    round: round, boxes: .array(Array(repeating: .null, count: count)))
+                                    round: round, boxes: .array(Array(repeating: .null, count: count)),
+                                    trustBoxes: round == member.active ? sample("permit_request").field("trust_boxes") :
+                                      .array(Array(repeating: .bytes(Data(repeating: 1, count: 42)), count: count)))
     }
     let old = try await permit(a, member.active, 2, 200, sample("permit_before"))
     #expect(old.rotation.members == 3 && old.rotation.targetCount == 4)
@@ -1933,9 +2112,9 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
     #expect(a.requests == d.requests && request.applicant == applicant)
     #expect(a.revision == 2 && a.session == d.session && a.members == d.members)
     #expect(!a.active.isEmpty && a.hash?.count == 48 && d.active.isEmpty && d.hash == nil && d.target.isEmpty)
-    #expect(request.status == .verification && request.expires == now + .seconds(300) && !request.expiring)
+    #expect(request.status == .checking && request.expires == now + .seconds(300) && !request.expiring)
     let pair = try #require(request.pairs.first)
-    #expect(pair.member == member && pair.memberResult == .missing && pair.waitingResult == nil && !pair.complete)
+    #expect(pair.member == member && pair.memberResult == .unavailable && pair.waitingResult == nil && !pair.complete)
     #expect(throws: MLSError.self) { try a.recipient(applicant.entry) }
 
     // Supply the synthetic device identity from Go to the report encoder.
@@ -1947,11 +2126,10 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
     }
     defer { api.close() }
     let bundle = try v6Device(api.native).bundle
-    let device = TrustedDevice(account: applicant.account, root: bundle.root, id: applicant.device, fingerprint: Data(count: 48))
     let own = try TrustedDevice(bundle, api.native.verify(bundle))
     let directory = AuthorizationRefresh(sid: api.site.sid, origin: api.site.origin, expires: UInt64.max,
-                                         own: own, allowed: [device.id: (device, bundle)])
-    let trust = RoomTrust(directory, friends: FriendList(version: 0, devices: []), expires: now + .seconds(60))
+                                         own: own, allowed: [own.id: (own, bundle)])
+    let trust = RoomTrust(directory, friends: FriendList(version: 0, devices: []), pins: .init(), expires: now + .seconds(60))
     let sender = WaitingReports(a)
     defer { sender.cancel() }
     try sender.update(request, api: api, admission: RoomAdmission(roomID: "friends", entry: member.entry),
@@ -1971,14 +2149,14 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
     for key in ["status", "pairs", "expiring", "expires_in_ms"] {
         #expect(throws: MLSError.self) { try altered(key, nil) }
     }
-    for status in ["unknown", "checking", "queued", "preparing"] {
+    for status in ["unknown", "verification", "queued", "preparing"] {
         #expect(throws: MLSError.self) { try altered("status", .text(status)) }
     }
     #expect(throws: MLSError.self) { try altered("expires_in_ms", .uint(.max)) }
     #expect(throws: MLSError.self) { try altered("expiring", .uint(1)) }
     #expect(throws: MLSError.self) { try altered("alias", .text(member.entry.hexString)) }
     for result in [CBOR.null, .text("unknown"), .bool(true)] {
-        let malformed = CBOR.map(["peer": .text(member.entry.hexString), "member_result": .text("missing"), "waiting_result": result])
+        let malformed = CBOR.map(["peer": .text(member.entry.hexString), "member_result": .text("unavailable"), "waiting_result": result])
         #expect(throws: MLSError.self) { try altered("pairs", .array([malformed])) }
     }
 }
@@ -1996,21 +2174,21 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
                              "account": .text((account ?? device.account).hexString), "admitted": .bool(false)]))
     }
     func trust(_ saved: TrustedDevice, expires: ContinuousClock.Instant = .now + .seconds(60)) throws -> RoomTrust {
-        try RoomTrust(status, friends: FriendList(version: 1, devices: [saved.named("Private")]), expires: expires)
+        try RoomTrust(status, friends: FriendList(version: 1, devices: [saved.named("Private")]), pins: .init(), expires: expires)
     }
     let current = try trust(peer), member = try row(peer)
     try current.validate(site: site, own: own)
-    #expect(current.result(for: member) == .trusted)
-    #expect(try current.result(for: row(replacement)) == .missing)
-    #expect(try current.result(for: row(peer, account: own.account)) == .unavailable)
+    #expect(current.result(for: member) == .eligible)
+    #expect(try current.result(for: row(replacement)) == .eligible)
+    #expect(try current.result(for: row(peer, account: own.account)) == .blocked)
     #expect(try trust(peer, expires: .now).result(for: member) == .unavailable)
     var fingerprint = peer.fingerprint
     fingerprint[fingerprint.index(before: fingerprint.endIndex)] ^= 1
     let changed = TrustedDevice(account: peer.account, root: peer.root, id: peer.id, fingerprint: fingerprint)
     #expect(changed.shortFingerprint == peer.shortFingerprint)
-    #expect(try trust(changed).result(for: member) == .missing)
+    #expect(try trust(changed).result(for: member) == .eligible)
     let root = TrustedDevice(account: peer.account, root: own.root, id: peer.id, fingerprint: peer.fingerprint)
-    #expect(try trust(root).result(for: member) == .missing)
+    #expect(try trust(root).result(for: member) == .eligible)
     #expect(throws: ClientFailure.self) { try current.validate(site: site, own: peer) }
     let otherSite = try ServerConnection(invite: v6Invite().replacingOccurrences(of: "fixture.test", with: "other.test"))
     #expect(throws: ClientFailure.self) { try current.validate(site: otherSite, own: own) }
@@ -2024,16 +2202,18 @@ func outstandingPermitCannotReopenAfterExpiryOrSleep(limit: String) async throws
 
 // Hold the first permit of the new round so the editor can receive input
 // between the ordered switch and the point where sending is allowed again.
-typealias RotateChatKeys = @MainActor (_ whilePaused: @MainActor () async throws -> Void) async throws -> Void
+typealias RotateChatKeys = @MainActor (_ beforeRenewal: @MainActor () async throws -> Void) async throws -> Void
 
-@MainActor func withRotatingChatRoom(_ check: @MainActor (CallController, RotateChatKeys) async throws -> Void) async throws {
+@MainActor func withRotatingChatRoom(continuous: Bool = false,
+                                     _ check: @MainActor (CallController, RotateChatKeys) async throws -> Void) async throws {
     let relay = RoomRelay(), directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
     let call = chatCall(directory)
     defer { call.leave(); relay.close(); try? FileManager.default.removeItem(at: directory) }
     let local = try await relay.join(call: call)
     _ = try await relay.join()
     try await wait { call.isConnected }
-    try await check(call) { whilePaused in
+    relay.firstGrant = continuous
+    try await check(call) { beforeRenewal in
         let old = try #require(local.active), grant = ReplyGate()
         defer { grant.release(); relay.intercept = nil }
         relay.intercept = { op, body, id in
@@ -2044,8 +2224,8 @@ typealias RotateChatKeys = @MainActor (_ whilePaused: @MainActor () async throws
         }
         let next = try relay.start()
         try await wait { local.active == next && grant.count == 1 }
-        try #require(call.entry.screen == .call && !call.chat.isReady && !call.isConnected)
-        try await whilePaused()
+        try #require(call.entry.screen == .call && call.chat.isReady == continuous && call.isConnected == continuous)
+        try await beforeRenewal()
         grant.release()
         try await wait { call.isConnected && call.chat.isReady }
     }
@@ -2138,6 +2318,19 @@ typealias RotateChatKeys = @MainActor (_ whilePaused: @MainActor () async throws
     #expect(!selection.isCurrent(revision: call.attachments.selectionRevision, audience: call.chatAudience))
     #expect(!call.sendChat(to: abc) && call.chat.draft == "next edit")
     #expect(call.recipients.map(\.id) == [b.admission.entryID] && relay.chatRounds == [old])
+    let scope = try #require(call.chat.messages.first?.scope)
+    #expect(scope.author.entry == a.admission.entry && scope.author.identity == .own)
+    #expect(scope.audience == abc && scope.recipients.map(\.entry) == [b.admission.entry, c.admission.entry])
+    let current = try #require(call.chatAudience)
+    #expect(!call.sendChat(to: current) && call.chat.draftAudience == abc)
+    let stale = DraftReview(text: call.chat.draft, audience: current)
+    call.setChatDraft("edited", entryID: a.admission.entryID)
+    #expect(!call.sendChat(to: current, review: stale) && call.chat.draftAudience == abc)
+    b.received = { _, _, data in try #require(data == Data("edited".utf8)) }
+    let confirmed = DraftReview(text: "edited", audience: current)
+    try #require(call.sendChat(to: current, review: confirmed))
+    try await wait { call.chat.messages.last?.delivery == .sent }
+    #expect(call.chat.draftAudience == nil && call.chat.messages.last?.scope?.recipients.count == 1)
 }
 
 // Use the real reserve/catalog/state parsers and stop before external chunk I/O.
@@ -2374,6 +2567,10 @@ func cancellingAnAttachmentPreservesTheChatChain(_ action: String) async throws 
                           packet: b.core.sealText("new chain"))
     try await wait { a.permitted && a.active == next }
     #expect(call.chat.messages.map(\.text) == ["manual", "accepted before switch", "new chain"])
+    let firstPeer = try #require(call.chat.messages[1].scope?.author)
+    #expect(firstPeer.entry == b.admission.entry && firstPeer.fingerprint == call.chat.messages[1].identity.fingerprint)
+    #expect(call.currentAuthor(of: call.chat.messages[1])?.id == b.admission.entryID)
+    #expect(call.chat.draftAudience == displayed && call.chatAudience == displayed)
     #expect(call.chat.draft == "manual" && delivered == 0 && relay.chatRounds == [old])
     try #require(call.sendChat(to: call.chatAudience))
     try await wait { call.chat.messages.last?.delivery == .sent }
@@ -2442,7 +2639,7 @@ func failedChatWithoutVerifiedReplacementEndsTheSpentChain(wrongHash: Bool) asyn
 }
 
 @MainActor @Test func receptionDiagnosticsFollowThePermittedMemberAndRound() async throws {
-    let relay = RoomRelay(), call = ReminderOutput().call(InterruptionMedia())
+    let relay = RoomRelay(), call = TestCueOutput().call(InterruptionMedia())
     defer { call.leave(); relay.close() }
     let own = try await relay.join(call: call), peer = try await relay.join()
     let id = peer.admission.entryID
@@ -2479,7 +2676,7 @@ func failedChatWithoutVerifiedReplacementEndsTheSpentChain(wrongHash: Bool) asyn
 }
 
 @MainActor @Test func quietFiveMemberDiagnosticsOnlyRefreshDetails() async throws {
-    let relay = RoomRelay(), call = ReminderOutput().call()
+    let relay = RoomRelay(), call = TestCueOutput().call()
     defer { call.leave(); relay.close() }
     let own = try await relay.join(call: call)
     for _ in 0..<4 { _ = try await relay.join() }
@@ -2628,16 +2825,16 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
     try await wait { a.stagedRound == rotation && b.stagedRound == rotation && c.stagedRound == rotation }
     relay.missing = [a.admission.entryID, b.admission.entryID]
     let d = try await relay.join(call: visitor, waiting: true)
-    try #require(visitor.phase == .verifying && visitor.needsVerification && visitor.requests.count == 1)
-    #expect(d.verificationPeers.map(\.entry) == [a.admission.entry, b.admission.entry])
+    try #require(visitor.phase == .securing && visitor.verificationTargets.isEmpty && visitor.requests.count == 1)
+    #expect(d.verificationTargets.isEmpty)
     #expect(!d.permitted && d.active == nil && d.media == nil && d.stagedRound == nil && d.audience == nil)
     #expect(visitorMedia.connections == 0 && !visitor.canToggleMicrophone && !visitor.canSendAttachment && !visitor.sendChat(to: visitor.chatAudience))
     #expect(throws: MLSError.self) { try d.core.sealText("waiting") }
     #expect(throws: MLSError.self) { try d.core.beginPermit(round: Data(hex: #require(original), count: 32), state: 0) }
-    #expect(c.requests.first?.status == .verification && c.verificationPeers.isEmpty)
+    #expect(c.requests.first?.status == .checking && c.verificationTargets.count == 2)
     let e = try await relay.join(waiting: true)
     #expect(d.requests.map(\.id) == [d.admission.entry] && e.requests.map(\.id) == [e.admission.entry])
-    #expect(call.requests.map(\.id) == [d.admission.entry, e.admission.entry] && call.needsVerification)
+    #expect(call.requests.map(\.id) == [d.admission.entry, e.admission.entry] && call.verificationTargets.count == 2)
     #expect(call.members.count == 3 && call.phase == .active && call.canToggleMicrophone && call.canSendChat && call.canSendAttachment)
     let applicant = try #require(a.requests.first?.applicant)
     a.updateTrust(try relay.trust(a.admission.entryID, missing: [applicant.device]))
@@ -2658,7 +2855,8 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
     #expect(!tx.permitted && a.active == nil && a.lease == nil && a.graceUntil <= .now && a.requests.isEmpty)
     try relay.remove(c)
     await #expect(throws: ClientFailure(.denied, httpStatus: 403)) {
-        try await c.api.permit(c.admission, session: relay.session, round: rotation, boxes: .array([.null, .null]))
+        try await c.api.permit(c.admission, session: relay.session, round: rotation, boxes: .array([.null, .null]),
+                               trustBoxes: .array(Array(repeating: .bytes(Data(repeating: 1, count: 42)), count: 2)))
     }
     try await wait { c.stopped && a.permitted && b.permitted && a.entries.count == 2 && e.requests.first?.pairs.count == 2 }
     #expect(a.requests.map(\.id) == [e.admission.entry] && !e.permitted)
@@ -2670,7 +2868,7 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
 }
 
 @MainActor @Test func waitingPreservesBindingsAndControlsUntilFormalTrustIsLost() async throws {
-    let relay = RoomRelay(), output = ReminderOutput(), media = InterruptionMedia()
+    let relay = RoomRelay(), output = TestCueOutput(), media = InterruptionMedia()
     let call = output.call(media)
     defer { call.leave(); relay.close() }
     let a = try await relay.join(), b = try await relay.join(call: call), c = try await relay.join()
@@ -2693,7 +2891,7 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
     try exchange()
     relay.missing = [b.admission.entryID]
     let d = try await relay.join(waiting: true)
-    try await wait { output.playing }
+    #expect(!output.playing)
     for turn in 0..<2 {
         relay.hold = true
         let next = try relay.start()
@@ -2704,13 +2902,13 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
             call.toggleListening()
             #expect(!output.playing)
             call.toggleListening()
-            try await wait { output.playing }
+            #expect(!output.playing)
         }
         relay.hold = false
         try relay.broadcast()
         try await wait { [a, b, c].allSatisfy { $0.active == next && $0.permitted } }
         try exchange()
-        #expect(call.requests.map(\.id) == [d.admission.entry] && output.playing)
+        #expect(call.requests.map(\.id) == [d.admission.entry] && !output.playing)
         #expect(d.media == nil && d.audience == nil && !d.permitted)
     }
     #expect(switches == [true] && gains == [1.55, 0, 1.55])
@@ -2718,7 +2916,7 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
 
     let late = try sealSample(tx, round: a.active)
     let formal = try #require(b.members.first { $0.entry == c.admission.entry })
-    b.updateTrust(try relay.trust(b.admission.entryID, missing: [formal.device]))
+    b.updateTrust(try relay.trust(b.admission.entryID, unavailable: [formal.device]))
     #expect(b.stopped && !b.permitted && !rx.permitted && !output.playing && media.invalidated)
     if case .frame = rx.process(late) { Issue.record("Lost formal trust still allowed delivery") }
     try relay.remove(b)
@@ -2727,52 +2925,93 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
     await call.cleanup?.value
 }
 
-@MainActor @Test func verificationRequiresAcknowledgedWithdrawalAndTheCurrentSave() async throws {
+@MainActor @Test func verificationStaysWithBothEntriesWhileOthersComeAndGo() async throws {
     let relay = RoomRelay()
-    var pending: CheckedContinuation<(Int, CBOR), Never>?
-    defer { pending?.resume(returning: (403, .text("DENIED"))); relay.close() }
-    let b = try await relay.join(), round = b.active
-    relay.missing = [b.admission.entryID]
-    let d = try await relay.join(waiting: true), e = try await relay.join(waiting: true)
-    let target = try #require(b.verificationTargets.first { $0.peerEntry == d.admission.entry })
-    let reverse = try #require(d.verificationTargets.first)
-    #expect(reverse.peerEntry == b.admission.entry && reverse.localEntry == target.peerEntry)
-    func reports(_ peer: GroupSession) -> [CBOR] {
-        relay.reports.filter {
-            (try? $0.field("entry_id").string) == b.admission.entryID &&
-                (try? $0.field("request_id").string) == peer.admission.entryID
-        }
-    }
-    try await wait { reports(d).count == 1 && reports(e).count == 1 }
-    let first = try MLSClient.randomID(), retry = try MLSClient.randomID()
-    relay.report = { _ in await withCheckedContinuation { pending = $0 } }
-    var released = false
-    let confirming = Task {
-        try await b.requireSave(target, exchange: first)
-        released = true
-    }
-    try await wait { pending != nil }
-    #expect(!released && b.permitted && b.active == round)
-    relay.report = nil
-    pending?.resume(returning: (429, .text("BUSY")))
-    pending = nil
-    await #expect(throws: ClientFailure(.groupStateChanged)) { try await confirming.value }
-    #expect(!released)
-    try await b.requireSave(target, exchange: retry)
-    b.updateTrust(try relay.trust(b.admission.entryID)) // ordinary sync of an already saved friend
-    #expect(throws: ClientFailure(.groupStateChanged)) { try b.saved(target, exchange: first) }
-    b.updateTrust(try relay.trust(b.admission.entryID, missing: [target.peer.id]))
-    #expect(throws: ClientFailure(.groupStateChanged)) { try b.saved(target, exchange: retry) }
-    b.updateTrust(try relay.trust(b.admission.entryID))
-    try b.saved(target, exchange: retry)
-    try await wait { reports(d).count == 4 }
-    let rows = try reports(d).map { try $0.field("results").items[0] }
-    #expect(try rows.map { try $0.field("result").string } == ["trusted", "missing", "missing", "trusted"])
-    #expect(try rows.map { try $0.field("seq").number } == [1, 2, 2, 3])
-    #expect(reports(e).count == 1 && b.permitted && b.active == round)
+    defer { relay.close() }
+    let a = try await relay.join(), b = try await relay.join()
+    let target = try #require(a.verificationTargets.first)
+    let reverse = try #require(b.verificationTargets.first)
+    #expect(target.outgoing == reverse.incoming)
+    let d = try await relay.join(waiting: true)
+    #expect(a.verificationTargets == [target] && d.verificationTargets.isEmpty)
+    try relay.select(d)
+    try await wait { a.permitted && a.entries.count == 3 && b.permitted && d.permitted }
+    #expect(a.verificationTargets.contains(target) && b.verificationTargets.contains(reverse))
+    let round = try relay.start()
+    try await wait { a.active == round && a.permitted && b.permitted }
+    #expect(a.verificationTargets.contains(target))
     try relay.remove(d)
-    await #expect(throws: ClientFailure(.groupStateChanged)) { try await b.requireSave(target, exchange: first) }
-    #expect(!b.verificationTargets.contains(target) && b.permitted)
+    try await wait { a.entries.count == 2 && a.permitted && b.permitted }
+    #expect(a.verificationTargets == [target] && b.verificationTargets == [reverse])
+    try relay.remove(b)
+    try await wait { a.entries.count == 1 && a.permitted }
+    #expect(a.verificationTargets.isEmpty)
+}
+
+@MainActor @Test func additionalDeviceNeverInheritsThePreviousDevicesLabelOrRewritesChat() async throws {
+    let relay = RoomRelay(), call = TestCueOutput().call(InterruptionMedia())
+    defer { call.leave(); relay.close() }
+    let core = try v6Core(), account = try core.newAccount()
+    func issued() throws -> LocalDevice {
+        let d = try account.issueDevice()
+        return try LocalDevice(bundle: d.bundle, keys: d.keys, syncKey: account.syncKey)
+    }
+    let phone = try issued(), desktop = try issued()
+    let old = try TrustedDevice(phone.bundle, core.verify(phone.bundle))
+    let next = try TrustedDevice(desktop.bundle, core.verify(desktop.bundle))
+    let a = try await relay.join(call: call)
+    a.memberName = { _ in "Public" }
+    try relay.known.pin([old])
+    try relay.known.verify(old.named("Peer"), previousLabel: nil)
+    let b = try await relay.join(identity: phone)
+    func author(_ group: GroupSession) -> RoomIdentity? {
+        call.members.first { $0.id == group.admission.entryID }?.identity
+    }
+    try await wait { call.security.level == .verified && author(b)?.label == "Peer" }
+    try relay.deliverChat(from: b.admission.entryID, to: a.admission.entryID,
+                          round: #require(b.active), packet: b.core.sealText("first"))
+    let previous = try #require(author(b))
+    try relay.remove(b)
+    try await wait { a.entries.count == 1 && a.permitted }
+    try relay.known.pin([next])
+    relay.unverified.insert(next.id)
+    let c = try await relay.join(identity: desktop)
+    let expected = RoomIdentity.guest(name: "Public", fingerprint: next.fingerprint, account: next.account, newDevice: true)
+    try await wait { call.security.level == .limited && author(c) == expected }
+    try relay.deliverChat(from: c.admission.entryID, to: a.admission.entryID,
+                          round: #require(c.active), packet: c.core.sealText("second"))
+    let round = try relay.start()
+    try await wait { a.active == round && c.active == round && a.permitted && c.permitted }
+    #expect(author(c) == expected && call.security.level == .limited)
+    try relay.known.verify(next.named("Peer"), previousLabel: "Peer")
+    relay.unverified.remove(next.id)
+    a.updateTrust(try relay.trust(a.admission.entryID))
+    try await wait { call.security.level == .verified && author(c)?.label == "Peer" }
+    #expect(author(c)?.isNewDevice == false && author(c)?.fingerprint == next.fingerprint)
+    #expect(call.chat.messages.map(\.identity) == [previous, expected])
+}
+
+@MainActor @Test func localRemovalChangesTrustReportsWithoutChangingVoiceOrChat() async throws {
+    let relay = RoomRelay()
+    defer { relay.close() }
+    let a = try await relay.join(), b = try await relay.join()
+    let base = try #require(a.active), target = try #require(a.verificationTargets.first)
+    let tx = try transmitter(a)
+    try await wait { a.security.level == .verified && b.security.level == .verified }
+    var changes = [RoomSecurity.Level]()
+    a.securityChanged = { changes.append($0) }
+    a.updateTrust(try relay.trust(a.admission.entryID, missing: [target.peer.id]))
+    #expect(a.permitted && a.active == base && a.security.level == .limited && tx.permitted)
+    #expect(a.security.mine.first?.status == .checkDevice)
+    try await wait { b.security.level == .limited }
+    #expect(b.security.mine.first?.status == .waiting)
+    let msg = try a.core.sealText("still here")
+    #expect(try b.core.openChat(msg, from: a.admission.entry).body == Data("still here".utf8))
+    a.updateTrust(try relay.trust(a.admission.entryID))
+    try await wait { a.security.level == .verified && b.security.level == .verified }
+    #expect(changes == [.limited, .verified] && a.permitted && b.permitted)
+    a.updateTrust(try relay.trust(a.admission.entryID, unavailable: [target.peer.id]))
+    #expect(a.stopped && !tx.permitted)
 }
 
 @MainActor @Test func waitingBatchesOnlyChangedDirectionsAndIgnoresLateReplies() async throws {
@@ -2798,14 +3037,14 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
     #expect(try initial.map { try $0.field("device").blob } == a.members.map(\.device))
     for row in initial {
         #expect(try row.field("seq").number == 1)
-        #expect(try row.field("result").string == "trusted")
+        #expect(try row.field("result").string == "eligible")
     }
     let peers = d.members
-    d.updateTrust(try relay.trust(id, missing: [peers[0].device], unavailable: [peers[1].device]))
+    d.updateTrust(try relay.trust(id, unavailable: [peers[0].device, peers[1].device]))
     try await wait { fromD().count == 2 }
     let changed = try fromD()[1].field("results").items
     #expect(try changed.map { try $0.field("seq").number } == [2, 2, 1])
-    #expect(try changed.map { try $0.field("result").string } == ["missing", "unavailable", "trusted"])
+    #expect(try changed.map { try $0.field("result").string } == ["unavailable", "unavailable", "eligible"])
     delayed?.resume(returning: (401, .text("LOGIN_EXPIRED")))
     delayed = nil
     relay.report = nil
@@ -2815,7 +3054,7 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
     #expect(saved.count == 1)
     #expect(try saved[0].field("peer").string == a.admission.entryID)
     #expect(try saved[0].field("seq").number == 3)
-    #expect(try saved[0].field("result").string == "trusted")
+    #expect(try saved[0].field("result").string == "eligible")
     d.updateTrust(try relay.trust(id))
     try await wait { fromD().count == 4 }
     #expect(try fromD()[3].field("results").items.map { try $0.field("peer").string } == [b.admission.entryID])
@@ -2857,11 +3096,12 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
     #expect(try attempts[2].field("results").items.first?.field("seq").number == 1)
 }
 
-@MainActor private final class ReminderOutput {
+@MainActor private final class TestCueOutput {
     private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     var roster = [RoomPresenceSound]()
     var players = [TestRoomSoundPlayer]()
     var failPlayback = false
+    var immediatelyAudible = true
     var count: Int { players.reduce(0) { $0 + $1.starts.count } }
     var playing: Bool { players.contains(where: \.isPlaying) }
     func finish() { players.last?.isPlaying = false }
@@ -2870,8 +3110,9 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
     func call(_ media: InterruptionMedia = InterruptionMedia()) -> CallController {
         let sounds = RoomPresenceSounds(makePlayer: { [self] sound in
             let player = TestRoomSoundPlayer()
-            if sound == .verification {
+            if sound == .limited || sound == .restored {
                 #expect(!playing)
+                player.hasAudibleSamples = immediatelyAudible
                 player.canPlay = !failPlayback
                 players.append(player)
             } else {
@@ -2879,210 +3120,10 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
                 player.finishesImmediately = true
             }
             return player
-        }, repeatInterval: .milliseconds(60))
+        })
         return CallController(media: media, audio: CallAudioController(hardware: TestAudioHardware()),
                               cache: AttachmentCache(directory: directory), sounds: sounds, requestMicrophoneAccess: { true })
     }
-}
-
-@MainActor @Test func remindersReachEveryoneButOnlyMissingPairsRepeat() async throws {
-    let relay = RoomRelay(), a = ReminderOutput(), b = ReminderOutput(), c = ReminderOutput(), d = ReminderOutput()
-    let calls = [a, b, c, d].map { $0.call() }
-    defer { calls.forEach { $0.leave() }; relay.close() }
-    let members = [try await relay.join(call: calls[0]), try await relay.join(call: calls[1]), try await relay.join(call: calls[2])]
-    let ids = members.map(\.admission.entryID)
-    try await wait { a.roster.count == 3 && b.roster.count == 2 && c.roster.count == 1 }
-    let visitor = try await relay.join(call: calls[3], waiting: true)
-    relay.answers[ids[1]] = (.unavailable, .trusted)
-    try relay.broadcast()
-    for id in ids { relay.answers[id] = (.trusted, .trusted) }
-    try relay.broadcast()
-    try #require(visitor.requests.first?.status == .queued)
-    relay.offerFailure = ClientFailure(.conflict, httpStatus: 409)
-    let failed = try relay.start()
-    try await wait { relay.attempts[failed] != nil }
-    #expect([a, b, c, d].allSatisfy { $0.count == 0 })
-    relay.offerFailure = nil
-
-    // Only D lacks B. A and C get the aggregate status and their own completed pair.
-    relay.answers[ids[1]] = (.trusted, .missing)
-    try relay.broadcast()
-    try await wait { [a, b, c].allSatisfy { $0.playing } }
-    #expect(calls[3].entry.screen == .verifying && d.count == 0)
-    for output in [a, b, c] { output.finish() }
-    try relay.broadcast()
-    let rotation = try relay.start()
-    try await wait { b.count >= 2 && members.allSatisfy { $0.active == rotation && $0.permitted } }
-    #expect([a, b, c, d].map(\.count) == [1, 2, 1, 0])
-    #expect(a.roster == [.joined, .joined, .joined] && b.roster == [.joined, .joined] && c.roster == [.joined])
-    #expect(d.roster.isEmpty && visitor.media == nil)
-
-    // A and C become local tasks later, this time in the opposite direction.
-    relay.answers[ids[0]] = (.missing, .trusted)
-    relay.answers[ids[2]] = (.missing, .missing)
-    try relay.broadcast()
-    try await wait { a.count == 2 && c.count == 2 }
-    for output in [a, b, c] { output.finish() }
-    try await wait { [a, b, c].allSatisfy { $0.count == 3 && $0.playing } }
-    relay.answers[ids[0]] = (.trusted, .trusted)
-    try relay.broadcast()
-    #expect(!a.playing && b.playing && c.playing)
-    relay.answers[ids[1]] = (.trusted, .trusted)
-    relay.answers[ids[2]] = (.trusted, .trusted)
-    try relay.broadcast()
-    #expect(!b.playing && !c.playing && visitor.requests.first?.status == .queued)
-    #expect(calls.prefix(3).allSatisfy { $0.isConnected && $0.isMuted && $0.listening })
-    #expect(d.count == 0 && calls[3].entry.screen == .negotiating)
-}
-
-@MainActor @Test func remindersForAllMissingWaitForCallOutputAndStopIndependently() async throws {
-    let relay = RoomRelay(), media = InterruptionMedia()
-    media.isAudioReady = false
-    let a = ReminderOutput(), b = ReminderOutput(), c = ReminderOutput()
-    let calls = [a.call(media), b.call(), c.call()]
-    defer { calls.forEach { $0.leave() }; relay.close() }
-    let first = try await relay.join(call: calls[0])
-    let second = try await relay.join(call: calls[1])
-    let third = try await relay.join(call: calls[2])
-    relay.missing = [first.admission.entryID, second.admission.entryID, third.admission.entryID]
-    _ = try await relay.join(waiting: true)
-    try await wait { b.playing && c.playing }
-    #expect(calls[0].entry.screen == .connecting && a.count == 0)
-    media.isAudioReady = true
-    calls[0].event(.connected)
-    try await wait { a.playing }
-    #expect(a.roster == [.joined])
-    for output in [a, b, c] { output.finish() }
-    try await wait { [a, b, c].allSatisfy { $0.count == 2 && $0.playing } }
-    relay.missing.remove(first.admission.entryID)
-    relay.answers[first.admission.entryID] = (.trusted, .trusted)
-    try relay.broadcast()
-    #expect(!a.playing && b.playing && c.playing)
-    #expect(!calls[0].needsVerification && calls[0].requests.first?.status == .verification)
-}
-
-@MainActor @Test func remindersKeepOtherRequestsPlayingAndForgetWithdrawals() async throws {
-    let relay = RoomRelay(), output = ReminderOutput(), call = output.call()
-    defer { call.leave(); relay.close() }
-    let a = try await relay.join(call: call)
-    relay.missing = [a.admission.entryID]
-    let d = try await relay.join(waiting: true)
-    try await wait { output.playing }
-    let e = try await relay.join(waiting: true)
-    call.muteReminder(d.admission.entry)
-    #expect(call.requests.count == 2 && call.mutedReminders == [d.admission.entry])
-    #expect(output.playing && output.count == 1)
-    output.finish()
-    try await wait { output.count == 2 }
-    #expect(output.players.count == 1)
-    a.api.onMemberRemoval? { $0.entry == e.admission.entry }
-    #expect(!output.playing && call.requests.map(\.id) == [d.admission.entry])
-    try relay.broadcast() // In flight before the removal callback.
-    try relay.remove(e)
-    relay.missing.removeAll()
-    try relay.broadcast()
-    relay.missing.insert(a.admission.entryID)
-    try relay.broadcast()
-    try await Task.sleep(for: .milliseconds(160))
-    #expect(output.count == 2 && call.mutedReminders == [d.admission.entry])
-    try relay.remove(d)
-    #expect(call.mutedReminders.isEmpty)
-    let next = try await relay.join(waiting: true)
-    try await wait { output.count == 3 }
-    let other = try await relay.join(waiting: true)
-    try relay.remove(next)
-    #expect(output.playing && call.requests.map(\.id) == [other.admission.entry])
-    call.leave()
-    #expect(!output.playing && call.requests.isEmpty)
-}
-
-@MainActor @Test func remindersResumeOnlyCurrentLocalWorkAfterListeningOrInterruption() async throws {
-    let relay = RoomRelay(), output = ReminderOutput(), media = InterruptionMedia(), call = output.call(media)
-    var resume: CheckedContinuation<Void, Never>?
-    defer { resume?.resume(); call.leave(); relay.close() }
-    let a = try await relay.join(call: call), b = try await relay.join()
-    call.toggleListening()
-    relay.missing = [b.admission.entryID]
-    _ = try await relay.join(waiting: true)
-    call.toggleListening()
-    try await Task.sleep(for: .milliseconds(120))
-    #expect(output.count == 0 && !call.needsVerification && call.requests.count == 1)
-    relay.missing.insert(a.admission.entryID)
-    try relay.broadcast()
-    try await wait { output.playing }
-    call.toggleListening()
-    #expect(!output.playing)
-    call.toggleListening()
-    try await wait { output.count == 2 }
-    call.event(.audioSystem(.interrupted))
-    #expect(!output.playing && call.canResumeAudio)
-    media.onResume = { await withCheckedContinuation { resume = $0 } }
-    call.resumeAudio()
-    try await wait { resume != nil }
-    call.event(.audioSystem(.interrupted))
-    resume?.resume()
-    resume = nil
-    media.onResume = nil
-    try await Task.sleep(for: .milliseconds(120))
-    #expect(call.canResumeAudio && output.count == 2 && !output.playing)
-    call.resumeAudio()
-    try await wait { output.count == 3 }
-    call.event(.audioSystem(.servicesReset))
-    relay.missing = [b.admission.entryID]
-    _ = try await relay.join(waiting: true)
-    call.resumeAudio()
-    try await wait { call.audioInterruption == nil }
-    try await Task.sleep(for: .milliseconds(120))
-    #expect(!output.playing && output.count == 3 && call.requests.count == 2 && call.isMuted)
-}
-
-@MainActor @Test func remindersStopAtExpiryAndRememberTheSameReservationAcrossRebuild() async throws {
-    let relay = RoomRelay(), output = ReminderOutput(), call = output.call()
-    defer { call.leave(); relay.close() }
-    let a = try await relay.join(call: call), b = try await relay.join(), c = try await relay.join()
-    relay.missing = [b.admission.entryID]
-    _ = try await relay.join(waiting: true)
-    try await wait { output.playing }
-    relay.expiresIn = 80
-    try relay.broadcast()
-    try await wait { call.requests.isEmpty }
-    #expect(!output.playing && call.isConnected)
-    // A fresh ordered state can extend a locally expired display deadline.
-    relay.expiresIn = 300_000
-    try relay.broadcast()
-    let muted = try await relay.join(waiting: true)
-    try await wait { output.count == 2 }
-    call.muteReminder(muted.admission.entry)
-    #expect(!output.playing)
-    a.api.onMemberRemoval? { $0.entry == c.admission.entry }
-    #expect(call.requests.isEmpty)
-    try relay.remove(c)
-    try await wait { call.isConnected && call.requests.count == 2 && output.roster.last == .left }
-    #expect(call.mutedReminders == [muted.admission.entry] && output.count == 2)
-    relay.missing.insert(a.admission.entryID)
-    try relay.broadcast()
-    try await wait { output.count == 3 }
-    relay.expiresIn = 80
-    try relay.broadcast()
-    try await wait { call.requests.isEmpty }
-    try await Task.sleep(for: .milliseconds(120))
-    #expect(!output.playing && output.count == 3)
-}
-
-@MainActor @Test func remindersLeaveVisualActionsAvailableWhenPlaybackFails() async throws {
-    let relay = RoomRelay(), output = ReminderOutput(), call = output.call()
-    defer { call.leave(); relay.close() }
-    let a = try await relay.join(call: call)
-    output.failPlayback = true
-    relay.missing = [a.admission.entryID]
-    let d = try await relay.join(waiting: true)
-    try await wait { output.count > 0 }
-    #expect(!output.playing && call.isConnected && call.error == nil)
-    #expect(call.requests.count == 1 && call.needsVerification && call.verificationTargets.count == 1)
-    output.failPlayback = false
-    try await wait { output.playing }
-    call.muteReminder(d.admission.entry)
-    #expect(!output.playing && call.needsVerification && call.requests.count == 1)
 }
 
 @MainActor @Test func firstEntryWaitsForAudioThenStaysInTheCall() async throws {
@@ -3122,7 +3163,7 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
     let visitor = try await relay.join(waiting: true)
     relay.missing = [group.admission.entryID]
     try relay.broadcast()
-    #expect(call.needsVerification && call.entry.screen == .call && call.isConnected)
+    #expect(!call.requests.isEmpty && call.entry.screen == .call && call.isConnected)
     try relay.remove(visitor)
     #expect(call.requests.isEmpty && call.entry.screen == .call)
 }
@@ -3130,7 +3171,7 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
 @MainActor @Test func additionPreservesControlsWhileVisitorConnects() async throws {
     let relay = RoomRelay(), grant = ReplyGate(), connect = ReplyGate()
     let media = (0..<4).map { _ in InterruptionMedia() }
-    let calls = media.map { ReminderOutput().call($0) }
+    let calls = media.map { TestCueOutput().call($0) }
     defer { grant.release(); connect.release(); calls.forEach { $0.leave() }; relay.close() }
     let a = try await relay.join(call: calls[0])
     try await wait { calls[0].isConnected }
@@ -3184,7 +3225,7 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
 
 @MainActor @Test(.serialized, arguments: [false, true]) func visitorMediaFailureWithdrawsCommittedAdmission(subscription: Bool) async throws {
     let relay = RoomRelay(), connect = ReplyGate(), media = InterruptionMedia()
-    let call = ReminderOutput().call(media)
+    let call = TestCueOutput().call(media)
     defer { connect.release(); call.leave(); relay.close() }
     let a = try await relay.join()
     var failure: ClientFailure?, release: ReleasedPlace?
@@ -3284,7 +3325,7 @@ func audioPresetTracksCaptureAndRestoresAfterFailedConfirmation(_ scenario: Stri
 @MainActor @Test(.serialized, arguments: ["mute", "window", "interruption", "permission", "leave"])
 func supersededMicrophoneOpenCannotRestartCapture(_ reason: String) async throws {
     let relay = RoomRelay(), media = InterruptionMedia(), opening = ReplyGate()
-    let call = ReminderOutput().call(media)
+    let call = TestCueOutput().call(media)
     defer { opening.release(); call.leave(); relay.close() }
     _ = try await relay.join(call: call)
     try await wait { call.isConnected }
@@ -3312,65 +3353,26 @@ func supersededMicrophoneOpenCannotRestartCapture(_ reason: String) async throws
     if reason == "permission" { #expect(call.error == ClientFailure(.microphonePermissionRequired)) }
 }
 
-@MainActor @Test func waitingScreenFollowsBothDirectionsAndOnlyThisRequest() async throws {
-    let relay = RoomRelay(), dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let member = chatCall(dir), visitor = chatCall(dir), retry = chatCall(dir)
-    defer {
-        member.leave(); visitor.leave(); retry.leave(); relay.close()
-        try? FileManager.default.removeItem(at: dir)
-    }
-    let a = try await relay.join(call: member), b = try await relay.join(), c = try await relay.join()
-    let ids = [a, b, c].map(\.admission.entryID)
+@MainActor @Test func waitingDoesNotExposeVerificationOrTheActiveRoom() async throws {
+    let relay = RoomRelay(), member = TestCueOutput().call(), visitor = TestCueOutput().call()
+    defer { member.leave(); visitor.leave(); relay.close() }
+    let a = try await relay.join(call: member)
+    let b = try await relay.join()
+    let original = a.active
+    relay.answers[b.admission.entryID] = (.unavailable, .eligible)
     let d = try await relay.join(call: visitor, waiting: true)
-    let round = a.active, audience = member.chatAudience
-    member.setChatDraft("still typing", entryID: ids[0])
-    #expect(visitor.entry.screen == .negotiating && visitor.ownRequest?.delayReason == "正在等待成员回应")
-    relay.answers[ids[1]] = (.unavailable, .trusted)
+    try #require(visitor.entry.screen == .negotiating && visitor.verificationTargets.isEmpty)
+    #expect(!visitor.isConnected && visitor.chatAudience == nil)
+    #expect(member.verificationTargets.map(\.peerEntry) == [b.admission.entry])
+    #expect(member.isConnected && member.chatAudience == a.audience)
+    for id in [a.admission.entryID, b.admission.entryID] { relay.answers[id] = (.eligible, .eligible) }
     try relay.broadcast()
-    #expect(visitor.entry.screen == .negotiating && !visitor.needsVerification)
-    #expect(visitor.ownRequest?.delayReason == "设备授权暂不可用，正在等待更新。")
-    for id in ids { relay.answers[id] = (.trusted, .missing) }
-    try relay.broadcast()
-    #expect(visitor.entry.screen == .verifying && visitor.verificationTargets.count == 3)
-    #expect(visitor.ownRequest?.progress.localized(in: .init(identifier: "en")) == "Verified 0/3")
-    let first = try #require(member.requests.first?.pairs.first)
-    #expect(first.detail(forApplicant: false).localized(in: .init(identifier: "zh-Hans")) == "本机 已信任 · 对方 需核验")
-    #expect(first.detail(forApplicant: true).localized(in: .init(identifier: "zh-Hans")) == "本机 需核验 · 对方 已信任")
-    let e = try await relay.join(waiting: true)
-    member.muteReminder(d.admission.entry)
-    visitor.muteReminder(d.admission.entry)
-    relay.answers[ids[0]] = (.trusted, .trusted)
-    relay.answers[ids[2]] = (.trusted, .trusted)
-    relay.expiresIn = 999
-    try relay.broadcast()
-    let request = try #require(visitor.ownRequest)
-    #expect(request.expiring && request.progress.localized(in: .init(identifier: "zh-Hans")) == "已完成 2/3")
-    #expect(visitor.entry.screen == .verifying && visitor.verificationTargets.map(\.peerEntry) == [b.admission.entry])
-    #expect(!visitor.isConnected && !visitor.chat.isReady && !visitor.canToggleMicrophone)
-    #expect(member.requests.count == 2 && member.requests.allSatisfy { $0.pairs.count == 1 })
-    #expect(member.requests.first?.pairs.first?.detail(forApplicant: false) == "你已完成，等待其他成员")
-    #expect(member.mutedReminders == [d.admission.entry] && visitor.mutedReminders.isEmpty)
-    #expect(member.entry.screen == .call && member.canToggleMicrophone && member.canSendChat && member.canSendAttachment)
-    #expect(member.chat.draft == "still typing" && member.chatAudience == audience && a.active == round)
-    relay.expiresIn = 300_000
-    relay.answers[ids[1]] = (.trusted, .trusted)
-    try relay.broadcast()
-    #expect(visitor.entry.screen == .negotiating && visitor.ownRequest?.status == .queued)
-    #expect(visitor.ownRequest?.id == d.admission.entry && visitor.ownRequest?.delayReason != nil && d.active == nil)
-    visitor.leave()
-    await visitor.cleanup?.value
-    try relay.remove(d)
-    #expect(member.mutedReminders.isEmpty && member.requests.map(\.id) == [e.admission.entry])
-    let next = try await relay.join(call: retry, waiting: true)
-    #expect(next.admission != d.admission && retry.entry.screen == .negotiating && retry.ownRequest?.status == .queued)
-    member.muteReminder(d.admission.entry)
-    #expect(member.mutedReminders.isEmpty && member.isConnected)
-    relay.answers[ids[1]] = (.missing, .trusted)
-    try relay.broadcast()
-    #expect(retry.entry.screen == .verifying && retry.verificationTargets.map(\.peerEntry) == [b.admission.entry])
-    try relay.remove(next)
-    try await wait { retry.phase == .idle }
-    #expect(member.isConnected && member.chatAudience == audience)
+    #expect(visitor.ownRequest?.status == .queued && visitor.verificationTargets.isEmpty)
+    #expect(a.active == original && member.requests.count == 1)
+    try relay.select(d)
+    try await wait { visitor.isConnected && member.isConnected && b.permitted }
+    #expect(visitor.verificationTargets.count == 2 && member.verificationTargets.count == 2)
+    #expect(member.requests.isEmpty && visitor.ownRequest == nil)
 }
 
 #if os(macOS) && !SWIFT_PACKAGE
@@ -3395,8 +3397,8 @@ func supersededMicrophoneOpenCannotRestartCapture(_ reason: String) async throws
         try? FileManager.default.removeItem(at: dir)
     }
     let a = try await relay.join(), b = try await relay.join(call: member), c = try await relay.join()
-    relay.answers = [a.admission.entryID: (.trusted, .trusted), b.admission.entryID: (.missing, .trusted),
-                     c.admission.entryID: (.trusted, .trusted)]
+    relay.answers = [a.admission.entryID: (.eligible, .eligible), b.admission.entryID: (.unavailable, .eligible),
+                     c.admission.entryID: (.eligible, .eligible)]
     _ = try await relay.join(call: visitor, waiting: true)
     try await check(member, visitor)
     await visitor.cleanup?.value
@@ -3520,9 +3522,9 @@ func roomSwitchPreflightPreservesTheOldCallAndConfirmedLeaveRequiresItsReceipt(v
     let targetEntry = Data(repeating: 0x70, count: 32)
     let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { path, body, _ in
         paths.append(path)
-        try #require(body == .map(["room": .text(next.id), "password": .text("test"), "voice_profile": .text("chirp-voice-tree-v1")]))
+        try #require(body == .map(["room": .text(next.id), "password": .text("test"), "voice_profile": .text("chirp-voice-tree-v2")]))
         switch path {
-        case "/room/preflight": return paths.count == 1 ? (403, .text("DENIED")) : (200, .null)
+        case "/room/preflight": return paths.count == 1 ? (403, .text("DENIED")) : (200, .map([:]))
         case "/room/reserve": return (200, .text(targetEntry.hexString))
         default: throw MLSError.invalid
         }
@@ -3567,7 +3569,7 @@ func roomSwitchPreflightPreservesTheOldCallAndConfirmedLeaveRequiresItsReceipt(v
     let site = try ServerConnection(invite: v6Invite())
     let api = try APIClient(testSite: site) { path, _, _ in
         paths.append(path)
-        if path == "/room/preflight" { return (200, .null) }
+        if path == "/room/preflight" { return (200, .map([:])) }
         if paths.count == 2 { return (409, .text("ROOM_FULL")) }
         return (403, .text("DENIED"))
     }
@@ -3631,6 +3633,148 @@ func roomSwitchPreflightPreservesTheOldCallAndConfirmedLeaveRequiresItsReceipt(v
         #expect(try receipt?.get() == (committed ? .admission : .reservation))
         #expect(group.stopped && group.active == nil && group.stagedRound == nil && media.connections == 0)
     }
+}
+
+// Drive the live room reducer, the native session and the audio binding together.
+// Hold the first normal permit so it cannot hide a broken switch decision.
+@MainActor @Test(.serialized, arguments: ["wrong-recipient", "wrong-challenge", "missing-grant", "zero-ttl",
+                                       "missing-box", "truncated-box", "bad-auth", "null-grant", "short-grant", "valid"])
+func scheduledDecisionSeparatesInvalidDataFromMissingEvidence(_ scenario: String) async throws {
+    let relay = RoomRelay(), first = ReplyGate()
+    defer { first.release(); relay.close() }
+    let a = try await relay.join(), b = try await relay.join(), tx = try transmitter(a)
+    let me = a.admission.entryID, peer = b.admission.entryID
+    let status = RoomAudioStatus(microphone: true, listening: false)
+    b.localAudio = { status }
+    let old = try #require(a.active)
+    let rx = try #require(a.media).bind(entry: b.admission.entry, transmit: false)
+    relay.delayDecision = true
+    relay.intercept = { op, q, id in
+        if op == "permit", id == me, try q.field("round").string != old { await first.wait() }
+        return nil
+    }
+    let next = try relay.start()
+    try await wait { relay.decisionPending }
+    guard case .map(var event) = relay.decisions[me], case .map(var row) = event["rotate_init"],
+          case .map(var grant) = row["grant"], case .array(let packets) = row["rotate_boxes"],
+          case .bytes(var packet) = packets.first, packet.count == 35 else { throw MLSError.invalid }
+    switch scenario {
+    case "wrong-recipient": row["entry_id"] = .text(peer)
+    case "wrong-challenge": row["challenge"] = .bytes(Data(count: 32))
+    case "missing-grant": row.removeValue(forKey: "grant")
+    case "zero-ttl", "short-grant":
+        grant["ttl_ms"] = .uint(scenario == "zero-ttl" ? 0 : 1000)
+        row["grant"] = .map(grant)
+    case "missing-box": row["rotate_boxes"] = .array([])
+    case "truncated-box": row["rotate_boxes"] = .array([.bytes(packet.dropLast())])
+    case "bad-auth":
+        packet[packet.count - 1] ^= 1
+        row["rotate_boxes"] = .array([.bytes(packet)])
+    case "null-grant": row["grant"] = .null
+    default: break
+    }
+    event["rotate_init"] = .map(row)
+    guard ["valid", "bad-auth", "null-grant", "short-grant"].contains(scenario) else {
+        #expect(throws: (any Error).self) { try relay.deliver(.map(event), to: me) }
+        #expect(a.stopped && a.active == nil && !tx.permitted && !rx.permitted)
+        #expect(relay.permits[me]?.contains(next) != true)
+        return
+    }
+
+    try relay.deliver(.map(event), to: me)
+    try await wait { first.count == 1 }
+    let uninterrupted = scenario == "valid" || scenario == "bad-auth"
+    #expect(a.active == next && a.permitted == uninterrupted && tx.permitted == uninterrupted)
+    #expect(throws: MLSError.self) { try sealSample(tx, round: old) }
+    if uninterrupted { _ = try sealSample(tx, round: next) }
+    if scenario == "valid" {
+        #expect(a.security.level == .verified && a.memberAudio?[peer] == status)
+    } else {
+        #expect(a.security.level == .pending && a.memberAudio?[peer] == nil)
+    }
+    let lease = a.lease
+    try relay.deliver(.map(event), to: me)
+    #expect(a.lease == lease && first.count == 1)
+    first.release()
+    try await wait { a.permitted && first.returned }
+    #expect(a.active == next && tx.permitted)
+}
+
+// Initial evidence lasts less than the media grant. A slow exchange must
+// withdraw stale indicators without stopping an otherwise authorized call.
+@MainActor @Test func delayedRotationReportsExpireIndependentlyOfTheVoiceGrant() async throws {
+    let relay = RoomRelay(), renewals = ReplyGate()
+    defer { renewals.release(); relay.close() }
+    let a = try await relay.join(), b = try await relay.join(), tx = try transmitter(a)
+    let old = try #require(a.active), peer = b.admission.entryID
+    let live = RoomAudioStatus(microphone: true, listening: true)
+    a.localAudio = { live }
+    b.localAudio = { live }
+    var cues = [RoomSecurity.Level]()
+    a.securityChanged = { cues.append($0) }
+    relay.intercept = { op, body, _ in
+        if op == "permit", try body.field("round").string != old { await renewals.wait() }
+        return nil
+    }
+    let next = try relay.start()
+    try await wait { renewals.count == 2 }
+    try #require(a.active == next && a.continuousFrom == old && a.permitted)
+    try #require(a.security.level == .verified && a.memberAudio?[peer] == live)
+    let grant = a.lease
+    try await wait { a.security.level == .pending && a.memberAudio?[peer] == nil }
+    #expect(a.active == next && a.lease == grant && a.permitted && tx.permitted)
+    #expect(!a.security.rosterChanged && cues.isEmpty)
+    _ = try sealSample(tx, round: next)
+    renewals.release()
+    try await wait { a.security.level == .verified && a.memberAudio?[peer] == live }
+    #expect(a.active == next && a.lease != grant && a.permitted && tx.permitted && cues.isEmpty)
+    _ = try sealSample(tx, round: next)
+}
+
+@MainActor @Test(.serialized, arguments: [200, 409])
+func lateOldPermitCannotUndoMediaControlsAcrossScheduledRotation(_ status: Int) async throws {
+    let relay = RoomRelay(), stale = ReplyGate(), fresh = ReplyGate()
+    defer { stale.release(); fresh.release(); relay.close() }
+    let a = try await relay.join(), b = try await relay.join(), old = try #require(a.active)
+    let native = try #require(a.media), tx = try transmitter(a)
+    let rx = try native.bind(entry: b.admission.entry, transmit: false)
+    try #require(tx.permitted && rx.permitted)
+    relay.delayDecision = true
+    relay.intercept = { op, q, id in
+        guard op == "permit", id == a.admission.entryID else { return nil }
+        let reply = try relay.respond(op, q, id)
+        if try q.field("round").string != old {
+            await fresh.wait()
+        } else if reply.0 == status {
+            await stale.wait()
+        }
+        return reply
+    }
+    if status == 200 {
+        a.audioChanged()
+        try await wait { stale.count == 1 }
+    }
+    let next = try relay.start()
+    try await wait { relay.decisionPending }
+    if status == 409 {
+        a.audioChanged()
+        try await wait { stale.count == 1 }
+    }
+    // Both controls changed after the snapshot. Neither the initial grant
+    // nor a completed old request owns the live microphone or speaker.
+    try #require(native.restrict(microphone: false, listening: false))
+    try relay.deliverDecision()
+    try await wait { fresh.count == 1 }
+    let lease = try #require(a.lease)
+    #expect(a.permitted && a.active == next && !tx.permitted && !rx.permitted)
+    stale.release()
+    try await wait { stale.returned }
+    #expect(a.lease == lease && !a.awaitingSwitch && !tx.permitted && !rx.permitted)
+    fresh.release()
+    try await wait { fresh.returned && a.lease != lease }
+    #expect(a.permitted && a.active == next && !tx.permitted && !rx.permitted)
+    try #require(native.restrict(microphone: false, listening: true))
+    #expect(!tx.permitted && rx.permitted)
 }
 
 @MainActor @Test func replacedRenewalWaitsForSwitchAndSnapshotCannotActivate() async throws {
@@ -3718,3 +3862,124 @@ func roomSwitchPreflightPreservesTheOldCallAndConfirmedLeaveRequiresItsReceipt(v
     await call.cleanup?.value
 }
 #endif
+
+@MainActor @Test func automaticMicrophoneRequiresAdmissionAndNeverRetriesAfterInterruption() async throws {
+    let relay = RoomRelay(), media = InterruptionMedia(), call = TestCueOutput().call(media)
+    defer { call.leave(); relay.close() }
+    let peer = try await relay.join()
+    let visitor = try await relay.join(call: call, waiting: true, openMicrophone: true)
+    #expect(!visitor.permitted && media.microphoneCalls.isEmpty && !call.canToggleMicrophone)
+    try relay.select(visitor)
+    try await wait { call.isConnected && media.microphoneRunning }
+    #expect(media.microphoneCalls == [true] && !call.isMuted)
+    let round = try relay.start()
+    try await wait { peer.active == round && visitor.active == round }
+    #expect(media.microphoneCalls == [true] && !call.isMuted && visitor.continuousFrom != nil)
+    call.event(.audioSystem(.interrupted))
+    try await wait { call.isMuted && !media.microphoneRunning }
+    call.resumeAudio()
+    try await wait { call.audioInterruption == nil }
+    let next = try relay.start()
+    try await wait { visitor.active == next && visitor.permitted }
+    #expect(!media.microphoneRunning && media.microphoneCalls == [true, false])
+}
+
+@MainActor @Test func cancellationBeforePlaybackIsReadyPreventsAutomaticUnmute() async throws {
+    let relay = RoomRelay(), media = InterruptionMedia(), call = TestCueOutput().call(media)
+    media.isAudioReady = false
+    defer { call.leave(); relay.close() }
+    _ = try await relay.join(call: call, openMicrophone: true)
+    try await wait { call.entry.screen == .connecting && call.canToggleMicrophone }
+    call.toggleMicrophone()
+    media.isAudioReady = true
+    call.event(.audioReady)
+    try await wait { call.isConnected && !call.isChangingMicrophone }
+    #expect(call.isMuted && !media.microphoneCalls.contains(true))
+}
+
+@MainActor @Test func securityCuesOnlyOnStableChangesAndGuestChatRemainsUsable() async throws {
+    let relay = RoomRelay(), output = TestCueOutput(), media = InterruptionMedia()
+    let call = output.call(media)
+    defer { call.leave(); relay.close() }
+    let a = try await relay.join(call: call), b = try await relay.join()
+    let peer = try #require(a.verificationTargets.first)
+    try await wait { call.isConnected && call.security.level == .verified }
+    #expect(output.count == 0 && media.fences.isEmpty)
+    a.updateTrust(try relay.trust(a.admission.entryID, missing: [peer.peer.id]))
+    let guest = try #require(call.members.first { $0.id == b.admission.entryID })
+    guard case .guest = guest.identity else { Issue.record("Unverified peer was marked as verified"); return }
+    #expect(call.playback.volume(for: guest) != nil)
+    #expect(output.count == 1 && media.fences.count == 2 && media.fences[0] != nil && media.fences[1] == nil)
+    try relay.deliverChat(from: b.admission.entryID, to: a.admission.entryID,
+                          round: #require(a.active), packet: b.core.sealText("hello"))
+    #expect(call.chat.messages.last?.identity == guest.identity && call.chat.messages.last?.text == "hello")
+    a.updateTrust(try relay.trust(a.admission.entryID, missing: [peer.peer.id]))
+    #expect(output.count == 1 && call.security.level == .limited)
+    output.finish()
+    a.updateTrust(try relay.trust(a.admission.entryID))
+    try await wait { call.security.level == .verified && output.count == 2 }
+    #expect(media.fences.count == 2)
+    call.toggleListening()
+    a.updateTrust(try relay.trust(a.admission.entryID, missing: [peer.peer.id]))
+    #expect(output.count == 2 && media.fences.count == 4 && call.security.level == .limited)
+}
+
+@MainActor @Test func lateAudioHintContinuesOnlyForTheSameLiveTrackAndConfirmedHandoff() {
+    let reception = CallReception(), start = ContinuousClock.now
+    let track = CallTrackDiagnostic(id: "mic", entryID: "one", muted: false, subscribed: true,
+                                    playable: false, quality: .good)
+    let replacement = CallTrackDiagnostic(id: "other", entryID: "one", muted: false, subscribed: true,
+                                          playable: false, quality: .good)
+    func sample(_ offset: Int, _ current: String, _ previous: String?, _ source: CallTrackDiagnostic) {
+        reception.record(.init(round: current, tracks: [source], sampledAt: start + .seconds(offset)), continuingFrom: previous)
+    }
+    sample(0, "a", nil, track)
+    sample(2, "a", nil, track)
+    sample(3, "b", "a", track)
+    #expect(reception.delayed == ["one"] && reception.sample?.round == "b")
+    sample(4, "c", "b", replacement)
+    #expect(reception.delayed.isEmpty)
+    sample(6, "c", nil, replacement)
+    sample(7, "d", nil, replacement)
+    #expect(reception.delayed.isEmpty)
+    sample(9, "d", nil, replacement)
+    sample(12, "e", "d", replacement)
+    #expect(reception.delayed.isEmpty)
+}
+
+@MainActor @Test func openingMicrophoneIsUnknownUntilCaptureIsConfirmed() async throws {
+    let relay = RoomRelay(), media = InterruptionMedia(), gate = ReplyGate()
+    let call = TestCueOutput().call(media)
+    defer { gate.release(); call.leave(); relay.close() }
+    media.beforeUnmute = { await gate.wait() }
+    let group = try await relay.join(call: call, openMicrophone: true)
+    try await wait { gate.count == 1 }
+    #expect(call.isChangingMicrophone && !call.isMuted && group.localAudio() == nil)
+    gate.release()
+    try await wait { !call.isChangingMicrophone }
+    #expect(group.localAudio() == RoomAudioStatus(microphone: true, listening: true))
+    call.toggleMicrophone()
+    #expect(group.localAudio() == RoomAudioStatus(microphone: false, listening: true))
+}
+
+@MainActor @Test func staleWarningCannotReleaseTheNextMicrophoneFence() async throws {
+    let relay = RoomRelay(), media = InterruptionMedia(), output = TestCueOutput()
+    output.immediatelyAudible = false
+    let call = output.call(media)
+    defer { call.leave(); relay.close() }
+    let group = try await relay.join(call: call)
+    try await wait { call.isConnected }
+    group.securityChanged(.limited)
+    group.securityChanged(.verified)
+    group.securityChanged(.limited)
+    try #require(output.count == 1 && media.fences.count == 2 && media.fences.allSatisfy { $0 != nil })
+    output.players[0].hasAudibleSamples = true
+    output.finish()
+    try await wait { output.count == 2 }
+    #expect(media.fences.count == 2)
+    output.players[1].hasAudibleSamples = true
+    try await wait { media.fences.count == 3 }
+    #expect(media.fences[2] == nil)
+    call.toggleListening()
+    #expect(media.fences.count == 3 && !output.playing)
+}

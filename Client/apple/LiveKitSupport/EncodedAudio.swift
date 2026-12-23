@@ -2,6 +2,20 @@ import Foundation
 internal import ChirpVoiceReceiver
 internal import LiveKitWebRTC
 
+/// Local uptime stamps supplied by the sender transform, before the worker
+/// queue. A packet with possible redundancy uses its full history for both.
+public struct AudioCaptureTime: Sendable {
+    public let historyMS: UInt64
+    public let sourceMS: UInt64
+
+    public init(historyMS: UInt64, sourceMS: UInt64) {
+        self.historyMS = historyMS
+        self.sourceMS = sourceMS
+    }
+}
+
+public typealias SendAudioFrame = @Sendable (Data, AudioCaptureTime) -> ReceivedAudioFrame
+
 /// An application-provided transform on encoded microphone frames.
 /// The SDK holds a single transform for this connection, across track changes.
 public protocol EncodedAudioTransform: AnyObject, Sendable {
@@ -9,7 +23,7 @@ public protocol EncodedAudioTransform: AnyObject, Sendable {
     func retire()
     func permitsPlayout(for identity: String) -> Bool
     func attachReceiver(_ identity: String) -> (@Sendable (Data) -> ReceivedAudioFrame)?
-    func attachSender(_ identity: String) -> (@Sendable (Data, UInt64) -> ReceivedAudioFrame)?
+    func attachSender(_ identity: String) -> SendAudioFrame?
 }
 
 public enum ReceivedAudioFrame: Sendable {
@@ -47,11 +61,11 @@ final class AudioBinding: Sendable {
     let endpoint: ObjectIdentifier
     let identity: String
     let transform: any EncodedAudioTransform
-    let send: (@Sendable (Data, UInt64) -> ReceivedAudioFrame)?
+    let send: SendAudioFrame?
     fileprivate let currentPublication: @Sendable () -> TrackPublication?
 
     init(_ endpoint: ObjectIdentifier, _ identity: String, _ transform: any EncodedAudioTransform, _ publication: TrackPublication,
-         send: (@Sendable (Data, UInt64) -> ReceivedAudioFrame)? = nil) {
+         send: SendAudioFrame? = nil) {
         self.send = send
         self.endpoint = endpoint
         self.identity = identity
@@ -134,11 +148,12 @@ extension LocalAudioTrack {
     func installVoiceSender(_ sender: RTCSender) -> Bool {
         guard sender.raw.track == nil, _state.protectedSender == nil else { return false }
         let endpoint = ObjectIdentifier(sender.raw)
-        guard ChirpInstallVoiceSender(sender.raw, { @Sendable [weak self] frame, capturedMS in
+        guard ChirpInstallVoiceSender(sender.raw, { @Sendable [weak self] frame, historyMS, sourceMS in
+            let captured = AudioCaptureTime(historyMS: historyMS, sourceMS: sourceMS)
             guard let self, let binding = _state.audioBinding, binding.endpoint == endpoint,
                   let publication = binding.currentPublication() as? LocalTrackPublication,
                   binding.matches(self, publication), !publication.isMuted,
-                  let process = binding.send, case let .audio(sealed, valid) = process(frame, capturedMS) else { return nil }
+                  let process = binding.send, case let .audio(sealed, valid) = process(frame, captured) else { return nil }
             return ChirpAudioOutput(data: sealed) { [weak self, weak publication] in
                 guard let self, let publication else { return false }
                 return !publication.isMuted && binding.matches(self, publication) && valid()

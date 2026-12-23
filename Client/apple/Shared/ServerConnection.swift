@@ -36,6 +36,40 @@ struct ServerConnection: Equatable, Sendable {
     }
 }
 
+/// A shortcut is a public connection code, never a credential. Each use
+/// still requires the separate Keychain pin and generation for this server.
+struct RecentServers: Equatable {
+    struct Entry: Identifiable, Equatable {
+        let code: String
+        let site: ServerConnection
+        var id: String { site.origin }
+
+        init(_ code: String) throws {
+            site = try ServerConnection(invite: code)
+            self.code = code
+        }
+    }
+
+    private(set) var entries = [Entry]()
+    private static let limit = 32
+
+    init(_ data: Data?) throws {
+        guard let data else { return }
+        let list = try CBOR.decode(data).items
+        guard list.count <= Self.limit else { throw MLSError.invalid }
+        entries = try list.map { try Entry($0.string) }
+        guard Set(entries.map(\.id)).count == entries.count else { throw MLSError.invalid }
+    }
+
+    mutating func remember(_ server: Entry) {
+        entries.removeAll { $0.id == server.id }
+        entries.insert(server, at: 0)
+        if entries.count > Self.limit { entries.removeLast() }
+    }
+
+    var data: Data { CBOR.array(entries.map { .text($0.code) }).data }
+}
+
 extension Data {
     var base64URL: String {
         base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")

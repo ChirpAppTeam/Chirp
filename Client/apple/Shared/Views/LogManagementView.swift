@@ -14,9 +14,22 @@ private struct ChirpLogExport: Transferable {
 struct LogManagementView: View {
     var body: some View {
         ChirpForm {
-            #if os(macOS)
-            MacPageHeading(title: "日志管理", symbol: "doc.text")
-            #endif
+            Section {
+                HStack(spacing: 14) {
+                    GullArtwork(pose: .journal, size: 60)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("日志管理")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(ChirpTheme.ink)
+                        Text("仅记录本机操作与性能，保留最近 24 小时。")
+                            .font(.callout)
+                            .foregroundStyle(ChirpTheme.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 6)
+            }
             LogManagementSections()
         }
         .messageNavigationTitle("日志管理")

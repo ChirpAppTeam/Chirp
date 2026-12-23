@@ -25,3 +25,19 @@ func v6Core() throws -> MLSClient {
         #expect(throws: (any Error).self) { try ServerConnection(invite: bad) }
     }
 }
+
+@Test func recentServerChoicesKeepTheLatestThirtyTwoConfirmedOrigins() throws {
+    var history = try RecentServers(nil)
+    let entries = try (0...32).map { i in
+        try RecentServers.Entry(v6Invite().replacingOccurrences(of: "fixture.test", with: "s\(i).fixture.test"))
+    }
+    for server in entries { history.remember(server) }
+    #expect(history.entries == Array(entries[1...].reversed()))
+    let roundTrip = try RecentServers(history.data)
+    #expect(roundTrip == history)
+    history.remember(entries[4])
+    #expect(history.entries.count == 32 && history.entries.first == entries[4] && history.entries[1] == entries[32])
+    #expect(throws: (any Error).self) { try RecentServers(CBOR.array(entries.map { .text($0.code) }).data) }
+    #expect(throws: (any Error).self) { try RecentServers(CBOR.array([.text(v6Invite()), .text(v6Invite())]).data) }
+    #expect(throws: (any Error).self) { try RecentServers(CBOR.array([.text("invalid")]).data) }
+}

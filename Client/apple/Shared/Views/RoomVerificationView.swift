@@ -1,34 +1,6 @@
 import Accessibility
 import SwiftUI
 
-extension CallController {
-    func verificationOptions(in app: ApplicationSession) -> VerificationOptions {
-        VerificationOptions(targets: verificationTargets, invitations: app.invitations, roomOnly: true)
-    }
-
-    func verificationStatus(in app: ApplicationSession) -> RoomVerificationStatus? {
-        guard requests.contains(where: { $0.status == .verification }) else { return nil }
-        if !verificationOptions(in: app).incoming.isEmpty { return .invitation }
-        return needsVerification ? .devices(verificationPeers.count) : .waiting
-    }
-}
-
-enum RoomVerificationStatus: Equatable {
-    case devices(Int), invitation, waiting
-
-    var symbol: String { self == .waiting ? "clock" : "exclamationmark.shield.fill" }
-    var tone: ChirpTheme.Status { self == .waiting ? ChirpTheme.info : ChirpTheme.warning }
-
-    var title: LocalizedMessage {
-        switch self {
-        case .devices(1): "有 1 台设备待核验"
-        case .devices(let count): "有 \(count) 台设备待核验"
-        case .invitation: "收到核验邀请"
-        case .waiting: "等待其他成员核验"
-        }
-    }
-}
-
 /// Keep the original join action in place through preflight, automatic checks
 /// and admission. The delay affects only the copy, never permission or routing.
 struct RoomJoinControls: View {
@@ -143,11 +115,12 @@ private struct JoinDetails: View {
             }
             WaitingExpiry(request: request)
         }
+        if call.isAdmitted && call.wantsMicrophone {
+            Button("取消开麦", action: call.muteIfNeeded).chirpBorderedButtons()
+                .accessibilityIdentifier("cancel-entry-microphone")
+        }
         if call.audioStartDelayed {
-            let names = call.delayedAudioMembers.compactMap { member -> String? in
-                guard case .friend(let label, _, _) = member.identity else { return nil }
-                return label
-            }
+            let names = call.delayedAudioMembers.compactMap(\.identity.label)
             if names.isEmpty {
                 Text("语音尚未就绪。可以继续等待，或离开后重新加入。")
                     .foregroundStyle(ChirpTheme.warning.foreground)
@@ -194,94 +167,21 @@ struct WaitingExpiry: View {
     }
 }
 
-struct ApplicantWaitingView: View {
-    @ObservedObject var call: CallController
-    let title: String
-    let app: ApplicationSession
-    @Environment(\.locale) private var locale
-
-    private func progress(_ request: WaitingRequest) -> LocalizedMessage {
-        let names = request.pairs.filter(\.needsVerification).map { pair in
-            app.profileName(pair.member.account) ?? String(pair.member.account.hexString.prefix(12))
-        }
-        let remaining = names.formatted(.list(type: .and, width: .short).locale(locale))
-        return "\(request.progress)，还需与 \(remaining) 核验"
-    }
-
-    var body: some View {
-        ScrollView {
-            if let request = call.ownRequest {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text(verbatim: title).font(.title.bold()).accessibilityAddTraits(.isHeader)
-                    Text("候场时听不到房内声音。与所有成员核验后，你会自动静音加入。")
-                        .foregroundStyle(ChirpTheme.secondary)
-                    ProgressView(value: Double(request.pairs.filter(\.complete).count),
-                                 total: Double(max(request.pairs.count, 1)))
-                        .accessibilityHidden(true)
-                    MessageLabel(progress(request), systemImage: "checkmark.shield")
-                        .font(.headline).foregroundStyle(ChirpTheme.accent)
-                        .privacySensitive()
-                        .accessibilityIdentifier("waiting-progress")
-                    WaitingExpiry(request: request)
-                    VerificationHint()
-                    ForEach(request.pairs.sorted { $0.needsVerification && !$1.needsVerification }, id: \.member.entry) { pair in
-                        WaitingPairView(call: call, app: app, request: request, pair: pair, applicant: true)
-                    }
-                }
-                .frame(maxWidth: 540, alignment: .leading).padding(20).frame(maxWidth: .infinity)
-                .onChange(of: progress(request), initial: true) { _, progress in
-                    let message: LocalizedMessage = "候场 · \(progress)"
-                    AccessibilityNotification.Announcement(message.localized(in: locale)).post()
-                }
-            }
-        }
-        .background(ChirpTheme.canvas)
-        .navigationTitle("候场")
-        .accessibilityIdentifier("applicant-waiting")
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            #if os(iOS)
-            CancelJoinButton { call.leave() }.phoneFooter()
-            #else
-            HStack { Spacer(); CancelJoinButton { call.leave() } }.macSheetFooter()
-            #endif
-        }
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
-        #endif
-        .onChange(of: call.verificationStatus(in: app)) { _, status in
-            if status == .invitation {
-                AccessibilityNotification.Announcement(RoomVerificationStatus.invitation.title.localized(in: locale)).post()
-            }
-        }
-    }
-}
-
-private struct VerificationHint: View {
-    var body: some View {
-        Text("服务器昵称仅供参考。请当面或通过可信的通话方式，与对方逐组核对安全码。")
-            .font(.callout).foregroundStyle(ChirpTheme.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
 /// The same control stays reachable above the transcript and the roster.
 struct WaitingDisclosure: View {
     let count: Int
-    let status: RoomVerificationStatus?
     @Binding var expanded: Bool
 
-    static func summary(count: Int, status: RoomVerificationStatus?) -> LocalizedMessage {
-        if let status { return "候场 · \(count) 人 · \(status.title)" }
+    static func summary(count: Int) -> LocalizedMessage {
         return "候场 · \(count) 人"
     }
 
     var body: some View {
-        let tone = status?.tone ?? ChirpTheme.info
-        let summary = Self.summary(count: count, status: status)
+        let tone = ChirpTheme.info
+        let summary = Self.summary(count: count)
         Button { expanded.toggle() } label: {
             HStack(spacing: 10) {
-                Image(systemName: status?.symbol ?? "person.2")
+                Image(systemName: "person.2")
                 MessageText(summary).font(.callout.weight(.semibold))
                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
@@ -315,97 +215,23 @@ struct MemberWaitingList: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                if call.needsVerification { VerificationHint() }
+                Text("正在自动检查加入资格。候场者听不到通话，也收不到消息和文件。有人正在加入，请暂停敏感交流。")
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
                 ForEach(call.requests) { request in
-                    if let pair = request.pairs.first {
-                        WaitingPairView(call: call, app: app, request: request, pair: pair, applicant: false)
+                    HStack {
+                        FriendProfileHint(app: app, account: request.applicant.account)
+                        Spacer(minLength: 0)
+                        switch request.status {
+                        case .checking: Text("检查设备中")
+                        case .queued: Text("排队中")
+                        case .preparing: Text("正在建立密钥")
+                        }
                     }
+                    WaitingExpiry(request: request)
                 }
-            }
-            .padding(.vertical, 8)
+            }.padding(.vertical, 8)
         }
         .scrollBounceBehavior(.basedOnSize)
-    }
-}
-
-private struct WaitingPairView: View {
-    @ObservedObject var call: CallController
-    let app: ApplicationSession
-    let request: WaitingRequest
-    let pair: WaitingRequest.Pair
-    let applicant: Bool
-
-    private var peer: RoomMember { applicant ? pair.member : request.applicant }
-    private var actions: [VerificationOptions.Request] {
-        call.verificationOptions(in: app).requests.filter { $0.room?.peerEntry == peer.entry }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            let options = actions
-            let detail = !applicant && request.status == .queued ? request.delayReason : pair.detail(forApplicant: applicant)
-            if pair.needsVerification && !options.isEmpty && app.pairing?.request?.room != options.first?.room {
-                ForEach(options, id: \.self) { option in
-                    VerificationRow(request: option, name: app.profileName(peer.account), context: .room,
-                                    detail: detail, decline: { app.verify(option, decline: true) }) {
-                        app.verify(option)
-                    }
-                    .disabled(app.busy || app.pairing != nil)
-                }
-            } else {
-                FriendProfileHint(app: app, account: peer.account)
-                if let detail {
-                    MessageLabel(detail, systemImage: pair.complete ? "checkmark.circle.fill" : "clock")
-                        .foregroundStyle(pair.complete ? ChirpTheme.success.foreground : ChirpTheme.secondary)
-                }
-                if pair.needsVerification && options.isEmpty {
-                    Text("此设备的当前授权不可用")
-                } else if let pairing = app.pairing, let target = pairing.request?.room, target == options.first?.room {
-                    OngoingRoomVerification(app: app, pairing: pairing)
-                }
-            }
-            if !applicant {
-                WaitingExpiry(request: request)
-                if request.status == .verification {
-                    let muted = call.mutedReminders.contains(request.id)
-                    Button { call.muteReminder(request.id) } label: {
-                        MessageLabel(muted ? "本次提醒已静音" : "静音本次提醒", systemImage: "bell.slash")
-                            .frame(minHeight: 32)
-                    }
-                    #if os(iOS)
-                    .phoneAction(.neutral, expand: true)
-                    #else
-                    .chirpBorderedButtons()
-                    #endif
-                    .disabled(muted)
-                    .messageAccessibilityHint("只关闭本机对此申请的提示音，候场仍然可见。")
-                    .accessibilityIdentifier("mute-waiting-reminder")
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        #if os(iOS)
-        .phonePanel()
-        #else
-        .background(ChirpTheme.surface, in: .rect(cornerRadius: 16))
-        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(ChirpTheme.separator).allowsHitTesting(false) }
-        #endif
-        .privacySensitive()
-        .accessibilityElement(children: .contain)
-    }
-}
-
-struct OngoingRoomVerification: View {
-    let app: ApplicationSession
-    let pairing: DevicePairingSession
-
-    var body: some View {
-        MessageText(pairing.roomProgress).font(.callout)
-        Button("继续核验") { app.pairingCollapsed = false }.chirpPrimaryAction()
-            .accessibilityIdentifier("resume-verification")
-        Button("取消核验") { app.stopPairing(pairing) }.chirpBorderedButtons()
-            .accessibilityIdentifier("cancel-verification")
     }
 }
 
@@ -421,11 +247,436 @@ extension DevicePairingSession {
     }
 }
 
-#Preview("Waiting") {
-    VStack {
-        WaitingDisclosure(count: 2, status: .invitation, expanded: .constant(true))
-        WaitingDisclosure(count: 1, status: .waiting, expanded: .constant(false))
-        RoomJoinControls(call: nil, cancelling: false) {}
+extension RoomSecurity {
+    var otherPairSummary: LocalizedMessage {
+        let missing = others.count { $0.status != .complete && $0.status != .pending }
+        let pending = others.count { $0.status == .pending }
+        switch (missing, pending) {
+        case (0, 0): return "已全部核验"
+        case (0, _): return "\(pending) 对等待确认"
+        case (_, 0): return "\(missing) 对未完成"
+        default: return "\(missing) 对未完成 · \(pending) 对等待确认"
+        }
     }
-    .padding().background(ChirpTheme.canvas)
+
+    var title: LocalizedMessage {
+        switch level {
+        case .connecting: "正在建立安全连接"
+        case .solo: "仅你一人"
+        case .pending: rosterChanged ? "名单已变，正在确认" : "正在确认核验状态"
+        case .limited: "安全等级受限"
+        case .verified: "安全等级已就绪"
+        case .unsafe: "安全异常"
+        }
+    }
+
+    var explanation: LocalizedMessage {
+        switch level {
+        case .solo: "朋友加入后，就能核验彼此的设备。"
+        case .connecting, .pending:
+            rosterChanged ? "成员名单已变化。请先检查收件人，等核验状态确认后再谈敏感话题。"
+                          : "部分核验信息还没到达或已过期。请等状态确认后再谈敏感话题。"
+        case .limited: "还有设备未完成双向核验。当前成员都能收到语音、消息和文件，请先暂停敏感交流。"
+        case .verified: "本次通话中，每一对设备都已互相核验。有人加入时，请重新检查名单和进度。"
+        case .unsafe: "请停止发送并离开房间，核对设备和授权。保留本机记录，必要时联系管理员。"
+        }
+    }
+
+    var tone: ChirpTheme.Status {
+        switch level {
+        case .unsafe: ChirpTheme.danger
+        case .limited: ChirpTheme.warning
+        case .pending:
+            rosterChanged ? ChirpTheme.warning : .init(foreground: ChirpTheme.secondary,
+                                                      background: ChirpTheme.surfaceSubtle, border: ChirpTheme.border)
+        case .verified: ChirpTheme.success
+        case .solo, .connecting: ChirpTheme.info
+        }
+    }
+
+    var symbol: String {
+        switch level {
+        case .unsafe, .limited: "exclamationmark.shield.fill"
+        case .verified: "checkmark.shield.fill"
+        case .pending: rosterChanged ? "exclamationmark.shield.fill" : "clock"
+        case .connecting: "clock"
+        case .solo: "person.fill"
+        }
+    }
+}
+
+extension RoomSecurity.Pair.Status {
+    var title: LocalizedMessage {
+        switch self {
+        case .checkDevice: "你还没有核验这台设备"
+        case .waiting: "等待对方核验本机"
+        case .pending: "等待确认"
+        case .complete: "已双向核验"
+        case .incomplete: "未完成"
+        }
+    }
+}
+
+struct RoomSecurityBar: View {
+    let security: RoomSecurity
+    let invitation: Bool
+    let resume: Bool
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 9) {
+                Image(systemName: security.symbol)
+                MessageText(security.title).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if resume {
+                    Text("继续核验")
+                } else if invitation {
+                    Label("查看邀请", systemImage: "envelope.fill")
+                        .foregroundStyle(ChirpTheme.warning.foreground)
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(ChirpTheme.warning.background, in: .capsule)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 4) {
+                            Text("查看安全状态")
+                            Image(systemName: "chevron.forward").imageScale(.small)
+                        }.fixedSize()
+                        Image(systemName: "chevron.forward")
+                    }
+                }
+            }
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(security.tone.foreground)
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #else
+            .frame(minHeight: 38)
+            #endif
+            .chirpNotice(security.tone, radius: 14)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .messageAccessibilityHint(resume ? "继续核验" : invitation ? "查看邀请" : "查看安全状态")
+        .accessibilityIdentifier("room-security")
+    }
+}
+
+enum RoomDetail: Identifiable {
+    case security
+    case member(String)
+    var id: String {
+        switch self {
+        case .security: "security"
+        case .member(let entry): entry
+        }
+    }
+
+    enum Next {
+        case start(VerificationOptions.Request)
+        case decline(VerificationOptions.Request)
+        case resume
+        case leave
+    }
+}
+
+/// Finish closing the status sheet before presenting the live SAS comparison.
+/// The session checks the exact login, entries and invitation again on action.
+struct RoomSecurityPanel: View {
+    let app: ApplicationSession
+    @ObservedObject var call: CallController
+    let detail: RoomDetail
+    let perform: (RoomDetail.Next) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var leaving = false
+    @State private var review: VerificationOptions.Request?
+
+    init(app: ApplicationSession, call: CallController, detail: RoomDetail, perform: @escaping (RoomDetail.Next) -> Void) {
+        self.app = app
+        self.call = call
+        self.detail = detail
+        self.perform = perform
+        // Show the exact invitation for review, never accept it here. With
+        // multiple invitations, start on the list and let the user choose.
+        if case .security = detail, app.pairing == nil, call.canVerify, call.security.level != .unsafe,
+           let request = call.verificationOptions(in: app).singleInvitation {
+            _review = State(initialValue: request)
+        }
+    }
+
+    private var title: LocalizedStringKey {
+        switch detail {
+        case .security: "安全状态"
+        case .member: "成员详情"
+        }
+    }
+
+    var body: some View {
+        #if os(macOS)
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                if review != nil {
+                    Button("返回") { review = nil }.macStandardAction()
+                }
+                Text(review == nil ? title : "核验邀请")
+                    .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                CallMuteButton(call: call)
+                Button("完成") { dismiss() }.macStandardAction().keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 22).padding(.vertical, 12)
+            .background(ChirpTheme.raised)
+            Divider()
+            if let review { invitationReview(review) }
+            else { content }
+        }
+        .privacySensitive()
+        .frame(minWidth: 420, idealWidth: 520, maxWidth: 680, minHeight: 360, idealHeight: 580)
+        #else
+        NavigationStack {
+            content
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { CallMuteButton(call: call) }
+                    ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+                }
+                .navigationDestination(item: $review) { request in
+                    invitationReview(request)
+                        .navigationTitle("核验邀请")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) { CallMuteButton(call: call) }
+                            ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+                        }
+                }
+        }
+        .privacySensitive()
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        #endif
+    }
+
+    private var content: some View {
+        ChirpForm {
+            switch detail {
+            case .security: overview
+            case .member(let id):
+                if let member = call.members.first(where: { $0.id == id }) {
+                    let row = MemberRow(member, security: call.security, options: call.verificationOptions(in: app),
+                                        active: app.pairing?.request?.room.peerEntry)
+                    Section { memberRow(row, details: true) }
+                    Section { MemberPlaybackPanel(call: call, entryID: id) }
+                } else {
+                    Section { Text("这位成员已离开房间。") }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var overview: some View {
+        let view = call.security
+        Section {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    Image(systemName: view.symbol)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(view.tone.foreground)
+                        .frame(width: 40, height: 40)
+                        .background(view.tone.background, in: .circle)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        MessageText(view.title)
+                            .font(.title3.bold())
+                            .foregroundStyle(view.tone.foreground)
+                            .accessibilityAddTraits(.isHeader)
+                        if view.level == .limited && call.encryptedHere {
+                            Label("当前通话仍受端到端加密保护。", systemImage: "lock.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(ChirpTheme.success.foreground)
+                        }
+                    }
+                }
+                MessageText(view.explanation)
+                    .font(.callout)
+                    .foregroundStyle(ChirpTheme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if view.level == .unsafe {
+                    ChirpDestructiveButton("离开房间") { leaving = true }
+                        .chirpConfirmation("离开房间", isPresented: $leaving) {
+                            Button("离开房间", role: .destructive) { perform(.leave) }
+                            Button("取消", role: .cancel) {}
+                        } message: { Text("离开会清空本机的聊天记录、草稿和附件缓存，并停止传输。已另存的文件会保留。") }
+                } else if view.total > 0 {
+                    ProgressView(value: Double(view.done), total: Double(view.total)) {
+                        Text("双向核验进度").font(.subheadline.weight(.medium))
+                    } currentValueLabel: {
+                        Text(verbatim: "\(view.done)/\(view.total)").font(.subheadline.weight(.semibold)).monospacedDigit()
+                    }
+                    .tint(view.level == .verified ? ChirpTheme.success.foreground : ChirpTheme.accent)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        if view.level != .unsafe { progress(view) }
+    }
+
+    // Capture one set of reports and invitations for the whole list. A
+    // deadline can pass while sorting or before a DisclosureGroup renders.
+    private struct MemberRow: Identifiable {
+        let member: CallMember
+        let status: RoomSecurity.Pair.Status?
+        let requests: [VerificationOptions.Request]
+        let priority: Int
+        var id: String { member.id }
+
+        init(_ member: CallMember, security: RoomSecurity, options: VerificationOptions, active: Data?) {
+            self.member = member
+            status = security.mine.first { $0.second == member.entry }?.status
+            requests = options.requests.filter { $0.room.peerEntry == member.entry }
+            if active == member.entry { priority = 0 }
+            else if requests.contains(where: { $0.invitationID != nil }) { priority = 1 }
+            else { priority = status == .complete ? 3 : 2 }
+        }
+    }
+
+    @ViewBuilder private func progress(_ view: RoomSecurity) -> some View {
+        let options = call.verificationOptions(in: app)
+        let active = app.pairing?.request?.room.peerEntry
+        let rows = call.members.filter { $0.identity.isPeer }.map {
+            MemberRow($0, security: view, options: options, active: active)
+        }
+        let tasks = rows.filter { $0.priority < 3 }.sorted { $0.priority < $1.priority }
+        let completed = rows.filter { $0.priority == 3 }
+        if !tasks.isEmpty {
+            Section("我的核验") {
+                ForEach(tasks) { row in memberRow(row) }
+            }
+        } else if !completed.isEmpty && !view.others.isEmpty && view.level != .verified {
+            Section { Text("你已完成自己的核验。其他成员需要互相核验，或等待最新状态送达。") }
+        }
+        if !completed.isEmpty {
+            Section {
+                DisclosureGroup("已核验成员（\(completed.count)）") {
+                    ForEach(completed) { row in memberRow(row) }
+                }
+            }
+        }
+        if !view.others.isEmpty {
+            Section {
+                DisclosureGroup {
+                    ForEach(view.others.sorted { $0.status != .complete && $1.status == .complete }) { pair in
+                        HStack(spacing: 8) {
+                            Text(verbatim: name(pair.first) + " ↔ " + name(pair.second))
+                            Spacer(minLength: 0)
+                            MessageText(pair.status.title)
+                                .foregroundStyle(pair.status == .complete ? ChirpTheme.success.foreground : ChirpTheme.secondary)
+                        }
+                        .padding(.vertical, 4).accessibilityElement(children: .combine)
+                    }
+                } label: {
+                    VStack(alignment: .leading) {
+                        Text("其他成员之间的核验")
+                        MessageText(view.otherPairSummary).font(.footnote)
+                            .foregroundStyle(ChirpTheme.secondary)
+                    }
+                }
+            } footer: { Text("仅供查看。只有当事人能确认彼此的设备。") }
+        }
+    }
+
+    private func name(_ entry: Data) -> String {
+        guard let member = call.members.first(where: { $0.entry == entry }) else { return String(entry.hexString.prefix(12)) }
+        let id = member.identity.fingerprint?.prefix(6).hexString ?? String(entry.hexString.prefix(12))
+        guard let name = member.identity.label else { return id }
+        return call.members.count(where: { $0.identity.label == name }) > 1 ? "\(name) · \(id)" : name
+    }
+
+    @ViewBuilder private func memberRow(_ row: MemberRow, details: Bool = false) -> some View {
+        let member = row.member, status = row.status, requests = row.requests
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                IdentityAvatar(identity: member.identity, size: details ? 52 : 42, isSpeaking: member.isSpeaking, showVerifiedBadge: true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(verbatim: name(member.entry)).font(.headline).lineLimit(3)
+                    HStack(spacing: 6) {
+                        ChirpStatusPill(message: status?.title ?? "等待确认",
+                                        tone: status == .complete ? ChirpTheme.success : ChirpTheme.warning)
+                        PlatformBadge(platform: member.platform)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            if member.identity.isNewDevice {
+                Label("这个账号还有其他设备。请与对方单独核验这台新设备。", systemImage: "exclamationmark.shield")
+                    .font(.callout).foregroundStyle(ChirpTheme.warning.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let request = requests.first {
+                if details {
+                    DisclosureGroup("设备指纹与账号") {
+                        DeviceReferences(peer: request.room.peer).padding(.top, 10)
+                    }
+                }
+                if app.pairing?.request?.room == request.room {
+                    Button("继续核验") { perform(.resume) }.chirpPrimaryAction()
+                } else if app.pairing != nil {
+                    Text("正在核验另一台设备。").font(.callout)
+                } else {
+                    ForEach(requests, id: \.self) { selection in
+                        verificationButton(selection, status: status)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    @ViewBuilder private func verificationButton(_ request: VerificationOptions.Request, status: RoomSecurity.Pair.Status?) -> some View {
+        let enabled = !app.busy && call.canVerify
+        if let id = request.invitationID {
+            Button { review = request } label: {
+                HStack {
+                    Label("查看邀请", systemImage: "envelope.fill")
+                    MessageText("邀请编号 \(String(id.hexString.prefix(12)))").font(.footnote.monospaced())
+                }
+                .foregroundStyle(ChirpTheme.warning.foreground)
+                .padding(10).chirpNotice(ChirpTheme.warning)
+            }
+            .buttonStyle(.plain)
+            .disabled(!enabled)
+            .accessibilityIdentifier("review-verification")
+        } else if status == .checkDevice {
+            Button("发起核验") { perform(.start(request)) }
+                .chirpPrimaryAction().disabled(!enabled).accessibilityIdentifier("invite-verification")
+        } else if status == .complete || status == .waiting {
+            Button("重新发起核验") { perform(.start(request)) }
+                .chirpBorderedButtons().disabled(!enabled).accessibilityIdentifier("repeat-verification")
+        }
+    }
+
+    private func invitationReview(_ request: VerificationOptions.Request) -> some View {
+        ChirpForm {
+            if call.verificationOptions(in: app).incoming.contains(request), let id = request.invitationID {
+                Section {
+                    FriendProfileHint(app: app, account: request.account)
+                    PlatformBadge(platform: call.platform(request.room.peerEntry) ?? "")
+                    MessageText("邀请编号 \(String(id.hexString.prefix(12)))").font(.callout.monospaced())
+                    Text("请先核对邀请人和设备。昵称、头像和平台仅供参考。接受后，双方还需要逐组核对数字。")
+                    DisclosureGroup("设备信息与指纹") {
+                        DeviceReferences(peer: request.room.peer).padding(.top, 10)
+                    }
+                }
+                Section {
+                    Button("接受邀请") { perform(.start(request)) }
+                        .chirpPrimaryAction().disabled(!call.canVerify).accessibilityIdentifier("accept-verification")
+                    Button("拒绝邀请", role: .destructive) { perform(.decline(request)) }
+                        .chirpBorderedButtons().accessibilityIdentifier("decline-verification")
+                }.disabled(app.busy || app.pairing != nil)
+            } else {
+                Section { Text("邀请已失效，请返回查看当前房间。") }
+            }
+        }
+    }
 }

@@ -1,4 +1,4 @@
-import ChirpMLS
+@testable import ChirpMLS
 import Foundation
 import Testing
 
@@ -18,6 +18,9 @@ func device(_ core: MLSClient) throws -> (DeviceKeys, DeviceBundle) {
     let account = Data(repeating: 4, count: 32)
     let child = try DeviceBundle(account: account, root: root, chain: Array(v[2...3]))
     #expect(try n.verify(child).fingerprint.count == 48)
+    let parent = try DeviceBundle(account: account, root: root, chain: [v[2]])
+    try n.verifyRevocation(v[4], signer: parent, target: child)
+    #expect(throws: MLSError.self) { try n.verifyRevocation(v[4], signer: child, target: parent) }
     #expect(throws: MLSError.self) { try n.verify(DeviceBundle(account: account, root: root, chain: [v[3]])) }
     #expect(throws: MLSError.self) { try n.verify(DeviceBundle(account: MLSClient.randomID(), root: root, chain: child.chain)) }
 }

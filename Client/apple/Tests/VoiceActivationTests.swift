@@ -152,8 +152,8 @@ import AVFoundation
     let window = try #require(current.captureWindow())
     try #require(current.authorize(until: .now.advanced(by: .seconds(3))))
     #expect(current.captureWindow() === window)
-    #expect(current.captureRound(at: window.openedMS) == nil)
-    #expect(current.captureRound(at: UInt64.max) == nil)
+    #expect(current.captureRound(at: window.openedMS, historyFrom: window.openedMS) == nil)
+    #expect(current.captureRound(at: UInt64.max, historyFrom: UInt64.max) == nil)
     var samples = [Float](repeating: 600, count: 480)
     var switched = false
     samples.withUnsafeMutableBufferPointer { buffer in
@@ -169,5 +169,27 @@ import AVFoundation
     #expect(switched && current.captureWindow() !== window)
     #expect(samples.allSatisfy { $0 == 0 })
     #expect(frame(700, through: resumed) == [700])
+
+    // Rotate during the same callback. The PCM processor retains continuity,
+    // while the sender still rejects a packet stamped with the old round.
+    let before = try #require(current.captureWindow())
+    let next = Data(repeating: 2, count: 32)
+    var rotating = [Float](repeating: 800, count: 480)
+    var changed = false
+    rotating.withUnsafeMutableBufferPointer { buffer in
+        resumed.process(frames: buffer.count, channels: 1) { _ in
+            if !changed {
+                changed = true
+                current.switchRound(to: next, from: before.round, keyDeadline: .now + .seconds(120),
+                                    grant: .now + .seconds(3), graceUntil: .now + .milliseconds(100),
+                                    peers: [Data(repeating: 3, count: 32)], cutover: .now, microphone: true)
+            }
+            return buffer.baseAddress!
+        }
+    }
+    let after = try #require(current.captureWindow())
+    #expect(changed && after.history === before.history && after.round == next)
+    #expect(rotating.allSatisfy { $0 == 800 })
+    #expect(current.captureRound(at: after.openedMS, historyFrom: before.openedMS) == nil)
 }
 #endif

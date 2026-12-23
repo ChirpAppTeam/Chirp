@@ -71,7 +71,7 @@ def dependencies():
 
 
 def kotlin(java, *, profile_only=False, directory_only=False, trust_only=False, content_only=False, waiting_only=False,
-           reports_only=False):
+           reports_only=False, extra_sources=(), jar=None):
     compiler, libraries = dependencies()
     src = ANDROID / "app/src"
     main = src / "main" / SOURCE
@@ -93,7 +93,7 @@ def kotlin(java, *, profile_only=False, directory_only=False, trust_only=False, 
                     " media.CaptureSettingsTest media.CallMicrophoneTest media.VoiceActivityTest"
                     " data.IdentityVectorTest data.ProtocolTest")
     classes = [f"{PACKAGE}.{name}" for name in selected.split()]
-    jar = OUT / "suite.jar"
+    jar = jar or OUT / "suite.jar"
     run(java, "--enable-native-access=ALL-UNNAMED", "-XX:TieredStopAtLevel=1", "-Xmx1500m", "-cp", compiler,
         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-jvm-target", "17", "-no-stdlib", "-no-reflect",
         "-classpath", libraries, "-d", jar, HOST / "Interop.kt", HOST / "MultiParty.kt", HOST / "RoomFaults.kt",
@@ -105,7 +105,7 @@ def kotlin(java, *, profile_only=False, directory_only=False, trust_only=False, 
         test / "data/Vectors.kt", test / "data/TunnelPeer.kt", test / "media/RoomFixtures.kt",
         *(main / "data" / f"{name}.kt" for name in DATA.split()),
         *(main / "media" / f"{name}.kt" for name in MEDIA.split()),
-        *(test / (name.replace(".", "/") + ".kt") for name in TESTS.split()))
+        *(test / (name.replace(".", "/") + ".kt") for name in TESTS.split()), *extra_sources)
     cp = os.pathsep.join([str(jar), libraries, str(ROOT / "internal/identity/testdata"),
                          str(ROOT / "internal/group/testdata"), str(ROOT / "internal/testv6/testdata")])
     run(java, "-cp", cp, "org.junit.runner.JUnitCore", *classes)
