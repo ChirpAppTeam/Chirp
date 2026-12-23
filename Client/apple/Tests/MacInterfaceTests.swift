@@ -213,7 +213,7 @@ import Testing
     @Test(arguments: ["zh-Hans", "en"])
     func friendCategoriesHaveEqualClickAreas(language: String) throws {
         var blocked = false
-        let tabs = MacFriendCategories(blacklist: Binding(get: { blocked }, set: { blocked = $0 }))
+        let tabs = FriendCategories(blacklist: Binding(get: { blocked }, set: { blocked = $0 }))
             .environment(\.locale, Locale(identifier: language))
             .frame(width: 336)
         let host = NSHostingView(rootView: tabs)
@@ -233,7 +233,7 @@ import Testing
     func adminCategoriesFitTheFormAndRespectBusyState(language: String, busy: Bool) throws {
         for width in [432.0, 716.0] {
             var selection = AdminTab.requests
-            let picker = MacAdminCategories(tab: Binding(get: { selection }, set: { selection = $0 }), pendingCount: 12)
+            let picker = AdminCategories(tab: Binding(get: { selection }, set: { selection = $0 }), pendingCount: 12)
                 .environment(\.locale, Locale(identifier: language))
                 .disabled(busy)
                 .frame(width: width)
@@ -255,7 +255,7 @@ import Testing
     func emptyFriendDirectoryStaysCentered(language: String, blocked: Bool) async throws {
         for width in [400.0, 864.0] {
             let size = CGSize(width: width, height: 420)
-            let empty = MacFriendsEmptyState(blacklist: blocked, inRoom: false) {}
+            let empty = FriendsEmptyState(blacklist: blocked, inRoom: false) {}
                 .environment(\.locale, Locale(identifier: language))
                 .environment(\.colorScheme, .light)
                 .scrollIndicators(.hidden)
@@ -501,7 +501,7 @@ import Testing
     func loginActionsKeepSeparateTargetsWhenStacked(stacked: Bool) throws {
         let width: CGFloat = stacked ? 160 : 380
         var clicks = [String]()
-        let actions = MacLoginActions {
+        let actions = LoginActions {
             Button { clicks.append("cancel") } label: { Text("Cancel").frame(width: 84) }.macStandardAction()
             Button { clicks.append("continue") } label: { Text("Continue").frame(width: 84) }.macAction(.teal)
         }
@@ -522,7 +522,7 @@ import Testing
         device.application = .init(id: String(repeating: "ab", count: 32), name: String(repeating: "Robin ", count: 12) + "River")
         let identity = try LoginIdentity(device, core: core, pending: true)
         var opened = false
-        let row = MacPendingIdentity(identity: identity, state: .pending) {
+        let row = PendingIdentityRow(identity: identity, state: .pending) {
             Button { opened = true } label: {
                 Image(systemName: "info.circle").frame(width: 28, height: 28).contentShape(.circle)
             }.buttonStyle(.plain)
@@ -544,14 +544,14 @@ import Testing
             let app: ApplicationSession
             let target: LoginTarget
             let check: @MainActor (LoginTarget?) async throws -> ApplicationSession.ApplicationStatus
-            @State private var request: MacApplicationSheet.Request?
+            @State private var request: ApplicationProgressSheet.Request?
 
             var body: some View {
                 Button { request = .init(target: target) } label: {
                     Text("Check").frame(width: 200, height: 44).contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .modifier(MacApplicationSheet(request: $request, app: app, check: check))
+                .modifier(ApplicationProgressSheet(request: $request, app: app, check: check))
             }
         }
 
@@ -854,7 +854,7 @@ import Testing
             .font(.system(size: 30, weight: .bold, design: .rounded))
             .fixedSize(horizontal: false, vertical: true).padding(24)
         let full = NSHostingView(rootView: text.frame(width: 348))
-        let banner = NSHostingView(rootView: MacRoomHeadingLayout {
+        let banner = NSHostingView(rootView: RoomHeadingLayout {
             text
             TidePanorama(placement: .roomCover)
         }.frame(width: 348))

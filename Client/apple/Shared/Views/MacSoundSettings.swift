@@ -119,7 +119,7 @@ struct MacSoundDevices<Input: View, Listening: View>: View {
         .soundPanel()
         Toggle(isOn: Binding(get: { audio.membershipSounds }, set: audio.setMembershipSounds)) {
             HStack(spacing: 12) {
-                MacSettingsArt(pose: .chime, tint: ChirpTheme.warning.background, size: 44)
+                SettingsArt(pose: .chime, tint: ChirpTheme.warning.background, size: 44)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("成员进出提示").font(.body.weight(.semibold))
                     Text("有人加入或离开时播放语音。核验邀请和安全提醒单独播放。")
@@ -140,7 +140,7 @@ struct MacSoundDevices<Input: View, Listening: View>: View {
         let devices = audio.devices
         let name = mic ? devices.inputName : devices.outputName
         HStack(spacing: 12) {
-            MacSettingsArt(pose: mic ? .microphone : .speaker,
+            SettingsArt(pose: mic ? .microphone : .speaker,
                            tint: mic ? ChirpTheme.teal.fill : ChirpTheme.violet.fill, size: 48)
             VStack(alignment: .leading, spacing: 4) {
                 Text(mic ? "麦克风" : "扬声器与耳机").font(.title3.weight(.semibold))

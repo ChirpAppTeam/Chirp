@@ -100,7 +100,9 @@ struct MacRoomCover: View {
     }
 }
 
-struct MacCoastalCover: View {
+#endif
+
+struct CoastalCover: View {
     let daylight: CoastScene
     let textWidth: CGFloat
     @Environment(\.colorScheme) private var scheme
@@ -111,7 +113,7 @@ struct MacCoastalCover: View {
             let width = min(proxy.size.width, proxy.size.height * 3.4)
             let size = CGSize(width: width, height: proxy.size.height)
             let fade = max(0.1, 1 - (proxy.size.width - textWidth) / width)
-            scene.image(in: MacRoomCover.imageFrame(for: scene, in: size))
+            scene.image(in: scene.frame(in: size, thumbnail: false, focusY: scene == .beacon ? 0.40 : nil))
                 .frame(width: width, height: size.height)
                 .clipped()
                 .mask {
@@ -129,6 +131,7 @@ struct MacCoastalCover: View {
     }
 }
 
+#if os(macOS)
 private struct SidebarSpeechBadge: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -148,7 +151,7 @@ private struct SidebarSpeechBadge: View {
 #endif
 
 struct RoomThumbnail: View {
-    let room: LobbyRoom
+    let room: RoomConfiguration
     let active: Bool
     var size: CGFloat = 44
     #if os(macOS)
@@ -163,9 +166,9 @@ struct RoomThumbnail: View {
                 #if os(macOS)
                 if active {
                     if speaking { SidebarSpeechBadge() }
-                } else if room.passwordRequired { badge }
+                } else if room.hasPassword { badge }
                 #else
-                if active || room.passwordRequired { badge }
+                if active || room.hasPassword { badge }
                 #endif
             }
     }
@@ -186,21 +189,17 @@ struct GullArtwork: View {
     enum Pose: Int {
         case search, mail, friends, music
         case microphone, key, folder, journal
-        #if os(macOS)
         case language, palette, laptop, speaker
         case identity, license, mixer, chime
         case privacy, deleteAccount, signOut, backup
-        #endif
 
         var sheet: Image {
             switch self {
             case .search, .mail, .friends, .music: Image(.chirpGulls)
             case .microphone, .key, .folder, .journal: Image(.chirpSettingsGulls)
-            #if os(macOS)
             case .language, .palette, .laptop, .speaker: Image(.chirpPreferences)
             case .identity, .license, .mixer, .chime: Image(.chirpSoundAndSafety)
             case .privacy, .deleteAccount, .signOut, .backup: Image(.chirpAccountGulls)
-            #endif
             }
         }
     }

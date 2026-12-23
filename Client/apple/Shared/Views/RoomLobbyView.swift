@@ -113,7 +113,7 @@ struct RoomSidebarRow: View {
                 }
             }.frame(minHeight: 46)
         } icon: {
-            RoomThumbnail(room: room, active: active, size: 36, speaking: speaking)
+            RoomThumbnail(room: room.configuration, active: active, size: 36, speaking: speaking)
         }
         .labelStyle(MacSidebarLabel(iconWidth: 36))
         .help(Text(verbatim: room.name + (active || names.isEmpty ? "" : "\n" + names)))
@@ -122,14 +122,23 @@ struct RoomSidebarRow: View {
     }
 }
 
+#endif
+
 /// Give long names and descriptions the full width instead of squeezing them
 /// next to the illustration. Measure the actual localized text at this width.
-struct MacRoomHeadingLayout: Layout {
+struct RoomHeadingLayout: Layout {
+    #if os(iOS)
+    var allowsArtwork = true
+    #endif
+
     private func widths(_ width: CGFloat, text: LayoutSubview) -> (text: CGFloat, art: CGFloat) {
         let column = width * 0.61
-        if width < 360 || text.sizeThatFits(.init(width: column, height: nil)).height > 208 {
-            return (width, 0)
-        }
+        #if os(iOS)
+        guard allowsArtwork, width >= 268 else { return (width, 0) }
+        #else
+        guard width >= 360 else { return (width, 0) }
+        #endif
+        guard text.sizeThatFits(.init(width: column, height: nil)).height <= 208 else { return (width, 0) }
         return (column, width)
     }
 
@@ -149,6 +158,7 @@ struct MacRoomHeadingLayout: Layout {
     }
 }
 
+#if os(macOS)
 struct RoomOverview: View {
     let room: LobbyRoom
     let progress: RoomJoinControls?
@@ -178,7 +188,7 @@ struct RoomOverview: View {
     }
 
     private var roomBanner: some View {
-        MacRoomHeadingLayout {
+        RoomHeadingLayout {
             VStack(alignment: .leading, spacing: 12) {
                 ChirpCoverBadge(room.isDefault ? "默认房间" : "语音房间",
                                 symbol: room.isDefault ? "house.fill" : "waveform")

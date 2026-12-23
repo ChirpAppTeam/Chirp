@@ -126,6 +126,41 @@ struct PhoneGridLayout: Layout {
     }
 }
 
+/// Share spare width between the actions. Keep their natural labels intact,
+/// and switch to full-width rows when a translation or Dynamic Type needs it.
+struct PhoneActionRowLayout: Layout {
+    private let spacing: CGFloat = 10
+
+    private func frames(for subviews: Subviews, width: CGFloat?) -> [CGRect] {
+        guard !subviews.isEmpty else { return [] }
+        let widths = subviews.map { $0.sizeThatFits(.unspecified).width }
+        let ideal = widths.reduce(0, +) + CGFloat(widths.count - 1) * spacing
+        let available = width.flatMap { $0.isFinite ? $0 : nil } ?? ideal
+        let stacked = available < ideal
+        let extra = (available - ideal) / CGFloat(widths.count)
+        var origin = CGPoint.zero
+        return subviews.indices.map { index in
+            let width = stacked ? available : widths[index] + extra
+            let height = subviews[index].sizeThatFits(.init(width: width, height: nil)).height
+            let frame = CGRect(origin: origin, size: CGSize(width: width, height: height))
+            if stacked { origin.y += height + spacing }
+            else { origin.x += width + spacing }
+            return frame
+        }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        frames(for: subviews, width: proposal.width).reduce(CGRect.zero) { $0.union($1) }.size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, frame) in zip(subviews, frames(for: subviews, width: bounds.width)) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                       proposal: ProposedViewSize(frame.size))
+        }
+    }
+}
+
 struct PhoneSectionIcon: LabelStyle {
     var colors: ChirpTheme.Swatch = (ChirpTheme.accentSubtle, ChirpTheme.accent)
     var text: Color = ChirpTheme.ink
@@ -184,6 +219,7 @@ struct PhoneReferenceValue: View {
     let value: String
     var share = false
     var showsHeading = true
+    var valueIdentifier: String?
     @Environment(\.locale) private var locale
     @State private var copied: UUID?
 
@@ -204,6 +240,7 @@ struct PhoneReferenceValue: View {
                     .foregroundStyle(ChirpTheme.ink).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel(Text(verbatim: value).speechSpellsOutCharacters())
+                    .accessibilityIdentifier(valueIdentifier ?? "", isEnabled: valueIdentifier != nil)
             }
             .environment(\.layoutDirection, .leftToRight)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -337,9 +374,10 @@ extension View {
     }
 
     /// Compact actions still have a full-height touch target in a list or form.
-    func phoneAction(_ tone: ChirpButtonStyle<RoundedRectangle>.Tone = .secondary, expand: Bool = false) -> some View {
+    func phoneAction(_ tone: ChirpButtonStyle<RoundedRectangle>.Tone = .secondary, expand: Bool = false,
+                     outlined: Bool = false) -> some View {
         buttonStyle(ChirpButtonStyle(shape: RoundedRectangle(cornerRadius: 13), tone: tone,
-                                     fullSize: expand, compact: true))
+                                     fullSize: expand, compact: true, outlined: outlined))
     }
 
     func phonePanel(radius: CGFloat = 20) -> some View {

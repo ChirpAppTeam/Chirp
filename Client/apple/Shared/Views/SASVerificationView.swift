@@ -118,7 +118,8 @@ struct SASVerificationView: View {
                             .macSecondaryAction()
                             .frame(maxWidth: .infinity)
                             #else
-                            .phoneAction(expand: true)
+                            .buttonStyle(ChirpButtonStyle(shape: RoundedRectangle(cornerRadius: 13), tone: .secondary,
+                                                         fullSize: true, compact: app.signedIn, outlined: !app.signedIn))
                             #endif
                             .accessibilityIdentifier("export-device-pairing-png")
                             #if os(iOS)
@@ -402,14 +403,21 @@ private struct VerificationConfirmation: View {
         }
         .accessibilityIdentifier("reject-verification")
         #if os(macOS)
-        MacLoginActions(centered: true) {
+        LoginActions(centered: true) {
             reject.macDestructiveAction()
             confirm.macAction(replacing == nil ? .teal : .danger)
         }
         #else
-        VStack(spacing: 10) {
-            confirm.chirpPrimaryAction(destructive: replacing != nil)
-            reject.phoneAction(.quietDanger, expand: true)
+        if pairing.isDevicePairing && !app.signedIn {
+            LoginActions(centered: true) {
+                reject.loginAction(.quietDanger)
+                confirm.loginAction(replacing == nil ? .teal : .danger)
+            }
+        } else {
+            VStack(spacing: 10) {
+                confirm.chirpPrimaryAction(destructive: replacing != nil)
+                reject.phoneAction(.quietDanger, expand: true)
+            }
         }
         #endif
     }

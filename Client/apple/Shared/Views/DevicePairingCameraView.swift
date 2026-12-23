@@ -5,6 +5,7 @@ import SwiftUI
 import Vision
 
 struct DevicePairingCameraView: View {
+    var serverInvite = false
     let onCode: @MainActor (String) -> Void
     let choosePhoto: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -15,6 +16,13 @@ struct DevicePairingCameraView: View {
     @State private var camera = PairingCameraModel()
     @State private var delivered = false
     @State private var retry = 0
+
+    private func importPhoto() {
+        guard !delivered else { return }
+        delivered = true
+        camera.stop()
+        choosePhoto()
+    }
 
     var body: some View {
         NavigationStack {
@@ -52,19 +60,19 @@ struct DevicePairingCameraView: View {
                             Button("打开系统设置") {
                                 if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                             }
-                            .chirpPrimaryAction()
+                            .loginAction(serverInvite ? .teal : .primary)
                         } else {
                             Text("可以从照片中选择一张含有二维码的图片。")
                                 .foregroundStyle(ChirpTheme.secondary)
                         }
-                        Button(action: choosePhoto) {
-                            Label("从照片选择", systemImage: "photo.on.rectangle")
-                                .frame(maxWidth: .infinity).contentShape(.rect)
+                        if !serverInvite {
+                            Button(action: choosePhoto) {
+                                Label("从照片选择", systemImage: "photo.on.rectangle")
+                                    .frame(maxWidth: .infinity).contentShape(.rect)
+                            }
+                            .loginAction(AVCaptureDevice.authorizationStatus(for: .video) == .denied ? .secondary : .primary)
+                            .accessibilityIdentifier("camera-choose-photo")
                         }
-                        .buttonStyle(ChirpButtonStyle(shape: RoundedRectangle(cornerRadius: 16),
-                                                     tone: AVCaptureDevice.authorizationStatus(for: .video) == .denied ? .secondary : .primary,
-                                                     fullSize: true))
-                        .accessibilityIdentifier("camera-choose-photo")
                         if AVCaptureDevice.authorizationStatus(for: .video) == .authorized {
                             Button("重试") { retry += 1 }.phoneAction(.neutral, expand: true)
                         }
@@ -103,15 +111,10 @@ struct DevicePairingCameraView: View {
             .messageNavigationTitle("扫描二维码")
             #if os(macOS)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                MacLoginActions {
+                LoginActions {
                     Button("取消", role: .cancel) { dismiss() }
                         .keyboardShortcut(.cancelAction)
-                    Button(action: {
-                        guard !delivered else { return }
-                        delivered = true
-                        camera.stop()
-                        choosePhoto()
-                    }) {
+                    Button(action: importPhoto) {
                         Label("导入二维码图片", systemImage: "photo")
                     }
                     .macAction(.teal)
@@ -119,6 +122,16 @@ struct DevicePairingCameraView: View {
                 }.macSheetFooter()
             }
             #else
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if serverInvite {
+                    Button(action: importPhoto) {
+                        Label("从照片选择", systemImage: "photo.on.rectangle")
+                    }
+                    .loginAction(.teal)
+                    .accessibilityIdentifier("camera-choose-photo")
+                    .phoneFooter()
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) { PhoneSheetMute() }
                 ToolbarItem(placement: .cancellationAction) {

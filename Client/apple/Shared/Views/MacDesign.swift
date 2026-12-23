@@ -123,90 +123,6 @@ struct MacSidebarLabel: LabelStyle {
     }
 }
 
-struct MacCategoryPicker<Selection: Hashable>: View {
-    struct Option: Identifiable {
-        let id: Selection
-        let title: LocalizedStringKey
-        let icon: String
-        let identifier: String
-        var count = 0
-    }
-
-    @Binding var selection: Selection
-    let options: [Option]
-    @Environment(\.isEnabled) private var enabled
-    @FocusState private var focused: Selection?
-
-    var body: some View {
-        // Keep the count and titles on one line. Drop the icons as a group.
-        ViewThatFits(in: .horizontal) {
-            buttons.labelStyle(.titleAndIcon)
-            buttons.labelStyle(.titleOnly)
-        }
-        .padding(4)
-        .background(ChirpTheme.surfaceSubtle, in: .capsule)
-        .overlay { Capsule().strokeBorder(ChirpTheme.separator, lineWidth: 0.6).allowsHitTesting(false) }
-        .accessibilityElement(children: .contain)
-        .onMoveCommand { direction in
-            guard enabled, direction == .left || direction == .right,
-                  let index = options.firstIndex(where: { $0.id == selection }) else { return }
-            let next = index + (direction == .left ? -1 : 1)
-            guard options.indices.contains(next) else { return }
-            selection = options[next].id
-            focused = selection
-        }
-    }
-
-    private var buttons: some View {
-        HStack(spacing: 4) {
-            ForEach(options) { option in
-                let selected = selection == option.id
-                Button { selection = option.id } label: {
-                    HStack(spacing: 6) {
-                        Label(option.title, systemImage: option.icon)
-                            .symbolVariant(selected ? .fill : .none)
-                        if option.count > 0 {
-                            Text(option.count, format: .number)
-                                .font(.caption.bold()).monospacedDigit()
-                                .foregroundStyle(ChirpTheme.onAccent)
-                                .padding(.horizontal, 6).frame(minWidth: 19, minHeight: 19)
-                                .background(ChirpTheme.accent, in: .capsule)
-                                .fixedSize()
-                        }
-                    }
-                    .font(.body.weight(.semibold))
-                    .fixedSize()
-                    .padding(.horizontal, 9)
-                    .frame(maxWidth: .infinity, minHeight: 36)
-                }
-                .buttonStyle(TabStyle(selected: selected))
-                .focused($focused, equals: option.id)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier(option.identifier)
-            }
-        }
-    }
-
-    private struct TabStyle: ButtonStyle {
-        let selected: Bool
-        @Environment(\.isEnabled) private var enabled
-        @State private var hovered = false
-
-        func makeBody(configuration: Configuration) -> some View {
-            let highlight = enabled && (configuration.isPressed || hovered)
-            configuration.label
-                .foregroundStyle(selected ? ChirpTheme.accent : ChirpTheme.secondary)
-                .background {
-                    Capsule()
-                        .fill(selected ? ChirpTheme.surface : highlight ? ChirpTheme.hover : .clear)
-                        .shadow(color: selected ? ChirpTheme.shadow : .clear, radius: 3, y: 1)
-                }
-                .contentShape([.interaction, .focusEffect], Capsule())
-                .onHover { hovered = $0 }
-        }
-    }
-}
-
 /// Only for public identifiers. Copy the exact bytes on explicit request and
 /// keep this pasteboard write local to the Mac.
 struct MacReferenceValue: View {
@@ -450,21 +366,6 @@ extension View {
     func macAction(_ tone: ChirpButtonStyle<RoundedRectangle>.Tone, compact: Bool = false) -> some View {
         let shape = RoundedRectangle(cornerRadius: compact ? 8 : 10, style: .continuous)
         return buttonStyle(ChirpButtonStyle(shape: shape, tone: tone, fullSize: true, compact: compact))
-    }
-
-    /// Put the action next to its subject. Long labels can use the full width.
-    func macActionRow<Label: View>(@ViewBuilder label: () -> Label) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                label().fixedSize()
-                Spacer(minLength: 0)
-                self.fixedSize()
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                label().fixedSize(horizontal: false, vertical: true)
-                self
-            }
-        }
     }
 
     func macStandardAction() -> some View { macAction(.neutral) }

@@ -1,7 +1,6 @@
-#if os(macOS)
 import SwiftUI
 
-struct MacApplicationHeader: View {
+struct ApplicationStatusHeader: View {
     let state: Enrollment.Receipt.State
 
     private var title: LocalizedStringKey {
@@ -24,7 +23,12 @@ struct MacApplicationHeader: View {
         VStack(spacing: 6) {
             GullArtwork(pose: state == .approved ? .key : .mail, size: 84)
             Text(title)
+                #if os(macOS)
                 .font(.system(size: 24, weight: .bold, design: .rounded))
+                #else
+                .font(.system(.title2, design: .rounded, weight: .bold))
+                .multilineTextAlignment(.center)
+                #endif
                 .foregroundStyle(ChirpTheme.ink)
                 .accessibilityAddTraits(.isHeader)
             Text(instructions)
@@ -37,7 +41,7 @@ struct MacApplicationHeader: View {
     }
 }
 
-struct MacPendingIdentity<Info: View>: View {
+struct PendingIdentityRow<Info: View>: View {
     let identity: LoginIdentity
     let state: Enrollment.Receipt.State?
     @ViewBuilder let info: () -> Info
@@ -60,16 +64,36 @@ struct MacPendingIdentity<Info: View>: View {
     }
 
     var body: some View {
+        let identityLabel = LoginIdentitySummary(identity: identity, recent: nil, size: 46)
+        #if os(macOS)
         HStack(spacing: 10) {
-            LoginIdentitySummary(identity: identity, recent: nil, size: 46)
+            identityLabel
             Spacer(minLength: 0)
             status.fixedSize()
             info()
         }
+        #else
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                identityLabel.fixedSize()
+                Spacer(minLength: 0)
+                status.fixedSize()
+                info()
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    identityLabel
+                    Spacer(minLength: 0)
+                    info()
+                }
+                status
+            }
+        }
+        #endif
     }
 }
 
-struct MacApplicationSheet: ViewModifier {
+struct ApplicationProgressSheet: ViewModifier {
     struct Request: Identifiable {
         let id = UUID()
         let target: LoginTarget?
@@ -84,12 +108,11 @@ struct MacApplicationSheet: ViewModifier {
     func body(content: Content) -> some View {
         content
             .sheet(item: $request, onDismiss: {
-                // A Mac sheet keeps its initial size. Finish closing the compact
-                // panel before presenting the full login confirmation.
+                // Finish closing the progress panel before presenting login confirmation.
                 review = approved
                 approved = nil
             }) { item in
-                MacApplicationProgress(app: app, showLogin: { target in
+                ApplicationProgressView(app: app, showLogin: { target in
                     approved = target
                     request = nil
                 }) {
@@ -104,7 +127,7 @@ struct MacApplicationSheet: ViewModifier {
 
 /// The cached badge on the underlying account card is never used to decide
 /// whether to offer login. Only the result of this lookup can do that.
-private struct MacApplicationProgress: View {
+private struct ApplicationProgressView: View {
     let app: ApplicationSession
     let showLogin: (LoginTarget) -> Void
     let check: @MainActor () async throws -> ApplicationSession.ApplicationStatus
@@ -117,6 +140,24 @@ private struct MacApplicationProgress: View {
     }
 
     var body: some View {
+        Group {
+            #if os(macOS)
+            phaseContent.frame(width: 368, height: 280)
+            #else
+            ScrollView { phaseContent }
+                .defaultScrollAnchor(.center, for: .alignment)
+                .scrollBounceBehavior(.basedOnSize)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            #endif
+        }
+        .interactiveDismissDisabled(app.busy)
+        .withPresentationPreferences()
+        .chirpSheet()
+        .task { refresh() }
+    }
+
+    private var phaseContent: some View {
         VStack(spacing: 0) {
             switch phase {
             case .checking:
@@ -140,11 +181,6 @@ private struct MacApplicationProgress: View {
                 }
             }
         }
-        .frame(width: 368, height: 280)
-        .interactiveDismissDisabled(app.busy)
-        .withPresentationPreferences()
-        .chirpSheet()
-        .task { refresh() }
     }
 
     private func notice(_ title: LocalizedMessage, tone: ChirpTheme.Status, message: Text? = nil,
@@ -165,9 +201,15 @@ private struct MacApplicationProgress: View {
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("application-progress-title")
                 if let message {
-                    ViewThatFits(in: .vertical) {
+                    Group {
+                        #if os(macOS)
+                        ViewThatFits(in: .vertical) {
+                            message.fixedSize(horizontal: false, vertical: true)
+                            ScrollView { message }
+                        }
+                        #else
                         message.fixedSize(horizontal: false, vertical: true)
-                        ScrollView { message }
+                        #endif
                     }
                     .font(.body).foregroundStyle(ChirpTheme.secondary).lineSpacing(3)
                 }
@@ -175,14 +217,14 @@ private struct MacApplicationProgress: View {
             .multilineTextAlignment(.center)
             .onAppear { AccessibilityNotification.Announcement(title.localized(in: locale)).post() }
             if message != nil {
-                MacLoginActions(centered: true) {
+                LoginActions(centered: true) {
                     Button("关闭", role: .cancel) { dismiss() }
-                        .macStandardAction()
+                        .loginAction(.neutral)
                         .keyboardShortcut(.cancelAction)
                         .accessibilityIdentifier("close-application-progress")
                     if retry {
                         Button("重试", systemImage: "arrow.clockwise", action: refresh)
-                            .macSecondaryAction().keyboardShortcut(.defaultAction)
+                            .loginAction(.secondary).keyboardShortcut(.defaultAction)
                     }
                 }
                 .padding(.top, 4)
@@ -213,4 +255,3 @@ private struct MacApplicationProgress: View {
         }
     }
 }
-#endif

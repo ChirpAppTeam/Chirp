@@ -522,7 +522,7 @@ struct RoomSecurityPanel: View {
         .fixedSize(horizontal: false, vertical: true)
         .padding(.leading, 24).padding(.trailing, 160).padding(.vertical, 18)
         .frame(maxWidth: .infinity, minHeight: 106, alignment: .leading)
-        .background { MacCoastalCover(daylight: headerScene, textWidth: 320) }
+        .background { CoastalCover(daylight: headerScene, textWidth: 320) }
         .overlay(alignment: .topTrailing) {
             Button { dismiss() } label: {
                 Image(systemName: "xmark").font(.system(size: 12, weight: .semibold))

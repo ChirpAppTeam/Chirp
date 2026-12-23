@@ -59,13 +59,14 @@ struct FriendsView: View {
                     Text("已用 \(used) 字节，共 \(TrustBook.limit) 字节。\n当前没有可清理的数据。")
                 }
                 #else
-                .navigationTitle("好友")
+                .navigationTitle("好友").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     if !blacklist {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button { managingSeen = true } label: {
                                 Label("管理未核验设备", systemImage: "externaldrive")
                             }
+                            .accessibilityIdentifier("manage-unverified-devices")
                         }
                     }
                 }
@@ -89,13 +90,16 @@ struct FriendsView: View {
         app.blacklisted.sorted { $0.id.lexicographicallyPrecedes($1.id) }
     }
 
-    #if os(macOS)
     private var directory: some View {
         VStack(spacing: 0) {
-            MacFriendCategories(blacklist: $blacklist)
+            FriendCategories(blacklist: $blacklist)
+                #if os(macOS)
                 .padding(.horizontal, 22).padding(.vertical, 16)
+                #else
+                .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 4)
+                #endif
             if blacklist ? app.blacklisted.isEmpty : app.trust.devices.isEmpty {
-                MacFriendsEmptyState(blacklist: blacklist, inRoom: app.call != nil, browseRooms: browseRooms)
+                FriendsEmptyState(blacklist: blacklist, inRoom: app.call != nil, browseRooms: browseRooms)
             } else {
                 ChirpForm {
                     if blacklist { blocked } else { friends }
@@ -106,72 +110,62 @@ struct FriendsView: View {
         .foregroundStyle(ChirpTheme.ink)
         .background(ChirpTheme.canvas.ignoresSafeArea())
     }
-    #else
-    private var directory: some View {
-        ChirpForm {
-            Section {
-                Picker("好友列表", selection: $blacklist) {
-                    Text("已核验设备").tag(false)
-                    Text("黑名单").tag(true)
-                }
-                .pickerStyle(.segmented).labelsHidden()
-            }
-            if blacklist { blocked } else { friends }
-        }
-    }
-    #endif
 
-    @ViewBuilder private var friends: some View {
+    private var friends: some View {
         let groups = accounts
-        #if os(iOS)
-        if groups.isEmpty {
-            Section {
-                ContentUnavailableView {
-                    VStack { GullArtwork(pose: .friends); Text("还没有核验过的好友").font(.title3.bold()) }
-                } description: {
-                    Text("加入同一个房间，就能和朋友通话。点成员卡上的信息按钮，核验对方正在用的设备。")
-                } actions: {
-                    Button(app.call == nil ? "查看房间" : "返回房间", action: browseRooms)
-                        .chirpPrimaryAction()
-                }
+        return Section {
+            ForEach(groups, id: \.first?.device.account) { devices in
+                FriendAccountCard(app: app, peer: devices[0], devices: devices)
             }
-        }
-        #endif
-        if !groups.isEmpty {
-            Section {
-                ForEach(groups, id: \.first?.device.account) { devices in
-                    FriendAccountCard(app: app, peer: devices[0], devices: devices)
-                }
-            } header: {
-                MessageText("\(groups.count) 位好友 · \(app.trust.devices.count) 台设备")
-            } footer: {
-                Text("同一账号共用私人备注，每台新设备需要单独核验。平台由设备上报，以最近一次核验的记录为准。")
-            }
+        } header: {
+            #if os(macOS)
+            MessageText("\(groups.count) 位好友 · \(app.trust.devices.count) 台设备")
+            #else
+            PhoneFriendsSummary(title: "\(groups.count) 位好友 · \(app.trust.devices.count) 台设备",
+                                detail: "同一账号共用私人备注，每台新设备需要单独核验。", pose: .friends)
+            #endif
+        } footer: {
+            #if os(macOS)
+            Text("同一账号共用私人备注，每台新设备需要单独核验。平台由设备上报，以最近一次核验的记录为准。")
+            #else
+            Text("平台由设备上报，以最近一次核验的记录为准。").foregroundStyle(ChirpTheme.secondary)
+            #endif
         }
     }
 
-    @ViewBuilder private var blocked: some View {
+    private func blockedName(_ device: TrustedDevice) -> some View {
+        Text(verbatim: app.profileName(device.account) ?? String(device.account.hexString.prefix(16)))
+            .font(.headline)
+    }
+
+    @ViewBuilder private func blockedReasons(_ device: TrustedDevice) -> some View {
+        if app.isBanned(device) {
+            ChirpStatusPill("账号已封禁", tone: ChirpTheme.danger).fixedSize()
+        }
+        if app.isRevoked(device) {
+            ChirpStatusPill("设备已撤销", tone: ChirpTheme.danger).fixedSize()
+        }
+    }
+
+    private var blocked: some View {
         Section {
-            #if os(iOS)
-            if denied.isEmpty {
-                ContentUnavailableView("黑名单为空", systemImage: "checkmark.shield",
-                                       description: Text("服务器没有列出被封禁或撤销的设备。"))
-            }
-            #endif
             ForEach(denied) { device in
                 DisclosureGroup {
                     DeviceReferences(peer: device).padding(.vertical, 8)
                 } label: {
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Text(verbatim: app.profileName(device.account) ?? String(device.account.hexString.prefix(16)))
-                                .font(.headline)
-                            Spacer(minLength: 0)
-                            if app.isBanned(device) {
-                                ChirpStatusPill("账号已封禁", tone: ChirpTheme.danger)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
+                                blockedName(device).fixedSize()
+                                Spacer(minLength: 0)
+                                blockedReasons(device)
                             }
-                            if app.isRevoked(device) {
-                                ChirpStatusPill("设备已撤销", tone: ChirpTheme.danger)
+                            VStack(alignment: .leading, spacing: 6) {
+                                blockedName(device).fixedSize(horizontal: false, vertical: true)
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(spacing: 6) { blockedReasons(device) }
+                                    VStack(alignment: .leading, spacing: 4) { blockedReasons(device) }
+                                }
                             }
                         }
                         MessageText("设备编号 \(String(device.id.hexString.prefix(16)))")
@@ -181,27 +175,63 @@ struct FriendsView: View {
                     .padding(.vertical, 3)
                 }
             }
+        } header: {
+            #if os(iOS)
+            PhoneFriendsSummary(title: "\(app.blacklisted.count) 台设备",
+                                detail: "由服务器提供，仅供查看。移除信任或核验失败不会将设备加入黑名单。", pose: .privacy)
+            #endif
         } footer: {
+            #if os(macOS)
             Text("由服务器提供，仅供查看。移除信任或核验失败不会将设备加入黑名单。")
+            #endif
         }
     }
 }
 
-#if os(macOS)
-struct MacFriendCategories: View {
+#if os(iOS)
+private struct PhoneFriendsSummary: View {
+    let title: LocalizedMessage
+    let detail: LocalizedStringKey
+    let pose: GullArtwork.Pose
+
+    var body: some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                MessageText(title)
+                    .font(.system(.headline, design: .rounded, weight: .semibold))
+                    .lineLimit(1).minimumScaleFactor(0.82)
+                    .foregroundStyle(ChirpTheme.ink)
+                Text(detail).font(.footnote).lineSpacing(2)
+                    .foregroundStyle(ChirpTheme.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            GullArtwork(pose: pose, size: 80)
+        }
+        .textCase(nil)
+        .padding(.bottom, 4)
+    }
+}
+#endif
+
+struct FriendCategories: View {
     @Binding var blacklist: Bool
 
     var body: some View {
-        MacCategoryPicker(selection: $blacklist, options: [
+        ChirpCategoryPicker(selection: $blacklist, options: [
             .init(id: false, title: "已核验设备", icon: "person.2", identifier: "friends-verified"),
             .init(id: true, title: "黑名单", icon: "shield.slash", identifier: "friends-blocked")
         ])
+        #if os(macOS)
         .frame(maxWidth: 336)
+        #else
+        .frame(maxWidth: 440)
+        #endif
         .accessibilityLabel("好友列表")
     }
 }
 
-struct MacFriendsEmptyState: View {
+struct FriendsEmptyState: View {
     let blacklist: Bool
     let inRoom: Bool
     let browseRooms: () -> Void
@@ -229,7 +259,11 @@ struct MacFriendsEmptyState: View {
                     }
                 }
             Text(blacklist ? "黑名单为空" : "还没有核验过的好友")
+                #if os(macOS)
                 .font(.system(.title, design: .rounded, weight: .semibold))
+                #else
+                .font(.system(.title2, design: .rounded, weight: .bold))
+                #endif
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("friends-empty-title")
                 .padding(.top, 14)
@@ -240,7 +274,12 @@ struct MacFriendsEmptyState: View {
                     Text("和好友加入同一房间，打开对方的「成员详情」，选择「发起核验」。")
                 }
             }
-            .font(.body).lineSpacing(4)
+            #if os(macOS)
+            .font(.body)
+            #else
+            .font(.callout)
+            #endif
+            .lineSpacing(4)
             .foregroundStyle(ChirpTheme.secondary)
             .frame(maxWidth: 330)
             .padding(.top, 9)
@@ -248,7 +287,11 @@ struct MacFriendsEmptyState: View {
                 Button(action: browseRooms) {
                     Label(inRoom ? "返回房间" : "查看房间", systemImage: "waveform")
                 }
+                #if os(macOS)
                 .chirpPrimaryAction()
+                #else
+                .phoneAction(.primary)
+                #endif
                 .accessibilityIdentifier("friends-browse-rooms")
                 .padding(.top, 22)
             }
@@ -257,7 +300,6 @@ struct MacFriendsEmptyState: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 }
-#endif
 
 private struct FriendAccountCard: View {
     let app: ApplicationSession
@@ -268,29 +310,19 @@ private struct FriendAccountCard: View {
 
     var body: some View {
         DisclosureGroup {
-            VStack(alignment: .leading, spacing: 12) {
-                if editing == peer {
-                    FriendLabelField(text: $draft, focusOnAppear: true)
-                    let label = FriendDevice.normalizedLabel(draft)
-                    HStack {
-                        Button("取消", role: .cancel) { editing = nil }
-                        Button("保存备注") {
-                            guard let label else { return }
-                            app.run {
-                                try await app.rename(peer, to: label)
-                                editing = nil
-                            }
-                        }
-                        .chirpPrimaryAction()
-                        .disabled(label == nil || label == peer.label)
-                    }.disabled(app.busy)
-                } else {
-                    Button {
-                        draft = peer.label
-                        editing = peer
-                    } label: { Label("编辑备注", systemImage: "pencil") }
-                    .chirpBorderedButtons()
+            #if os(iOS)
+            // In Form each NavigationLink needs its own row. Wrapping multiple
+            // links in a single VStack causes one tap to open every device.
+            note
+            ForEach(devices) { device in
+                NavigationLink(value: device.device.fingerprint) {
+                    DeviceSummary(app: app, friend: device).padding(.vertical, 3)
                 }
+                .accessibilityHint("查看设备和指纹")
+            }
+            #else
+            VStack(alignment: .leading, spacing: 12) {
+                note
                 ForEach(devices) { device in
                     Divider()
                     NavigationLink(value: device.device.fingerprint) {
@@ -305,6 +337,7 @@ private struct FriendAccountCard: View {
                 }
             }
             .padding(.vertical, 8)
+            #endif
         } label: {
             HStack(spacing: 12) {
                 ProfileAvatar(name: peer.label, account: peer.device.account, size: 44)
@@ -322,11 +355,53 @@ private struct FriendAccountCard: View {
                     #endif
                 }
                 Spacer(minLength: 0)
-                ChirpStatusPill(message: "\(devices.count) 台设备", tone: ChirpTheme.success)
+                ChirpStatusPill(message: "\(devices.count) 台设备", tone: ChirpTheme.success).fixedSize()
             }
             .padding(.vertical, 4)
         }
         .onChange(of: peer) { editing = nil }
+    }
+
+    @ViewBuilder private var note: some View {
+        if editing == peer {
+            VStack(alignment: .leading, spacing: 12) {
+                FriendLabelField(text: $draft, focusOnAppear: true)
+                let label = FriendDevice.normalizedLabel(draft)
+                HStack(spacing: 12) {
+                    Button("取消", role: .cancel) { editing = nil }
+                        #if os(iOS)
+                        .phoneAction(.neutral)
+                        #endif
+                    Button("保存备注") {
+                        guard let label else { return }
+                        app.run {
+                            try await app.rename(peer, to: label)
+                            editing = nil
+                        }
+                    }
+                    #if os(iOS)
+                    .phoneAction(.primary, expand: true)
+                    #else
+                    .chirpPrimaryAction()
+                    #endif
+                    .disabled(label == nil || label == peer.label)
+                }
+                .disabled(app.busy)
+            }
+        } else {
+            let edit = Button {
+                draft = peer.label
+                editing = peer
+            } label: { Label("编辑备注", systemImage: "pencil") }
+            #if os(iOS)
+            edit.labelStyle(.titleAndIcon).phoneAction().adaptiveActionRow {
+                PhoneAccountPrefix(value: String(peer.device.account.hexString.prefix(12)))
+                    .font(.caption.monospaced()).foregroundStyle(ChirpTheme.secondary)
+            }
+            #else
+            edit.chirpBorderedButtons()
+            #endif
+        }
     }
 }
 
@@ -336,16 +411,21 @@ private struct DeviceSummary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            let allowed = app.authorizationCurrent && !app.revoked.contains(friend.id)
-            HStack(spacing: 6) {
-                PlatformBadge(platform: friend.platform)
-                ChirpStatusPill(allowed ? "授权有效" : "授权不可用",
-                                symbol: allowed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
-                                tone: allowed ? ChirpTheme.success : ChirpTheme.warning)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { badges }.fixedSize()
+                VStack(alignment: .leading, spacing: 6) { badges }
             }
             MessageText("设备指纹 \(friend.device.shortFingerprint)")
                 .font(.footnote.monospaced()).foregroundStyle(ChirpTheme.secondary)
         }
+    }
+
+    @ViewBuilder private var badges: some View {
+        let allowed = app.authorizationCurrent && !app.revoked.contains(friend.id)
+        PlatformBadge(platform: friend.platform)
+        ChirpStatusPill(allowed ? "授权有效" : "授权不可用",
+                        symbol: allowed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                        tone: allowed ? ChirpTheme.success : ChirpTheme.warning)
     }
 }
 
