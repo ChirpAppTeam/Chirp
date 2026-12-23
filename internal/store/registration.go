@@ -108,6 +108,9 @@ func (s *Store) Apply(ctx context.Context, site identity.Site, kind string, a Ap
 	}
 	switch kind {
 	case "register":
+		if err := rejectRetired(ctx, tx, dev, a.Root); err != nil {
+			return zero, err
+		}
 		var allowed bool
 		if err = tx.QueryRowContext(ctx, "SELECT closed=0 AND NOT EXISTS(SELECT 1 FROM members WHERE id=? OR root=?) FROM registration_settings WHERE id=1", id, a.Root).Scan(&allowed); err != nil {
 			return zero, err
@@ -137,7 +140,26 @@ func (s *Store) Apply(ctx context.Context, site identity.Site, kind string, a Ap
 	return r, tx.Commit()
 }
 
-func enroll(ctx context.Context, tx *sql.Tx, d identity.Device, cert, parent, box, claim []byte) error {
+// A deleted identity cannot be re-enrolled under another nickname, nor can
+// old key material be recycled for another account or device.
+func rejectRetired(ctx context.Context, tx *sql.Tx, d identity.Device, root []byte) error {
+	var retired bool
+	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM retired_identifiers WHERE digest IN (?,?,?,?,?,?))",
+		identity.Hash(d.Account[:]), identity.Hash(root), identity.Hash(d.ID[:]),
+		identity.Hash(d.Keys.Sig), identity.Hash(d.Keys.Login), identity.Hash(d.Keys.Peer)).Scan(&retired)
+	if err != nil {
+		return err
+	}
+	if retired {
+		return ErrDenied
+	}
+	return nil
+}
+
+func enroll(ctx context.Context, tx *sql.Tx, d identity.Device, root, cert, parent, box, claim []byte) error {
+	if err := rejectRetired(ctx, tx, d, root); err != nil {
+		return err
+	}
 	id := hex.EncodeToString(d.Account[:])
 	for _, k := range [][]byte{d.Keys.Sig, d.Keys.Login, d.Keys.Peer} {
 		if _, err := tx.ExecContext(ctx, "INSERT INTO registered_keys VALUES(?,?)", k, id); err != nil {
@@ -219,7 +241,7 @@ func (s *Store) decide(ctx context.Context, site identity.Site, login, id, finge
 				return err
 			}
 		}
-		if err = enroll(ctx, tx, d, cert, nil, nil, nil); err != nil {
+		if err = enroll(ctx, tx, d, root, cert, nil, nil, nil); err != nil {
 			return err
 		}
 	}

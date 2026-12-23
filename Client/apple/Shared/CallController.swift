@@ -329,6 +329,10 @@ import Foundation
         // Consume the intent once. An interruption, manual cancellation,
         // denial or subsequent re-key must never request a second unmute.
         if openingOnEntry && isConnected && audioInterruption == nil && !changingMicrophone {
+            #if os(macOS)
+            // Starting voice processing can stop and restart the already warm output.
+            sounds.waitingForEntryMicrophone = true
+            #endif
             changeMicrophone(.unmute)
         }
         watchAudioStart(waiting: entry.screen == .connecting && connected && connectionFinished && audioInterruption == nil)
@@ -582,6 +586,8 @@ import Foundation
             guard let self else { return }
             changingMicrophone = false
             if failure != nil { isMuted = true }
+            // The latest change also finishes a cancelled or denied entry unmute.
+            sounds.waitingForEntryMicrophone = false
             refreshMembers()
             error = failure ?? reason
         })

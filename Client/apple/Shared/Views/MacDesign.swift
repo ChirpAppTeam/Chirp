@@ -2,10 +2,6 @@
 import AppKit
 import SwiftUI
 
-extension EnvironmentValues {
-    @Entry var macActiveCall: CallController?
-}
-
 /// macOS sizes a shared toolbar background from the item's intrinsic width.
 /// Keep the glass on the button itself and reserve the toolbar inset outside it.
 struct MacToolbarIconItem<Content: View>: ToolbarContent {
@@ -44,25 +40,6 @@ struct MacToolbarIconStyle: ButtonStyle {
             }
             .contentShape([.interaction, .focusEffect], Circle())
             .onHover { hovered = $0 }
-    }
-}
-
-/// Keep a way to mute in sheets that cover the main call controls.
-struct MacSheetMute: View {
-    @Environment(\.macActiveCall) private var call
-
-    var body: some View {
-        if let call { CallMuteButton(call: call) }
-    }
-}
-
-/// Only offer the menu command while the mic can be muted.
-struct MacMuteCommand: ViewModifier {
-    @ObservedObject var call: CallController
-
-    func body(content: Content) -> some View {
-        let target: CallController? = !call.wantsMicrophone || !call.canToggleMicrophone ? nil : call
-        return content.focusedSceneValue(\.chirpMute, target)
     }
 }
 
@@ -107,17 +84,22 @@ enum MacCallShortcutPlacement {
     }
 }
 
-struct MacCallSection: View {
-    let title: LocalizedStringKey
-    let symbol: String
+/// Keep the chat heading, transcript, input and background on the same column.
+struct MacRoomLayout {
+    let width: CGFloat
+    let accessible: Bool
 
-    var body: some View {
-        Label(title, systemImage: symbol)
-            .font(.headline)
-            .foregroundStyle(ChirpTheme.ink)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 18).frame(minHeight: 48)
-            .accessibilityAddTraits(.isHeader)
+    var wide: Bool { width >= (accessible ? 920 : 660) }
+    var inset: CGFloat { width < 760 ? 12 : 20 }
+
+    var chatWidth: CGFloat {
+        if wide { return min(500, max(294, (width * 0.435).rounded())) }
+        // Single-pane chat still leaves room for all four controls alongside the editor.
+        return max(0, width - 216)
+    }
+
+    func compactControls(chatVisible: Bool) -> Bool {
+        accessible || width - (chatVisible ? chatWidth : 0) - 2 * inset < 410
     }
 }
 
@@ -141,26 +123,87 @@ struct MacSidebarLabel: LabelStyle {
     }
 }
 
-/// Keep the profile or administrative scope and the server address together.
-struct MacSpaceHeader<Icon: View>: View {
-    let title: Text
-    let server: String
-    @ViewBuilder let icon: () -> Icon
+struct MacCategoryPicker<Selection: Hashable>: View {
+    struct Option: Identifiable {
+        let id: Selection
+        let title: LocalizedStringKey
+        let icon: String
+        let identifier: String
+        var count = 0
+    }
+
+    @Binding var selection: Selection
+    let options: [Option]
+    @Environment(\.isEnabled) private var enabled
+    @FocusState private var focused: Selection?
 
     var body: some View {
-        HStack(spacing: 14) {
-            icon()
-            VStack(alignment: .leading, spacing: 5) {
-                title.font(.title.weight(.semibold))
-                    .foregroundStyle(ChirpTheme.ink).accessibilityAddTraits(.isHeader)
-                Text(verbatim: server).foregroundStyle(ChirpTheme.secondary)
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
+        // Keep the count and titles on one line. Drop the icons as a group.
+        ViewThatFits(in: .horizontal) {
+            buttons.labelStyle(.titleAndIcon)
+            buttons.labelStyle(.titleOnly)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 10)
-        .privacySensitive()
+        .padding(4)
+        .background(ChirpTheme.surfaceSubtle, in: .capsule)
+        .overlay { Capsule().strokeBorder(ChirpTheme.separator, lineWidth: 0.6).allowsHitTesting(false) }
+        .accessibilityElement(children: .contain)
+        .onMoveCommand { direction in
+            guard enabled, direction == .left || direction == .right,
+                  let index = options.firstIndex(where: { $0.id == selection }) else { return }
+            let next = index + (direction == .left ? -1 : 1)
+            guard options.indices.contains(next) else { return }
+            selection = options[next].id
+            focused = selection
+        }
+    }
+
+    private var buttons: some View {
+        HStack(spacing: 4) {
+            ForEach(options) { option in
+                let selected = selection == option.id
+                Button { selection = option.id } label: {
+                    HStack(spacing: 6) {
+                        Label(option.title, systemImage: option.icon)
+                            .symbolVariant(selected ? .fill : .none)
+                        if option.count > 0 {
+                            Text(option.count, format: .number)
+                                .font(.caption.bold()).monospacedDigit()
+                                .foregroundStyle(ChirpTheme.onAccent)
+                                .padding(.horizontal, 6).frame(minWidth: 19, minHeight: 19)
+                                .background(ChirpTheme.accent, in: .capsule)
+                                .fixedSize()
+                        }
+                    }
+                    .font(.body.weight(.semibold))
+                    .fixedSize()
+                    .padding(.horizontal, 9)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                .buttonStyle(TabStyle(selected: selected))
+                .focused($focused, equals: option.id)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier(option.identifier)
+            }
+        }
+    }
+
+    private struct TabStyle: ButtonStyle {
+        let selected: Bool
+        @Environment(\.isEnabled) private var enabled
+        @State private var hovered = false
+
+        func makeBody(configuration: Configuration) -> some View {
+            let highlight = enabled && (configuration.isPressed || hovered)
+            configuration.label
+                .foregroundStyle(selected ? ChirpTheme.accent : ChirpTheme.secondary)
+                .background {
+                    Capsule()
+                        .fill(selected ? ChirpTheme.surface : highlight ? ChirpTheme.hover : .clear)
+                        .shadow(color: selected ? ChirpTheme.shadow : .clear, radius: 3, y: 1)
+                }
+                .contentShape([.interaction, .focusEffect], Capsule())
+                .onHover { hovered = $0 }
+        }
     }
 }
 
@@ -268,6 +311,7 @@ struct MacForm<Content: View>: View {
             .frame(maxWidth: 760, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+        .clipped()
         .controlSize(.regular)
         .toggleStyle(.switch)
         .labeledContentStyle(MacFormValueStyle())
@@ -380,9 +424,8 @@ struct MacPageHeading: View {
     }
 }
 
-/// Bound notices independently of the page so a long error cannot push the
-/// form or the call controls out of the window.
-struct MacNoticeTray<Content: View>: View {
+/// Keep long notices reachable without covering the call or sheet controls.
+struct MacInlineNotice<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
@@ -390,16 +433,19 @@ struct MacNoticeTray<Content: View>: View {
             content().fixedSize(horizontal: false, vertical: true)
             ScrollView { content() }
         }
-        .frame(maxWidth: 700, maxHeight: 148)
+        .frame(maxWidth: 716, maxHeight: 148)
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .padding(.horizontal, 22).padding(.top, 12)
         .frame(maxWidth: .infinity)
-        .background(ChirpTheme.raised)
-        .overlay(alignment: .top) { Divider().overlay(ChirpTheme.separator) }
     }
 }
 
 extension View {
+    func macWindowSurface() -> some View {
+        toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            .scrollEdgeEffectHidden(for: .top)
+    }
+
     /// Style content actions locally. Toolbar, menu and disclosure controls draw their own chrome.
     func macAction(_ tone: ChirpButtonStyle<RoundedRectangle>.Tone, compact: Bool = false) -> some View {
         let shape = RoundedRectangle(cornerRadius: compact ? 8 : 10, style: .continuous)

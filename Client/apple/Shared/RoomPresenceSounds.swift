@@ -106,6 +106,12 @@ final class RoomPresenceSounds {
     private var seen = Set<Data>()
     private var volume: Float = 1
 
+    // Keep the original deadlines and cancellation rules while the Mac switches
+    // to duplex audio. Security alerts and verification invitations stay eligible.
+    var waitingForEntryMicrophone = false {
+        didSet { if oldValue && !waitingForEntryMicrophone { schedule() } }
+    }
+
     init(makePlayer: @escaping (RoomPresenceSound) throws -> any RoomSoundPlaying = { sound in
         guard let url = sound.resourceURL else { throw CocoaError(.fileNoSuchFile) }
         return try AVAudioPlayer(contentsOf: url)
@@ -238,8 +244,8 @@ final class RoomPresenceSounds {
     private func startNext() -> (any RoomSoundPlaying)? {
         if let current { return current.player }
         cancelExpired(at: now())
-        while !pending.isEmpty {
-            if let player = play(pending.removeFirst()) { return player }
+        while let index = pending.firstIndex(where: { !waitingForEntryMicrophone || !$0.sound.ordinary }) {
+            if let player = play(pending.remove(at: index)) { return player }
         }
         return nil
     }

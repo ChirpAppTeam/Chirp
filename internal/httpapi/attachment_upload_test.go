@@ -109,6 +109,37 @@ func (u *uploadFixture) checkFile(data []byte) {
 	}
 }
 
+func TestDeletedAccountRetiresTicketsAndDiscardsUploadAfterLastReader(t *testing.T) {
+	u := newUpload(t, 64)
+	u.put(0, nil, 204)
+	u.owner.post("/files/complete", u.q, 200)
+	f := u.s.attachments
+	previous := u.owner.m
+	previous.LoginID = "previous"
+	f.tickets["previous"] = chunkTicket{member: previous, transfer: "other"}
+	f.tickets["unrelated"] = chunkTicket{member: u.peer.m, transfer: "other"}
+	rev := f.feed.currentRevision(u.q.Room)
+	if !f.acquire(u.q.ID, readFile) {
+		t.Fatal("could not start reader")
+	}
+	// Mirror the committed database change while a recipient holds the file.
+	var transfer string
+	waitOK(t, u.raw.QueryRow("DELETE FROM room_attachments WHERE id=? RETURNING transfer_id", u.q.ID).Scan(&transfer))
+	f.tickets["download"] = chunkTicket{member: u.peer.m, transfer: transfer}
+	waitOK(t, f.removeAccount(t.Context(), &store.AccountDeletion{
+		MemberID:  u.owner.m.ID,
+		Transfers: []store.Attachment{{ID: u.q.ID, RoomID: u.q.Room, TransferID: transfer, State: store.AttachmentCancelled}},
+	}))
+	if _, ok := f.tickets["unrelated"]; !ok || len(f.tickets) != 1 || f.feed.currentRevision(u.q.Room) <= rev {
+		t.Fatal("wrong account, transfer or room notification")
+	}
+	u.checkFile(u.data)
+	f.release(u.q.ID, readFile)
+	if _, err := os.Stat(u.file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("deleted account's ciphertext survived last reader", err)
+	}
+}
+
 type onFirstRead struct {
 	io.Reader
 	before func()

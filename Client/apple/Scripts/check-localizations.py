@@ -43,7 +43,7 @@ def swift_key(value):
                 depth += (value[end] == "(") - (value[end] == ")")
                 end += 1
             expression = value[index + 2:end - 1]
-            numeric = re.search(r'\b(count|unreadCount|occupiedCount|waitingCount|capacity|number|index|retryAfter)\b', expression)
+            numeric = re.search(r'\b(count|memberCount|unreadCount|occupiedCount|waitingCount|capacity|number|index|retryAfter)\b', expression)
             # These values also come from Int arguments to LocalizedMessage.
             numeric = numeric or expression in {"used", "TrustBook.limit", "preview.released", "remaining", "missing", "pending"}
             result += "%lld" if numeric else "%@"

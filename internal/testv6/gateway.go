@@ -515,6 +515,48 @@ func (f *gatewayFixture) rejectDowngrades(t *testing.T) {
 	}
 }
 
+func (f *gatewayFixture) selfDeletion(t *testing.T, a *nativeTunnel, admin nativeDevice) {
+	b := f.connect(t)
+	b.post("/account/delete/challenge", fieldsMap{}, 403)
+	b.post("/account/delete", fieldsMap{"mac": seed(74)}, 403)
+	root := b.c.OK(1)
+	owner := rootDevice(b, root, seed(71))
+	r := b.register(owner, "Self deletion")
+	a.admin("/admin/approve", fieldsMap{"request": r.ID, "fingerprint": r.Fingerprint})
+	b.activate(owner, root)
+	b.login(owner)
+	proof := func(n *nativeTunnel, d nativeDevice) fieldsMap {
+		var ct []byte
+		unpackInto(t, n.post("/account/delete/challenge", fieldsMap{}, 200), &ct)
+		return fieldsMap{"mac": n.mac(d, ct)}
+	}
+	// A login proof, even from this same tunnel, cannot be used for deletion.
+	b.post("/account/delete", fieldsMap{"mac": b.mac(owner, b.challenge("/login", owner))}, 403)
+	b.post("/account/delete/challenge", fieldsMap{"account": admin.account}, 400)
+	bad := proof(b, owner)
+	b.post("/account/delete", fieldsMap{"mac": bad["mac"], "account": admin.account}, 400)
+	b.post("/account/delete", bad, 403)
+	b.post("/me", fieldsMap{}, 200)
+	valid := proof(b, owner)
+	a.post("/account/delete", valid, 403)
+	b.post("/account/delete", valid, 200)
+	b.post("/account/delete", valid, 403)
+	b.post("/me", fieldsMap{}, 403)
+	b.post("/login/challenge", owner.ids(), 403)
+	a.post("/status", fieldsMap{"account": owner.account, "device": owner.id, "nonce": seed(75)}, 404)
+	restored := rootDevice(b, root, seed(72))
+	b.post("/recover", fieldsMap{"request": applicationID(), "account": restored.account, "root": restored.root, "cert": restored.chain[0]}, 404)
+
+	b.post("/register", fieldsMap{"request": applicationID(), "account": restored.account, "root": restored.root, "cert": restored.chain[0], "name": "Again"}, 403)
+	b.post("/request", fieldsMap{"request": r.ID}, 404)
+	var reason string
+	unpackInto(t, a.post("/account/delete", proof(a, admin), 409), &reason)
+	if reason != "LAST_ADMIN" {
+		t.Fatal("wrong last administrator response", reason)
+	}
+	a.post("/me", fieldsMap{}, 200)
+}
+
 func (f *gatewayFixture) lifecycle(t *testing.T) {
 	a, b, c := f.connect(t), f.connect(t), f.connect(t)
 	root := a.c.OK(1)
@@ -662,6 +704,7 @@ func (f *gatewayFixture) lifecycle(t *testing.T) {
 	a.admin("/admin/room/clear-password", fieldsMap{"room": room.RoomID})
 	a.admin("/admin/room/rename", fieldsMap{"room": room.RoomID, "name": "Updated"})
 	a.admin("/admin/room/delete", fieldsMap{"room": room.RoomID})
+	f.selfDeletion(t, a, admin)
 
 	// Shut down with the administrator still logged in. Close must join
 	// hijacked handlers before the database or its directory can disappear.

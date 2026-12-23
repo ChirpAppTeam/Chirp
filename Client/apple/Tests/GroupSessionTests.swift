@@ -3107,7 +3107,7 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
     func finish() { players.last?.isPlaying = false }
     deinit { try? FileManager.default.removeItem(at: directory) }
 
-    func call(_ media: InterruptionMedia = InterruptionMedia()) -> CallController {
+    func call(_ media: InterruptionMedia = InterruptionMedia(), microphoneAccess: Bool = true) -> CallController {
         let sounds = RoomPresenceSounds(makePlayer: { [self] sound in
             let player = TestRoomSoundPlayer()
             if sound == .limited || sound == .restored {
@@ -3122,7 +3122,7 @@ func delayedVoiceRetriesOnlyTheMissingMember(duringEntry: Bool) async throws {
             return player
         })
         return CallController(media: media, audio: CallAudioController(hardware: TestAudioHardware()),
-                              cache: AttachmentCache(directory: directory), sounds: sounds, requestMicrophoneAccess: { true })
+                              cache: AttachmentCache(directory: directory), sounds: sounds, requestMicrophoneAccess: { microphoneAccess })
     }
 }
 
@@ -3376,16 +3376,54 @@ func supersededMicrophoneOpenCannotRestartCapture(_ reason: String) async throws
 }
 
 #if os(macOS) && !SWIFT_PACKAGE
-@MainActor func withSoloChatRoom(_ check: (CallController) async throws -> Void) async throws {
-    let relay = RoomRelay(), directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
-    let call = chatCall(directory)
-    defer {
-        call.leave(); relay.close()
-        try? FileManager.default.removeItem(at: directory)
+@MainActor @Test(arguments: [false, true])
+func macPickedAttachmentSendsOnceToTheOriginalRoom(photo: Bool) async throws {
+    let relay = RoomRelay(), dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    let call = chatCall(dir)
+    defer { call.leave(); relay.close(); try? FileManager.default.removeItem(at: dir) }
+    let local = try await relay.join(call: call), peer = try await relay.join()
+    try await wait { call.canSendAttachment }
+    let source = dir.appending(path: photo ? "photo.png" : "sample.html")
+    try (photo ? AvatarFixture.photo() : Data("sample".utf8)).write(to: source)
+    let old = try AttachmentSelection(revision: call.attachments.selectionRevision, audience: #require(call.chatAudience))
+    let other = try await relay.join()
+    try await wait { call.canSendAttachment && call.members.count == 3 }
+    var expired = false
+    RoomChatComposer.sendPickedFile(source, selection: old, in: call) { expired = true }
+    #expect(expired && !call.attachments.isSending && relay.chatRounds.isEmpty)
+
+    let selection = try AttachmentSelection(revision: call.attachments.selectionRevision, audience: #require(call.chatAudience))
+    let waiting = try await relay.join(waiting: true)
+    waiting.received = { _, _, _ in Issue.record("Waiting entry received an attachment") }
+    let round = try #require(local.active)
+    relay.files = ChatFileRelay(local.admission, round: round).respond
+    var received = [String]()
+    for recipient in [peer, other] {
+        recipient.received = { [id = recipient.admission.entryID] _, file, _ in
+            #expect(file)
+            received.append(id)
+        }
     }
+    RoomChatComposer.sendPickedFile(source, selection: selection, in: call) { Issue.record("Current selection expired") }
+    #expect(call.attachments.isSending)
+    try await wait { call.chat.messages.first?.delivery == .sent }
+    let file = try #require(call.chat.messages.first?.attachment)
+    #expect(file.name == source.lastPathComponent && file.hasThumbnail == photo && file.audience == selection.audience)
+    #expect(relay.chatRounds == [round] && received.sorted() == [peer.admission.entryID, other.admission.entryID].sorted())
+}
+
+@MainActor func withSoloChatRoom(
+    _ check: (CallController, @MainActor () async throws -> Void) async throws -> Void
+) async throws {
+    // The window tests may click Unmute. Keep capture, playback and permission requests local to the test.
+    let relay = RoomRelay(), call = TestCueOutput().call()
+    defer { call.leave(); relay.close() }
     _ = try await relay.join(call: call)
     try await wait { call.isConnected }
-    try await check(call)
+    try await check(call) {
+        _ = try await relay.join()
+        try await wait { call.canSendAttachment && call.members.count == 2 }
+    }
 }
 
 /// Mount both sides of the same request in the Mac interface tests.
@@ -3860,6 +3898,46 @@ func lateOldPermitCannotUndoMediaControlsAcrossScheduledRotation(_ status: Int) 
     hardware.onEvent?(.system(.resumeRecommended))
     #expect(!call.canResumeAudio && !call.hasSession)
     await call.cleanup?.value
+}
+#endif
+
+#if os(macOS)
+@MainActor @Test(arguments: [true, false])
+func macEntryCueStillPlaysWithoutCapture(openMicrophone: Bool) async throws {
+    let relay = RoomRelay(), media = InterruptionMedia(), output = TestCueOutput()
+    let call = output.call(media, microphoneAccess: false)
+    defer { call.leave(); relay.close() }
+    _ = try await relay.join(call: call, openMicrophone: openMicrophone)
+    try await wait { output.roster == [.joined] && !call.isChangingMicrophone }
+    #expect(call.isConnected && call.isMuted && media.microphoneCalls.isEmpty)
+    #expect(call.error == (openMicrophone ? ClientFailure(.microphonePermissionRequired) : nil))
+}
+
+@MainActor @Test(.serialized, arguments: ["ready", "mute", "interruption", "leave"])
+func macEntryCueWaitsForAutomaticMicrophoneSetup(_ outcome: String) async throws {
+    let relay = RoomRelay(), media = InterruptionMedia(), output = TestCueOutput(), opening = ReplyGate()
+    let call = output.call(media)
+    defer { opening.release(); call.leave(); relay.close() }
+    media.beforeUnmute = { await opening.wait() }
+    _ = try await relay.join(call: call, openMicrophone: true)
+    try await wait { opening.count == 1 }
+    call.event(.audioReady)
+    #expect(call.isConnected && call.chat.isReady && output.roster.isEmpty)
+    switch outcome {
+    case "mute": call.cancelPendingMicrophone()
+    case "interruption": call.event(.audioSystem(.interrupted))
+    case "leave": call.leave()
+    default: break
+    }
+    opening.release()
+    try await wait { opening.returned && (outcome == "leave" || !call.isChangingMicrophone) }
+    if outcome == "ready" || outcome == "mute" {
+        try await wait { output.roster == [.joined] }
+        #expect(media.microphoneRunning == (outcome == "ready"))
+    } else {
+        await call.cleanup?.value
+        #expect(output.roster.isEmpty)
+    }
 }
 #endif
 

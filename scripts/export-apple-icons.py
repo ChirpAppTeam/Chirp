@@ -51,6 +51,7 @@ def main():
         for directory, target in (
             ("iOS/Modern/Chirp-iOS.xcassets/AppIcon.appiconset", "iOS/Assets.xcassets/AppIcon.appiconset"),
             ("macOS/Chirp-macOS.xcassets/AppIcon.appiconset", "macOS/Assets.xcassets/AppIcon.appiconset"),
+            ("macOS/Chirp-macOS.xcassets/ChirpStatusTemplate.imageset", "macOS/Assets.xcassets/ChirpStatusTemplate.imageset"),
             ("Shared/Chirp-Brand.xcassets/ChirpBrandMark.imageset", "Shared/Brand.xcassets/ChirpBrandMark.imageset"),
         ):
             manifest = directory + "/Contents.json"

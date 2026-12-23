@@ -37,6 +37,18 @@ func v6Device(_ n: MLSClient) throws -> LocalDevice {
     #expect(restored.choices.map(\.id) == [first, second])
     #expect(restored.account(first)?.pending?.pairing == true && restored.account(second)?.pending == nil)
     #expect(restored.account(first)?.saved?.pin.device == second)
+    #if os(macOS)
+    var afterDeletion = restored
+    let other = try #require(restored.account(second)?.saved?.pin)
+    let own = try #require(restored.account(first)?.saved?.pin)
+    let stale = try PeerPin(account: first, device: first, fingerprint: Data(count: 48))
+    #expect(throws: ClientFailure(.identityChanged)) { try afterDeletion.removeDeleted(stale) }
+    #expect(afterDeletion.data == restored.data)
+    try afterDeletion.removeDeleted(own)
+    let reloaded = try DeviceIdentityStore.AccountIndex(afterDeletion.data)
+    #expect(reloaded.selected == nil && reloaded.account(first) == nil)
+    #expect(reloaded.account(second)?.saved?.pin == other)
+    #endif
     #expect(try index(nil, saved: [second], pending: []).selected == nil)
     #expect(throws: MLSError.invalid) { try index(first, saved: [second], pending: []) }
     #expect(throws: MLSError.invalid) { try index(nil, saved: [first, first], pending: []) }

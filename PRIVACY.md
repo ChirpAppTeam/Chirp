@@ -14,7 +14,7 @@
 
 - **客户端问题、建议和一般隐私问题**　请通过 [GitHub Issues](https://github.com/YouZiFeiLe/Chirp/issues) 联系开发者。帖子和附件对公众可见。请使用虚构示例，避免公开个人信息。
 - **软件安全漏洞**　请使用 [GitHub 私密漏洞报告](https://github.com/YouZiFeiLe/Chirp/security/advisories/new)，参阅[项目安全政策](https://github.com/YouZiFeiLe/Chirp/security)。不要在公开 Issue 中披露漏洞细节。
-- **站点账号与数据**　查询、更正或请求删除站点数据，请通过邀请渠道私下联系该站点的管理员。开发者无法代你访问、修改或删除独立站点的数据。
+- **站点账号与数据**　Mac 用户可在“账号与设置”中删除本站账号。查询、更正数据或需要管理员协助时，请通过邀请渠道私下联系站点管理员。开发者无法代你访问、修改或删除独立站点的数据。
 
 请勿提交真实连接码、配对码、恢复文件、密码、私钥、原始日志或他人的通信内容。反馈时通常只需提供客户端版本、系统版本和脱敏的复现步骤。
 
@@ -46,6 +46,7 @@ Chirp 不展示广告，不出售个人信息，也不使用跨应用跟踪或�
 - **聊天与附件**　离房时客户端清空本次聊天和草稿，释放本次文件密钥。可在账号设置中清空加密附件缓存。标准服务端的附件分发窗口自首次预留起最长 15 分钟，结束后安排清理。已另存的文件和接收者的副本不受影响。
 - **诊断日志**　默认关闭。开启后，客户端在本机记录操作时间、版本、错误码和通话性能等信息，按最近 24 小时的窗口清理。日志不含账号标识、消息正文、音频或密钥，不自动上传。可在“日志管理”中停止、清除或导出。导出的 `.chirplog` 文件未加密，需自行保管和删除。
 - **本机身份与备份**　退出登录会保留本机身份。要清除本机所有站点的身份、连接记录、信任记录、暂存申请和附件缓存，请在登录页设置中选择 Mac 的“本机数据 → 清空数据”或 iPhone、iPad 的“清空本机所有账号数据”。请先确认有其他可用设备或有效备份。本机诊断日志需在“日志管理”中单独清除。另存的 `.chirpkey` 恢复文件、明文密码文件、导出的日志及云盘副本需自行管理。
+- **删除站点账号**　使用支持该功能的服务端时，可在 Mac 的“账号与设置 → 删除账号”中核对站点和身份，经本机身份验证后永久删除。站点必须保留一名可用管理员。删除会清除账号资料、设备登记、申请、头像、同步数据、本人上传的附件和接收记录，移除所有设备的访问权限。附件密文如正被使用，会在文件关闭后清理。站点长期保留不附带个人资料的账号编号、设备编号和公钥摘要，用于防止旧身份被重新使用。收到成功回执后，Mac 会清理该账号的本机身份。其他设备的本机数据、离线备份、另存的文件及他人保存的副本需单独处理。请手动删除 `.chirpkey`、密码文件和云盘副本。
 - **站点记录**　清空本机不会删除服务器账号。站点的账号、申请、安全记录、运行日志和备份由运营者管理，具体保存期限及删除方式请向其确认。标准服务端会保留设备撤销与账号封禁记录，以防已撤销的身份重新获得访问权限。
 
 本政策如有调整，会在本页更新内容和日期。历史版本可在 GitHub 文件历史中查阅。
@@ -60,7 +61,7 @@ This policy covers the official Chirp clients for macOS, iOS and iPadOS maintain
 
 - **App support, suggestions and general privacy questions** — Contact the developer through [GitHub Issues](https://github.com/YouZiFeiLe/Chirp/issues). Posts and attachments are public. Use fictional examples and leave out personal information.
 - **Software vulnerabilities** — [Report a vulnerability privately on GitHub](https://github.com/YouZiFeiLe/Chirp/security/advisories/new). See the [project security policy](https://github.com/YouZiFeiLe/Chirp/security). Keep vulnerability details out of public issues.
-- **Server accounts and data** — To access, correct or request deletion of server data, contact the administrator privately through your invitation channel. The developer cannot access, change or delete data on independent servers for you.
+- **Server accounts and data** — On Mac you can delete your server account in Account & Settings. To access or correct data or request assistance, contact the administrator privately through your invitation channel. The developer cannot access, change or delete data on independent servers for you.
 
 Never submit real connection or pairing codes, recovery files, passwords, private keys, raw logs or other people's communications. The app version, OS version and redacted steps to reproduce a problem are usually sufficient.
 
@@ -92,6 +93,7 @@ Opening this page or a project link takes you to GitHub. Maintainers see your Gi
 - **Chat and attachments.** Leaving a room clears that session's chat and drafts and releases the file keys. You can clear the encrypted attachment cache in account settings. In the standard server implementation, delivery lasts up to 15 minutes from the initial reservation. Cleanup follows the end of delivery. Files saved elsewhere and recipients' copies remain accessible to their holders.
 - **Diagnostics.** Logging is off by default. When enabled, local logs record event times, versions, errors and call performance. Cleanup uses a rolling 24-hour window. These logs exclude account identifiers, message bodies, audio and keys. They are never automatically uploaded. Use Log management to stop recording, clear or export logs. Exported `.chirplog` files are unencrypted. Keep them safe and delete them separately.
 - **Local identities and backups.** Signing out keeps your device identity. To remove identities, connection and trust records, pending applications and cached attachments for all servers on this device, open settings on the sign-in screen. Choose “Local data → Clear data” on Mac or “Clear All Accounts on This Device” on iPhone or iPad. First make sure you have another authorized device or a working backup. Clear local diagnostics separately in Log management. Manage exported `.chirpkey` recovery files, plaintext password files, exported logs and cloud copies separately.
+- **Deleting a server account.** With a compatible server, open Account & Settings → Delete Account on Mac, review the server and identity, then authenticate locally to confirm permanent deletion. The server must retain one active administrator. Deletion removes your profile, device registrations, applications, avatar, synced data, uploaded attachments and recipient records. All devices lose access. Encrypted files in use are cleaned up after they close. The server retains hashes of account IDs, device IDs and public keys without associated profile data to prevent identity reuse. On confirmation the Mac clears this account’s local identity. Data on other devices, offline backups, exported files and copies held by recipients are separate. Delete your `.chirpkey` files, password files and cloud copies manually.
 - **Server records.** Clearing local data leaves server accounts intact. Operators manage accounts, applications, security records, operational logs and backups. Ask your operator about retention and deletion. The standard server retains device revocations and account bans to prevent revoked identities from regaining access.
 
 Changes to this policy will appear here with an updated date. Prior versions are available in the file history on GitHub.

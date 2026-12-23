@@ -9,6 +9,7 @@ struct IdentitySetupView: View {
     let app: ApplicationSession
     let api: APIClient
     let mode: Mode
+    let checkProgress: () -> Void
     let close: () -> Void
     @State private var name = ""
     @State private var password = ""
@@ -76,23 +77,26 @@ struct IdentitySetupView: View {
                     HStack(spacing: 8) {
                         ForEach(steps.indices, id: \.self) { index in
                             if index != 0 {
-                                Rectangle().fill(index <= step ? ChirpTheme.accent : ChirpTheme.separator)
+                                Rectangle().fill(index <= step ? ChirpTheme.success.border : ChirpTheme.separator)
                                     .frame(minWidth: 12, maxWidth: .infinity).frame(height: 1)
                             }
                             Group {
                                 if index < step { Image(systemName: "checkmark") }
                                 else { Text(verbatim: String(index + 1)).monospacedDigit() }
                             }
-                            .foregroundStyle(index <= step ? ChirpTheme.onAccent : ChirpTheme.secondary)
+                            .foregroundStyle(index <= step ? ChirpTheme.teal.ink : ChirpTheme.secondary)
                             .frame(width: 22, height: 22)
-                            .background(index <= step ? ChirpTheme.accent : ChirpTheme.disabledBackground, in: .circle)
+                            .background(index <= step ? ChirpTheme.teal.fill : ChirpTheme.disabledBackground, in: .circle)
+                            .overlay {
+                                if index == step { Circle().strokeBorder(ChirpTheme.success.border) }
+                            }
                             Text(steps[index]).fixedSize()
                                 .foregroundStyle(index == step ? ChirpTheme.ink : ChirpTheme.secondary)
                         }
                     }.accessibilityHidden(true)
                     HStack(spacing: 12) {
                         MessageText("第 \(String(step + 1)) 步，共 3 步")
-                        Text(steps[step]).foregroundStyle(ChirpTheme.accent)
+                        Text(steps[step]).foregroundStyle(ChirpTheme.teal.ink)
                     }
                 }
                 .font(.callout.weight(.semibold))
@@ -110,6 +114,10 @@ struct IdentitySetupView: View {
                     nicknameCorrection(draft)
                 } else if draft.checked {
                     submission(draft)
+                } else {
+                    #if os(macOS)
+                    cancel.frame(maxWidth: .infinity, alignment: .trailing)
+                    #endif
                 }
             } else if mode == .register, let keyFolder {
                 backup(keyFolder)
@@ -121,37 +129,23 @@ struct IdentitySetupView: View {
                     .foregroundStyle(ChirpTheme.danger.foreground)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Button(role: .cancel) {
-                if keyFolder != nil && app.draft == nil { keyFolder = nil; passwordFolder = nil }
-                else if app.draft == nil { close() }
-                else { confirmDiscard = true }
-            } label: {
-                Text(keyFolder != nil && app.draft == nil ? "返回" : "取消").frame(maxWidth: .infinity)
-                    #if os(iOS)
-                    .frame(minHeight: 44)
-                    #endif
-            }
-            #if os(macOS)
-            .macStandardAction()
-            #else
-            .buttonStyle(.borderless)
-            .foregroundStyle(ChirpTheme.link)
+            #if os(iOS)
+            cancel
             #endif
-            .accessibilityIdentifier("cancel-account-setup")
-            .chirpConfirmation("退出本次申请？", isPresented: $confirmDiscard) {
-                Button("退出本次申请", role: .destructive) {
-                    app.draft = nil
-                    close()
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                if app.draft?.staged == true {
-                    Text("本机已保留申请。稍后可点“查看进度”查询结果或继续提交。")
-                } else if app.draft?.saved != nil {
-                    Text("退出后需要重新开始。已保存的两份文件不会被删除，重新注册会生成另一个账号。")
-                } else {
-                    Text("退出后需要重新开始。")
-                }
+        }
+        .chirpConfirmation("退出本次申请？", isPresented: $confirmDiscard) {
+            Button("退出本次申请", role: .destructive) {
+                app.draft = nil
+                close()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            if app.draft?.staged == true {
+                Text("本机已保留申请。稍后可点“查看进度”查询结果或继续提交。")
+            } else if app.draft?.saved != nil {
+                Text("退出后需要重新开始。已保存的两份文件不会被删除，重新注册会生成另一个账号。")
+            } else {
+                Text("退出后需要重新开始。")
             }
         }
         .controlSize(.large)
@@ -184,21 +178,61 @@ struct IdentitySetupView: View {
         }
     }
 
+    private var cancel: some View {
+        Button(role: .cancel) {
+            if keyFolder != nil && app.draft == nil { keyFolder = nil; passwordFolder = nil }
+            else if app.draft == nil { close() }
+            else { confirmDiscard = true }
+        } label: {
+            #if os(macOS)
+            if keyFolder != nil && app.draft == nil { Label("返回", systemImage: "chevron.backward") }
+            else { Text("取消") }
+            #else
+            Text(keyFolder != nil && app.draft == nil ? "返回" : "取消")
+                .frame(maxWidth: .infinity, minHeight: 44)
+            #endif
+        }
+        #if os(macOS)
+        .macStandardAction()
+        #else
+        .buttonStyle(.borderless)
+        .foregroundStyle(ChirpTheme.link)
+        #endif
+        .accessibilityIdentifier("cancel-account-setup")
+    }
+
+    @ViewBuilder private func stepActions<Primary: View>(destructive: Bool = false, sameFolder: Bool = false,
+                                                        @ViewBuilder primary: () -> Primary) -> some View {
+        #if os(macOS)
+        let tone: ChirpButtonStyle<RoundedRectangle>.Tone = if destructive { .quietDanger }
+            else if sameFolder { .neutral }
+            else { mode == .recover ? .violet : .teal }
+        MacLoginActions {
+            cancel
+            primary().macAction(tone)
+        }
+        .padding(.top, 4)
+        #else
+        primary().chirpPrimaryAction(destructive: destructive)
+        #endif
+    }
+
     @ViewBuilder private var credentials: some View {
         if mode == .register {
             Text("先取一个朋友能认出的昵称。Chirp 会在本机生成恢复文件和 20 位随机恢复密码。")
                 .foregroundStyle(ChirpTheme.secondary)
             nicknameField(correcting: false)
-            Button {
-                focus = nil
-                choosingPassword = false
-                importing = true
-            } label: {
-                Label("选择恢复文件的保存位置", systemImage: "folder").frame(maxWidth: .infinity)
+            stepActions {
+                Button {
+                    focus = nil
+                    choosingPassword = false
+                    importing = true
+                } label: {
+                    Label("选择恢复文件的保存位置", systemImage: "folder").frame(maxWidth: .infinity)
+                }
+                .accessibilityIdentifier("choose-backup-folder")
+                .disabled(!validName)
             }
-            .chirpPrimaryAction()
-            .accessibilityIdentifier("choose-backup-folder")
-            .disabled(!validName)
             #if os(iOS)
             Label("在“文件”中点“浏览”，进入要保存的文件夹，再点“打开”。“最近项目”不能用作保存位置。",
                   systemImage: "folder.badge.questionmark")
@@ -209,12 +243,13 @@ struct IdentitySetupView: View {
             Text("原设备还能登录时，建议先用它授权本机。否则，请输入原站点的恢复密码，选择配套的 .chirpkey 文件。")
                 .foregroundStyle(ChirpTheme.secondary)
             passwordField
-            Button { importing = true } label: {
-                Label("选择恢复文件", systemImage: "folder").frame(maxWidth: .infinity)
+            stepActions {
+                Button { importing = true } label: {
+                    Label("选择恢复文件", systemImage: "folder").frame(maxWidth: .infinity)
+                }
+                .accessibilityIdentifier("import-recovery-file")
+                .disabled(!validPassword)
             }
-            .chirpPrimaryAction()
-            .accessibilityIdentifier("import-recovery-file")
-            .disabled(!validPassword)
         }
     }
 
@@ -268,18 +303,23 @@ struct IdentitySetupView: View {
                 name = draft.name ?? ""
                 focus = .name
             }
-        Button {
-            do {
-                try app.draft?.correctNickname(name)
-                focus = nil
-                app.failure = nil
-            } catch { app.failure = .capture(error) }
-        } label: {
-            Text("确认昵称").frame(maxWidth: .infinity)
+        stepActions {
+            Button {
+                do {
+                    try app.draft?.correctNickname(name)
+                    focus = nil
+                    app.failure = nil
+                } catch { app.failure = .capture(error) }
+            } label: {
+                #if os(macOS)
+                Label("确认昵称", systemImage: "checkmark")
+                #else
+                Text("确认昵称").frame(maxWidth: .infinity)
+                #endif
+            }
+            .accessibilityIdentifier("confirm-registration-name")
+            .disabled(!validName || nickname == draft.name)
         }
-        .chirpPrimaryAction()
-        .accessibilityIdentifier("confirm-registration-name")
-        .disabled(!validName || nickname == draft.name)
     }
 
     private var passwordField: some View {
@@ -307,45 +347,95 @@ struct IdentitySetupView: View {
         }
     }
 
+    private var needsPasswordFolder: Bool {
+        passwordFolder == nil || passwordFolder?.standardizedFileURL == keyFolder?.standardizedFileURL
+    }
+
     private func backup(_ folder: URL) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(verbatim: nickname).font(.headline).privacySensitive()
-            backupItem("恢复文件（.chirpkey）", icon: "key.fill", location: folder.lastPathComponent)
-            backupItem("明文恢复密码（.txt）", icon: "doc.text", location: passwordFolder?.lastPathComponent)
+            backupFiles(key: folder.lastPathComponent, password: passwordFolder?.lastPathComponent, choosing: true)
             Label("请选择两个能分开保管的位置。文件名包含昵称，留意云盘同步。不要把文件或密码交给管理员。", systemImage: "exclamationmark.triangle")
                 .fixedSize(horizontal: false, vertical: true)
+                #if os(macOS)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                #endif
                 .padding(12).chirpNotice(ChirpTheme.warning)
-            Button {
-                choosingPassword = true
-                importing = true
-            } label: {
-                Label(passwordFolder == nil ? "选择密码文件的保存位置" : "更改密码文件的保存位置", systemImage: "folder.badge.plus")
-                    .frame(maxWidth: .infinity)
+            #if os(iOS)
+            choosePasswordFolder
+            #endif
+            stepActions(sameFolder: needsPasswordFolder) {
+                Button {
+                    if let passwordFolder, passwordFolder.standardizedFileURL != folder.standardizedFileURL {
+                        save(key: folder, secret: passwordFolder)
+                    } else { useSameFolder = true }
+                } label: {
+                    #if os(macOS)
+                    if needsPasswordFolder {
+                        Label("暂存到同一文件夹", systemImage: "folder")
+                    } else {
+                        Label("生成并校验离线备份", systemImage: "checkmark.shield")
+                    }
+                    #else
+                    Label(passwordFolder == nil ? "暂存到同一文件夹" : "生成并校验离线备份", systemImage: "checkmark.shield")
+                        .frame(maxWidth: .infinity)
+                    #endif
+                }
+                .accessibilityIdentifier("generate-backup")
             }
-            .chirpBorderedButtons()
-            .accessibilityIdentifier("choose-password-folder")
-            Button {
-                if let passwordFolder, passwordFolder.standardizedFileURL != folder.standardizedFileURL {
-                    save(key: folder, secret: passwordFolder)
-                } else { useSameFolder = true }
-            } label: {
-                Label(passwordFolder == nil ? "暂存到同一文件夹" : "生成并校验离线备份", systemImage: "checkmark.shield")
-                    .frame(maxWidth: .infinity)
-            }
-            .chirpPrimaryAction()
-            .accessibilityIdentifier("generate-backup")
         }
     }
 
-    private func backupItem(_ title: LocalizedStringKey, icon: String, location: String?) -> some View {
+    private var choosePasswordFolder: some View {
+        let title: LocalizedStringKey = passwordFolder == nil ? "选择密码文件的保存位置" : "更改密码文件的保存位置"
+        return Button {
+            choosingPassword = true
+            importing = true
+        } label: {
+            #if os(macOS)
+            Label(passwordFolder == nil ? "选择位置…" : "更改位置…", systemImage: "folder")
+            #else
+            Label(title, systemImage: "folder.badge.plus").frame(maxWidth: .infinity)
+            #endif
+        }
+        #if os(macOS)
+        .macAction(needsPasswordFolder ? .teal : .neutral, compact: true)
+        .accessibilityLabel(title).help(title)
+        #else
+        .chirpBorderedButtons()
+        #endif
+        .accessibilityIdentifier("choose-password-folder")
+    }
+
+    @ViewBuilder private func backupFiles(key: String, password: String?, choosing: Bool = false) -> some View {
+        #if os(macOS)
+        VStack(spacing: 0) {
+            backupItem("恢复文件（.chirpkey）", location: key)
+            Divider().padding(.horizontal, 12)
+            backupItem("明文恢复密码（.txt）", location: password, secret: true, choosing: choosing)
+        }
+        .macPanel()
+        #else
+        backupItem("恢复文件（.chirpkey）", location: key)
+        backupItem("明文恢复密码（.txt）", location: password, secret: true)
+        #endif
+    }
+
+    private func backupItem(_ title: LocalizedStringKey, location: String?, secret: Bool = false,
+                            choosing: Bool = false) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: icon)
+            #if os(macOS)
+            MacSettingsArt(pose: secret ? .journal : .key,
+                           tint: secret ? ChirpTheme.sand.fill : ChirpTheme.violet.fill, size: 40)
+            #else
+            Image(systemName: secret ? "doc.text" : "key.fill")
                 .font(.body.weight(.medium))
                 .foregroundStyle(location == nil ? ChirpTheme.secondary : ChirpTheme.accent)
                 .frame(width: 34, height: 34)
                 .background(location == nil ? ChirpTheme.surfaceSubtle : ChirpTheme.accentSubtle,
                             in: .rect(cornerRadius: 10, style: .continuous))
                 .accessibilityHidden(true)
+            #endif
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(ChirpTheme.ink)
                 if let location {
@@ -353,9 +443,14 @@ struct IdentitySetupView: View {
                 } else { Text("未选择").font(helpFont).foregroundStyle(ChirpTheme.muted) }
             }
             Spacer(minLength: 0)
+            #if os(macOS)
+            if choosing { choosePasswordFolder.fixedSize() }
+            #endif
         }
         .padding(12)
+        #if os(iOS)
         .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 12, style: .continuous))
+        #endif
     }
 
     private func save(key: URL, secret: URL, confirmedSameFolder: Bool = false) {
@@ -381,9 +476,11 @@ struct IdentitySetupView: View {
         if let saved = draft.saved {
             Label("两份文件已保存并校验", systemImage: "checkmark.shield.fill")
                 .font(.headline).foregroundStyle(ChirpTheme.success.foreground)
-            backupItem("恢复文件（.chirpkey）", icon: "key.fill", location: saved.keyFolder + " / " + saved.key)
-            backupItem("明文恢复密码（.txt）", icon: "doc.text", location: saved.passwordFolder + " / " + saved.password)
+            backupFiles(key: saved.keyFolder + " / " + saved.key, password: saved.passwordFolder + " / " + saved.password)
             Text("请分开保管两份文件。登录后无法重新导出原备份。")
+                #if os(macOS)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                #endif
                 .padding(12).chirpNotice(ChirpTheme.warning)
         } else {
             Label("恢复文件已校验", systemImage: "checkmark.shield.fill")
@@ -413,24 +510,39 @@ struct IdentitySetupView: View {
         if let replacing { PendingIdentityWarning(fingerprint: replacing) }
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             let remaining = draft.reminder()
-            let title: LocalizedMessage = if draft.awaitingReceipt { "查看进度" }
+            let action: LocalizedMessage = if draft.awaitingReceipt { "查看进度" }
                 else if draft.staged { "补交申请" }
-                else if remaining > 0 { "提交注册申请（\(remaining) 秒）" }
                 else if replacing != nil { "替换暂存身份并提交申请" }
                 else if draft.name == nil { "提交恢复申请" }
                 else { "提交注册申请" }
-            Button {
-                app.run {
-                    defer { if app.draft == nil { close() } }
-                    if draft.awaitingReceipt { try await app.checkApplication() }
-                    else { try await app.submit(replacing: replacing) }
+            let countdown: LocalizedMessage = "提交注册申请（\(remaining) 秒）"
+            let waiting = !draft.staged && remaining > 0
+            stepActions(destructive: replacing != nil) {
+                Button {
+                    if draft.awaitingReceipt { checkProgress(); return }
+                    app.run {
+                        defer { if app.draft == nil { close() } }
+                        try await app.submit(replacing: replacing)
+                    }
+                } label: {
+                    #if os(macOS)
+                    let ready = MessageLabel(action, systemImage: draft.awaitingReceipt ? "doc.text.magnifyingglass" : "paperplane")
+                    let timer = MessageLabel(countdown, systemImage: "clock")
+                    ZStack {
+                        // Measure both labels so the buttons stay put when the timer expires.
+                        if draft.saved != nil && !draft.staged {
+                            (waiting ? ready : timer).hidden()
+                        }
+                        waiting ? timer : ready
+                    }
+                    .monospacedDigit()
+                    #else
+                    MessageText(waiting ? countdown : action).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity)
+                    #endif
                 }
-            } label: {
-                MessageText(title).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity)
+                .accessibilityIdentifier("submit-application")
+                .disabled(remaining > 0)
             }
-            .accessibilityIdentifier("submit-application")
-            .chirpPrimaryAction(destructive: replacing != nil)
-            .disabled(remaining > 0)
         }
     }
 }

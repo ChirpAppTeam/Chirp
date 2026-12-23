@@ -24,11 +24,12 @@ func TestOpenRejectsUnsupportedAndIncompleteDatabasesWithoutWriting(t *testing.T
 		"other version marker":    "PRAGMA user_version=1",
 		"unversioned":             schemaDDL,
 		"V5":                      "CREATE TABLE passkey_accounts(id TEXT); INSERT INTO passkey_accounts VALUES ('preserve'); PRAGMA user_version=26",
-		"previous":                schemaSQL + "PRAGMA user_version=100",
-		"future":                  schemaSQL + "PRAGMA user_version=102",
+		"previous":                schemaSQL + "PRAGMA user_version=101",
+		"future":                  schemaSQL + "PRAGMA user_version=103",
 		"missing table":           schemaSQL + "DROP TABLE account_sync",
 		"missing index":           schemaSQL + "DROP INDEX revoked_device",
 		"missing trigger":         schemaSQL + "DROP TRIGGER no_unrevoke",
+		"missing erase trigger":   schemaSQL + "DROP TRIGGER erase_member",
 		"missing cleanup trigger": schemaSQL + "DROP TRIGGER queue_cleanup",
 		"unknown table":           schemaSQL + "CREATE TABLE extra(data)",
 		"unexpected constraint":   strings.Replace(schemaSQL, "length(sid)=32", "length(sid)=31", 1),
@@ -116,7 +117,7 @@ func TestSQLitePragmasOnEveryConnection(t *testing.T) {
 			connections = append(connections, conn)
 			for pragma, want := range map[string]string{
 				"journal_mode": "wal", "foreign_keys": "1", "busy_timeout": "10000", "synchronous": "2", "locking_mode": "normal",
-				"journal_size_limit": strconv.Itoa(walRetentionBytes), "wal_autocheckpoint": "1000",
+				"journal_size_limit": strconv.Itoa(walRetentionBytes), "wal_autocheckpoint": "1000", "secure_delete": "1",
 			} {
 				var got string
 				if err := conn.QueryRowContext(ctx, "PRAGMA "+pragma).Scan(&got); err != nil || got != want {

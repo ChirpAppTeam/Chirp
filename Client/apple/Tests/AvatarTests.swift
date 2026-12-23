@@ -174,42 +174,123 @@ struct AvatarTests {
         let profileA = try profile(1, image: png, id: own.account)
         let profileB = try profile(1, image: other)
         let cache = MemberAvatars()
-        var previews = [SignInPortrait]()
-        cache.sync([profileB, profileA], own: own.account, savePortrait: { previews.append($0) }) { ref in
+        var previews = [(portrait: SignInPortrait, png: Data)]()
+        cache.sync([profileB, profileA], own: own.account, savePortrait: { previews.append(($0, $1)) }) { ref in
             ref.account == own.account ? png : other
         }
         try await wait { cache.image(for: account) != nil && !previews.isEmpty }
-        try #require(previews.count == 1 && previews[0].revision == profileA.avatarRevision)
-        let image = try await AvatarImage.openPortrait(previews[0])
-        #expect(image.width == image.height && image.width <= 96)
+        try #require(previews.count == 1 && previews[0].portrait.revision == profileA.avatarRevision)
+        #expect(previews[0].png == png)
         var saved = SavedSignIn(site: site, own: own, name: "Guest", enabled: true)
-        saved.portrait = previews[0]
+        saved.portrait = previews[0].portrait
         saved.refresh(profileB)
-        #expect(saved.name == "Guest" && saved.portrait == previews.first)
+        #expect(saved.name == "Guest" && saved.portrait == previews[0].portrait)
         saved.refresh(profileA)
-        #expect(saved.name == profileA.name && saved.portrait == previews.first)
+        #expect(saved.name == profileA.name && saved.portrait == previews[0].portrait)
         let stored = try SavedSignIn(saved.data)
         #expect(stored == saved && stored.data.count < 4096)
+        let portrait = try #require(stored.portrait)
+        let image = try await AvatarImage.openPortrait(portrait, png: previews[0].png)
+        #expect(image.width == AvatarImage.size && image.height == AvatarImage.size)
+        await #expect(throws: ClientFailure(.invalidResponse)) { try await AvatarImage.openPortrait(portrait, png: other) }
+        await #expect(throws: ClientFailure(.avatarInvalid)) { try await AvatarImage.openPortrait(portrait, png: nil) }
         saved.refresh(try profile(2, image: other, id: own.account))
         #expect(saved.portrait == nil)
         saved = stored
         saved.refresh(try profile(3, image: nil, id: own.account))
         #expect(saved.portrait == nil)
         cache.reset()
-        cache.sync([profileA], own: own.account, savePortrait: { _ in Issue.record("Unverified image saved") }) { _ in other }
+        cache.sync([profileA], own: own.account, savePortrait: { _, _ in Issue.record("Unverified image saved") }) { _ in other }
         try await wait { cache.failure(for: own.account) != nil }
         #expect(cache.image(for: own.account) == nil)
     }
 
+    @Test func detailedPhotoStaysSharpOnLoginAndInALargeDirectory() async throws {
+        let png = try AvatarImage.prepare(AvatarFixture.photo()).data
+        let own = try profile(1, image: png)
+        let small = try AvatarFixture.solid()
+        let peers = try (2...100).map { try profile(1, image: small, id: Data(repeating: UInt8($0), count: 32)) }
+        let peer = try #require(peers.last)
+        let cache = MemberAvatars()
+        defer { cache.reset() }
+        var saved: (SignInPortrait, Data)?
+        cache.sync(peers + [own], own: account, savePortrait: { saved = ($0, $1) }) { ref in
+            ref.account == account ? png : small
+        }
+        try await wait { saved != nil && cache.image(for: peer.id) != nil }
+        let (portrait, bytes) = try #require(saved)
+        #expect(bytes == png && bytes.count > 3_072)
+        let image = try await AvatarImage.openPortrait(portrait, png: bytes)
+        #expect(image.width == AvatarImage.size)
+        #expect(cache.image(for: account)?.width == AvatarImage.size)
+        #expect(try #require(cache.image(for: peer.id)).width >= 120)
+    }
+
+    @Test func growingDirectoryKeepsRetinaRoomPhotosWithoutRefetching() async throws {
+        let png = try AvatarFixture.solid(0.8)
+        let own = try profile(1, image: png)
+        let peers = try (0..<320).map { index in
+            var id = Data(count: 32)
+            id[0] = UInt8(truncatingIfNeeded: index)
+            id[1] = UInt8(index >> 8)
+            return try profile(1, image: png, id: id)
+        }
+        let cache = MemberAvatars()
+        defer { cache.reset() }
+        var requested = Set<Data>()
+        let fetch: MemberAvatars.Fetch = { ref in
+            #expect(requested.insert(ref.account).inserted)
+            return png
+        }
+        cache.sync([own, peers[0]], own: account, fetch: fetch)
+        try await wait { cache.image(for: peers[0].id) != nil }
+        cache.sync([own] + peers, own: account, fetch: fetch)
+        try await wait { requested.count == peers.count + 1 && cache.image(for: peers[1].id) != nil }
+        #if os(macOS)
+        let minimum = 120
+        #else
+        let minimum = 180
+        #endif
+        #expect(peers.allSatisfy { (cache.image(for: $0.id)?.width ?? 0) >= minimum })
+        let photo = try #require(cache.image(for: peers[1].id))
+        let sample = try AvatarFixture.canvas(1, 1)
+        sample.draw(photo, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        #expect(try #require(sample.data).load(as: UInt8.self) > 150)
+    }
+
+    @Test(arguments: [48, 64, 96])
+    func legacyLoginPhotoRemainsReadableUntilSync(_ side: Int) async throws {
+        let core = try v6Core(), local = try v6Device(core)
+        let own = try TrustedDevice(local.bundle, core.verify(local.bundle))
+        let site = try ServerConnection(invite: v6Invite())
+        let saved = SavedSignIn(site: site, own: own, name: "Robin", enabled: false)
+        let jpeg = try AvatarFixture.encode(#require(AvatarFixture.canvas(side, side).makeImage()), as: .jpeg)
+        let png = try AvatarFixture.solid()
+        let revision = Data(SHA384.hash(data: png))
+        var fields = try CBOR.decode(saved.data).items
+        fields[6] = .array([.bytes(revision), .bytes(jpeg)])
+        let old = CBOR.array(fields).data
+        var loaded = try SavedSignIn(old)
+        #expect(loaded.data == old && loaded.pin == saved.pin)
+        let preview = try await AvatarImage.openPortrait(#require(loaded.portrait), png: nil)
+        #expect(preview.width == side)
+        loaded.portrait = SignInPortrait(revision: revision)
+        let upgraded = try SavedSignIn(loaded.data)
+        #expect(upgraded.portrait?.legacyJPEG == nil && upgraded.pin == saved.pin)
+        let image = try await AvatarImage.openPortrait(#require(upgraded.portrait), png: png)
+        #expect(image.width == AvatarImage.size)
+    }
+
     @Test func malformedPortraitCannotChangeTheSelectedDeviceOrRequireUnboundedDecoding() async throws {
         let revision = Data(count: 48)
-        #expect(SignInPortrait(revision: revision, jpeg: Data(count: SignInPortrait.limit + 1)) == nil)
-        #expect(SignInPortrait(revision: Data(count: 47), jpeg: Data([0])) == nil)
-        let invalid = try #require(SignInPortrait(revision: revision, jpeg: Data([0, 1])))
-        await #expect(throws: ClientFailure(.avatarInvalid)) { try await AvatarImage.openPortrait(invalid) }
-        let photo = try AvatarImage.prepare(AvatarFixture.photo()).image
-        let preview = await AvatarImage.portrait(from: photo, revision: revision)
-        #expect(preview != nil && (preview?.jpeg.count ?? 0) <= SignInPortrait.limit)
+        #expect(SignInPortrait(revision: revision, legacyJPEG: Data(count: 3_073)) == nil)
+        #expect(SignInPortrait(revision: Data(count: 47)) == nil)
+        let invalid = try #require(SignInPortrait(revision: revision, legacyJPEG: Data([0, 1])))
+        await #expect(throws: ClientFailure(.avatarInvalid)) { try await AvatarImage.openPortrait(invalid, png: nil) }
+        let portrait = try #require(SignInPortrait(revision: revision))
+        await #expect(throws: ClientFailure(.avatarInvalid)) {
+            try await AvatarImage.openPortrait(portrait, png: Data(count: AvatarImage.byteLimit + 1))
+        }
     }
 
     @Test func cachesByRevisionRetriesAndDropsRemovedMembers() async throws {

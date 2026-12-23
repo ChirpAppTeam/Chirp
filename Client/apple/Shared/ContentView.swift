@@ -40,12 +40,14 @@ struct ContentView: View {
             if app.signedIn {
                 SignedInView(app: app, audio: audio)
             } else {
-                LoginView(app: app).sessionNotice(app)
+                LoginView(app: app)
             }
             #endif
         }
         #if os(macOS)
         .frame(minWidth: 720, minHeight: 500)
+        .macWindowSurface()
+        .accountDeletionFeedback(app)
         #endif
         .environment(app)
         .background(ChirpTheme.canvas)
@@ -197,6 +199,7 @@ struct PhoneWelcomeView: View {
 #Preview("App switcher · Dark") { PhoneWelcomeArtwork(locked: true).preferredColorScheme(.dark) }
 #endif
 
+#if os(iOS)
 // Keep feedback inside the selected tab so it never covers the tab bar or the call shortcut.
 private extension View {
     func sessionNotice(_ app: ApplicationSession, visible: Bool = true) -> some View {
@@ -207,15 +210,32 @@ private extension View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if visible, let failure = app.bannerFailure, !app.showingPairing {
-                #if os(iOS)
                 PhoneFailureTray(failure: failure) { app.failure = nil }
-                #else
-                MacNoticeTray { ChirpFailureNotice(failure) { app.failure = nil } }
-                #endif
             }
         }
     }
 }
+#else
+struct MacSessionNotices: View {
+    let app: ApplicationSession
+
+    var body: some View {
+        let deadline = app.maintenance?.deadline
+        let failure = app.showingPairing ? nil : app.bannerFailure
+        if deadline != nil || failure != nil {
+            let messages = VStack(spacing: 8) {
+                if let deadline { MaintenanceNotice(deadline: deadline) }
+                if let failure { ChirpFailureNotice(failure) { app.failure = nil } }
+            }
+            if app.signedIn {
+                MacInlineNotice { messages }
+            } else {
+                messages
+            }
+        }
+    }
+}
+#endif
 
 struct MaintenanceNotice: View {
     let deadline: Date
@@ -268,7 +288,11 @@ struct MaintenanceNotice: View {
             .font(.callout).foregroundStyle(ChirpTheme.warning.foreground)
             .padding(.horizontal, 16).padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
+            #if os(macOS)
+            .chirpNotice(ChirpTheme.warning)
+            #else
             .background(ChirpTheme.warning.background)
+            #endif
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("maintenance-notice")
         }
@@ -296,22 +320,21 @@ private struct SignedInView: View {
     let audio: CallAudioController
     #if os(macOS)
     @State private var lockedRoom: LobbyRoom?
+    @Environment(MacWindowNavigation.self) private var navigation
     #endif
     @State private var passwordFailure: ClientFailure?
     @State private var roomSwitch = RoomSwitchPreview()
-    #if os(macOS)
-    @State private var search = ""
-    #else
+    #if os(iOS)
     @Binding var search: String
     @Binding var selection: PhoneDestination
     @Binding var roomPath: [String]
+    private var matches: [LobbyRoom] { LobbyRoom.matching(search, in: app.rooms) }
     #endif
 
     private var activeID: String? { app.call?.chat.admission?.roomID }
     private var callID: String? { app.call?.entry.screen == .call ? activeID : nil }
     private var returnRoomID: String? { activeID ?? app.roomJoin?.roomID }
     private var activeTitle: String { app.rooms.first { $0.id == returnRoomID }?.name ?? app.api?.site.authority ?? "Chirp" }
-    private var matches: [LobbyRoom] { LobbyRoom.matching(search, in: app.rooms) }
 
     var body: some View {
         workspace
@@ -339,6 +362,12 @@ private struct SignedInView: View {
                 if let room = lockedRoom, !app.rooms.contains(where: { $0.id == room.id && $0.passwordRequired }) {
                     lockedRoom = nil
                 }
+            }
+            .onChange(of: navigation.pending, initial: true) { _, requested in
+                guard let requested else { return }
+                navigation.pending = nil
+                if case .room(let id) = requested, id != returnRoomID { return }
+                selection = requested
             }
             .onChange(of: selection) {
                 // The sidebar's Join action selects its target and starts
@@ -406,10 +435,13 @@ private struct SignedInView: View {
 
     @ViewBuilder private func roomDestination(_ id: String) -> some View {
         if id == callID, let call = app.call {
+            #if os(macOS)
+            RoomStageView(call: call, title: activeTitle, app: app, sidebarHidden: columns == .detailOnly)
+                .id(ObjectIdentifier(call))
+            #else
             RoomStageView(call: call, title: activeTitle, app: app).id(ObjectIdentifier(call))
-                #if os(iOS)
                 .environment(\.phoneChatVisible, selection == .rooms && showingCall && !app.showingPairing)
-                #endif
+            #endif
         } else if let room = app.rooms.first(where: { $0.id == id }) {
             let elsewhere = returnRoomID != nil && returnRoomID != id
             #if os(macOS)
@@ -521,7 +553,6 @@ private struct SignedInView: View {
 
     private func returnToCall() {
         guard let returnRoomID else { return }
-        search = ""
         selection = .room(returnRoomID)
     }
 
@@ -553,12 +584,12 @@ private struct SignedInView: View {
                     }
                 }
                 Section(header: Text("语音房间").font(.callout.weight(.semibold)).foregroundStyle(ChirpTheme.secondary)) {
-                    ForEach(matches) { room in
+                    ForEach(app.rooms) { room in
                         Group {
                             if callID == room.id, let call = app.call {
                                 ActiveRoomSidebarRow(room: room, call: call)
                             } else {
-                                RoomSidebarRow(room: room, active: false, search: search)
+                                RoomSidebarRow(room: room, active: false)
                             }
                         }
                         .macSidebarItem(.room(room.id), selection: selection)
@@ -573,11 +604,8 @@ private struct SignedInView: View {
                             }
                         }
                     }
-                    if matches.isEmpty {
-                        Text(app.rooms.isEmpty ? "暂无房间" : "未找到房间").foregroundStyle(ChirpTheme.secondary)
-                        if !search.isEmpty {
-                            Button("清除搜索") { search = "" }.macAction(.link, compact: true)
-                        }
+                    if app.rooms.isEmpty {
+                        Text("暂无房间").foregroundStyle(ChirpTheme.secondary)
                     }
                 }
             }
@@ -590,32 +618,31 @@ private struct SignedInView: View {
             }
             .padding(10)
         }
-        .searchable(text: $search, placement: .sidebar, prompt: "搜索房间或成员")
-        .navigationSplitViewColumnWidth(min: 220, ideal: 256, max: 320)
+        // Cap restored divider positions too. macOS prefers the saved width over the ideal.
+        .navigationSplitViewColumnWidth(min: 194, ideal: 226, max: 226)
     }
 
     private var workspace: some View {
         NavigationSplitView(columnVisibility: $columns) {
             sidebar
         } detail: {
+            let inRoom = callID.map { selection == .room($0) } ?? false
             VStack(spacing: 0) {
-                detail.frame(maxWidth: .infinity, maxHeight: .infinity)
+                if !inRoom { MacSessionNotices(app: app) }
+                detail.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                 // Reserve space outside nested navigation stacks when the sidebar is hidden.
                 if shortcutPlacement == .detail {
                     Divider()
                     callShortcut.frame(maxWidth: 360).padding(12)
                 }
             }
-            .background(ChirpTheme.canvas)
+            // The active room owns its cover and places notices below it.
+            .ignoresSafeArea(.container, edges: inRoom ? .top : [])
+            .background(ChirpTheme.canvas.ignoresSafeArea())
         }
         .navigationSplitViewStyle(.balanced)
-        .environment(\.macActiveCall, app.call)
-        .sessionNotice(app)
         .focusedSceneValue(\.chirpDestination, $selection)
         .focusedSceneValue(\.chirpReturnRoomID, shortcutPlacement == .hidden ? nil : returnRoomID)
-        .onChange(of: selection) {
-            if let returnRoomID, selection == .room(returnRoomID) { search = "" }
-        }
         .onChange(of: app.rooms.map(\.id), initial: true) { selectAvailableRoom() }
         .onChange(of: app.isAdmin) { _, allowed in
             if !allowed && selection == .admin { selection = nil; selectAvailableRoom() }
@@ -636,7 +663,11 @@ private struct SignedInView: View {
                 ProfileAvatar(name: app.name, account: app.device?.bundle.account)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: app.name).font(.headline)
-                    Text("账号与设置").font(.callout).foregroundStyle(ChirpTheme.secondary)
+                    ViewThatFits(in: .horizontal) {
+                        Text("账号与设置")
+                        Text("设置")
+                    }
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
                 }
                 .lineLimit(1)
                 Spacer(minLength: 0)
@@ -656,7 +687,7 @@ private struct SignedInView: View {
 
     @ViewBuilder private var detail: some View {
         switch selection {
-        case .friends: FriendsView(app: app) { search = ""; selection = nil; selectAvailableRoom() }
+        case .friends: FriendsView(app: app) { selection = nil; selectAvailableRoom() }
         case .account: AccountView(app: app, audio: audio)
         case .admin: administration
         case .room(let id): roomDestination(id)
@@ -737,8 +768,6 @@ private struct SignedInView: View {
             } actions: {
                 if app.isAdmin { Button("空间管理") { selection = .admin }.chirpPrimaryAction() }
             }
-        } else if matches.isEmpty {
-            ContentUnavailableView.search(text: search)
         } else {
             ContentUnavailableView("选择房间", systemImage: "waveform")
         }

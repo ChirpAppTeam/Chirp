@@ -501,14 +501,13 @@ private struct AttachmentPreviewView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
-                        MacSheetMute()
                         zoomControls
                         Spacer(minLength: 0)
                         done
                     }
                     VStack(spacing: 12) {
                         HStack(spacing: 10) { zoomControls }
-                        HStack { MacSheetMute(); Spacer(); done }
+                        HStack { Spacer(); done }
                     }
                 }.macSheetFooter()
             }

@@ -103,11 +103,13 @@ type Tunnel struct {
 	session    context.Context
 	endSession context.CancelFunc
 	proof      *store.LoginProof
+	deletion   *store.DeletionProof
 	intent     *adminhttp.Intent
 	profiled   bool
 	closed     bool
 
 	queries, reports, invitations, heartbeats *rate.Limiter
+	deletionChallenges                        *rate.Limiter
 }
 
 func connectionID() string { var b [32]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
@@ -118,6 +120,7 @@ func (s *Server) Open(binding []byte) *Tunnel {
 		server: s, binding: binding, login: connectionID(), intent: &adminhttp.Intent{}, lifetime: lifetime, cancel: cancel,
 		queries: rate.NewLimiter(32, 48), reports: rate.NewLimiter(8, 16),
 		invitations: rate.NewLimiter(2, 10), heartbeats: rate.NewLimiter(4, 8),
+		deletionChallenges: rate.NewLimiter(rate.Every(5*time.Second), 3),
 	}
 }
 
@@ -131,6 +134,10 @@ func (t *Tunnel) Close() error {
 	defer t.authMu.Unlock()
 	t.mu.Lock()
 	login, p, end, profiled := t.login, t.proof, t.endSession, t.profiled
+	if t.deletion != nil {
+		t.deletion.Clear()
+		t.deletion = nil
+	}
 	t.proof, t.session, t.endSession = nil, nil, nil
 	t.profiled = false
 	t.mu.Unlock()
@@ -161,17 +168,61 @@ func (t *Tunnel) authenticate(ctx context.Context, login, path string, wire []by
 		t.mu.Unlock()
 		return nil, store.ErrDenied
 	}
-	p := t.proof
-	t.proof = nil
+	// Authentication operations supersede any outstanding challenge.
+	p, deletion, active := t.proof, t.deletion, t.session
+	t.proof, t.deletion = nil, nil
 	t.mu.Unlock()
 	if p != nil {
 		defer p.Clear()
+	}
+	if deletion != nil {
+		defer deletion.Clear()
 	}
 	db := t.server.store
 	var session context.Context
 	var endSession context.CancelFunc
 	var result any
 	switch path {
+	case "/account/delete/challenge", "/account/delete":
+		if active == nil || active.Err() != nil {
+			return nil, store.ErrDenied
+		}
+		if path == "/account/delete/challenge" {
+			if err := httprequest.Decode(wire, &struct{}{}); err != nil {
+				return nil, err
+			}
+			if !t.deletionChallenges.Allow() {
+				return nil, group.ErrBusy
+			}
+			ct, next, err := db.DeletionChallenge(ctx, t.server.keys.Instance, login, t.binding)
+			if err != nil {
+				return nil, err
+			}
+			t.mu.Lock()
+			t.deletion = next
+			t.mu.Unlock()
+			return ct, nil
+		}
+		var a struct {
+			MAC []byte `cbor:"mac"`
+		}
+		if err := httprequest.Decode(wire, &a); err != nil {
+			return nil, err
+		}
+		work, err := db.DeleteAccount(ctx, login, deletion, a.MAC)
+		if err != nil {
+			return nil, err
+		}
+		// The transaction is final. A failed file removal is retried by
+		// the orphan sweep and must not change the result sent to the user.
+		if files := t.server.attachments; files != nil {
+			cleanup, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if err := files.removeAccount(cleanup, work); err != nil {
+				t.server.logFailure(ctx, "account.cleanup", err)
+			}
+		}
+		login = connectionID()
 	case "/activate/challenge", "/login/challenge":
 		var a struct {
 			Account []byte `cbor:"account"`
@@ -376,6 +427,8 @@ func (t *Tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer interruptStream(ctx, w)()
 	limit := int64(256 << 10)
 	switch r.URL.Path {
+	case "/account/delete/challenge", "/account/delete":
+		limit = 128
 	case "/sas/open":
 		limit = 8 << 10
 	case "/sas/send":
@@ -404,7 +457,7 @@ func (t *Tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Only detach after the body has arrived. These operations can end
 	// their own login and must still return the transaction result.
 	switch r.URL.Path {
-	case "/logout", "/admin/ban-account", "/admin/ban-device", "/activate", "/login":
+	case "/logout", "/account/delete", "/admin/ban-account", "/admin/ban-device", "/activate", "/login":
 		if detach != nil {
 			detach()
 		}
@@ -437,6 +490,9 @@ func (t *Tunnel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrLoginExpired):
 		code = http.StatusConflict
 		out = "LOGIN_EXPIRED"
+	case r.URL.Path == "/account/delete" && errors.Is(err, store.ErrLastAdmin):
+		code = http.StatusConflict
+		out = "LAST_ADMIN"
 	case errors.Is(err, store.ErrDenied), errors.Is(err, store.ErrProfileSessionChanged):
 		code = http.StatusForbidden
 		out = "DENIED"
@@ -557,7 +613,7 @@ func (t *Tunnel) handle(ctx context.Context, login, path, confirm string, wire [
 			return nil, err
 		}
 		return db.Request(ctx, a.Request)
-	case "/activate/challenge", "/login/challenge", "/activate", "/login", "/logout":
+	case "/activate/challenge", "/login/challenge", "/activate", "/login", "/logout", "/account/delete/challenge", "/account/delete":
 		return t.authenticate(ctx, login, path, wire)
 	case "/pair/pickup":
 		var a struct {

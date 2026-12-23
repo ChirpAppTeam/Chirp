@@ -104,6 +104,12 @@ for platform in ("macOS", "iOS"):
     for catalog in (brand, assets):
         require(catalog in resources, f'{app["name"]}: missing asset catalog {catalog.name}')
     check_images(assets / "AppIcon.appiconset")
+    if platform == "macOS":
+        status = assets / "ChirpStatusTemplate.imageset"
+        require({(entry["idiom"], entry["scale"]) for entry in check_images(status)} == {("mac", "1x"), ("mac", "2x")},
+                "Menu bar icon must cover standard and Retina displays")
+        require(json.loads((status / "Contents.json").read_text()).get("properties", {}).get("template-rendering-intent") == "template",
+                "Menu bar icon must follow the system menu bar tint")
     require(APPLE / "Shared/Resources/Sounds/VerificationNeeded.m4a" in resources,
             f'{app["name"]}: missing invitation cue')
     for lang in ("CN", "EN"):

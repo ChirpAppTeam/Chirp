@@ -48,13 +48,47 @@ struct SASVerificationView: View {
     @State private var exportResult: Bool?
 
     var body: some View {
+        #if os(macOS)
+        if let request = pairing.request {
+            let nickname = app.profileName(request.account)
+            MacRoomVerification(
+                phase: pairing.phase, incoming: request.invitationID != nil,
+                invitationID: pairing.id, code: pairing.code, deadline: pairing.deadline,
+                peer: request.room.peer, nickname: nickname, platform: app.call?.platform(request.room.peerEntry) ?? "",
+                label: Binding(get: { pairing.roomLabelDraft ?? nickname ?? "" },
+                               set: { pairing.roomLabelDraft = $0 }),
+                busy: app.busy,
+                confirm: { app.confirmVerification(pairing, label: $0) },
+                reject: { app.rejectVerification(pairing) },
+                collapse: { app.pairingCollapsed = true },
+                cancel: {
+                    guard pairing.phase.canCancelRoomVerification else { return }
+                    app.stopPairing(pairing)
+                }
+            )
+            .id(ObjectIdentifier(pairing))
+            .environment(app)
+            .safeAreaInset(edge: .top, spacing: 0) { macFailure }
+            .macVerificationSheet()
+            .withPresentationPreferences()
+        } else {
+            standardVerification
+        }
+        #else
+        standardVerification
+        #endif
+    }
+
+    private var standardVerification: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if pairing.isDevicePairing { NetworkClockNotice(clock: app.networkClock) }
+                    #if os(iOS)
                     if pairing.request != nil {
                         MessageText(pairing.roomProgress).font(.headline)
                     }
+                    #endif
                     if let code = pairing.code {
                         comparison(code)
                     } else {
@@ -130,14 +164,6 @@ struct SASVerificationView: View {
                         }
                         .foregroundStyle(ChirpTheme.secondary).frame(maxWidth: .infinity)
                         #else
-                        if let request = pairing.request {
-                            FriendProfileHint(app: app, account: request.account)
-                            MessageText("邀请编号 \(String(pairing.id.hexString.prefix(12)))")
-                                .font(.caption.monospaced()).privacySensitive()
-                            if request.invitationID == nil {
-                                Text("等待回应期间无法核验其他设备。取消即可撤回邀请。")
-                            }
-                        }
                         ProgressView("等待对方设备").controlSize(.small).frame(maxWidth: .infinity)
                         #endif
                     }
@@ -152,17 +178,13 @@ struct SASVerificationView: View {
             .defaultScrollAnchor(.center, for: .alignment)
             .scrollDismissesKeyboard(.interactively)
             .background(ChirpTheme.canvas)
-            .safeAreaInset(edge: .bottom) {
-                if let failure = app.bannerFailure {
-                    #if os(iOS)
-                    PhoneFailureTray(failure: failure) { app.failure = nil }
-                    #else
-                    MacNoticeTray { ChirpFailureNotice(failure) { app.failure = nil } }
-                    #endif
-                }
-            }
             .navigationTitle("设备核验")
             #if os(iOS)
+            .safeAreaInset(edge: .bottom) {
+                if let failure = app.bannerFailure {
+                    PhoneFailureTray(failure: failure) { app.failure = nil }
+                }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 DeadlineLabel(deadline: pairing.deadline, purpose: .verification).phoneFooter()
@@ -181,16 +203,17 @@ struct SASVerificationView: View {
                 }
             }
             #else
+            .safeAreaInset(edge: .top, spacing: 0) { macFailure }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) {
                         DeadlineLabel(deadline: pairing.deadline, purpose: .verification).fixedSize()
                         Spacer(minLength: 0)
-                        verificationActions.fixedSize()
+                        cancelDevicePairing.fixedSize()
                     }
                     VStack(alignment: .trailing, spacing: 10) {
                         DeadlineLabel(deadline: pairing.deadline, purpose: .verification)
-                        verificationActions
+                        cancelDevicePairing
                     }
                 }.macSheetFooter()
             }
@@ -212,21 +235,23 @@ struct SASVerificationView: View {
     }
 
     #if os(macOS)
-    private var verificationActions: some View {
-        HStack(spacing: 10) {
-            if pairing.request != nil { collapse }
-            if let call = app.call { CallMuteButton(call: call) }
-            Button("取消核验", role: .cancel) { app.stopPairing(pairing) }
-                .accessibilityIdentifier("cancel-verification")
+    @ViewBuilder private var macFailure: some View {
+        if let failure = app.bannerFailure {
+            MacInlineNotice { ChirpFailureNotice(failure) { app.failure = nil } }
         }
     }
-    #endif
 
+    private var cancelDevicePairing: some View {
+        Button("取消核验", role: .cancel) { app.stopPairing(pairing) }
+            .accessibilityIdentifier("cancel-verification")
+    }
+    #else
     private var collapse: some View {
         Button("收起核验") { app.pairingCollapsed = true }
             .accessibilityHint("保留本次核验，可从房间继续。")
             .accessibilityIdentifier("collapse-verification")
     }
+    #endif
 
     @ViewBuilder private func comparison(_ code: String) -> some View {
         Text("核对三组安全码").font(.system(.title2, design: .rounded, weight: .bold))
@@ -295,6 +320,21 @@ struct DeadlineLabel: View {
     }
 }
 
+private extension ApplicationSession {
+    func confirmVerification(_ pairing: DevicePairingSession, label: String?, replacing: Data? = nil) {
+        run {
+            guard self.pairing === pairing else { return }
+            try await self.confirmPairing(friendLabel: label, replacing: replacing)
+        }
+    }
+
+    func rejectVerification(_ pairing: DevicePairingSession) {
+        guard self.pairing === pairing, pairing.phase == .comparing else { return }
+        stopPairing(pairing)
+        failure = ClientFailure(.verificationMismatch)
+    }
+}
+
 private struct VerificationConfirmation: View {
     let app: ApplicationSession
     let pairing: DevicePairingSession
@@ -303,6 +343,7 @@ private struct VerificationConfirmation: View {
     var body: some View {
         let friend = pairing.friend
         let name = friend == nil ? nil : FriendDevice.normalizedLabel(label)
+        #if os(iOS)
         if let friend {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
@@ -320,11 +361,7 @@ private struct VerificationConfirmation: View {
                     .onChange(of: label) { if pairing.request != nil { pairing.roomLabelDraft = label } }
                 if let nickname = app.profileName(friend.account), !nickname.isEmpty {
                     Button("填入对方昵称", systemImage: "text.badge.plus") { label = nickname }
-                        #if os(iOS)
                         .phoneAction(.neutral, expand: true)
-                        #else
-                        .macAction(.neutral, compact: true)
-                        #endif
                         .disabled(app.busy || label == nickname)
                         .accessibilityIdentifier("use-friend-nickname")
                 }
@@ -332,48 +369,48 @@ private struct VerificationConfirmation: View {
                     DisclosureGroup("设备信息与指纹") {
                         DeviceReferences(peer: friend).padding(.top, 8)
                     }
-                    #if os(macOS)
-                    .disclosureGroupStyle(MacFormDisclosureStyle())
-                    #endif
                 }
             }
             .padding(16)
-            #if os(iOS)
             .phonePanel()
-            #else
-            .macPanel()
-            #endif
             .privacySensitive()
         }
+        #endif
         let replacing = app.replacingFingerprint
         if let replacing { PendingIdentityWarning(fingerprint: replacing) }
         let title: LocalizedStringKey = replacing == nil ? "三组数字一致，确认" : "三组数字一致，替换暂存身份"
-        VStack(spacing: 10) {
-            Button {
-                app.run {
-                    guard app.pairing === pairing else { return }
-                    try await app.confirmPairing(friendLabel: name, replacing: replacing)
-                }
-            } label: {
-                Text(title).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity)
-            }
-            .chirpPrimaryAction(destructive: replacing != nil)
-            .controlSize(.large)
-            .disabled(app.busy || (friend != nil && name == nil) || (pairing.isDevicePairing && app.networkClock.status != .ready))
-            .accessibilityIdentifier("confirm-verification")
-
-            Button(role: .destructive) {
-                app.stopPairing(pairing)
-                app.failure = ClientFailure(.verificationMismatch)
-            } label: {
-                Text("数字不一致").frame(maxWidth: .infinity)
-            }
+        let confirm = Button {
+            app.confirmVerification(pairing, label: name, replacing: replacing)
+        } label: {
             #if os(macOS)
-            .macDestructiveAction()
+            Label(title, systemImage: "checkmark")
             #else
-            .phoneAction(.quietDanger, expand: true)
+            Text(title).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity)
             #endif
-            .accessibilityIdentifier("reject-verification")
         }
+        .controlSize(.large)
+        .disabled(app.busy || (friend != nil && name == nil) || (pairing.isDevicePairing && app.networkClock.status != .ready))
+        .accessibilityIdentifier("confirm-verification")
+        let reject = Button(role: .destructive) {
+            app.rejectVerification(pairing)
+        } label: {
+            #if os(macOS)
+            Label("数字不一致", systemImage: "xmark")
+            #else
+            Text("数字不一致").frame(maxWidth: .infinity)
+            #endif
+        }
+        .accessibilityIdentifier("reject-verification")
+        #if os(macOS)
+        MacLoginActions(centered: true) {
+            reject.macDestructiveAction()
+            confirm.macAction(replacing == nil ? .teal : .danger)
+        }
+        #else
+        VStack(spacing: 10) {
+            confirm.chirpPrimaryAction(destructive: replacing != nil)
+            reject.phoneAction(.quietDanger, expand: true)
+        }
+        #endif
     }
 }

@@ -321,7 +321,7 @@ func registrationShowsAnEditorOnlyAfterFormRejection(rejected: Bool) async throw
         draft.handleFormRejection(ClientFailure(.reservedNickname, httpStatus: 400))
     }
     app.draft = draft
-    let form = IdentitySetupView(app: app, api: api, mode: .register) {}
+    let form = IdentitySetupView(app: app, api: api, mode: .register, checkProgress: {}) {}
     #if os(macOS)
     let host = NSHostingView(rootView: form.frame(width: 410))
     let window = NSWindow(contentRect: NSRect(origin: CGPoint(x: -4000, y: -4000), size: host.fittingSize),
@@ -476,3 +476,44 @@ func registrationShowsAnEditorOnlyAfterFormRejection(rejected: Bool) async throw
     let invalid = Enrollment.Removal(target: LoginTarget(site: site, identity: active, active: active), registration: nil)
     #expect(!invalid.permits(nil))
 }
+
+#if os(macOS) && DEBUG
+@MainActor @Test func accountDeletionNeverSendsATargetOrRetriesAnUnconfirmedMutation() async throws {
+    let challenge = Data(repeating: 9, count: 1568)
+    let mac = Data(repeating: 3, count: 48)
+    var paths = [String]()
+    let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { path, body, _ in
+        paths.append(path)
+        if path == "/account/delete/challenge" {
+            #expect(body == .map([:]))
+            return (200, .bytes(challenge))
+        }
+        #expect(body == .map(["mac": .bytes(mac)]))
+        throw URLError(.networkConnectionLost)
+    }
+    defer { api.close() }
+    #expect(try await api.accountDeletionChallenge() == challenge)
+    await #expect(throws: ClientFailure(.accountDeletionUncertain)) {
+        try await api.submitAccountDeletion(mac: mac)
+    }
+    #expect(paths == ["/account/delete/challenge", "/account/delete"])
+}
+
+@MainActor @Test func accountDeletionRequiresExactAcknowledgement() async throws {
+    for (status, value, expected) in [(200, CBOR.null, nil as ClientErrorCode?),
+                                      (200, .map([:]), .accountDeletionUncertain),
+                                      (503, .text("INTERNAL"), .accountDeletionUncertain),
+                                      (404, .text("NOT_FOUND"), .accountDeletionUnavailable),
+                                      (409, .text("LAST_ADMIN"), .lastAdministrator)] {
+        let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { _, _, _ in (status, value) }
+        defer { api.close() }
+        if let expected {
+            await #expect(throws: ClientFailure(expected)) {
+                try await api.submitAccountDeletion(mac: Data(count: 48))
+            }
+        } else {
+            try await api.submitAccountDeletion(mac: Data(count: 48))
+        }
+    }
+}
+#endif

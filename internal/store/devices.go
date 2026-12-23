@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"time"
@@ -199,7 +200,7 @@ func (s *Store) Pair(ctx context.Context, site identity.Site, login string, cert
 	claim := make([]byte, 32)
 	rand.Read(claim)
 	digest := identity.Hash(claim)
-	if err = enroll(ctx, tx, child, cert, m.Device, box, digest); err != nil {
+	if err = enroll(ctx, tx, child, parent.Root, cert, m.Device, box, digest); err != nil {
 		return nil, err
 	}
 	if err = changed(tx.ExecContext(ctx, "UPDATE members SET revision=revision+1 WHERE id=?", m.ID)); err != nil {
@@ -301,6 +302,8 @@ func (s *Store) Ban(ctx context.Context, login, id string, device []byte) error 
 	return s.ban(ctx, tx, id, device, nil)
 }
 
+var ErrLastAdmin = fmt.Errorf("last usable administrator: %w", ErrDenied)
+
 func (s *Store) ban(ctx context.Context, tx *sql.Tx, id string, device, statement []byte) error {
 	if device != nil {
 		// An administrator can ban an approved first device even before
@@ -327,8 +330,18 @@ func (s *Store) ban(ctx context.Context, tx *sql.Tx, id string, device, statemen
 	}
 	// Inspect the resulting state while holding the same SQLite writer lock.
 	// A denied ban rolls back the revision, login, entry and cleanup changes.
+	if err = requireUsableAdmin(ctx, tx); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE devices SET claim=NULL,pair_box=NULL WHERE member_id=? AND (? IS NULL OR id=?)", id, device, device); err != nil {
+		return err
+	}
+	return s.commitChange(tx, "member/"+id)
+}
+
+func requireUsableAdmin(ctx context.Context, tx *sql.Tx) error {
 	var usableAdmin bool
-	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
 		SELECT 1 FROM members m JOIN devices d ON d.member_id=m.id
 		WHERE m.enabled=1 AND m.active=1 AND m.is_admin=1
 		AND NOT EXISTS (SELECT 1 FROM revocations r WHERE r.member_id=m.id
@@ -337,12 +350,9 @@ func (s *Store) ban(ctx context.Context, tx *sql.Tx, id string, device, statemen
 		return err
 	}
 	if !usableAdmin {
-		return ErrDenied
+		return ErrLastAdmin
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE devices SET claim=NULL,pair_box=NULL WHERE member_id=? AND (? IS NULL OR id=?)", id, device, device); err != nil {
-		return err
-	}
-	return s.commitChange(tx, "member/"+id)
+	return nil
 }
 
 type DeviceInfo struct {

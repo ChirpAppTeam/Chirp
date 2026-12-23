@@ -24,6 +24,7 @@ enum AppAppearance: String, CaseIterable {
 /// Resolves only presentation state. Never changes the identity of the app,
 /// login session, room watcher, call controller, sheets, or authentication task.
 private struct PresentationPreferences: ViewModifier {
+    let systemScheme: ColorScheme?
     @AppStorage(AppAppearance.preferenceKey) private var appearance = AppAppearance.system
     @AppStorage(AppLanguage.preferenceKey) private var language = AppLanguage.defaultLanguage
     @Environment(\.scenePhase) private var scenePhase
@@ -31,7 +32,7 @@ private struct PresentationPreferences: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .preferredColorScheme(appearance.colorScheme)
+            .preferredColorScheme(appearance.colorScheme ?? systemScheme)
             .environment(\.locale, language.resolved(preferredLanguages: preferredLanguages).locale)
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { preferredLanguages = Locale.preferredLanguages }
@@ -43,7 +44,9 @@ private struct PresentationPreferences: ViewModifier {
 }
 
 extension View {
-    func withPresentationPreferences() -> some View { modifier(PresentationPreferences()) }
+    func withPresentationPreferences(systemScheme: ColorScheme? = nil) -> some View {
+        modifier(PresentationPreferences(systemScheme: systemScheme))
+    }
     func messageHelp(_ message: LocalizedMessage) -> some View { modifier(MessageModifier(message: message, kind: .help)) }
     func messageAccessibilityLabel(_ message: LocalizedMessage) -> some View { modifier(MessageModifier(message: message, kind: .label)) }
     func messageAccessibilityValue(_ message: LocalizedMessage) -> some View { modifier(MessageModifier(message: message, kind: .value)) }
@@ -92,13 +95,14 @@ struct AppearancePicker: View {
 }
 
 struct LanguagePicker: View {
+    var title: LocalizedMessage = "语言 / Language"
     @AppStorage(AppLanguage.preferenceKey) private var language = AppLanguage.defaultLanguage
     @Environment(\.locale) private var locale
     var body: some View {
         Picker(selection: $language) {
             ForEach(AppLanguage.allCases, id: \.self) { option in name(option).tag(option) }
         } label: {
-            MessageLabel("语言 / Language", systemImage: "globe")
+            MessageLabel(title, systemImage: "globe")
                 #if os(iOS)
                 .labelStyle(PhoneSectionIcon(colors: ChirpTheme.violet))
                 #endif

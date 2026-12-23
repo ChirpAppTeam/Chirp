@@ -220,6 +220,15 @@ struct PairingAttempt: Equatable {
             return AccountChoice(id: id, saved: saved[id], pending: pending[id])
         }
 
+        #if os(macOS)
+        mutating func removeDeleted(_ expected: PeerPin) throws {
+            guard saved[expected.account]?.pin == expected else { throw ClientFailure(.identityChanged) }
+            saved[expected.account] = nil
+            pending[expected.account] = nil
+            if selected == expected.account { selected = nil }
+        }
+        #endif
+
         init(_ data: Data? = nil) throws {
             guard let data else { return }
             let fields = try CBOR.decode(data).items
@@ -252,6 +261,35 @@ struct PairingAttempt: Equatable {
     static func accountIndex(_ site: ServerConnection) throws -> AccountIndex {
         try AccountIndex(read("accounts/" + accountScope(site)))
     }
+
+    #if os(macOS)
+    /// Only after the server confirms deletion. Keep other accounts, server
+    /// pins and authorization history for peers, even on the same site.
+    static func removeDeletedAccount(_ own: TrustedDevice, site: ServerConnection, context: LAContext) throws {
+        let scope = accountScope(site), suffix = scope + "/" + own.account.hexString
+        var index = try accountIndex(site)
+        try index.removeDeleted(PeerPin(own))
+        try write("accounts/" + scope, data: index.data)
+        try remove("keys/" + suffix, context: context)
+        try remove("pending/" + suffix, context: context)
+        if let data = try read("launch") {
+            let saved = try SavedSignIn(data)
+            if saved.scope == scope, saved.pin.account == own.account {
+                try remove("launch")
+                try remove("launch-session", context: context)
+                try remove("launch-portrait")
+            }
+        }
+        if let attempt = try pairingAttempt(site), attempt.account == own.account {
+            try remove(pickupKey(attempt, site), context: context)
+            try writeAttempt(nil, site: site)
+        }
+        try remove("pair-review/" + suffix)
+        try remove("sync/" + suffix)
+        try remove(removalKey(site, own))
+        try remove(historyKey(site, own.account))
+    }
+    #endif
 
     static func select(_ account: Data, site: ServerConnection) throws {
         var index = try accountIndex(site)
@@ -476,9 +514,11 @@ struct SavedSignIn: Equatable, Sendable {
         name = try fields[4].string
         guard NicknameInput.value(name) == name else { throw MLSError.invalid }
         enabled = try fields[5].flag
-        if case let .array(pair) = fields[6], pair.count == 2,
-           case let .bytes(revision) = pair[0], case let .bytes(jpeg) = pair[1] {
-            portrait = SignInPortrait(revision: revision, jpeg: jpeg)
+        if case let .bytes(revision) = fields[6] {
+            portrait = SignInPortrait(revision: revision)
+        } else if case let .array(pair) = fields[6], pair.count == 2,
+                  case let .bytes(revision) = pair[0], case let .bytes(jpeg) = pair[1] {
+            portrait = SignInPortrait(revision: revision, legacyJPEG: jpeg)
         }
     }
 
@@ -489,8 +529,12 @@ struct SavedSignIn: Equatable, Sendable {
     }
 
     var data: Data {
-        CBOR.array([.text(scope), .bytes(pin.account), .bytes(pin.device), .bytes(pin.fingerprint),
-                    .text(name), .bool(enabled), portrait.map { .array([.bytes($0.revision), .bytes($0.jpeg)]) } ?? .null]).data
+        let photo: CBOR = portrait.map { portrait in
+            if let jpeg = portrait.legacyJPEG { return .array([.bytes(portrait.revision), .bytes(jpeg)]) }
+            return .bytes(portrait.revision)
+        } ?? .null
+        return CBOR.array([.text(scope), .bytes(pin.account), .bytes(pin.device), .bytes(pin.fingerprint),
+                           .text(name), .bool(enabled), photo]).data
     }
 
     // Changing the public nickname or the automatic prompt preference does
@@ -553,7 +597,13 @@ extension DeviceIdentityStore {
         try remove("launch-session", context: context)
     }
 
-    static func rememberSignIn(_ saved: SavedSignIn) throws {
+    // Keep the single normalized PNG in its own device-only item. Login
+    // checks read only the small launch record, even if the image is missing.
+    static func portraitPNG(for portrait: SignInPortrait) throws -> Data? {
+        portrait.legacyJPEG == nil ? try read("launch-portrait") : nil
+    }
+
+    static func rememberSignIn(_ saved: SavedSignIn, portraitPNG: Data? = nil) throws {
         let key = "accounts/" + saved.scope
         var index = try AccountIndex(read(key))
         let account = saved.pin.account
@@ -565,6 +615,8 @@ extension DeviceIdentityStore {
             guard data.count <= CBOR.limit else { throw ClientFailure(.localUnlockFailed) }
             try write(key, data: data)
         }
+        if let portraitPNG { try write("launch-portrait", data: portraitPNG) }
         try write("launch", data: saved.data)
+        if saved.portrait == nil { try? remove("launch-portrait") }
     }
 }

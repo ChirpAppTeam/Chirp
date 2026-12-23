@@ -12,7 +12,11 @@ struct SettingLinkLabel: View {
     var body: some View {
         if let artwork {
             HStack(spacing: 14) {
+                #if os(macOS)
+                MacSettingsArt(pose: artwork, tint: colors.fill)
+                #else
                 GullArtwork(pose: artwork, size: 48)
+                #endif
                 caption
             }
         } else {
@@ -40,93 +44,326 @@ struct SettingLinkLabel: View {
     }
 }
 
-struct AboutChirpSection: View {
-    @State private var showingLicenses = false
-    private static let repositoryURL = URL(string: "https://github.com/YouZiFeiLe/Chirp")!
-    @ScaledMetric(relativeTo: .body) private var markSize: CGFloat = 20
+#if os(macOS)
+private struct MacProjectLink: View {
+    enum Page { case repository, privacy }
+
+    let page: Page
+    private var project: Bool { page == .repository }
+    private var destination: URL { project ? ChirpProject.repositoryURL : ChirpProject.privacyURL }
 
     var body: some View {
-        Section(header: Text("关于 Chirp").foregroundStyle(ChirpTheme.secondary)) {
-            if let version = ClientVersion() {
-                LabeledContent("Chirp 版本") {
-                    Text(verbatim: "\(version.version) (\(version.build))").monospacedDigit().textSelection(.enabled)
-                        .foregroundStyle(ChirpTheme.secondary)
-                }
-            }
-            Link(destination: Self.repositoryURL) {
-                LabeledContent {
-                    HStack(spacing: 6) {
-                        Image(.gitHubMark)
-                            .resizable().scaledToFit()
-                            .frame(width: markSize, height: markSize)
-                            .foregroundStyle(ChirpTheme.ink)
-                            .accessibilityHidden(true)
-                        Text(verbatim: "Chirp")
-                            .font(.system(.body, design: .rounded, weight: .semibold))
-                            .foregroundStyle(ChirpTheme.link)
+        Link(destination: destination) {
+            HStack(spacing: 12) {
+                MacSettingsArt(pose: project ? .laptop : .privacy,
+                               tint: project ? ChirpTheme.hero : ChirpTheme.teal.fill, size: 38)
+                Text(project ? "项目地址" : "隐私政策与联系方式")
+                    .font(.body.weight(.medium)).foregroundStyle(ChirpTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if project {
+                    HStack(spacing: 5) {
+                        Image(.gitHubMark).resizable().scaledToFit()
+                            .frame(width: 15, height: 15).accessibilityHidden(true)
+                        ViewThatFits(in: .horizontal) {
+                            Text(verbatim: String(destination.path().dropFirst())).fixedSize()
+                            Text(verbatim: "GitHub").fixedSize()
+                            EmptyView()
+                        }
                     }
-                } label: {
-                    Text("项目地址").foregroundStyle(ChirpTheme.ink)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(ChirpTheme.secondary)
                 }
-                #if os(iOS)
-                .frame(minHeight: 44)
-                #else
-                .frame(minHeight: 28)
-                #endif
-                .contentShape(.rect)
+                Image(systemName: "arrow.up.right")
+                    .font(.callout.weight(.semibold)).foregroundStyle(ChirpTheme.link)
+                    .accessibilityHidden(true)
             }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .chirpPlainHover(padding: 6)
+        .help(Text(verbatim: destination.absoluteString))
+        .messageAccessibilityLabel(project ? "在 GitHub 上查看 Chirp" : "隐私政策与联系方式")
+        .accessibilityIdentifier(project ? "project-repository-link" : "privacy-policy-link")
+    }
+}
+
+struct MacAboutView: View {
+    var body: some View {
+        VStack(spacing: 0) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable().interpolation(.high).scaledToFit()
+                .frame(width: 96, height: 96)
+                .accessibilityHidden(true)
+            Text("Chirp")
+                .font(.system(size: 26, weight: .bold, design: .rounded))
+                .tracking(-0.8).foregroundStyle(ChirpTheme.ink)
+                .padding(.top, 2)
+            if let version = ClientVersion() {
+                Text("版本 \(version.version) (\(String(version.build)))")
+                    .monospacedDigit().foregroundStyle(ChirpTheme.secondary)
+                    .textSelection(.enabled).padding(.top, 4)
+            }
+            VStack(spacing: 10) {
+                MacProjectLink(page: .repository)
+                Divider().overlay(ChirpTheme.separator)
+                MacProjectLink(page: .privacy)
+            }
+            .padding(.vertical, 10).padding(.horizontal, 14)
+            .macPanel().padding(.horizontal, 22).padding(.top, 22)
+        }
+        .frame(width: 366)
+        .padding(.vertical, 28)
+        .background {
+            MacCoastalCover(daylight: .sail, textWidth: 120)
+                .frame(height: 156)
+                .mask(LinearGradient(colors: [.black, .black, .clear], startPoint: .top, endPoint: .bottom))
+                .frame(maxHeight: .infinity, alignment: .top)
+                .ignoresSafeArea(.container, edges: .top)
+        }
+        .background(ChirpTheme.canvas)
+    }
+}
+#endif
+
+struct AboutChirpSection: View {
+    #if os(macOS)
+    private let markSize: CGFloat = 32
+    #else
+    @ScaledMetric(relativeTo: .body) private var markSize: CGFloat = 20
+    #endif
+
+    var body: some View {
+        Section {
+            versionRow
             #if os(macOS)
-            .buttonStyle(.plain)
-            .chirpPlainHover(padding: 6)
-            .help(Text(verbatim: Self.repositoryURL.absoluteString))
-            #endif
+            MacProjectLink(page: .repository)
+            MacProjectLink(page: .privacy)
+            #else
+            Link(destination: ChirpProject.repositoryURL) {
+                projectLabel.contentShape(.rect)
+            }
             .messageAccessibilityLabel("在 GitHub 上查看 Chirp")
             .accessibilityIdentifier("project-repository-link")
-            Button {
-                showingLicenses = true
-            } label: {
-                LabeledContent {
-                    Image(systemName: "doc.text").foregroundStyle(ChirpTheme.link)
-                } label: {
-                    Text("许可声明").foregroundStyle(ChirpTheme.ink)
+            Link(destination: ChirpProject.privacyURL) {
+                HStack(spacing: 11) {
+                    Text("隐私政策与联系方式")
+                        .foregroundStyle(ChirpTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Image(systemName: "arrow.up.right")
+                        .font(.callout.weight(.semibold)).accessibilityHidden(true)
                 }
-                #if os(iOS)
+                .foregroundStyle(ChirpTheme.link)
                 .frame(minHeight: 44)
-                #else
-                .frame(minHeight: 28)
-                #endif
                 .contentShape(.rect)
             }
-            .buttonStyle(.plain)
-            .chirpPlainHover(padding: 6)
-            .accessibilityIdentifier("about-licenses")
-            .sheet(isPresented: $showingLicenses) { LicenseView().chirpSheet() }
+            .accessibilityIdentifier("privacy-policy-link")
+            LicenseButton()
+            #endif
+        } header: {
+            #if os(iOS)
+            Text("关于 Chirp").foregroundStyle(ChirpTheme.secondary)
+            #endif
+        }
+    }
+
+    @ViewBuilder private var versionRow: some View {
+        let version = ClientVersion().map { Text(verbatim: "\($0.version) (\($0.build))") }
+        #if os(macOS)
+        HStack(spacing: 12) {
+            Image(.chirpBrandMark)
+                .resizable().scaledToFit()
+                .frame(width: markSize, height: markSize)
+                .background(ChirpTheme.markBackground)
+                .clipShape(.rect(cornerRadius: 9, style: .continuous))
+                .frame(width: 38)
+                .accessibilityHidden(true)
+            Text("关于 Chirp").font(.title3.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            if let version {
+                version.monospacedDigit().textSelection(.enabled)
+                    .foregroundStyle(ChirpTheme.secondary)
+                    .accessibilityLabel("Chirp 版本").accessibilityValue(version)
+            }
+        }
+        #else
+        if let version {
+            LabeledContent("Chirp 版本") {
+                version.monospacedDigit().textSelection(.enabled).foregroundStyle(ChirpTheme.secondary)
+            }
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    private var gitHubMark: some View {
+        Image(.gitHubMark)
+            .resizable().scaledToFit()
+            .frame(width: markSize, height: markSize)
+            .foregroundStyle(ChirpTheme.ink)
+            .accessibilityHidden(true)
+    }
+
+    private var projectLabel: some View {
+        LabeledContent {
+            HStack(spacing: 6) {
+                gitHubMark
+                Text(verbatim: "Chirp")
+                    .font(.system(.body, design: .rounded, weight: .semibold))
+                    .foregroundStyle(ChirpTheme.link)
+            }
+        } label: {
+            Text("项目地址").foregroundStyle(ChirpTheme.ink)
+        }
+        .frame(minHeight: 44)
+    }
+    #endif
+}
+
+struct LicenseButton: View {
+    @State private var showingLicenses = false
+
+    var body: some View {
+        Button { showingLicenses = true } label: {
+            #if os(macOS)
+            Label("许可声明", systemImage: "checkmark.seal")
+            #else
+            LabeledContent {
+                Image(systemName: "doc.text").foregroundStyle(ChirpTheme.link)
+            } label: {
+                Text("许可声明").foregroundStyle(ChirpTheme.ink)
+            }
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+            #endif
+        }
+        #if os(iOS)
+        .buttonStyle(.plain)
+        #endif
+        .accessibilityIdentifier("about-licenses")
+        .sheet(isPresented: $showingLicenses) {
+            LicenseView()
+                #if os(macOS)
+                .withPresentationPreferences()
+                #endif
+                .chirpSheet()
         }
     }
 }
+
+#if os(macOS)
+struct MacSettingsArt: View {
+    let pose: GullArtwork.Pose
+    let tint: Color
+    var size: CGFloat = 48
+
+    var body: some View {
+        GullArtwork(pose: pose, size: size)
+            .offset(y: pose == .language || pose == .palette ? -size * 0.045 : 0)
+            .background {
+                RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
+                    .fill(LinearGradient(colors: [tint, tint.opacity(0.42)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+private struct MacSettingsLabel: LabelStyle {
+    let pose: GullArtwork.Pose
+    let tint: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 14) {
+            MacSettingsArt(pose: pose, tint: tint)
+            configuration.title.font(.body.weight(.medium)).foregroundStyle(ChirpTheme.ink)
+        }
+    }
+}
+
+@MainActor @ViewBuilder var macAppearanceRows: some View {
+    LanguagePicker(title: "显示语言").chirpSectionIcon().controlSize(.large)
+    AppearancePicker().chirpSectionIcon().controlSize(.large)
+}
+
+struct MacSettingsTools: View {
+    var signedIn = false
+    @State private var showingLogs = false
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { entries }
+            VStack(spacing: 10) { entries }
+        }
+        .chirpSectionIcon()
+        .buttonStyle(MacNavigationRowStyle())
+        .sheet(isPresented: $showingLogs) {
+            LogManagementView()
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    Button("完成") { showingLogs = false }
+                        .macAction(.teal).keyboardShortcut(.defaultAction).macSheetFooter()
+                }
+                .frame(minWidth: 440, idealWidth: 500, minHeight: 360, idealHeight: 420)
+                .presentationSizing(.fitted)
+                .withPresentationPreferences()
+                .chirpSheet()
+        }
+    }
+
+    @ViewBuilder private var entries: some View {
+        if signedIn {
+            NavigationLink { AttachmentCacheSettingsView() } label: {
+                Label("附件缓存", systemImage: "internaldrive")
+                    .labelStyle(MacSettingsLabel(pose: .folder, tint: ChirpTheme.warning.background))
+            }
+            .padding(4).macPanel()
+            NavigationLink { LogManagementView() } label: {
+                logs.labelStyle(MacSettingsLabel(pose: .journal, tint: ChirpTheme.hero))
+            }
+            .padding(4).macPanel()
+        } else {
+            Button { showingLogs = true } label: {
+                logs.labelStyle(MacSettingsLabel(pose: .journal, tint: ChirpTheme.hero))
+            }
+            .accessibilityIdentifier("login-logs")
+            .padding(4).macPanel()
+        }
+        LicenseButton().labelStyle(MacSettingsLabel(pose: .license, tint: ChirpTheme.danger.background))
+            .padding(4).macPanel()
+    }
+
+    private var logs: some View {
+        Label("日志管理", systemImage: "list.bullet.rectangle")
+    }
+}
+#endif
 
 struct AccountView: View {
     let app: ApplicationSession
     let audio: CallAudioController
     @Environment(\.scenePhase) private var phase
-    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var editingProfile = false
     @State private var authorizingDevice = false
     @State private var showCallSettings = false
     @State private var showMicrophoneTest = false
     @State private var confirmLogout = false
+    #if os(macOS)
+    @State private var deletion: MacAccountDeletion?
+    #endif
 
     var body: some View {
         NavigationStack {
             ChirpForm {
                 Section {
+                    #if os(macOS)
+                    macProfile.containerValue(\.macFormRole, .plain)
+                    #else
                     heroProfileCard
-                        #if os(macOS)
-                        .containerValue(\.macFormRole, .plain)
-                        #else
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
-                        #endif
+                    #endif
                 }
                 if let attempt = app.pairingAttempt {
                     Section {
@@ -139,8 +376,14 @@ struct AccountView: View {
                             .foregroundStyle(ChirpTheme.warning.foreground)
                     }
                 }
+                #if os(macOS)
+                macPreferences
+                #endif
                 if app.device != nil {
-                    Section(header: Text("设备与安全").foregroundStyle(ChirpTheme.secondary)) {
+                    Section {
+                        #if os(macOS)
+                        automaticLogin
+                        #endif
                         if let api = app.api, let own = app.device {
                             OwnDevicesView(app: app, api: api, own: own, pairingActive: app.pairing != nil)
                         }
@@ -164,45 +407,23 @@ struct AccountView: View {
                                     #if os(iOS)
                                     .labelStyle(PhoneSectionIcon(colors: ChirpTheme.sand))
                                     #else
-                                    .chirpSectionIcon()
+                                    .labelStyle(MacSettingsLabel(pose: .identity, tint: ChirpTheme.teal.fill))
                                     #endif
                             }
                         }
+                    } header: {
+                        #if os(macOS)
+                        settingsHeading("设备与安全", tint: ChirpTheme.teal.ink)
+                        #else
+                        Text("设备与安全").foregroundStyle(ChirpTheme.secondary)
+                        #endif
                     }
                 }
+                #if os(iOS)
                 Section(header: Text("应用设置").foregroundStyle(ChirpTheme.secondary)) {
                     LanguagePicker().chirpSectionIcon()
                     AppearancePicker().chirpSectionIcon()
-                    Toggle(isOn: Binding(get: { app.automaticLogin }, set: { enabled in
-                        app.run { try await app.setAutomaticLogin(enabled) }
-                    })) {
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("下次自动登录")
-                                Text("账号已在其他设备登录时跳过")
-                                    .font(.footnote)
-                                    .foregroundStyle(ChirpTheme.secondary)
-                            }
-                        } icon: {
-                            Image(systemName: "lock.open")
-                        }
-                        .chirpSectionIcon()
-                    }
-                    .disabled(app.busy)
-                    .accessibilityIdentifier("setting-auto-login")
-                    #if os(macOS)
-                    Button {
-                        if app.call != nil { showCallSettings = true }
-                        else { showMicrophoneTest = true }
-                    } label: {
-                        SettingLinkLabel(title: "声音与麦克风",
-                                         detail: app.call != nil ? "切换播放设备、调整语音激活和降噪" : "选择设备和预设，在本机试听麦克风",
-                                         symbol: "speaker.wave.2", artwork: .microphone)
-                    }
-                    .chirpNavigationRow()
-                    .disabled(app.call == nil && app.busy)
-                    .accessibilityIdentifier("open-call-settings")
-                    #else
+                    automaticLogin
                     if app.call != nil {
                         Button { showCallSettings = true } label: {
                             SettingLinkLabel(title: "声音设置", detail: "切换播放设备、调整语音激活和降噪", symbol: "speaker.wave.2", colors: ChirpTheme.teal, artwork: .microphone)
@@ -212,9 +433,21 @@ struct AccountView: View {
                             SettingLinkLabel(title: "入房前声音设置", detail: "选择声音预设，试听麦克风", symbol: "mic", colors: ChirpTheme.teal, artwork: .microphone)
                         }.disabled(app.busy)
                     }
+                }
+                #endif
+                Section {
+                    #if os(macOS)
+                    MacSettingsTools(signedIn: true).containerValue(\.macFormRole, .plain)
+                    #else
+                    storageLinks
+                    #endif
+                } header: {
+                    #if os(macOS)
+                    settingsHeading("存储与诊断", tint: ChirpTheme.violet.ink)
+                    #else
+                    Text("存储与诊断").foregroundStyle(ChirpTheme.secondary)
                     #endif
                 }
-                Section(header: Text("存储与诊断").foregroundStyle(ChirpTheme.secondary)) { storageLinks }
                 AboutChirpSection()
                 Section {
                     Button(role: .destructive) {
@@ -226,28 +459,63 @@ struct AccountView: View {
                             .frame(maxWidth: .infinity, minHeight: 44)
                             #endif
                     }
-                    #if os(macOS)
-                    .macDestructiveAction()
-                    .containerValue(\.macFormRole, .plain)
-                    #endif
                     .disabled(app.busy)
                     .accessibilityIdentifier("sign-out")
+                    #if os(macOS)
+                    .buttonStyle(ChirpButtonStyle(shape: Capsule(), tone: .neutral, compact: true))
+                    .macActionRow {
+                        HStack(spacing: 12) {
+                            MacSettingsArt(pose: .signOut, tint: ChirpTheme.hero, size: 44)
+                            logoutMessage.font(.callout).foregroundStyle(ChirpTheme.secondary)
+                        }
+                    }
+                    #endif
                     .chirpConfirmation("退出登录", isPresented: $confirmLogout) {
                         Button("退出登录", role: .destructive) { app.run { await app.logout() } }
                         Button("取消", role: .cancel) {}
-                    } message: {
-                        if app.call != nil { Text("退出将结束当前通话并清空本次聊天记录。") }
-                        else { Text("退出后，本机保留账号身份，并关闭下次自动登录。") }
+                    } message: { logoutMessage }
+                    #if os(macOS)
+                    if let api = app.api, let own = app.ownDevice {
+                        Button(role: .destructive) {
+                            deletion = MacAccountDeletion(name: app.name, own: own, api: api)
+                        } label: {
+                            Label("删除账号", systemImage: "trash")
+                        }
+                        .accessibilityIdentifier("delete-account")
+                        .disabled(app.busy || app.pairing != nil)
+                        .buttonStyle(ChirpButtonStyle(shape: Capsule(), tone: .quietDanger, compact: true))
+                        .macActionRow {
+                            HStack(spacing: 12) {
+                                MacSettingsArt(pose: .deleteAccount, tint: ChirpTheme.danger.background, size: 44)
+                                Text("永久删除本站账号及关联数据，所有设备都会退出。")
+                                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                            }
+                        }
                     }
+                    #endif
                 }
             }
             #if os(macOS)
-            .navigationTitle("账号与设置")
+            .messageNavigationTitle("账号与设置")
+            .sheet(item: $deletion) { target in
+                MacAccountDeletionSheet(name: target.name, server: target.api.site.origin,
+                                        account: target.own.account.hexString) {
+                    try await app.deleteAccount(target.own, on: target.api)
+                }
+                .withPresentationPreferences()
+                .chirpSheet()
+            }
             #else
             .navigationTitle("我的").navigationBarTitleDisplayMode(.inline)
             #endif
             .navigationDestination(isPresented: $authorizingDevice) { authorizeDevice }
-            .sheet(isPresented: $editingProfile) { ProfileEditView(app: app).chirpSheet() }
+            .sheet(isPresented: $editingProfile) {
+                ProfileEditView(app: app)
+                    #if os(macOS)
+                    .withPresentationPreferences()
+                    #endif
+                    .chirpSheet()
+            }
             .sheet(isPresented: $showMicrophoneTest) { MicrophoneTestView(audio: audio).chirpSheet() }
             .sheet(isPresented: $showCallSettings) {
                 if let call = app.call { AudioPresetSettingsView(call: call).chirpSheet() }
@@ -259,6 +527,143 @@ struct AccountView: View {
         }
     }
 
+    private var logoutMessage: Text {
+        app.call != nil ? Text("退出将结束当前通话并清空本次聊天记录。") : Text("退出后，本机保留账号身份，并关闭下次自动登录。")
+    }
+
+    private var automaticLogin: some View {
+        Toggle(isOn: Binding(get: { app.automaticLogin }, set: { enabled in
+            app.run { try await app.setAutomaticLogin(enabled) }
+        })) {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("下次自动登录")
+                    Text("账号已在其他设备登录时跳过")
+                        #if os(macOS)
+                        .font(.callout)
+                        #else
+                        .font(.footnote)
+                        #endif
+                        .foregroundStyle(ChirpTheme.secondary)
+                }
+            } icon: {
+                Image(systemName: "lock.open")
+            }
+            #if os(macOS)
+            .labelStyle(MacSettingsLabel(pose: .key, tint: ChirpTheme.warning.background))
+            #else
+            .chirpSectionIcon()
+            #endif
+        }
+        .disabled(app.busy)
+        .accessibilityLabel("下次自动登录")
+        .accessibilityHint("账号已在其他设备登录时跳过")
+        .accessibilityIdentifier("setting-auto-login")
+    }
+
+    #if os(macOS)
+    private func settingsHeading(_ title: LocalizedStringKey, tint: Color) -> some View {
+        Text(title).font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(tint).padding(.leading, 4)
+    }
+
+    private var macPreferences: some View {
+        Section {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 22) {
+                    language.frame(minWidth: 250, maxWidth: .infinity)
+                    Rectangle().fill(ChirpTheme.separator).frame(width: 1, height: 32)
+                    appearance.frame(minWidth: 250, maxWidth: .infinity)
+                }
+                VStack(spacing: 10) {
+                    language
+                    Divider()
+                    appearance
+                }
+            }
+            .controlSize(.large)
+            Button {
+                if app.call != nil { showCallSettings = true }
+                else { showMicrophoneTest = true }
+            } label: {
+                SettingLinkLabel(title: "声音与麦克风",
+                                 detail: app.call != nil ? "切换设备、调节音量与降噪" : "选择设备和预设，在本机试听麦克风",
+                                 symbol: "speaker.wave.2", colors: ChirpTheme.teal, artwork: .microphone)
+            }
+            .chirpNavigationRow()
+            .disabled(app.call == nil && app.busy)
+            .accessibilityIdentifier("open-call-settings")
+        } header: {
+            settingsHeading("应用设置", tint: ChirpTheme.accent)
+        }
+    }
+
+    private var language: some View {
+        LanguagePicker(title: "显示语言")
+            .labelStyle(MacSettingsLabel(pose: .language, tint: ChirpTheme.hero))
+    }
+
+    private var appearance: some View {
+        AppearancePicker()
+            .labelStyle(MacSettingsLabel(pose: .palette, tint: ChirpTheme.violet.fill))
+    }
+
+    private var macProfile: some View {
+        HStack(spacing: 18) {
+            Button { editingProfile = true } label: {
+                ProfileAvatar(name: app.name, account: app.device?.bundle.account, size: 72)
+                    .padding(3).background(ChirpTheme.surface, in: .circle)
+                    .shadow(color: ChirpTheme.shadow, radius: 5, y: 2)
+                    .contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .help("编辑个人资料")
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(verbatim: app.name)
+                            .font(.system(.title, design: .rounded, weight: .bold))
+                            .lineLimit(2)
+                        if app.isAdmin {
+                            ChirpStatusPill("管理员", symbol: "checkmark.shield.fill", tone: ChirpTheme.info)
+                                .fixedSize()
+                        }
+                    }
+                    if let server = app.api?.site.authority {
+                        Label { Text(verbatim: server).lineLimit(1).truncationMode(.middle) } icon: {
+                            Image(systemName: "lock.fill").imageScale(.small)
+                        }
+                        .foregroundStyle(ChirpTheme.secondary)
+                    }
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { macProfileActions }.fixedSize()
+                    VStack(alignment: .leading, spacing: 6) { macProfileActions }
+                }
+            }
+            .frame(maxWidth: 330, alignment: .leading)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 22).padding(.vertical, 18)
+        .background { MacCoastalCover(daylight: .sail, textWidth: 406) }
+        .clipShape(.rect(cornerRadius: 18, style: .continuous))
+        .privacySensitive()
+    }
+
+    @ViewBuilder private var macProfileActions: some View {
+        Button { editingProfile = true } label: {
+            Label("编辑个人资料", systemImage: "pencil")
+        }
+        .macAction(.primary, compact: true)
+        .accessibilityIdentifier("edit-profile")
+        Button { authorizingDevice = true } label: {
+            Label("授权新设备", systemImage: "qrcode.viewfinder")
+        }
+        .macAction(.neutral, compact: true)
+        .accessibilityIdentifier("authorize-new-device")
+    }
+    #else
     private var heroProfileCard: some View {
         let server = app.api?.site.authority
         return VStack(alignment: .leading, spacing: 18) {
@@ -339,6 +744,8 @@ struct AccountView: View {
         .chirpNavigationRow()
     }
 
+    #endif
+
     private var authorizeDevice: some View {
         ChirpForm {
             Section {
@@ -375,7 +782,9 @@ struct AccountView: View {
                 }
                 .disabled(app.busy || app.networkClock.status != .ready)
                 .frame(maxWidth: .infinity)
+                #if os(iOS)
                 if app.busy { ProgressView() }
+                #endif
             }
         }
         .navigationTitle("授权新设备")

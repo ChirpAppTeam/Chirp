@@ -68,8 +68,9 @@ enum ChirpTheme {
     static let hero = adaptive(0xE2EFFB, 0x233951)
     static let welcomeSea = adaptive(0x06182E, 0x06182E)
     static let sea = adaptive(0x0D314E, 0x071B30)
-    static let memberCanvas = adaptive(0xF0F4F8, 0x131A22)
-    static let chatCanvas = adaptive(0xF8FAFC, 0x18212D)
+    static let memberCanvas = adaptive(0xFDFEFF, 0x131A22)
+    static let memberTile = adaptive(0xF3F7FC, 0x1E2B39)
+    static let chatCanvas = adaptive(0xEFF5FC, 0x192433)
     static let roomDetailCanvas = adaptive(0xF0F5F9, 0x18212D)
     #else
     static let canvas = adaptive(0xF3F6FA, 0x0E151F)
@@ -308,6 +309,15 @@ struct ChirpFailureNotice: View {
     let dismiss: (() -> Void)?
     @Environment(\.locale) private var locale
 
+    #if os(macOS)
+    private var refresh: (() -> Void)?
+
+    init(_ failure: ClientFailure, refresh: @escaping () -> Void, dismiss: @escaping () -> Void) {
+        self.init(failure, dismiss: dismiss)
+        self.refresh = refresh
+    }
+    #endif
+
     init(_ failure: ClientFailure, explanation: LocalizedMessage? = nil, dismiss: (() -> Void)? = nil) {
         self.failure = failure
         self.explanation = explanation
@@ -322,6 +332,14 @@ struct ChirpFailureNotice: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            #if os(macOS)
+            if let refresh {
+                Button("刷新", action: refresh)
+                    .buttonStyle(.plain).fontWeight(.semibold)
+                    .padding(.horizontal, 6).frame(minHeight: 30)
+                    .chirpPlainHover()
+            }
+            #endif
             if let dismiss {
                 Button(action: dismiss) {
                     Label("关闭", systemImage: "xmark")
@@ -336,7 +354,11 @@ struct ChirpFailureNotice: View {
                 .buttonStyle(.plain).chirpPlainHover().help("关闭")
             }
         }
+        #if os(macOS)
+        .font(.callout)
+        #else
         .font(.body)
+        #endif
         .padding(.leading, 14)
         .padding(.trailing, dismiss == nil ? 14 : 4)
         .padding(.vertical, dismiss == nil ? 12 : 6)
@@ -349,6 +371,7 @@ struct ChirpFailureNotice: View {
     }
 }
 
+#if os(iOS)
 struct ChirpProgressNotice: View {
     var connecting = false
 
@@ -367,6 +390,17 @@ struct ChirpProgressNotice: View {
         .padding(8)
     }
 }
+#endif
+
+struct AvatarPhoto: View {
+    let image: CGImage
+
+    var body: some View {
+        Image(decorative: image, scale: 1)
+            .resizable().interpolation(.high)
+            .privacySensitive().accessibilityHidden(true)
+    }
+}
 
 /// Directory portraits are decorative. Trust indicators are drawn separately.
 struct ProfileAvatar: View {
@@ -377,9 +411,8 @@ struct ProfileAvatar: View {
 
     var body: some View {
         if let account, let image = app?.avatars.image(for: account) {
-            Image(decorative: image, scale: 1).resizable()
+            AvatarPhoto(image: image)
                 .frame(width: size, height: size).clipShape(.circle)
-                .privacySensitive().accessibilityHidden(true)
         } else {
             ChirpInitial(name: name, key: account?.hexString ?? name, size: size)
         }
@@ -436,7 +469,7 @@ struct ChirpFormField<Field: View>: View {
 /// available space so the wings stay intact and clear of labels.
 struct TidePanorama: View {
     enum Placement {
-        case roomCard, welcomePanel, rotation, roomCover
+        case roomCard, welcomePanel, rotation, roomCover, menuBar
 
         func imageFrame(in size: CGSize) -> CGRect {
             guard size.width > 0, size.height > 0 else { return .zero }
@@ -451,7 +484,7 @@ struct TidePanorama: View {
                 let height = min(size.height, size.width * 1.8)
                 return CGRect(x: size.width / 2 - height * 3 * 0.68, y: size.height * 0.48 - height / 2,
                               width: height * 3, height: height)
-            case .rotation, .roomCover:
+            case .rotation, .roomCover, .menuBar:
                 // The round and status occupy the leading half of the banner.
                 preferredHeight = min(size.height / 0.62, size.width * 0.55)
                 gullX = size.width * 0.76
@@ -514,6 +547,12 @@ struct TidePanorama: View {
             case .rotation:
                 LinearGradient(gradient: fade, startPoint: UnitPoint(x: 0.40, y: 0.5),
                                endPoint: UnitPoint(x: 0.66, y: 0.5))
+            case .menuBar:
+                LinearGradient(stops: [
+                    .init(color: .black.opacity(0.09), location: 0),
+                    .init(color: .black.opacity(Self.roomTextOpacity), location: 0.44),
+                    .init(color: .black, location: 0.68)
+                ], startPoint: .leading, endPoint: .trailing)
             }
         }
         .allowsHitTesting(false)

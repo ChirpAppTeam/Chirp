@@ -66,10 +66,12 @@ struct AttachmentCacheSettingsView: View {
                     .font(.callout).padding(.vertical, 6)
                     #endif
                 Button(role: .destructive) { confirmingClear = true } label: {
+                    #if os(macOS)
+                    MessageLabel(busy ? "正在清理附件" : "清空全部附件缓存", systemImage: "trash")
+                    #else
                     MessageLabel("清空全部附件缓存", systemImage: "trash")
-                        #if os(iOS)
                         .phoneDestructiveLabel()
-                        #endif
+                    #endif
                 }
                 #if os(macOS)
                 .macDestructiveAction()
@@ -82,7 +84,9 @@ struct AttachmentCacheSettingsView: View {
                 } message: {
                     Text("这会取消传输，当前聊天中的附件也将无法打开。语音、文字消息和另存的文件会保留。")
                 }
+                #if os(iOS)
                 if busy { ProgressView("正在清理附件") }
+                #endif
                 if didClear {
                     MessageLabel("附件缓存已清空", systemImage: "checkmark.circle").foregroundStyle(ChirpTheme.success.foreground)
                         .accessibilityIdentifier("attachment-cache-cleared")

@@ -46,7 +46,8 @@ struct ActiveRoomSidebarRow: View {
     @ObservedObject var call: CallController
 
     var body: some View {
-        RoomSidebarRow(room: room, active: true, unreadCount: call.chat.unreadCount)
+        RoomSidebarRow(room: room, active: true, unreadCount: call.chat.unreadCount,
+                       memberCount: call.members.count, speaking: call.members.contains { call.showsSpeech(for: $0) })
     }
 }
 
@@ -54,21 +55,28 @@ struct RoomSidebarRow: View {
     let room: LobbyRoom
     let active: Bool
     var unreadCount = 0
-    var search = ""
+    var memberCount = 0
+    var speaking = false
     @Environment(\.locale) private var locale
 
-    // Surface a matching nickname even when it would otherwise be truncated.
     private var names: String {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let all = room.members.map(\.name)
-        let matching = all.filter { !query.isEmpty && $0.localizedStandardContains(query) }
-        return (matching.isEmpty ? all : matching).joined(separator: locale.language.languageCode == "zh" ? "、" : ", ")
+        room.members.map(\.name).joined(separator: locale.language.languageCode == "zh" ? "、" : ", ")
     }
 
     @ViewBuilder private var subtitle: some View {
         if active {
             if unreadCount > 0 { MessageText("\(unreadCount) 条新消息") }
-            else { Text("当前通话") }
+            else {
+                ViewThatFits(in: .horizontal) {
+                    Text("成员 · \(memberCount)").fixedSize()
+                    HStack(spacing: 4) {
+                        Image(systemName: "person.2")
+                        Text(verbatim: memberCount.formatted()).monospacedDigit()
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("成员 · \(memberCount)")
+                }
+            }
         } else if room.occupiedCount == 0 {
             Text("暂无成员")
         } else {
@@ -105,7 +113,7 @@ struct RoomSidebarRow: View {
                 }
             }.frame(minHeight: 46)
         } icon: {
-            RoomThumbnail(room: room, active: active, size: 36)
+            RoomThumbnail(room: room, active: active, size: 36, speaking: speaking)
         }
         .labelStyle(MacSidebarLabel(iconWidth: 36))
         .help(Text(verbatim: room.name + (active || names.isEmpty ? "" : "\n" + names)))
@@ -466,7 +474,6 @@ struct ReturnToCall: View {
     var body: some View {
         MacCallReturnButton(title: title, status: callStatus, unreadCount: call.chat.unreadCount,
                             joining: call.entry.screen != .call, action: action)
-            .modifier(MacMuteCommand(call: call))
     }
     #else
     private func indicator(for status: CallShortcutStatus) -> (symbol: String, ink: Color, fill: Color) {

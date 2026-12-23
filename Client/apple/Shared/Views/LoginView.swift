@@ -193,7 +193,10 @@ struct CodeInput: View {
 private struct ServerInviteField: View {
     @Binding var text: String
     let invalid: Bool
-    var onPaste: (() -> Void)? = nil
+    #if os(macOS)
+    let onPaste: () -> Void
+    let onCheck: () -> Void
+    #endif
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -228,8 +231,13 @@ private struct ServerInviteField: View {
                 .labelStyle(.iconOnly).buttonStyle(.plain)
                 .chirpPlainHover()
                 .foregroundStyle(ChirpTheme.secondary)
-                .padding(.vertical, -9).padding(.trailing, -10)
-            } else if let onPaste {
+                .padding(.vertical, -9)
+                #if os(iOS)
+                .padding(.trailing, -10)
+                #endif
+            }
+            #if os(macOS)
+            if text.isEmpty {
                 Button(action: onPaste) {
                     Label("粘贴连接码", systemImage: "doc.on.clipboard")
                         .frame(width: 32, height: 32).contentShape(.rect)
@@ -238,9 +246,20 @@ private struct ServerInviteField: View {
                 .accessibilityIdentifier("paste-invite")
                 .labelStyle(.iconOnly).buttonStyle(.plain)
                 .chirpPlainHover()
-                .foregroundStyle(ChirpTheme.accent)
+                .foregroundStyle(ChirpTheme.secondary)
                 .padding(.vertical, -9).padding(.trailing, -10)
+            } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button(action: onCheck) {
+                    Label("检查连接码", systemImage: "arrow.right")
+                        .labelStyle(.iconOnly).font(.body.bold())
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(ChirpButtonStyle(shape: Circle(), tone: .teal))
+                .help("检查连接码")
+                .accessibilityIdentifier("check-invite")
+                .padding(.vertical, -2).padding(.trailing, -5)
             }
+            #endif
         }
         .chirpInput(isFocused: focused, invalid: invalid) { focused = true }
         .controlSize(.large)
@@ -331,6 +350,48 @@ private struct ManualInviteSheet: View {
 #endif
 
 #if os(macOS)
+/// Keep related actions at their natural width, in reading order, even when
+/// the translated titles need a second row at the split-window breakpoint.
+struct MacLoginActions<Content: View>: View {
+    var centered = false
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) { content }.fixedSize()
+            VStack(alignment: centered ? .center : .trailing, spacing: 10) { content }
+        }
+        .frame(maxWidth: .infinity, alignment: centered ? .center : .trailing)
+    }
+}
+
+/// Centre the form independently of its feedback. On short windows the two
+/// blocks scroll together instead of clipping the message or covering actions.
+struct MacLoginLayout: Layout {
+    let availableHeight: CGFloat
+
+    static func formOffset(height: CGFloat, form: CGFloat, feedback: CGFloat) -> CGFloat {
+        max(0, min((height - form) / 2, height - form - feedback))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let size = ProposedViewSize(width: proposal.width, height: nil)
+        let form = subviews[0].sizeThatFits(size)
+        let feedback = subviews[1].sizeThatFits(size)
+        return CGSize(width: proposal.width ?? max(form.width, feedback.width),
+                      height: max(availableHeight, form.height + feedback.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let size = ProposedViewSize(width: bounds.width, height: nil)
+        let form = subviews[0].sizeThatFits(size).height
+        let feedback = subviews[1].sizeThatFits(size).height
+        let y = bounds.minY + Self.formOffset(height: bounds.height, form: form, feedback: feedback)
+        subviews[0].place(at: CGPoint(x: bounds.minX, y: y), proposal: size)
+        subviews[1].place(at: CGPoint(x: bounds.minX, y: y + form), proposal: size)
+    }
+}
+
 /// Keep the gull fixed while long forms scroll independently.
 private struct MacWelcomeArtwork: View {
     @Environment(\.colorSchemeContrast) private var contrast
@@ -380,6 +441,9 @@ private struct MacWelcomeArtwork: View {
 
 struct MacConnectionEditor: View {
     @Binding var invite: String
+    let scan: () -> Void
+    let chooseImage: () -> Void
+    let settings: () -> Void
     @State private var draft = ""
     @State private var pasteFailed = false
     @State private var showError = false
@@ -389,7 +453,7 @@ struct MacConnectionEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("服务器连接码").font(.body.weight(.medium))
-            ServerInviteField(text: $draft, invalid: showError, onPaste: paste)
+            ServerInviteField(text: $draft, invalid: showError, onPaste: paste, onCheck: submit)
                 .onSubmit(submit)
                 .onChange(of: draft) {
                     pasteFailed = false
@@ -411,14 +475,49 @@ struct MacConnectionEditor: View {
             } else if showError {
                 InvalidInviteNotice()
             }
-            Button(action: submit) {
-                Label("检查连接码", systemImage: "arrow.right")
-                    .frame(maxWidth: .infinity, minHeight: 36)
-            }
-            .chirpPrimaryAction()
-            .disabled(trimmed.isEmpty)
-            .accessibilityIdentifier("check-invite")
+            tools.frame(maxWidth: .infinity).padding(.top, 12)
         }
+    }
+
+    private var tools: some View {
+        HStack(spacing: 0) {
+            Menu {
+                Button("扫描二维码", systemImage: "camera", action: scan)
+                    .accessibilityIdentifier("scan-code")
+                Button("导入二维码图片", systemImage: "photo", action: chooseImage)
+                    .accessibilityIdentifier("import-code")
+            } label: {
+                toolIcon("使用二维码", systemImage: "qrcode.viewfinder")
+            }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .help("扫描或导入服务器二维码")
+            .accessibilityLabel("使用二维码")
+            .accessibilityIdentifier("site-qr-menu")
+
+            Rectangle().fill(ChirpTheme.separator).frame(width: 1, height: 16)
+            Button(action: settings) {
+                toolIcon("设置", systemImage: "gearshape")
+            }
+            .help("设置…")
+            .accessibilityIdentifier("login-settings")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(ChirpTheme.ink)
+        .padding(.horizontal, 4)
+        .glassEffect(.regular.tint(ChirpTheme.controlFill.opacity(0.42)), in: .capsule)
+        .overlay {
+            Capsule().strokeBorder(ChirpTheme.separator, lineWidth: 0.75).allowsHitTesting(false)
+        }
+    }
+
+    private func toolIcon(_ title: LocalizedStringKey, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .labelStyle(.iconOnly)
+            .font(.system(size: 16, weight: .medium))
+            .frame(width: 40, height: 36)
+            .background { MacHoverHighlight(shape: Circle()).padding(3) }
+            .contentShape([.interaction, .focusEffect], Circle())
     }
 
     private func submit() {
@@ -622,6 +721,7 @@ struct LoginView: View {
     @State private var recent = [RecentServers.Entry]()
     @State private var returningToLogin = false
     #if os(macOS)
+    @Environment(MacWindowNavigation.self) private var navigation
     @State private var showingCamera = false
     @State private var scannedCode: String?
     @State private var importAfterCamera = false
@@ -630,7 +730,7 @@ struct LoginView: View {
     #endif
 
     #if os(macOS)
-    private var showsMacSiteQR: Bool {
+    private var showsMacConnectionTools: Bool {
         app.api == nil && destination == nil && !(app.savedLogin != nil && !app.needsManualSignIn)
     }
     #endif
@@ -640,37 +740,29 @@ struct LoginView: View {
             #if os(macOS)
             GeometryReader { proxy in
                 let wide = proxy.size.width >= 820
+                let inset: CGFloat = proxy.size.height < 560 ? 16 : 32
                 HStack(spacing: 0) {
                     if wide {
                         MacWelcomeArtwork()
-                            .frame(width: min(proxy.size.width * 0.45, max(360, proxy.size.width - 500)))
+                            .frame(width: WelcomePainting.panelWidth(in: proxy.size))
                     }
-                    ScrollView {
-                        VStack(spacing: 26) {
-                            if !wide {
-                                HStack(spacing: 10) {
-                                    Image(.chirpBrandMark)
-                                        .resizable().scaledToFit()
-                                        .frame(width: 34, height: 34)
-                                        .background(ChirpTheme.markBackground)
-                                        .clipShape(.rect(cornerRadius: 10, style: .continuous))
-                                        .accessibilityHidden(true)
-                                    Text("Chirp")
-                                        .font(.system(size: 24, weight: .bold, design: .rounded))
-                                        .tracking(-0.7)
-                                        .foregroundStyle(ChirpTheme.ink)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                    ScrollViewReader { reader in
+                        ScrollView {
+                            MacLoginLayout(availableHeight: proxy.size.height - 2 * inset) {
+                                macLoginForm(wide: wide)
+                                macLoginFeedback
                             }
-                            form
-                            macLoginFooter
+                            .frame(maxWidth: app.api == nil ? 452 : 476)
+                            .padding(.horizontal, 40).padding(.vertical, inset)
+                            .frame(maxWidth: .infinity)
+                            .id("login-column")
                         }
-                        .frame(maxWidth: app.api == nil ? 452 : 476)
-                        .padding(.horizontal, 40).padding(.vertical, 32)
-                        .frame(maxWidth: .infinity)
+                        .clipped()
+                        .onChange(of: app.showingPairing ? nil : app.bannerFailure, initial: true) { _, failure in
+                            if failure != nil { reader.scrollTo("login-column", anchor: .bottom) }
+                        }
+                        .background(ChirpTheme.canvas.ignoresSafeArea())
                     }
-                    .defaultScrollAnchor(.center, for: .alignment)
-                    .background(ChirpTheme.surface.ignoresSafeArea())
                 }
             }
             .sheet(isPresented: $showingCamera, onDismiss: {
@@ -720,7 +812,13 @@ struct LoginView: View {
             #endif
         }
         #if os(macOS)
+        .toolbar(removing: .title)
         .focusedSceneValue(\.chirpLoginSettings, $showingSettings)
+        .onChange(of: navigation.pending, initial: true) { _, requested in
+            guard let requested else { return }
+            navigation.pending = nil
+            if requested == .account { showingSettings = true }
+        }
         #endif
         .sheet(isPresented: $showingSettings) { LoginSettingsView(app: app).chirpSheet() }
         .onChange(of: app.invite, initial: true) { _, value in
@@ -744,6 +842,7 @@ struct LoginView: View {
             }
         }
         .onChange(of: app.invite) { if app.api == nil && !app.busy { app.failure = nil } }
+        #if os(iOS)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if app.busy && app.pairing == nil {
                 HStack {
@@ -754,108 +853,81 @@ struct LoginView: View {
                 }
             }
         }
+        #endif
     }
 
     #if os(macOS)
-    private var macLoginFooter: some View {
+    private func macLoginForm(wide: Bool) -> some View {
+        VStack(spacing: wide ? 26 : 16) {
+            if !wide {
+                HStack(spacing: 10) {
+                    Image(.chirpBrandMark)
+                        .resizable().scaledToFit()
+                        .frame(width: 34, height: 34)
+                        .background(ChirpTheme.markBackground)
+                        .clipShape(.rect(cornerRadius: 10, style: .continuous))
+                        .accessibilityHidden(true)
+                    Text("Chirp")
+                        .font(.system(size: 24, weight: .bold, design: .rounded))
+                        .tracking(-0.7)
+                        .foregroundStyle(ChirpTheme.ink)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            // The escape from automatic sign-in must stay enabled while the
+            // session is busy. Don't present an inactive account picker behind it.
+            if app.busy && app.resumingLaunch && app.pairing == nil {
+                if let choice = app.savedLogin, let site = destination {
+                    savedProfile(choice, site: site).privacySensitive()
+                }
+                MacLoginActions(centered: true) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(app.savedLogin == nil ? "正在连接服务器…" : "正在自动登录…")
+                            .foregroundStyle(ChirpTheme.secondary)
+                    }
+                    Button("手动登录", systemImage: "person.crop.circle") { app.signInManually() }
+                        .macSecondaryAction()
+                        .accessibilityIdentifier("manual-sign-in")
+                }
+            } else {
+                form
+            }
+        }
+    }
+
+    private var macLoginFeedback: some View {
         VStack(spacing: 10) {
-            if let qrFailure, showsMacSiteQR {
+            if showsMacConnectionTools, let qrFailure {
                 Label(qrFailure, systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(ChirpTheme.danger.foreground)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            GlassEffectContainer(spacing: 10) {
-                if showsMacSiteQR {
-                    HStack(spacing: 0) {
-                        Menu {
-                            Button("扫描二维码", systemImage: "camera") {
-                                qrFailure = nil
-                                showingCamera = true
-                            }
-                            .accessibilityIdentifier("scan-code")
-                            Button("导入二维码图片", systemImage: "photo") {
-                                qrFailure = nil
-                                showingImagePicker = true
-                            }
-                            .accessibilityIdentifier("import-code")
-                        } label: {
-                            Label("使用二维码", systemImage: "qrcode.viewfinder")
-                                .labelStyle(.iconOnly)
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(ChirpTheme.ink)
-                                .frame(width: 40, height: 36)
-                                .contentShape(.rect)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .help("扫描或导入服务器二维码")
-                        .accessibilityLabel("使用二维码")
-                        .accessibilityIdentifier("site-qr-menu")
-
-                        Rectangle()
-                            .fill(ChirpTheme.separator)
-                            .frame(width: 1, height: 16)
-                            .padding(.horizontal, 2)
-
-                        Button { showingSettings = true } label: {
-                            Label("设置", systemImage: "gearshape")
-                                .font(.callout.weight(.medium))
-                                .foregroundStyle(ChirpTheme.ink)
-                                .padding(.horizontal, 14)
-                                .frame(height: 36)
-                                .contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .help("设置…")
-                        .accessibilityIdentifier("login-settings")
-                    }
-                    .padding(.horizontal, 6)
-                    .glassEffect(.regular.tint(ChirpTheme.controlFill.opacity(0.42)), in: .capsule)
-                    .overlay {
-                        Capsule().strokeBorder(ChirpTheme.separator.opacity(0.8), lineWidth: 0.75).allowsHitTesting(false)
-                    }
-                    .shadow(color: ChirpTheme.shadow.opacity(0.32), radius: 6, y: 2)
-                } else {
-                    Button { showingSettings = true } label: {
-                        Label("设置", systemImage: "gearshape")
-                            .font(.callout.weight(.medium))
-                    }
-                    .buttonStyle(ChirpGlassCapsuleStyle(tint: ChirpTheme.controlFill.opacity(0.42), minHeight: 36))
-                    .shadow(color: ChirpTheme.shadow.opacity(0.32), radius: 6, y: 2)
-                    .help("设置…")
-                    .accessibilityIdentifier("login-settings")
-                }
-            }
-            .disabled(app.busy)
-        }
-        .frame(maxWidth: .infinity)
-    }
-    #endif
-
-    private var settingsButton: some View {
-        Button { showingSettings = true } label: {
-            Label("设置", systemImage: "gearshape")
-                #if os(iOS)
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(.rect)
-                #endif
-        }
-        .accessibilityIdentifier("login-settings")
-        #if os(macOS)
-        .help("设置…")
-        #endif
-    }
-
-    private var form: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            #if os(macOS)
+            MacSessionNotices(app: app)
             if app.needsManualSignIn {
                 Text(app.api == nil ? "连接服务器后，请手动登录。" : "请手动解锁登录，或选择其他登录方式。")
                     .foregroundStyle(ChirpTheme.secondary)
             }
-            if app.api != nil { NetworkClockNotice(clock: app.networkClock) }
-            #else
+            NetworkClockNotice(clock: app.networkClock).disabled(app.busy)
+        }
+        .padding(.top, 16)
+        .frame(maxWidth: .infinity)
+    }
+
+    #else
+    private var settingsButton: some View {
+        Button { showingSettings = true } label: {
+            Label("设置", systemImage: "gearshape")
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(.rect)
+        }
+        .accessibilityIdentifier("login-settings")
+    }
+    #endif
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            #if os(iOS)
             NetworkClockNotice(clock: app.networkClock)
             #endif
             if let api = app.api {
@@ -865,15 +937,12 @@ struct LoginView: View {
             } else {
                 connection
             }
-            #if os(macOS)
-            if app.api == nil { NetworkClockNotice(clock: app.networkClock) }
-            #endif
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .disabled(app.busy)
     }
 
-    private func savedIdentity(_ choice: SavedSignIn, site: ServerConnection) -> some View {
+    private func savedProfile(_ choice: SavedSignIn, site: ServerConnection) -> some View {
         VStack(spacing: 16) {
             SavedLoginPortrait(choice: choice, size: 86)
                 .padding(5)
@@ -890,36 +959,54 @@ struct LoginView: View {
                 }
                 .font(.subheadline).foregroundStyle(ChirpTheme.secondary)
             }
-            VStack(spacing: 10) {
-                Button {
-                    app.run { try await app.continueSaved(site, choice: choice) }
-                } label: {
-                    Label("继续登录", systemImage: "lock.open.fill").frame(maxWidth: .infinity)
-                }
-                .chirpPrimaryAction().controlSize(.large)
-                .disabled(app.networkClock.status != .ready)
-                .accessibilityIdentifier("continue-saved-login")
-                Button {
-                    returningToLogin = true
-                    app.invite = ""
-                } label: {
-                    Text("切换服务器或账号")
-                        #if os(iOS)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        #endif
-                }
-                #if os(macOS)
-                .macAction(.link)
-                #else
-                .buttonStyle(.borderless)
-                .foregroundStyle(ChirpTheme.link)
-                #endif
-                .accessibilityIdentifier("choose-server")
+        }
+    }
+
+    private func savedIdentity(_ choice: SavedSignIn, site: ServerConnection) -> some View {
+        VStack(spacing: 20) {
+            savedProfile(choice, site: site)
+            #if os(macOS)
+            MacLoginActions(centered: true) {
+                switchAccount.macStandardAction()
+                continueLogin(choice, site: site).macAction(.teal)
             }
-            .padding(.top, 4)
+            #else
+            VStack(spacing: 10) {
+                continueLogin(choice, site: site).chirpPrimaryAction()
+                switchAccount.buttonStyle(.borderless).foregroundStyle(ChirpTheme.link)
+            }
+            #endif
         }
         .frame(maxWidth: .infinity)
         .privacySensitive()
+    }
+
+    private func continueLogin(_ choice: SavedSignIn, site: ServerConnection) -> some View {
+        Button {
+            app.run { try await app.continueSaved(site, choice: choice) }
+        } label: {
+            Label("继续登录", systemImage: "lock.open.fill")
+                #if os(iOS)
+                .frame(maxWidth: .infinity)
+                #endif
+        }
+        .controlSize(.large)
+        .disabled(app.networkClock.status != .ready)
+        .accessibilityIdentifier("continue-saved-login")
+    }
+
+    private var switchAccount: some View {
+        Button {
+            returningToLogin = true
+            app.invite = ""
+        } label: {
+            #if os(macOS)
+            Label("切换服务器或账号", systemImage: "arrow.left.arrow.right")
+            #else
+            Text("切换服务器或账号").frame(maxWidth: .infinity, minHeight: 44)
+            #endif
+        }
+        .accessibilityIdentifier("choose-server")
     }
 
     @ViewBuilder private var connection: some View {
@@ -974,33 +1061,20 @@ struct LoginView: View {
             #if os(macOS)
             .frame(maxWidth: .infinity, alignment: .leading)
             .disclosureGroupStyle(MacFormDisclosureStyle())
-            .padding(18).background(ChirpTheme.canvas, in: .rect(cornerRadius: 14))
+            .padding(18).macPanel()
             #else
             .foregroundStyle(ChirpTheme.ink)
             .padding(18).background(ChirpTheme.controlFill, in: .rect(cornerRadius: 20))
             #endif
-            connectButton
-            Button {
-                app.invite = ""
-                app.failure = nil
-            } label: {
-                Text("更换连接码")
-                    #if os(iOS)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    #endif
+            #if os(macOS)
+            MacLoginActions {
+                changeInvite.macStandardAction()
+                connectButton.macAction(.teal)
             }
-            #if os(macOS)
-            .macAction(.link)
             #else
-            .buttonStyle(.borderless)
-            .chirpPlainHover(padding: 5)
+            connectButton.chirpPrimaryAction()
+            changeInvite.buttonStyle(.borderless).chirpPlainHover(padding: 5).frame(maxWidth: .infinity)
             #endif
-            .controlSize(.large)
-            #if os(macOS)
-            .help("更换连接码")
-            #endif
-            .accessibilityIdentifier("change-invite")
-            .frame(maxWidth: .infinity)
         } else {
             if app.invite.isEmpty, let last = recent.first {
                 VStack(alignment: .leading, spacing: 8) {
@@ -1021,16 +1095,29 @@ struct LoginView: View {
             CodeInput(purpose: .server) { app.invite = $0 }
             if !app.invite.isEmpty { InvalidInviteNotice() }
             #else
-            MacConnectionEditor(invite: $app.invite)
+            MacConnectionEditor(invite: $app.invite, scan: {
+                qrFailure = nil
+                showingCamera = true
+            }, chooseImage: {
+                qrFailure = nil
+                showingImagePicker = true
+            }, settings: { showingSettings = true })
             #endif
             if returningToLogin && app.invite.isEmpty && !recent.isEmpty {
                 Button {
                     do { try app.showSavedSignIn() }
                     catch { app.failure = .capture(error) }
                 } label: {
-                    Label("返回上次登录", systemImage: "arrow.backward").frame(maxWidth: .infinity)
+                    Label("返回上次登录", systemImage: "arrow.backward")
+                        #if os(iOS)
+                        .frame(maxWidth: .infinity)
+                        #endif
                 }
+                #if os(macOS)
+                .macAction(.link).frame(maxWidth: .infinity)
+                #else
                 .controlSize(.large).chirpBorderedButtons()
+                #endif
                 .accessibilityIdentifier("back-to-saved-login")
             }
         }
@@ -1049,12 +1136,33 @@ struct LoginView: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
             .frame(minHeight: 52)
+            #if os(iOS)
             .background(ChirpTheme.controlFill, in: .rect(cornerRadius: 14))
             .contentShape(.rect)
+            #endif
         }
+        #if os(macOS)
+        .buttonStyle(MacCardButtonStyle(surface: .signIn))
+        #else
         .buttonStyle(.plain)
+        #endif
         .privacySensitive()
         .accessibilityIdentifier(last ? "recent-server" : "other-server")
+    }
+
+    private var changeInvite: some View {
+        Button {
+            app.invite = ""
+            app.failure = nil
+        } label: {
+            #if os(macOS)
+            Label("更换连接码", systemImage: "arrow.left.arrow.right")
+            #else
+            Text("更换连接码").frame(maxWidth: .infinity, minHeight: 44)
+            #endif
+        }
+        .controlSize(.large)
+        .accessibilityIdentifier("change-invite")
     }
 
     private var connectButton: some View {
@@ -1067,10 +1175,12 @@ struct LoginView: View {
                 try await app.connect()
             }
         } label: {
-            Label("确认并连接", systemImage: "arrow.right").frame(maxWidth: .infinity, minHeight: 24)
+            Label("确认并连接", systemImage: "arrow.right")
+                #if os(iOS)
+                .frame(maxWidth: .infinity, minHeight: 24)
+                #endif
         }
         .controlSize(.large)
-        .chirpPrimaryAction()
         .accessibilityIdentifier("connect-server")
         .disabled(destination == nil)
     }
@@ -1084,7 +1194,7 @@ struct SavedLoginPortrait: View {
     var body: some View {
         Group {
             if let image {
-                Image(decorative: image, scale: 1).resizable()
+                AvatarPhoto(image: image)
                     .frame(width: size, height: size).clipShape(.circle)
             } else {
                 ChirpInitial(name: choice.name, key: choice.pin.account.hexString, size: size)
@@ -1094,7 +1204,7 @@ struct SavedLoginPortrait: View {
         .task(id: choice.portrait) {
             image = nil
             guard let portrait = choice.portrait else { return }
-            let preview = try? await AvatarImage.openPortrait(portrait)
+            let preview = try? await AvatarImage.openPortrait(portrait, png: DeviceIdentityStore.portraitPNG(for: portrait))
             if !Task.isCancelled { image = preview }
         }
     }
@@ -1103,65 +1213,70 @@ struct SavedLoginPortrait: View {
 private struct LoginSettingsView: View {
     let app: ApplicationSession
     @Environment(\.dismiss) private var dismiss
+    #if os(macOS)
+    @State private var systemScheme: ColorScheme?
+    #endif
     @State private var confirmingClear = false
     @State private var clearing = false
     @State private var clearFailed = false
 
     var body: some View {
-        NavigationStack {
+        Group {
+            #if os(macOS)
             ChirpForm {
-                #if os(macOS)
-                MacPageHeading(title: "设置", symbol: "gearshape")
-                #endif
+                Text("设置").font(.title.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .containerValue(\.macFormRole, .heading)
                 Section {
-                    LanguagePicker().chirpSectionIcon()
-                    AppearancePicker().chirpSectionIcon()
+                    macAppearanceRows
+                    LabeledContent {
+                        clearButton
+                    } label: {
+                        Label("本机数据", systemImage: "cylinder.split.1x2").chirpSectionIcon()
+                    }
                 }
-                LogManagementSections()
+                Section {
+                    MacSettingsTools().containerValue(\.macFormRole, .plain)
+                }
                 AboutChirpSection()
-                Section {
-                    Button(role: .destructive) { confirmingClear = true } label: {
-                        #if os(iOS)
-                        Label("清空本机所有账号数据", systemImage: "person.crop.circle.badge.minus")
-                            .phoneDestructiveLabel()
-                        #else
-                        Label("清空本机所有账号数据", systemImage: "trash")
-                            .fixedSize(horizontal: false, vertical: true)
-                        #endif
-                    }
-                    #if os(macOS)
-                    .macDestructiveAction()
-                    .containerValue(\.macFormRole, .plain)
-                    #endif
-                    .disabled(!app.canClearLocalAccounts)
-                    .accessibilityIdentifier("clear-local-data-before-login")
-                    .chirpConfirmation("清空本机所有账号数据？", isPresented: $confirmingClear) {
-                        Button("确认清空", role: .destructive, action: clear)
-                            .accessibilityIdentifier("confirm-clear-local-data")
-                        Button("取消", role: .cancel) {}
-                    } message: {
-                        Text("此操作无法撤销。将删除所有服务器的连接码、钥匙串中的设备身份和信任记录、本机申请与配对记录及附件缓存。服务器上的账号和设备、其他设备、已导出的文件和本机日志会保留。")
-                    }
-                    if clearing { ProgressView("正在清空账号数据…") }
-                } footer: {
-                    Text("清空后需要重新配对或恢复账号。请先确认每个账号都有可授权的设备，或有可用的恢复文件和密码。")
-                        .foregroundStyle(ChirpTheme.secondary)
-                }
             }
-            #if os(iOS)
-            .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { done } }
-            #else
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                done.macSheetFooter()
+                done.macAction(.teal).keyboardShortcut(.defaultAction).macSheetFooter()
+            }
+            .frame(minWidth: 440, idealWidth: 500, minHeight: 380, idealHeight: 500)
+            .presentationSizing(.fitted)
+            #else
+            NavigationStack {
+                ChirpForm {
+                    Section {
+                        LanguagePicker().chirpSectionIcon()
+                        AppearancePicker().chirpSectionIcon()
+                    }
+                    LogManagementSections()
+                    AboutChirpSection()
+                    Section {
+                        clearButton
+                        if clearing { ProgressView("正在清空账号数据…") }
+                    } footer: {
+                        recoveryHint.foregroundStyle(ChirpTheme.secondary)
+                    }
+                }
+                .navigationTitle("设置")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { done } }
             }
             #endif
         }
         #if os(macOS)
-        .frame(minWidth: 440, idealWidth: 540, minHeight: 420, idealHeight: 660)
-        #endif
+        // A nil preference restores the scheme the sheet had when it opened.
+        // Use the app's current appearance when the user selects System here.
+        .withPresentationPreferences(systemScheme: systemScheme)
+        .onReceive(NSApplication.shared.publisher(for: \.effectiveAppearance)) { appearance in
+            systemScheme = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
+        }
+        #else
         .withPresentationPreferences()
+        #endif
         .disabled(clearing)
         .interactiveDismissDisabled(clearing)
         .alert("账号数据未完全清空", isPresented: $clearFailed) {
@@ -1173,6 +1288,40 @@ private struct LoginSettingsView: View {
 
     private var done: some View {
         Button("完成") { dismiss() }.accessibilityIdentifier("close-login-settings")
+    }
+
+    private var recoveryHint: Text {
+        Text("清空后需要重新配对或恢复账号。请先确认每个账号都有可授权的设备，或有可用的恢复文件和密码。")
+    }
+
+    private var clearButton: some View {
+        Button(role: .destructive) { confirmingClear = true } label: {
+            #if os(macOS)
+            Text(clearing ? "正在清空账号数据…" : "清空数据").frame(minWidth: 88)
+            #else
+            Label("清空本机所有账号数据", systemImage: "person.crop.circle.badge.minus")
+                .phoneDestructiveLabel()
+            #endif
+        }
+        #if os(macOS)
+        .buttonStyle(ChirpButtonStyle(shape: Capsule(), tone: .quietDanger, compact: true))
+        .accessibilityLabel("清空本机所有账号数据")
+        .help("清空本机所有账号数据")
+        #endif
+        .disabled(!app.canClearLocalAccounts)
+        .accessibilityIdentifier("clear-local-data-before-login")
+        .chirpConfirmation("清空本机所有账号数据？", isPresented: $confirmingClear) {
+            Button("确认清空", role: .destructive, action: clear)
+                .accessibilityIdentifier("confirm-clear-local-data")
+            Button("取消", role: .cancel) {}
+        } message: {
+            let scope = Text("此操作无法撤销。将删除所有服务器的连接码、钥匙串中的设备身份和信任记录、本机申请与配对记录及附件缓存。服务器上的账号和设备、其他设备、已导出的文件和本机日志会保留。")
+            #if os(macOS)
+            Text("\(scope)\n\n\(recoveryHint)")
+            #else
+            scope
+            #endif
+        }
     }
 
     private func clear() {
@@ -1196,6 +1345,9 @@ private struct AccountAccessView: View {
     @State private var setup: IdentitySetupView.Mode?
     @State private var showAlternatives = false
     @State private var showingServerDetails = false
+    #if os(macOS)
+    @State private var applicationCheck: MacApplicationSheet.Request?
+    #endif
 
     private var activeSetup: IdentitySetupView.Mode? {
         // A draft can outlive the main window on macOS.
@@ -1203,108 +1355,153 @@ private struct AccountAccessView: View {
         return setup
     }
 
+    private func checkProgress(_ target: LoginTarget?) {
+        #if os(macOS)
+        applicationCheck = .init(target: target)
+        #else
+        app.run {
+            defer { if app.draft == nil { setup = nil } }
+            try await app.checkApplication(target)
+        }
+        #endif
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Button { showingServerDetails = true } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(ChirpTheme.success.foreground)
-                        .frame(width: 30, height: 30)
-                        .background(ChirpTheme.success.foreground.opacity(0.14), in: .circle)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: api.site.authority)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(ChirpTheme.ink)
-                            .lineLimit(1)
-                        Text("服务器已验证")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(ChirpTheme.success.foreground)
-                    }
-                    Spacer(minLength: 4)
-                    Image(systemName: "info.circle")
-                        .font(.body)
-                        .foregroundStyle(ChirpTheme.success.foreground)
-                        .accessibilityHidden(true)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(ChirpTheme.success.background, in: .rect(cornerRadius: 14, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(ChirpTheme.success.border.opacity(0.28), lineWidth: 0.75)
-                        .allowsHitTesting(false)
-                }
-                .contentShape(.rect(cornerRadius: 14, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .privacySensitive()
-            .accessibilityIdentifier("site-identity")
             #if os(macOS)
-            .help("查看服务器信息")
-            .popover(isPresented: $showingServerDetails) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Label("服务器信息", systemImage: "checkmark.shield.fill")
-                        .font(.headline).foregroundStyle(ChirpTheme.success.foreground)
-                    Text(verbatim: api.site.authority).font(.subheadline.weight(.semibold)).textSelection(.enabled)
-                    DeviceReference(title: "服务器编号", value: api.site.sid.base64URL)
-                    DeviceReference(title: "根指纹", value: api.site.pin.base64URL)
+            HStack(spacing: 8) {
+                serverDetails
+                if activeSetup == nil {
+                    Button("更换服务器", systemImage: "arrow.left.arrow.right", action: changeServer)
+                        .macAction(.neutral, compact: true).fixedSize()
+                        .padding(.trailing, 8)
                 }
-                .padding(18)
-                .frame(width: 360)
-                .background(ChirpTheme.raised)
-                .privacySensitive()
             }
+            .padding(4).macPanel()
             #else
-            .sheet(isPresented: $showingServerDetails) {
-                NavigationStack {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            Text(verbatim: api.site.authority).font(.headline).textSelection(.enabled)
-                            DeviceReference(title: "服务器编号", value: api.site.sid.base64URL)
-                            DeviceReference(title: "根指纹", value: api.site.pin.base64URL)
-                        }
-                        .padding(20)
-                        .privacySensitive()
-                    }
-                    .background(ChirpTheme.canvas)
-                    .navigationTitle("服务器信息").navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showingServerDetails = false } } }
-                }
-                .chirpSheet()
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-            }
+            serverDetails
             #endif
 
             if let activeSetup {
-                IdentitySetupView(app: app, api: api, mode: activeSetup) { setup = nil }
+                IdentitySetupView(app: app, api: api, mode: activeSetup, checkProgress: { checkProgress(nil) }) {
+                    setup = nil
+                }
             } else {
-                SignInOptions(app: app, api: api, showAlternatives: $showAlternatives) { setup = $0 }
+                SignInOptions(app: app, api: api, showAlternatives: $showAlternatives, checkProgress: checkProgress) {
+                    setup = $0
+                }
                 #if os(iOS)
                 Divider()
-                #endif
-                Button {
-                    app.disconnect()
-                    app.invite = ""
-                    app.failure = nil
-                } label: {
-                    Text("更换服务器")
-                        #if os(iOS)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        #endif
+                Button(action: changeServer) {
+                    Text("更换服务器").frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .controlSize(.large)
-                #if os(macOS)
-                .macAction(.link)
-                .frame(maxWidth: .infinity)
-                #else
                 .buttonStyle(.borderless)
                 .foregroundStyle(ChirpTheme.link)
                 #endif
             }
         }
+        #if os(macOS)
+        // A successful lookup replaces the draft with the account picker. Keep
+        // its sheet here so the result survives that transition.
+        .modifier(MacApplicationSheet(request: $applicationCheck, app: app) { target in
+            let result = try await app.checkApplication(target)
+            setup = nil
+            return result
+        })
+        #endif
+    }
+
+    private func changeServer() {
+        app.disconnect()
+        app.invite = ""
+        app.failure = nil
+    }
+
+    private var serverDetails: some View {
+        Button { showingServerDetails = true } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(ChirpTheme.success.foreground)
+                    .frame(width: 30, height: 30)
+                    .background(ChirpTheme.success.foreground.opacity(0.14), in: .circle)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: api.site.authority)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ChirpTheme.ink)
+                        .lineLimit(1)
+                    Text("服务器已验证")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ChirpTheme.success.foreground)
+                }
+                #if os(iOS)
+                Spacer(minLength: 4)
+                #endif
+                Image(systemName: "info.circle")
+                    .font(.body)
+                    .foregroundStyle(ChirpTheme.success.foreground)
+                    .accessibilityHidden(true)
+            }
+            #if os(macOS)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            #else
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(ChirpTheme.success.background, in: .rect(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(ChirpTheme.success.border.opacity(0.28), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(.rect(cornerRadius: 14, style: .continuous))
+            #endif
+        }
+        #if os(macOS)
+        .buttonStyle(MacCardButtonStyle(surface: .navigation(selected: false)))
+        #else
+        .buttonStyle(.plain)
+        #endif
+        .privacySensitive()
+        .accessibilityIdentifier("site-identity")
+        #if os(macOS)
+        .help("查看服务器信息")
+        .popover(isPresented: $showingServerDetails) {
+            VStack(alignment: .leading, spacing: 12) {
+                Label("服务器信息", systemImage: "checkmark.shield.fill")
+                    .font(.headline).foregroundStyle(ChirpTheme.success.foreground)
+                Text(verbatim: api.site.authority).font(.subheadline.weight(.semibold)).textSelection(.enabled)
+                DeviceReference(title: "服务器编号", value: api.site.sid.base64URL)
+                DeviceReference(title: "根指纹", value: api.site.pin.base64URL)
+            }
+            .padding(18)
+            .frame(width: 360)
+            .background(ChirpTheme.raised)
+            .privacySensitive()
+        }
+        #else
+        .sheet(isPresented: $showingServerDetails) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(verbatim: api.site.authority).font(.headline).textSelection(.enabled)
+                        DeviceReference(title: "服务器编号", value: api.site.sid.base64URL)
+                        DeviceReference(title: "根指纹", value: api.site.pin.base64URL)
+                    }
+                    .padding(20)
+                    .privacySensitive()
+                }
+                .background(ChirpTheme.canvas)
+                .navigationTitle("服务器信息").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showingServerDetails = false } } }
+            }
+            .chirpSheet()
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        #endif
     }
 }
 
@@ -1312,6 +1509,7 @@ private struct SignInOptions: View {
     let app: ApplicationSession
     let api: APIClient
     @Binding var showAlternatives: Bool
+    let checkProgress: (LoginTarget) -> Void
     let setup: (IdentitySetupView.Mode) -> Void
     @State private var accountsUnavailable = false
     @State private var choices = [DeviceIdentityStore.AccountChoice]()
@@ -1356,6 +1554,9 @@ private struct SignInOptions: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if let found = primaryReceipt {
+                #if os(macOS)
+                MacApplicationHeader(state: found.state)
+                #else
                 HStack(spacing: 12) {
                     GullArtwork(pose: .mail, size: 60)
                     VStack(alignment: .leading, spacing: 4) {
@@ -1371,6 +1572,7 @@ private struct SignInOptions: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                #endif
             } else {
                 Text(heading)
                     #if os(macOS)
@@ -1385,7 +1587,12 @@ private struct SignInOptions: View {
             if accountsUnavailable {
                 Label("无法读取本机账号。请解锁设备后重试。", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(ChirpTheme.warning.foreground)
+                #if os(macOS)
+                Button("重新读取账号", systemImage: "arrow.clockwise", action: checkLocalAccount)
+                    .macSecondaryAction().frame(maxWidth: .infinity, alignment: .trailing)
+                #else
                 Button("重新读取账号", action: checkLocalAccount).chirpBorderedButtons()
+                #endif
             }
 
             if let attempt = app.pairingAttempt {
@@ -1399,7 +1606,11 @@ private struct SignInOptions: View {
             }
 
             if firstAccount {
+                #if os(macOS)
+                alternatives
+                #else
                 firstAccountOptions
+                #endif
             } else {
                 Divider()
                 DisclosureGroup(isExpanded: $showAlternatives) {
@@ -1422,12 +1633,8 @@ private struct SignInOptions: View {
         }
         .onAppear { checkLocalAccount() }
         .sheet(item: $review) { target in
-            let paired = target == pairedTarget ? app.pairingAttempt : nil
-            let automatic = recent?.pin == target.id ? (recent?.enabled == true && app.automaticLogin) : true
-            LoginConfirmation(target: target, recent: recent, automatic: automatic,
-                              canLogin: !app.busy && app.networkClock.status == .ready) { enabled in
-                app.run { try await app.login(target, paired: paired, automatic: enabled) }
-            }
+            LoginConfirmation(app: app, target: target, recent: recent,
+                              paired: target == pairedTarget ? app.pairingAttempt : nil)
         }
         .sheet(item: $discardPending) { choice in
             PendingRemovalConfirmation(review: choice) {
@@ -1446,9 +1653,16 @@ private struct SignInOptions: View {
     @ViewBuilder private func accountCards(for account: DeviceIdentityStore.AccountChoice) -> some View {
         if let pending = account.target(site: api.site, pending: true), pending != pairedTarget {
             let found = receipt(for: pending.identity)
+            #if os(iOS)
             let application = pending.identity.request != nil
-            let rejected = found?.rejected == true
+            #endif
             VStack(alignment: .leading, spacing: 12) {
+                #if os(macOS)
+                MacPendingIdentity(identity: pending.identity, state: found?.state) {
+                    identityInfoButton(pending)
+                }
+                .padding(.bottom, 4)
+                #else
                 HStack(alignment: .top, spacing: 12) {
                     LoginIdentitySummary(identity: pending.identity, recent: nil, size: 46)
                     Spacer(minLength: 4)
@@ -1468,63 +1682,107 @@ private struct SignInOptions: View {
                     identifier("申请编号", found.id)
                     identifier("完整指纹", found.fingerprint)
                 }
-                if application && found == nil || found?.state == .pending {
-                    Button {
-                        select(account)
-                        app.run { try await app.checkApplication(pending) }
-                    } label: {
-                        Label("查看进度", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
+                #endif
+                #if os(macOS)
+                Divider()
+                MacLoginActions {
+                    if !(pending.identity.registering && found?.approved == true) {
+                        discardButton(pending, account: account)
                     }
-                    .controlSize(.large).chirpPrimaryAction()
-                    .accessibilityIdentifier("check-application")
-                } else if !rejected {
-                    loginButton(pending, account: account, label: pending.identity.registering ? "激活并登录" : "登录",
-                                identifier: "login-pending").chirpPrimaryAction()
+                    pendingAction(pending, account: account, receipt: found)
                 }
+                #else
+                pendingAction(pending, account: account, receipt: found)
                 if !(pending.identity.registering && found?.approved == true) {
-                    Button(role: .destructive) {
-                        select(account)
-                        app.run { discardPending = try await app.reviewRemoval(pending) }
-                    } label: {
-                        Text(application ? "放弃本机申请" : "放弃暂存身份").frame(maxWidth: .infinity)
-                    }
-                    #if os(macOS)
-                    .macDestructiveAction()
-                    #else
-                    .phoneAction(.quietDanger, expand: true)
-                    #endif
-                    .accessibilityIdentifier("review-discard")
+                    discardButton(pending, account: account)
                 }
+                #endif
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
+            #if os(macOS)
+            .macPanel()
+            #else
             .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 16, style: .continuous))
+            #endif
             .privacySensitive()
         }
         if let active = account.target(site: api.site, pending: false), active != pairedTarget {
-            let primary = account.pending == nil && app.pairingAttempt == nil && (account.id == recent?.pin.account || choices.count == 1 || account.id == selectedAccount)
+            let alternate = account.pending != nil || app.pairingAttempt != nil
+            let primary = !alternate && (account.id == recent?.pin.account || choices.count == 1 || account.id == selectedAccount)
+            let action = loginButton(active, account: account, label: alternate ? "使用原有身份登录" : "登录",
+                                     identifier: "login-existing", primary: primary)
+            #if os(macOS)
+            action.macActionRow {
+                HStack(spacing: 8) {
+                    LoginIdentitySummary(identity: active.identity, recent: recent, size: 48)
+                    identityInfoButton(active)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16).macPanel()
+            .privacySensitive()
+            #else
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .top, spacing: 12) {
                     LoginIdentitySummary(identity: active.identity, recent: recent, size: 48)
                     Spacer(minLength: 4)
                     identityInfoButton(active)
                 }
-                if account.pending != nil || app.pairingAttempt != nil {
-                    loginButton(active, account: account, label: "使用原有身份登录", identifier: "login-existing")
-                        .chirpBorderedButtons()
-                } else if primary {
-                    loginButton(active, account: account, label: "登录", identifier: "login-existing")
-                        .chirpPrimaryAction()
-                } else {
-                    loginButton(active, account: account, label: "登录", identifier: "login-existing")
-                        .chirpBorderedButtons()
-                }
+                action
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 16, style: .continuous))
             .privacySensitive()
+            #endif
         }
+    }
+
+    @ViewBuilder private func pendingAction(_ pending: LoginTarget, account: DeviceIdentityStore.AccountChoice,
+                                            receipt: Enrollment.Receipt?) -> some View {
+        if pending.identity.request != nil && receipt == nil || receipt?.state == .pending {
+            Button {
+                select(account)
+                checkProgress(pending)
+            } label: {
+                #if os(macOS)
+                Label("查看进度", systemImage: "doc.text.magnifyingglass")
+                #else
+                Label("查看进度", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
+                #endif
+            }
+            .controlSize(.large)
+            #if os(macOS)
+            .macSecondaryAction()
+            #else
+            .chirpPrimaryAction()
+            #endif
+            .accessibilityIdentifier("check-application")
+        } else if receipt?.rejected != true {
+            loginButton(pending, account: account, label: pending.identity.registering ? "激活并登录" : "登录",
+                        identifier: "login-pending")
+        }
+    }
+
+    private func discardButton(_ pending: LoginTarget, account: DeviceIdentityStore.AccountChoice) -> some View {
+        let title: LocalizedStringKey = pending.identity.request != nil ? "放弃本机申请" : "放弃暂存身份"
+        return Button(role: .destructive) {
+            select(account)
+            app.run { discardPending = try await app.reviewRemoval(pending) }
+        } label: {
+            #if os(macOS)
+            Label(title, systemImage: "trash")
+            #else
+            Text(title).frame(maxWidth: .infinity)
+            #endif
+        }
+        #if os(macOS)
+        .macDestructiveAction()
+        #else
+        .phoneAction(.quietDanger, expand: true)
+        #endif
+        .accessibilityIdentifier("review-discard")
     }
 
     private func identityInfoButton(_ target: LoginTarget) -> some View {
@@ -1543,7 +1801,7 @@ private struct SignInOptions: View {
         .chirpPlainHover()
         .accessibilityLabel("身份详情")
         #if os(macOS)
-        .help("身份详情")
+        .help(target.identity.request == nil ? "身份详情" : "查看申请编号和完整指纹")
         #endif
     }
 
@@ -1552,12 +1810,26 @@ private struct SignInOptions: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     LoginIdentitySummary(identity: target.identity, recent: recent, size: 52)
+                    #if os(macOS)
+                    if let request = target.identity.request {
+                        MacReferenceValue(title: "申请编号", value: request, share: true)
+                        MacReferenceValue(title: "完整指纹", value: target.id.fingerprint.hexString, share: true)
+                        Divider()
+                    }
+                    #else
                     if let request = target.identity.request {
                         DeviceReference(title: "申请编号", value: request)
                     }
+                    #endif
                     DeviceReference(title: "账号编号", value: target.id.account.hexString)
                     DeviceReference(title: "设备编号", value: target.id.device.hexString)
+                    #if os(macOS)
+                    if target.identity.request == nil {
+                        DeviceReference(title: "完整指纹", value: target.id.fingerprint.hexString)
+                    }
+                    #else
                     DeviceReference(title: "完整指纹", value: target.id.fingerprint.hexString)
+                    #endif
                 }
                 .padding(20)
                 .privacySensitive()
@@ -1574,11 +1846,13 @@ private struct SignInOptions: View {
             #endif
         }
         #if os(macOS)
-        .frame(width: 440, height: 420)
+        .frame(width: 440, height: target.identity.request == nil ? 420 : 472)
+        .withPresentationPreferences()
         #endif
         .chirpSheet()
     }
 
+    #if os(iOS)
     private var firstAccountOptions: some View {
         VStack(alignment: .leading, spacing: 14) {
             Button { setup(.register) } label: {
@@ -1595,44 +1869,81 @@ private struct SignInOptions: View {
             }
             .padding(.top, 4)
 
-            VStack(alignment: .leading, spacing: 8) {
-                option("由已有设备授权本机", hint: "用已登录的设备扫码，再核对两端的数字。", icon: "qrcode") {
-                    app.run { try await app.requestDevicePairing() }
-                }
-                .accessibilityIdentifier("pair-this-device")
-                .disabled(app.networkClock.status != .ready || app.pairingAttempt != nil)
-                #if os(iOS)
-                Divider()
-                #endif
-                option("恢复账号", hint: "使用之前保存的恢复文件和恢复密码。", icon: "key.fill", colors: ChirpTheme.violet) {
-                    setup(.recover)
-                }
-                .accessibilityIdentifier("start-recovery")
-            }
+            VStack(alignment: .leading, spacing: 8) { existingAccountOptions }
         }
     }
+    #endif
 
     private var alternatives: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            option("注册新账号", hint: "首次使用时，先生成离线备份，再提交申请。", icon: "person.badge.plus", colors: ChirpTheme.teal) {
-                setup(.register)
-            }
-            .accessibilityIdentifier("start-registration")
-            #if os(iOS)
-            Divider()
+        #if os(macOS)
+        VStack(spacing: 0) { allOptions }
+            .padding(4).macPanel()
+        #else
+        VStack(alignment: .leading, spacing: 8) { allOptions }
+        #endif
+    }
+
+    @ViewBuilder private var allOptions: some View {
+        option("注册新账号", hint: "首次使用时，先生成离线备份，再提交申请。", method: .register) {
+            setup(.register)
+        }
+        .accessibilityIdentifier("start-registration")
+        optionDivider
+        existingAccountOptions
+    }
+
+    @ViewBuilder private var existingAccountOptions: some View {
+        option("由已有设备授权本机", hint: "用已登录的设备扫码，再核对两端的数字。", method: .pair) {
+            app.run { try await app.requestDevicePairing() }
+        }
+        .accessibilityIdentifier("pair-this-device")
+        .disabled(app.networkClock.status != .ready || app.pairingAttempt != nil)
+        optionDivider
+        option("恢复账号", hint: "使用之前保存的恢复文件和恢复密码。", method: .recover) {
+            setup(.recover)
+        }
+        .accessibilityIdentifier("start-recovery")
+    }
+
+    private var optionDivider: some View {
+        Divider()
+            #if os(macOS)
+            .padding(.horizontal, 10)
             #endif
-            option("由已有设备授权本机", hint: "用已登录的设备扫码，再核对两端的数字。", icon: "qrcode") {
-                app.run { try await app.requestDevicePairing() }
+    }
+
+    private enum LoginMethod {
+        case register, pair, recover
+
+        var colors: ChirpTheme.Swatch {
+            switch self {
+            case .register: ChirpTheme.teal
+            case .pair: (ChirpTheme.accentSubtle, ChirpTheme.accent)
+            case .recover: ChirpTheme.violet
             }
-            .accessibilityIdentifier("pair-this-device")
-            .disabled(app.networkClock.status != .ready || app.pairingAttempt != nil)
-            #if os(iOS)
-            Divider()
+        }
+
+        var icon: some View {
+            #if os(macOS)
+            let pose: GullArtwork.Pose = switch self {
+            case .register: .identity
+            case .pair: .laptop
+            case .recover: .key
+            }
+            return MacSettingsArt(pose: pose, tint: colors.fill)
+            #else
+            let symbol = switch self {
+            case .register: "person.badge.plus"
+            case .pair: "qrcode"
+            case .recover: "key.fill"
+            }
+            return Image(systemName: symbol)
+                .font(.title3)
+                .foregroundStyle(colors.ink)
+                .frame(width: 42, height: 42)
+                .background(colors.fill, in: .rect(cornerRadius: 13))
+                .accessibilityHidden(true)
             #endif
-            option("恢复账号", hint: "使用之前保存的恢复文件和恢复密码。", icon: "key.fill", colors: ChirpTheme.violet) {
-                setup(.recover)
-            }
-            .accessibilityIdentifier("start-recovery")
         }
     }
 
@@ -1643,17 +1954,26 @@ private struct SignInOptions: View {
         }
     }
 
-    private func loginButton(_ target: LoginTarget, account: DeviceIdentityStore.AccountChoice? = nil,
-                             label: LocalizedStringKey, identifier: String) -> some View {
-        Button {
+    @ViewBuilder private func loginButton(_ target: LoginTarget, account: DeviceIdentityStore.AccountChoice? = nil,
+                                          label: LocalizedStringKey, identifier: String, primary: Bool = true) -> some View {
+        let button = Button {
             if let account { select(account) }
             review = target
         } label: {
-            Label(label, systemImage: "lock.open.fill").frame(maxWidth: .infinity)
+            Label(label, systemImage: "lock.open.fill")
+                #if os(iOS)
+                .frame(maxWidth: .infinity)
+                #endif
         }
         .controlSize(.large)
         .accessibilityIdentifier(identifier)
         .disabled(app.networkClock.status != .ready)
+        #if os(macOS)
+        button.macAction(primary ? .teal : .neutral)
+        #else
+        if primary { button.chirpPrimaryAction() }
+        else { button.chirpBorderedButtons() }
+        #endif
     }
 
     private func checkLocalAccount() {
@@ -1677,24 +1997,11 @@ private struct SignInOptions: View {
         }
     }
 
-    private func option(_ title: LocalizedStringKey, hint: LocalizedStringKey, icon: String,
-                        colors: ChirpTheme.Swatch = (ChirpTheme.accentSubtle, ChirpTheme.accent),
+    private func option(_ title: LocalizedStringKey, hint: LocalizedStringKey, method: LoginMethod,
                         action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 14) {
-                Image(systemName: icon)
-                    #if os(macOS)
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(ChirpTheme.accent)
-                    .frame(width: 32, height: 32)
-                    .accessibilityHidden(true)
-                    #else
-                    .font(.title3)
-                    .foregroundStyle(colors.ink)
-                    .frame(width: 42, height: 42)
-                    .background(colors.fill, in: .rect(cornerRadius: 13))
-                    .accessibilityHidden(true)
-                    #endif
+                method.icon
                 VStack(alignment: .leading, spacing: 5) {
                     Text(title).font(.headline).foregroundStyle(ChirpTheme.ink)
                     Text(hint)
@@ -1707,19 +2014,21 @@ private struct SignInOptions: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .multilineTextAlignment(.leading)
+                #if os(iOS)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.forward").font(.footnote.weight(.semibold))
                     .foregroundStyle(ChirpTheme.icon).accessibilityHidden(true)
+                #endif
             }
             .frame(minHeight: 48)
             #if os(macOS)
-            .padding(.vertical, 10).padding(.horizontal, 14)
+            .padding(.vertical, 6)
             #else
             .padding(8)
             #endif
         }
         #if os(macOS)
-        .buttonStyle(MacCardButtonStyle(surface: .signIn))
+        .buttonStyle(MacNavigationRowStyle())
         #else
         .buttonStyle(ChirpInteractiveCardStyle())
         #endif
@@ -1753,49 +2062,83 @@ private struct SignInOptions: View {
             } else {
                 Text("配对中断后，服务器可能已登记。请先解锁检查本机，已保存的设备可以继续登录。")
             }
-            if attempt.awaitingPickup {
-                Button {
-                    app.run { try await app.reviewPairing(attempt, action: .collect) }
-                } label: {
-                    Label("领取证书", systemImage: "person.badge.key.fill").frame(maxWidth: .infinity)
-                }
-                .controlSize(.large).chirpPrimaryAction()
-                .accessibilityIdentifier("collect-certificate")
-                .disabled(app.networkClock.status != .ready)
-                Button("放弃领取", role: .destructive) { confirmDiscardPickup = true }
-                    .chirpBorderedButtons()
-                    .chirpConfirmation("放弃领取？", isPresented: $confirmDiscardPickup) {
-                        Button("放弃领取", role: .destructive) {
-                            app.run { try await app.reviewPairing(attempt, action: .discard) }
-                        }
-                        Button("取消", role: .cancel) {}
-                    } message: {
-                        Text("本机将删除待领取记录，服务器上的设备登记会保留。请用原设备核对并撤销这台设备，再重新配对。")
-                    }
-            } else if let pairedTarget {
-                loginButton(pairedTarget, label: "检查这次配对并登录", identifier: "login-paired").chirpPrimaryAction()
-            } else {
-                Button("检查本机配对身份") { app.run { try await app.reviewPairing(attempt) } }
-                    .controlSize(.large).chirpBorderedButtons()
+            #if os(macOS)
+            MacLoginActions {
+                if app.pairingSaved == false { removeReminder(attempt) }
+                if attempt.awaitingPickup { discardPickup(attempt).macDestructiveAction() }
+                pairingAction(attempt)
             }
-            if app.pairingSaved == false {
-                Button("仅移除本机提醒") { confirmDismissal = true }
-                    #if os(macOS)
-                    .macStandardAction()
-                    #endif
-                    .chirpConfirmation("移除此配对提醒？", isPresented: $confirmDismissal) {
-                        Button("仅移除本机提醒") {
-                            guard app.pairingAttempt == attempt else { return }
-                            app.run { try await app.reviewPairing(attempt, action: .dismiss) }
-                        }
-                        Button("取消", role: .cancel) {}
-                    } message: {
-                        Text("请先核对新设备。移除提醒不会撤销设备的登录权限。")
-                    }
-            }
+            #else
+            pairingAction(attempt)
+            if attempt.awaitingPickup { discardPickup(attempt).chirpBorderedButtons() }
+            if app.pairingSaved == false { removeReminder(attempt) }
+            #endif
         }
         .privacySensitive()
         .padding(16)
+        #if os(macOS)
+        .macPanel()
+        #else
         .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 16))
+        #endif
+    }
+
+    @ViewBuilder private func pairingAction(_ attempt: PairingAttempt) -> some View {
+        if attempt.awaitingPickup {
+            Button {
+                app.run { try await app.reviewPairing(attempt, action: .collect) }
+            } label: {
+                Label("领取证书", systemImage: "person.badge.key.fill")
+                    #if os(iOS)
+                    .frame(maxWidth: .infinity)
+                    #endif
+            }
+            .controlSize(.large)
+            #if os(macOS)
+            .macAction(.teal)
+            #else
+            .chirpPrimaryAction()
+            #endif
+            .accessibilityIdentifier("collect-certificate")
+            .disabled(app.networkClock.status != .ready)
+        } else if let pairedTarget {
+            loginButton(pairedTarget, label: "检查这次配对并登录", identifier: "login-paired")
+        } else {
+            Button("检查本机配对身份") { app.run { try await app.reviewPairing(attempt) } }
+                .controlSize(.large)
+                #if os(macOS)
+                .macSecondaryAction()
+                #else
+                .chirpBorderedButtons()
+                #endif
+        }
+    }
+
+    private func discardPickup(_ attempt: PairingAttempt) -> some View {
+        Button("放弃领取", role: .destructive) { confirmDiscardPickup = true }
+            .chirpConfirmation("放弃领取？", isPresented: $confirmDiscardPickup) {
+                Button("放弃领取", role: .destructive) {
+                    app.run { try await app.reviewPairing(attempt, action: .discard) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("本机将删除待领取记录，服务器上的设备登记会保留。请用原设备核对并撤销这台设备，再重新配对。")
+            }
+    }
+
+    private func removeReminder(_ attempt: PairingAttempt) -> some View {
+        Button("仅移除本机提醒") { confirmDismissal = true }
+            #if os(macOS)
+            .macStandardAction()
+            #endif
+            .chirpConfirmation("移除此配对提醒？", isPresented: $confirmDismissal) {
+                Button("仅移除本机提醒") {
+                    guard app.pairingAttempt == attempt else { return }
+                    app.run { try await app.reviewPairing(attempt, action: .dismiss) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("请先核对新设备。移除提醒不会撤销设备的登录权限。")
+            }
     }
 }

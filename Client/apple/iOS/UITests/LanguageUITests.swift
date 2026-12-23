@@ -183,10 +183,15 @@ final class LanguageUITests: XCTestCase {
         XCTAssertTrue(repository.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertEqual(repository.label, "在 GitHub 上查看 Chirp")
         XCTAssertGreaterThanOrEqual(repository.frame.height, 44)
+        let privacy = app.links["privacy-policy-link"]
+        XCTAssertTrue(privacy.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(privacy.label, "隐私政策与联系方式")
+        XCTAssertGreaterThanOrEqual(privacy.frame.height, 44)
         language.tap()
         XCTAssertTrue(app.buttons["跟随系统"].waitForExistence(timeout: 5))
         app.buttons["English"].tap()
         XCTAssertTrue(repository.wait(for: \.label, toEqual: "View Chirp on GitHub", timeout: 5))
+        XCTAssertTrue(privacy.wait(for: \.label, toEqual: "Privacy Policy & Contact", timeout: 5))
         done.tap()
         XCTAssertTrue(scan.wait(for: \.label, toEqual: "Scan QR Code", timeout: 5), app.debugDescription)
         XCTAssertEqual(manual.label, "Enter Link Manually")
@@ -199,9 +204,11 @@ final class LanguageUITests: XCTestCase {
         let settings = app.buttons["login-settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 5))
         settings.tap()
+        XCTAssertTrue(app.buttons["close-login-settings"].waitForExistence(timeout: 5))
         let notices = app.buttons["about-licenses"]
-        XCTAssertTrue(notices.waitForExistence(timeout: 5))
-        if !notices.isHittable { app.swipeUp() }
+        // Form may not create the last row of About until it scrolls into view.
+        if !notices.exists || !notices.isHittable { app.swipeUp() }
+        XCTAssertTrue(notices.waitForExistence(timeout: 5), app.debugDescription)
         notices.tap()
         let text = app.staticTexts["license-text"]
         XCTAssertTrue(text.waitForExistence(timeout: 5))
