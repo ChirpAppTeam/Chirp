@@ -201,7 +201,7 @@ struct PhoneWelcomeView: View {
 
 #if os(iOS)
 // Keep feedback inside the selected tab so it never covers the tab bar or the call shortcut.
-private extension View {
+extension View {
     func sessionNotice(_ app: ApplicationSession, visible: Bool = true) -> some View {
         safeAreaInset(edge: .top, spacing: 0) {
             if visible, let deadline = app.maintenance?.deadline {
@@ -461,7 +461,11 @@ private struct SignedInView: View {
 
     @ViewBuilder private var administration: some View {
         if app.isAdmin, let api = app.api {
+            #if os(iOS)
+            NativeAdminView(api: api, app: app, showsNotices: selection == .admin)
+            #else
             NativeAdminView(api: api, app: app)
+            #endif
         }
     }
 
@@ -708,7 +712,7 @@ private struct SignedInView: View {
             Tab("房间", systemImage: "waveform", value: .rooms) {
                 NavigationStack(path: $roomPath) {
                     directory
-                        .navigationTitle("房间")
+                        .navigationTitle("房间").navigationBarTitleDisplayMode(.inline)
                         .navigationSubtitle(Text(verbatim: app.api?.site.authority ?? ""))
                         .navigationDestination(for: String.self, destination: roomDestination)
                 }
@@ -725,7 +729,7 @@ private struct SignedInView: View {
             }
             if app.isAdmin {
                 Tab("管理标签", systemImage: "slider.horizontal.3", value: .admin) {
-                    administration.sessionNotice(app, visible: selection == .admin)
+                    administration
                 }
                     .badge(app.certificateReminder == nil ? 0 : 1)
             }

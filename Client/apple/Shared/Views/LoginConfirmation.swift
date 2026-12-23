@@ -1,9 +1,9 @@
 import SwiftUI
 
-#if os(macOS)
 private struct LoginReviewHeader: View {
     let title: LocalizedStringKey
     var approved = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         Group {
@@ -17,11 +17,70 @@ private struct LoginReviewHeader: View {
         .font(.title2.bold())
         .accessibilityAddTraits(.isHeader)
         .padding(.horizontal, 22)
+        #if os(iOS)
+        .padding(.vertical, 14)
+        #endif
         .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
-        .background { MacCoastalCover(daylight: .sail, textWidth: 224) }
+        .background {
+            CoastalCover(daylight: .sail, textWidth: 224)
+                .opacity(typeSize.isAccessibilitySize ? 0.25 : 1)
+        }
     }
 }
-#endif
+
+private struct LoginReviewScroll<Details: View, Actions: View>: View {
+    let header: LoginReviewHeader
+    var allowsPartialHeight = false
+    @ViewBuilder let details: () -> Details
+    @ViewBuilder let actions: () -> Actions
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var heightClass
+    #endif
+
+    // In landscape or at accessibility sizes, fixed controls can cover the identity details.
+    private var scrollEverything: Bool {
+        #if os(iOS)
+        heightClass == .compact || typeSize.isAccessibilitySize
+        #else
+        false
+        #endif
+    }
+
+    private var footer: some View {
+        LoginActions { actions() }
+            #if os(macOS)
+            .macSheetFooter()
+            #else
+            .phoneFooter()
+            #endif
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                if scrollEverything { header }
+                details()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(22)
+                    .privacySensitive()
+                if scrollEverything { footer }
+            }
+        }
+        #if os(iOS)
+        .scrollBounceBehavior(.basedOnSize)
+        .presentationDragIndicator(.visible)
+        .presentationDetents(allowsPartialHeight && typeSize < .xxLarge && !scrollEverything
+                             ? [.fraction(0.72), .large] : [.large])
+        #endif
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !scrollEverything { header }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !scrollEverything { footer }
+        }
+    }
+}
 
 struct LoginIdentitySummary: View {
     let identity: LoginIdentity
@@ -122,7 +181,9 @@ struct LoginConfirmation: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            let approved = target.identity.request != nil
+            let header = LoginReviewHeader(title: approved ? "申请已通过" : "确认登录", approved: approved)
+            LoginReviewScroll(header: header, allowsPartialHeight: true) {
                 VStack(alignment: .leading, spacing: 18) {
                     VStack(spacing: 10) {
                         ZStack(alignment: .bottomTrailing) {
@@ -160,7 +221,6 @@ struct LoginConfirmation: View {
                     .frame(maxWidth: .infinity)
                     .padding(.top, 4)
 
-                    #if os(macOS)
                     if target.identity.request != nil {
                         NetworkClockNotice(clock: app.networkClock)
                         if target.identity.registering, app.networkClock.status == .ready {
@@ -170,7 +230,6 @@ struct LoginConfirmation: View {
                                 .frame(maxWidth: .infinity)
                         }
                     }
-                    #endif
                     if let old = target.replacing {
                         VStack(alignment: .leading, spacing: 10) {
                             Label("登录成功后将替换本机原有身份", systemImage: "exclamationmark.triangle.fill")
@@ -188,13 +247,9 @@ struct LoginConfirmation: View {
                     }
                     Toggle(isOn: $automatic) {
                         Text("下次自动登录")
-                            #if os(macOS)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            #endif
                     }
-                    #if os(macOS)
                     .toggleStyle(.switch)
-                    #endif
                     .font(.body.weight(.medium))
                     .accessibilityIdentifier("auto-sign-in")
                     .padding(.horizontal, 16).padding(.vertical, 13)
@@ -213,38 +268,13 @@ struct LoginConfirmation: View {
                     .disclosureGroupStyle(MacFormDisclosureStyle())
                     #endif
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(22)
-                .privacySensitive()
+            } actions: {
+                Button(approved ? "稍后登录" : "取消", role: .cancel) { dismiss() }
+                    .accessibilityIdentifier("defer-login")
+                    .loginAction(.neutral)
+                    .keyboardShortcut(.cancelAction)
+                login.loginAction(.teal)
             }
-            #if os(macOS)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if target.identity.request != nil {
-                    LoginReviewHeader(title: "申请已通过", approved: true)
-                } else {
-                    LoginReviewHeader(title: "确认登录")
-                }
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                MacLoginActions {
-                    Button(target.identity.request != nil ? "稍后登录" : "取消", role: .cancel) { dismiss() }
-                        .keyboardShortcut(.cancelAction)
-                    login.macAction(.teal)
-                }
-                .macSheetFooter()
-            }
-            #else
-            .safeAreaInset(edge: .bottom) {
-                login.chirpPrimaryAction()
-                    .padding(.horizontal, 22).padding(.vertical, 12)
-                    .background(ChirpTheme.raised)
-            }
-            .navigationTitle("确认登录")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-            }
-            #endif
         }
         #if os(macOS)
         .frame(width: 440, height: 472)
@@ -296,7 +326,7 @@ struct PendingRemovalConfirmation: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            LoginReviewScroll(header: LoginReviewHeader(title: title)) {
                 VStack(alignment: .leading, spacing: 18) {
                     LoginIdentitySummary(identity: review.target.identity, recent: nil)
                     Label {
@@ -311,34 +341,12 @@ struct PendingRemovalConfirmation: View {
                     }
                     DeviceReference(title: "完整指纹", value: review.id.fingerprint.hexString)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading).padding(22)
-                .privacySensitive()
+            } actions: {
+                Button(review.target.identity.pairing ? "保留暂存身份" : "保留申请", role: .cancel) { dismiss() }
+                    .loginAction(.neutral)
+                    .keyboardShortcut(.cancelAction)
+                remove.loginAction(.quietDanger)
             }
-            #if os(macOS)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                LoginReviewHeader(title: title)
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                MacLoginActions {
-                    Button(review.target.identity.pairing ? "保留暂存身份" : "保留申请", role: .cancel) { dismiss() }
-                        .keyboardShortcut(.cancelAction)
-                    remove.macDestructiveAction()
-                }
-                .macSheetFooter()
-            }
-            #else
-            .safeAreaInset(edge: .bottom) {
-                remove.chirpPrimaryAction(destructive: true)
-                    .padding(.horizontal, 22).padding(.vertical, 12).background(ChirpTheme.raised)
-            }
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(review.target.identity.pairing ? "保留暂存身份" : "保留申请") { dismiss() }
-                }
-            }
-            #endif
         }
         #if os(macOS)
         .frame(width: 492, height: 568)

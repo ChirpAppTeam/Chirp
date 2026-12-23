@@ -202,6 +202,38 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
     }
 
     @Test(arguments: ["zh-Hans", "en"])
+    func friendCategoriesFitPhoneWidths(language: String) {
+        for blocked in [false, true] {
+            let picker = FriendCategories(blacklist: .constant(blocked))
+                .environment(\.locale, Locale(identifier: language))
+            for width in [280.0, 335.0, 400.0] {
+                let size = measure(picker, width: width)
+                #expect(abs(size.width - width) <= pixel)
+                #expect(size.height >= 52 && size.height <= 52 + pixel)
+            }
+        }
+    }
+
+    @Test(arguments: ["zh-Hans", "en"])
+    func adminCategoriesFitPhoneWidths(language: String) {
+        let locale = Locale(identifier: language)
+        let header = AdminHeader(server: "long-server-name.international.cove.example:443",
+                                 summary: "\(128) 个房间 · \(256) 台设备")
+            .environment(\.locale, locale)
+        for width in [280.0, 335.0, 400.0] {
+            let cover = measure(header, width: width)
+            #expect(cover.width <= width + pixel && cover.height >= 96)
+            for count in [0, 3, 128] {
+                let picker = AdminCategories(tab: .constant(.requests), pendingCount: count)
+                    .environment(\.locale, locale)
+                let size = measure(picker, width: width)
+                #expect(abs(size.width - width) <= pixel)
+                #expect(abs(size.height - 62) <= pixel)
+            }
+        }
+    }
+
+    @Test(arguments: ["zh-Hans", "en"])
     func directoryFitsFullRoomsWithWaitingMembers(language: String) throws {
         var fields = lobbyRoomFields(admitted: 8, waiting: 2, mine: true)
         fields["display_name"] = .text("International Movie Club · Saturday evening")
@@ -210,6 +242,12 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
             .environment(\.locale, Locale(identifier: language))
         let cover = PhoneRoomRow(room: room, active: true, featured: true, query: "")
             .environment(\.locale, Locale(identifier: language))
+        let idle = PhoneRoomRow(room: room, active: false, featured: true, query: "")
+            .environment(\.locale, Locale(identifier: language))
+        for width in [280.0, 335.0, 400.0] {
+            let size = measure(idle, width: width)
+            #expect(size.width <= width + pixel && size.height >= 136)
+        }
         let listSize = measure(row, width: 320)
         let coverSize = measure(cover, width: 354)
         #expect(listSize.width <= 320 + pixel && listSize.height >= 44)

@@ -83,7 +83,7 @@ struct AppearancePicker: View {
         } label: {
             MessageLabel("外观", systemImage: "circle.lefthalf.filled")
                 #if os(iOS)
-                .labelStyle(PhoneSectionIcon(colors: ChirpTheme.teal))
+                .labelStyle(SettingsLabel(pose: .palette, tint: ChirpTheme.violet.fill))
                 #endif
         }
         .pickerStyle(.menu)
@@ -104,7 +104,7 @@ struct LanguagePicker: View {
         } label: {
             MessageLabel(title, systemImage: "globe")
                 #if os(iOS)
-                .labelStyle(PhoneSectionIcon(colors: ChirpTheme.violet))
+                .labelStyle(SettingsLabel(pose: .language, tint: ChirpTheme.hero))
                 #endif
         }
         .pickerStyle(.menu)

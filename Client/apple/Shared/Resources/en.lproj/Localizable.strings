@@ -362,7 +362,6 @@
 "未开启维护" = "Maintenance off";
 "搜索成员或设备" = "Search members or devices";
 "管理操作已完成" = "Administrative action completed";
-"新账号注册" = "New accounts";
 "新用户提交注册申请后，需管理员批准。" = "An administrator must approve each new account request.";
 "已开放注册" = "Registration open";
 "已关闭注册" = "Registration closed";
@@ -667,7 +666,7 @@
 "声音超过阈值时才会激活。等待时麦克风仍在采集，如需静音，请手动关闭麦克风。" = "Audio activates above the threshold. The microphone keeps listening while it waits. Mute the mic manually for privacy.";
 "查看已授权的设备和登录权限" = "Review devices and their access";
 "%lld 台待核对" = "To review: %lld";
-"例如，周末读书会" = "For example, Weekend Book Club";
+"例如，周末读书会" = "e.g. Book Club";
 "介绍这个房间，或留空使用默认说明" = "Describe the room or leave blank for the default";
 "1 到 1440" = "1 to 1440";
 "输入 8 至 128 位密码" = "Enter 8 to 128 characters";
@@ -684,7 +683,6 @@
 "麦克风已静音，下次开麦时确认预设。" = "Microphone muted. The preset will be verified when you unmute.";
 "正在确认音频预设…" = "Verifying audio preset…";
 "尚未确认预设生效，可以重新应用。" = "The audio preset is unconfirmed. You can apply it again.";
-"申请已获批" = "Application approved";
 "请在本机解锁并登录，完成设备验证。" = "Unlock and sign in on this device to complete verification.";
 "返回房间" = "Back to Room";
 "设备检查已完成，正在排队加入。" = "Device check complete. Waiting to join.";
@@ -709,7 +707,8 @@
 "黑名单" = "Blocklist";
 "还没有核验过的好友" = "No verified friends yet";
 "和好友加入同一房间，打开对方的「成员详情」，选择「发起核验」。" = "Join your friend in a room. Open their member details and choose Verify.";
-"加入同一个房间，就能和朋友通话。点成员卡上的信息按钮，核验对方正在用的设备。" = "Join the same room to talk. Tap the info button on a member’s card to verify the device they’re using.";
+"同一账号共用私人备注，每台新设备需要单独核验。" = "Devices share a private note. Verify each new device separately.";
+"平台由设备上报，以最近一次核验的记录为准。" = "The platform shown is the one the device reported at its last verification.";
 "查看房间" = "Browse Rooms";
 "%lld 位好友 · %lld 台设备" = "Friends · %lld   Devices · %lld";
 "同一账号共用私人备注，每台新设备需要单独核验。平台由设备上报，以最近一次核验的记录为准。" = "Your private note applies to the whole account. Verify each new device separately. The platform shown is the one the device reported at its last verification.";
@@ -764,7 +763,7 @@
 "两份文件已保存并校验" = "Both files saved and verified";
 "请分开保管两份文件。登录后无法重新导出原备份。" = "Keep the two files separate. You can’t export the original backup again after signing in.";
 "申请结果尚未确认。请查询原申请，只有服务器确认未收到时才需要补交。" = "The request status is unknown. Check the original request first. Resubmit only if the server confirms it never arrived.";
-"点按下方的 ⓘ，与管理员核对申请编号和完整指纹。" = "Click ⓘ below to see your request ID and full fingerprint. Verify both with your administrator.";
+"点按下方的 ⓘ，与管理员核对申请编号和完整指纹。" = "Open ⓘ below to see your request ID and full fingerprint. Verify both with your administrator.";
 "查看申请编号和完整指纹" = "View request ID and full fingerprint";
 "正在查询申请进度…" = "Checking request status…";
 "申请正在审批中" = "Request under review";
@@ -904,8 +903,8 @@
 "本机已收到，正在发送回执" = "Available locally. Sending receipt…";
 "本机已收到，回执未确认" = "Available locally. Receipt not confirmed.";
 "重试回执" = "Retry Receipt";
-"搜索昵称、申请编号或指纹" = "Search by name, request ID or fingerprint";
-"搜索房间名称、编号或说明" = "Search room names, IDs or descriptions";
+"搜索昵称、申请编号或指纹" = "Name, request ID or fingerprint";
+"搜索房间名称、编号或说明" = "Room name, ID or description";
 "已提交的申请仍可审批，恢复和设备配对不受影响。" = "Existing requests can still be reviewed. Recovery and device pairing remain available.";
 "关闭后暂停接收新注册。已提交的申请仍可审批，恢复和设备配对不受影响。" = "New registrations will pause. You can still review existing requests. Recovery and device pairing remain available.";
 "新房间创建后立即可见，初始没有密码。可在房间管理中设置。" = "The new room is visible immediately without a password. You can set one in Room Management.";
@@ -939,18 +938,14 @@
 "服务器已验证" = "Server Verified";
 "查看服务器信息" = "View server details";
 "服务器信息" = "Server Details";
-"请让管理员核对申请编号与完整指纹，审批通过后在本机登录。" = "Ask an administrator to verify the request ID and full fingerprint, then sign in on this device once approved.";
 "已拒绝" = "Rejected";
-"已通过，请登录" = "Approved · Sign in";
-"审批中" = "Pending";
 "注册申请" = "Registration";
 "恢复申请" = "Recovery";
-"已有账号？" = "Already have an account?";
 "当前设备" = "This Device";
 "待核对" = "Needs Review";
 "空间管理分区" = "Administration section";
 "审批" = "Approvals";
-"审批 (%lld)" = "Approvals (%lld)";
+"%lld 个房间 · %lld 台设备" = "Rooms %lld · Devices %lld";
 "成员" = "Members";
 "维护" = "Maintenance";
 "未触发" = "Idle";

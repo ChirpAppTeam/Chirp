@@ -206,8 +206,7 @@ final class LanguageUITests: XCTestCase {
         settings.tap()
         XCTAssertTrue(app.buttons["close-login-settings"].waitForExistence(timeout: 5))
         let notices = app.buttons["about-licenses"]
-        // Form may not create the last row of About until it scrolls into view.
-        if !notices.exists || !notices.isHittable { app.swipeUp() }
+        if !notices.isHittable { app.swipeUp() }
         XCTAssertTrue(notices.waitForExistence(timeout: 5), app.debugDescription)
         notices.tap()
         let text = app.staticTexts["license-text"]
@@ -237,6 +236,9 @@ final class LanguageUITests: XCTestCase {
         let settings = app.buttons["login-settings"]
         XCTAssertGreaterThanOrEqual(settings.frame.height, 44)
         settings.tap()
+        let logs = app.buttons["login-logs"]
+        XCTAssertTrue(logs.waitForExistence(timeout: 5))
+        logs.tap()
         let recording = app.switches["log-recording"].firstMatch
         XCTAssertTrue(recording.waitForExistence(timeout: 3))
         let wasEnabled = recording.value as? String == "1"
@@ -250,7 +252,9 @@ final class LanguageUITests: XCTestCase {
         XCTAssertEqual(recording.value as? String, "1")
         XCTAssertTrue(app.buttons["export-client-log"].exists)
         XCTAssertTrue(app.buttons["clear-client-log"].exists)
+        app.navigationBars.buttons.firstMatch.tap()
         let clear = app.buttons["clear-local-data-before-login"]
+        XCTAssertTrue(clear.waitForExistence(timeout: 3))
         if !clear.isHittable { app.swipeUp() }
         clear.tap()
         XCTAssertTrue(app.alerts.buttons["confirm-clear-local-data"].waitForExistence(timeout: 3))
@@ -260,9 +264,11 @@ final class LanguageUITests: XCTestCase {
         XCTAssertTrue(destination.waitForExistence(timeout: 3))
         XCTAssertEqual(destination.label, "fixture.test:443")
         settings.tap()
+        logs.tap()
         XCTAssertTrue(recording.waitForExistence(timeout: 3))
         XCTAssertEqual(recording.value as? String, "1")
         if !wasEnabled { toggleRecording() }
+        app.navigationBars.buttons.firstMatch.tap()
         done.tap()
     }
 }

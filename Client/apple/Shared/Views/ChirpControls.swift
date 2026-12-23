@@ -1,6 +1,21 @@
 import SwiftUI
 
 extension View {
+    /// Put the action next to its subject. Long labels can use the full width.
+    func adaptiveActionRow<Label: View>(@ViewBuilder label: () -> Label) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                label().fixedSize()
+                Spacer(minLength: 0)
+                self.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                label().fixedSize(horizontal: false, vertical: true)
+                self
+            }
+        }
+    }
+
     func chirpBorderedButtons() -> some View {
         #if os(macOS)
         macStandardAction()
@@ -137,9 +152,9 @@ struct ChirpDestructiveButton: View {
 /// Change the fill on press. Fading the entire label also fades text and focus cues.
 struct ChirpButtonStyle<S: InsettableShape>: ButtonStyle {
     enum Tone {
-        case primary, danger, secondary, neutral, quietDanger
+        case primary, danger, secondary, neutral, quietDanger, teal, violet
         #if os(macOS)
-        case link, teal, violet
+        case link
         #endif
     }
 
@@ -151,6 +166,7 @@ struct ChirpButtonStyle<S: InsettableShape>: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var compact = false
     #if os(iOS)
+    var outlined = false
     @Environment(\.isFocused) private var focused
     #endif
     @State private var hovered = false
@@ -166,12 +182,12 @@ struct ChirpButtonStyle<S: InsettableShape>: ButtonStyle {
             #endif
         }
         switch tone {
-        #if os(macOS)
         case .teal, .violet:
             let swatch = tone == .teal ? ChirpTheme.teal : ChirpTheme.violet
             let fill = swatch.fill.opacity(pressed ? 1 : hovered ? 0.94 : 0.65)
             let outline = swatch.ink.opacity(contrast == .increased ? 1 : pressed ? 0.8 : hovered ? 0.5 : 0.18)
             return (swatch.ink, fill, outline)
+        #if os(macOS)
         case .link:
             let fill = pressed ? ChirpTheme.selectedBackground : hovered ? ChirpTheme.hover : .clear
             return (ChirpTheme.accent, fill, hovered && contrast == .increased ? ChirpTheme.focusRing : .clear)
@@ -194,7 +210,7 @@ struct ChirpButtonStyle<S: InsettableShape>: ButtonStyle {
             #if os(macOS)
             let outline = accented ? ChirpTheme.accent.opacity(0.26) : ChirpTheme.controlBorder
             #else
-            let outline = Color.clear
+            let outline = outlined ? (accented ? ChirpTheme.accent.opacity(0.26) : ChirpTheme.border.opacity(0.33)) : .clear
             #endif
             let border = pressed || hovered ? ChirpTheme.focusRing : contrast == .increased ? ChirpTheme.border : outline
             return (accented ? ChirpTheme.selectedForeground : ChirpTheme.ink, fill, border)
@@ -422,6 +438,152 @@ struct ChirpStatusPill: View {
             if contrast == .increased {
                 Capsule().strokeBorder(tone.border, lineWidth: 0.75).allowsHitTesting(false)
             }
+        }
+    }
+}
+
+struct ChirpCategoryPicker<Selection: Hashable>: View {
+    struct Option: Identifiable {
+        let id: Selection
+        let title: LocalizedStringKey
+        let icon: String
+        let identifier: String
+        var count = 0
+    }
+
+    @Binding var selection: Selection
+    let options: [Option]
+    #if os(macOS)
+    @Environment(\.isEnabled) private var enabled
+    @FocusState private var focused: Selection?
+    #endif
+
+    var body: some View {
+        Group {
+            #if os(iOS)
+            if options.count > 2 {
+                // Keep the four sections at a stable height even as the badge changes.
+                PhoneGridLayout(columns: .singleRow, spacing: 4) {
+                    ForEach(options) { option in
+                        item(option) {
+                            VStack(spacing: 4) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: option.icon)
+                                        .symbolVariant(selection == option.id ? .fill : .none)
+                                        .accessibilityHidden(true)
+                                    badge(option)
+                                }
+                                .frame(minHeight: 20)
+                                Text(option.title).font(.footnote.weight(.semibold))
+                                    .lineLimit(1).minimumScaleFactor(0.76)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 54)
+                        }
+                    }
+                }
+            } else {
+                horizontalButtons
+            }
+            #else
+            horizontalButtons
+            #endif
+        }
+        .padding(4)
+        .background(ChirpTheme.surfaceSubtle, in: .capsule)
+        .overlay { Capsule().strokeBorder(ChirpTheme.separator, lineWidth: 0.6).allowsHitTesting(false) }
+        .accessibilityElement(children: .contain)
+        #if os(macOS)
+        .onMoveCommand { direction in
+            guard enabled, direction == .left || direction == .right,
+                  let index = options.firstIndex(where: { $0.id == selection }) else { return }
+            let next = index + (direction == .left ? -1 : 1)
+            guard options.indices.contains(next) else { return }
+            selection = options[next].id
+            focused = selection
+        }
+        #endif
+    }
+
+    private var horizontalButtons: some View {
+        ViewThatFits(in: .horizontal) {
+            buttons.labelStyle(.titleAndIcon)
+            buttons.labelStyle(.titleOnly)
+        }
+    }
+
+    private var buttons: some View {
+        #if os(macOS)
+        HStack(spacing: 4) { items }
+        #else
+        PhoneGridLayout(columns: .singleRow, spacing: 4) { items }
+        #endif
+    }
+
+    private var items: some View {
+        ForEach(options) { option in
+            item(option) {
+                HStack(spacing: 6) {
+                    Label(option.title, systemImage: option.icon)
+                        .symbolVariant(selection == option.id ? .fill : .none)
+                    badge(option)
+                }
+                #if os(macOS)
+                .font(.body.weight(.semibold))
+                .fixedSize()
+                .padding(.horizontal, 9)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                #else
+                .font(.subheadline.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                #endif
+            }
+        }
+    }
+
+    private func item<Content: View>(_ option: Option, @ViewBuilder label: () -> Content) -> some View {
+        let selected = selection == option.id
+        return Button { selection = option.id } label: { label() }
+            .buttonStyle(TabStyle(selected: selected))
+            #if os(macOS)
+            .focused($focused, equals: option.id)
+            #endif
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier(option.identifier)
+    }
+
+    @ViewBuilder private func badge(_ option: Option) -> some View {
+        if option.count > 0 {
+            Text(option.count, format: .number)
+                .font(.caption.bold()).monospacedDigit()
+                .foregroundStyle(ChirpTheme.onAccent)
+                .padding(.horizontal, 6).frame(minWidth: 19, minHeight: 19)
+                .background(ChirpTheme.accent, in: .capsule)
+                .fixedSize()
+        }
+    }
+
+    private struct TabStyle: ButtonStyle {
+        let selected: Bool
+        @Environment(\.isEnabled) private var enabled
+        @State private var hovered = false
+
+        func makeBody(configuration: Configuration) -> some View {
+            let highlight = enabled && (configuration.isPressed || hovered)
+            configuration.label
+                .foregroundStyle(selected ? ChirpTheme.accent : ChirpTheme.secondary)
+                .background {
+                    Capsule()
+                        .fill(selected ? ChirpTheme.surface : highlight ? ChirpTheme.hover : .clear)
+                        .shadow(color: selected ? ChirpTheme.shadow : .clear, radius: 3, y: 1)
+                }
+                #if os(macOS)
+                .contentShape([.interaction, .focusEffect], Capsule())
+                #else
+                .contentShape(.capsule)
+                #endif
+                .onHover { hovered = $0 }
         }
     }
 }

@@ -1,19 +1,20 @@
 #if os(iOS)
 import SwiftUI
 
-/// Keep the title in the dark half of the painting. Room details can wrap
+/// Keep the title on the shaded side of the painting. Room details can wrap
 /// the entire name, even when the shorter directory label doesn't fit.
-private struct PhoneRoomCover: View {
-    let room: LobbyRoom
+struct PhoneRoomBanner<Caption: View>: View {
+    let room: RoomConfiguration
     var active = false
-    var preview = false
+    var fullTitle = false
+    @ViewBuilder let caption: () -> Caption
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var heightClass
 
     var body: some View {
         let art = !typeSize.isAccessibilitySize && heightClass != .compact
-        HStack(spacing: 0) {
+        RoomHeadingLayout(allowsArtwork: art) {
             VStack(alignment: .leading, spacing: 10) {
                 if active {
                     ChirpCoverBadge("当前通话", symbol: "waveform")
@@ -23,30 +24,43 @@ private struct PhoneRoomCover: View {
                     ChirpCoverBadge("语音房间", symbol: "waveform")
                 }
                 Text(verbatim: room.name)
-                    .font(.system(.title2, design: .rounded, weight: .bold))
-                    .lineLimit(preview ? nil : 2)
-                    .minimumScaleFactor(preview ? 1 : 0.86)
+                    .font(.system(.title, design: .rounded, weight: .bold))
+                    .lineLimit(fullTitle ? nil : 2)
+                    .minimumScaleFactor(fullTitle ? 1 : 0.86)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) { occupancy }.fixedSize()
-                    VStack(alignment: .leading, spacing: 6) { occupancy }
-                }
+                caption()
             }
             .font(.subheadline.weight(.medium))
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 20).padding(.vertical, 20)
-            if art { Color.clear.frame(maxWidth: .infinity).frame(height: 0) }
-        }
-        .padding(.trailing, art ? 0 : 20)
-        .frame(minHeight: art ? 136 : 0)
-        .foregroundStyle(.white)
-        .background {
-            if art {
-                RoomArtwork(roomID: room.id).opacity(contrast == .increased ? 0.67 : 1)
-            }
+            .padding(.horizontal, 18).padding(.vertical, 16)
+            .frame(minHeight: art ? 136 : 0)
+            .foregroundStyle(.white)
+            RoomArtwork(roomID: room.id)
+                .opacity(contrast == .increased ? 0.67 : 1)
+                .zIndex(-1)
         }
         .background(ChirpTheme.sea)
+    }
+}
+
+private struct PhoneRoomCover: View {
+    let room: LobbyRoom
+    var active = false
+    var preview = false
+
+    var body: some View {
+        PhoneRoomBanner(room: room.configuration, active: active, fullTitle: preview) {
+            if !preview && !room.description.isEmpty {
+                Text(verbatim: room.description)
+                    .font(.footnote).lineSpacing(2)
+                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { occupancy }.fixedSize()
+                VStack(alignment: .leading, spacing: 6) { occupancy }
+            }
+        }
     }
 
     @ViewBuilder private var occupancy: some View {
@@ -63,7 +77,7 @@ private struct PhoneRoomCount: View {
 
     var body: some View {
         Label {
-            Text(verbatim: "\(room.occupiedCount)/\(LobbyRoom.capacity)").monospacedDigit()
+            Text(verbatim: "\(room.occupiedCount) / \(LobbyRoom.capacity)").monospacedDigit()
         } icon: {
             Image(systemName: "person.2.fill").imageScale(.small)
         }
@@ -81,9 +95,10 @@ struct PhoneRoomEmptyState: View {
     var body: some View {
         ContentUnavailableView {
             VStack(spacing: 15) {
-                GullArtwork(pose: hasRooms ? .search : .friends)
+                GullArtwork(pose: hasRooms ? .search : .friends, size: 148)
                 Text(hasRooms ? "未找到房间" : "暂无房间")
-                    .font(.title3.bold()).foregroundStyle(ChirpTheme.ink)
+                    .font(.system(.title2, design: .rounded, weight: .bold))
+                    .foregroundStyle(ChirpTheme.ink)
             }
         } description: {
             Group {
@@ -91,7 +106,8 @@ struct PhoneRoomEmptyState: View {
                 else if isAdmin { Text("在「管理」中创建房间后，就可以开始通话。") }
                 else { Text("管理员创建房间后，房间会自动显示在这里。") }
             }
-            .font(.callout).foregroundStyle(ChirpTheme.secondary)
+            .font(.callout).lineSpacing(4).foregroundStyle(ChirpTheme.secondary)
+                .frame(maxWidth: 330)
         } actions: {
             if hasRooms {
                 Button("清除搜索") {
@@ -100,7 +116,8 @@ struct PhoneRoomEmptyState: View {
                 }
                 .phoneAction()
             } else if isAdmin {
-                Button("前往管理", action: manage).phoneAction(.primary)
+                Button(action: manage) { Label("前往管理", systemImage: "slider.horizontal.3") }
+                    .phoneAction(.primary)
             }
         }
     }
@@ -130,13 +147,15 @@ struct PhoneRoomDirectory: View {
                 if !remaining.isEmpty {
                     if first != nil {
                         Text("其他房间")
-                            .font(.headline).foregroundStyle(ChirpTheme.ink)
-                            .padding(.leading, 4).padding(.top, 6).accessibilityAddTraits(.isHeader)
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(ChirpTheme.accent)
+                            .padding(.leading, 18).padding(.top, 6).accessibilityAddTraits(.isHeader)
                     }
                     LazyVStack(spacing: 0) {
                         ForEach(remaining) { room in
                             if room.id != remaining.first?.id {
-                                Divider().overlay(ChirpTheme.separator).padding(.leading, typeSize.isAccessibilitySize ? 16 : 70)
+                                Divider().overlay(ChirpTheme.separator)
+                                    .padding(.leading, typeSize.isAccessibilitySize ? 16 : 82)
+                                    .padding(.trailing, 16)
                             }
                             link(room, featured: false)
                         }
@@ -144,7 +163,7 @@ struct PhoneRoomDirectory: View {
                     .phonePanel()
                 }
             }
-            .frame(maxWidth: 720).padding(.horizontal, 18).padding(.vertical, 12)
+            .frame(maxWidth: 720).padding(.horizontal, 20).padding(.vertical, 12)
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
@@ -173,9 +192,15 @@ struct PhoneRoomRow: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if featured { PhoneRoomCover(room: room, active: active) }
-            HStack(spacing: 12) {
-                if !featured && !typeSize.isAccessibilitySize { symbol }
+            if featured {
+                PhoneRoomCover(room: room, active: active)
+                RoomOccupancyBar(room: room)
+                    .padding(.horizontal, 18).padding(.top, 16)
+            }
+            HStack(spacing: 14) {
+                if !featured && !typeSize.isAccessibilitySize {
+                    RoomThumbnail(room: room.configuration, active: active, size: 52)
+                }
                 VStack(alignment: .leading, spacing: 5) {
                     if !featured { title }
                     if active {
@@ -184,8 +209,12 @@ struct PhoneRoomRow: View {
                     } else {
                         summary
                     }
-                    if room.waitingCount > 0 { MessageText(room.occupancyDetails).font(.footnote) }
-                    if featured && room.isFull { full }
+                    if room.waitingCount > 0 || (featured && room.isFull) {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) { availability }.fixedSize()
+                            VStack(alignment: .leading, spacing: 5) { availability }
+                        }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Image(systemName: "chevron.forward")
@@ -206,12 +235,8 @@ struct PhoneRoomRow: View {
                     .strokeBorder(ChirpTheme.accent, lineWidth: 2).allowsHitTesting(false)
             }
         }
-        .shadow(color: featured ? ChirpTheme.shadow : .clear, radius: 10, y: 4)
+        .shadow(color: featured ? ChirpTheme.shadow.opacity(0.5) : .clear, radius: 10, y: 4)
         .contentShape(.rect(cornerRadius: 20))
-    }
-
-    private var symbol: some View {
-        RoomThumbnail(room: room, active: active)
     }
 
     @ViewBuilder private var title: some View {
@@ -249,33 +274,31 @@ struct PhoneRoomRow: View {
             ChirpStatusPill(message: room.fullLabel, tone: ChirpTheme.warning)
                 .messageAccessibilityValue(room.occupancyLabel)
         } else if room.occupiedCount > 0 {
-            ChirpStatusPill(verbatim: "\(room.occupiedCount)/\(LobbyRoom.capacity)", symbol: "person.2.fill", tone: ChirpTheme.info)
-                .messageAccessibilityLabel(room.occupancyLabel)
-        } else {
-            ChirpStatusPill(verbatim: "0/\(LobbyRoom.capacity)",
-                            tone: .init(foreground: ChirpTheme.muted, background: ChirpTheme.surfaceSubtle, border: ChirpTheme.separator))
+            ChirpStatusPill(verbatim: room.occupiedCount.formatted(), symbol: "person.2.fill")
                 .messageAccessibilityLabel(room.occupancyLabel)
         }
     }
 
-    private var full: some View {
-        MessageText(room.fullLabel).font(.footnote.weight(.semibold))
-            .foregroundStyle(ChirpTheme.warning.foreground)
+    @ViewBuilder private var availability: some View {
+        if featured && room.isFull {
+            ChirpStatusPill(message: room.fullLabel, tone: ChirpTheme.warning)
+        }
+        if room.waitingCount > 0 { MessageText(room.occupancyDetails).font(.footnote) }
     }
 
     @ViewBuilder private var summary: some View {
         let matching = query.isEmpty ? [] : room.members.filter { $0.name.localizedStandardContains(query) }
         let descriptionMatch = !query.isEmpty && room.description.localizedStandardContains(query)
-        if matching.isEmpty && (descriptionMatch || (room.members.isEmpty && !room.description.isEmpty)) {
-            Text(verbatim: room.description).lineLimit(featured || descriptionMatch ? 2 : 1)
+        if !featured && matching.isEmpty && (descriptionMatch || (room.members.isEmpty && !room.description.isEmpty)) {
+            Text(verbatim: room.description).lineLimit(descriptionMatch ? 2 : 1)
         } else if !room.members.isEmpty {
             let people = matching.isEmpty ? room.members : matching
             HStack(spacing: 10) {
-                AvatarStack(members: people,
-                            cutout: active ? ChirpTheme.accentSubtle : ChirpTheme.surface,
-                            avatarSize: featured ? 30 : 24,
-                            limit: featured ? 4 : 3)
+                if featured {
+                    AvatarStack(members: people, avatarSize: 30, limit: 3)
+                }
                 Text(verbatim: people.map(\.name).joined(separator: locale.language.languageCode == "zh" ? "、" : ", "))
+                    .font(featured ? .footnote : .subheadline)
                     .lineLimit(typeSize.isAccessibilitySize ? 3 : featured ? 2 : 1)
             }
             .privacySensitive()
@@ -300,7 +323,7 @@ private struct PhoneRoomHeading: View {
                     HStack {
                         Text("房间容量").font(.caption.weight(.semibold)).foregroundStyle(ChirpTheme.secondary)
                         Spacer(minLength: 0)
-                        Text(verbatim: "\(room.occupiedCount)/\(LobbyRoom.capacity)")
+                        Text(verbatim: "\(room.occupiedCount) / \(LobbyRoom.capacity)")
                             .font(.caption.weight(.semibold)).monospacedDigit()
                             .foregroundStyle(room.isFull ? ChirpTheme.warning.foreground : ChirpTheme.ink)
                     }
@@ -421,17 +444,19 @@ struct PhoneRoomPreview: View {
                         }
                         .multilineTextAlignment(.center).padding(24).frame(maxWidth: .infinity).phonePanel()
                     } else {
-                        VStack(spacing: 0) {
+                        PhoneGridLayout(columns: .adaptive(minimum: 156, limit: 3), spacing: 12) {
                             ForEach(room.members) { member in
-                                if member.id != room.members.first?.id { Divider().padding(.leading, 66) }
-                                HStack(spacing: 12) {
+                                HStack(spacing: 10) {
                                     ProfileAvatar(name: member.name, account: member.account, size: 38)
                                     Text(verbatim: member.name).font(.body.weight(.medium))
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 16).padding(.vertical, 12)
+                                .padding(14)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                                .phonePanel(radius: 16)
                             }
-                        }.phonePanel().privacySensitive()
+                        }
+                        .privacySensitive()
                     }
                 }
             }

@@ -161,7 +161,7 @@ struct MacRoomVerification: View {
         .fixedSize(horizontal: false, vertical: true)
         .padding(.leading, 22).padding(.trailing, 116).padding(.vertical, 18)
         .frame(maxWidth: .infinity, minHeight: 110, alignment: .leading)
-        .background { MacCoastalCover(daylight: .sail, textWidth: 295) }
+        .background { CoastalCover(daylight: .sail, textWidth: 295) }
     }
 
     private var peerPanel: some View {

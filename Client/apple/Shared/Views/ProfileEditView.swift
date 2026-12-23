@@ -183,38 +183,41 @@ struct ProfileEditView: View {
     }
 
     private var profilePreview: some View {
-        Group {
-            #if os(macOS)
-            HStack(spacing: 18) { preview; previewLabel }
-            #else
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 18) { preview; previewLabel }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 12) { preview; previewLabel }
-            }
-            #endif
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background { TidePanorama(placement: .roomCover) }
-        .background(ChirpTheme.sea)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        #if os(macOS)
+        HStack(spacing: 18) { preview; previewLabel }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background { TidePanorama(placement: .roomCover) }
+            .background(ChirpTheme.sea)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        #else
+        let portrait = preview.padding(3).background(ChirpTheme.surface, in: .circle)
+            .shadow(color: ChirpTheme.shadow, radius: 5, y: 2)
+        return PhoneProfileHeader(portrait: portrait, identity: previewLabel)
+            .phoneProfileCard()
+        #endif
     }
 
     @ViewBuilder private var preview: some View {
         let account = app.device?.bundle.account
+        #if os(macOS)
+        let side: CGFloat = 78
+        #else
+        let side: CGFloat = 72
+        #endif
         if let image = draft.avatar.preview(saved: account.flatMap { app.avatars.image(for: $0) }) {
-            AvatarPhoto(image: image).frame(width: 78, height: 78)
-                #if os(macOS)
+            AvatarPhoto(image: image).frame(width: side, height: side)
                 .clipShape(.circle)
-                #else
-                .mask { ZStack { Rectangle().opacity(0.45); Circle() } }
-                #endif
+                #if os(macOS)
                 .overlay { Circle().strokeBorder(.white.opacity(0.85), lineWidth: 1.5) }
+                #endif
         } else {
-            ChirpInitial(name: name ?? app.name, key: account?.hexString ?? app.name, size: 78)
+            ChirpInitial(name: name ?? app.name, key: account?.hexString ?? app.name, size: side)
+                #if os(macOS)
                 .padding(3)
                 .background(.white.opacity(0.22), in: .circle)
+                #endif
         }
     }
 
@@ -222,9 +225,18 @@ struct ProfileEditView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: name ?? app.name)
                 .font(.system(.title2, design: .rounded, weight: .bold))
-                .foregroundStyle(.white).lineLimit(2).privacySensitive()
-            ChirpCoverBadge("更换头像", symbol: "photo")
+                .lineLimit(2).privacySensitive()
                 #if os(macOS)
+                .foregroundStyle(.white)
+                #else
+                .foregroundStyle(ChirpTheme.ink)
+                #endif
+            #if os(iOS)
+            Label("更换头像", systemImage: "photo")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ChirpTheme.link)
+            #else
+            ChirpCoverBadge("更换头像", symbol: "photo")
                 .popover(isPresented: $showingAvatarOptions, arrowEdge: .bottom) {
                     VStack(spacing: 1) { avatarActions }
                         .environment(\.locale, locale)
@@ -233,7 +245,7 @@ struct ProfileEditView: View {
                         .padding(5)
                         .onExitCommand { showingAvatarOptions = false }
                 }
-                #endif
+            #endif
         }
     }
 

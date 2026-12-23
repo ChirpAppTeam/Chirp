@@ -64,7 +64,8 @@ shared = set((APPLE / "Shared").rglob("*.swift"))
 tests = {path.resolve() for path in (APPLE / "Tests").glob("*.swift")}
 manifest = APPLE / "Shared/Resources/PrivacyInfo.xcprivacy"
 brand = APPLE / "Shared/Brand.xcassets"
-for name in ("ChirpBrandMark", "ChirpGulls", "ChirpSettingsGulls", "ChirpCoast", "ChirpWelcome"):
+for name in ("ChirpBrandMark", "ChirpGulls", "ChirpSettingsGulls", "ChirpPreferences",
+             "ChirpSoundAndSafety", "ChirpAccountGulls", "ChirpCoast", "ChirpWelcome"):
     check_images(brand / f"{name}.imageset")
 for name in ("ChirpTide", "ChirpTidePanorama"):
     images = check_images(brand / f"{name}.imageset")
