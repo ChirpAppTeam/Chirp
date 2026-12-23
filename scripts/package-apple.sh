@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Build signed Release .app bundles without launching or installing them.
+# Build local Release apps or a Mac App Store package. Never install or upload.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-usage() { echo "usage: $0 ios|macos|both|macos-lldb" >&2; exit 2; }
+usage() { echo "usage: $0 ios|macos|both|macos-lldb|macos-store" >&2; exit 2; }
 [[ $# == 1 ]] || usage
 case "$1" in
   ios|both) : "${CHIRP_IOS_TEAM_ID:?Set CHIRP_IOS_TEAM_ID for iOS development signing}" ;;
-  macos|macos-lldb) ;;
+  macos|macos-lldb|macos-store) ;;
   *) usage ;;
 esac
 
@@ -98,6 +98,9 @@ PY
       --preserve-metadata=entitlements "$stage/Chirp.app"
   fi
   codesign --verify --deep --strict "$stage/Chirp.app"
+  if [[ "$platform" != ios ]]; then
+    python3 Client/apple/Scripts/prepare-macos-resource-bundles.py --verify "$stage/Chirp.app/Contents/Resources"
+  fi
   if [[ -d "$output/Chirp.app" ]]; then
     mv "$output/Chirp.app" "$stage/previous.app"
   fi
@@ -107,5 +110,6 @@ PY
 
 case "$1" in
   both) package_app ios; package_app macos ;;
+  macos-store) exec python3 scripts/package-macos-store.py ;;
   *) package_app "$1" ;;
 esac

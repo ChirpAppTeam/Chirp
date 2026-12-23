@@ -42,6 +42,9 @@ deploy/.env
 deploy/livekit.yaml
 *.chirproot
 *.chirpkey
+Chirp-Demo.zip
+Chirp-App-Review.txt
+demo-recovery
 root-backup
 .initializing
 root-password.txt

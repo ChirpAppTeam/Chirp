@@ -6,3 +6,5 @@ $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/ChirpMLS_ChirpMLS.bundl
 $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/ChirpMLS_ChirpMLS.bundle/Contents/Resources/ThirdPartyNotices.txt
 $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/LiveKit_LiveKit.bundle/Contents/Info.plist
 $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/LiveKit_LiveKit.bundle/Contents/Resources/PrivacyInfo.xcprivacy
+$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/swift-nio_NIOPosix.bundle/Contents/Info.plist
+$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/swift-nio_NIOPosix.bundle/Contents/Resources/PrivacyInfo.xcprivacy
