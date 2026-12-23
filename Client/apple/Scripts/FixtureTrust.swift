@@ -1,3 +1,4 @@
+import ChirpMLS
 import Foundation
 import Security
 import Testing
@@ -51,4 +52,41 @@ final class FixtureTrust: NSObject, URLSessionTaskDelegate {
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest) async -> URLRequest? { nil }
+}
+
+/// The gateway harness has multiple independent users in one process. Keep
+/// their rollback floors separate, and exercise the same encrypted CAS as the app.
+@MainActor final class FixturePins {
+    let api: APIClient
+    let own: TrustedDevice
+    private let key: Data
+    private(set) var book = TrustBook()
+
+    init(_ api: APIClient, _ local: LocalDevice) throws {
+        self.api = api
+        own = try TrustedDevice(local.bundle, api.native.verify(local.bundle))
+        key = local.syncKey
+    }
+
+    private func read(_ response: CBOR) throws -> TrustBook {
+        let next = try TrustBook.open(response, site: api.site, own: own, key: key, previous: book.record)
+        book = next
+        return next
+    }
+
+    func install(_ group: GroupSession) {
+        group.pinBuilt = { [self] peers, check in
+            try await api.changeBook(own: own, key: key, check: check, accept: read) { try $0.pin(peers) }
+        }
+    }
+
+    func save(_ friend: FriendDevice) async throws {
+        let stale = try book.seal(site: api.site, own: own, key: key)
+        let version = book.version
+        try await api.changeBook(own: own, key: key, check: {}, accept: read) {
+            try $0.verify(friend, previousLabel: $0.label(friend.device.account))
+        }
+        try #require(book.version == version + 1 && book.records[friend.id]?.verified == true)
+        #expect(try await api.request("/sync/put", stale).0 == 409)
+    }
 }

@@ -9,10 +9,13 @@ import Observation
         case candidate(DeviceKeys, id: Data, tuple: Data)
         case issuer(LocalDevice, candidate: Data)
     }
-    enum Outcome { case trusted(TrustedDevice), child(LocalDevice), issued }
+    enum Outcome { case trusted(TrustedDevice), pickup(PairingPickup), issued }
     enum Phase { case waiting, comparing, confirming, finished, cancelled }
     private(set) var phase = Phase.waiting
     var roomLabelDraft: String?
+    var initialLabel: String?
+    var initialRecord: TrustBook.Record?
+    var peerBundle: DeviceBundle?
     private(set) var code: String?
     let qr: String?
     let id: Data
@@ -46,17 +49,15 @@ import Observation
         }
     }
     static func verifyFriend(_ api: APIClient, own: LocalDevice, request: VerificationOptions.Request) async throws -> DevicePairingSession {
-        guard request.account != own.bundle.account, request.pin == nil || request.pin?.account == request.account else {
-            throw MLSError.rejected
-        }
+        let target = request.room
+        guard target.login == api.loginID, target.own == (try TrustedDevice(own.bundle, api.native.verify(own.bundle))),
+              request.account != own.bundle.account, target.peer.id != target.own.id else { throw MLSError.rejected }
         if let id = request.invitationID {
-            guard request.pin != nil else { throw MLSError.rejected }
-            let wire = try await api.post("/sas/join", ["id": .bytes(id)]).blob
+            let wire = try await api.post("/sas/join", ["id": .bytes(id), "room_context": target.incoming.wire]).blob
             return try Self(api, id, .friend(own, request), wire)
         }
-        var fields: [String: CBOR] = ["target": .bytes(request.account)]
-        if let pin = request.pin { fields["target_device"] = .bytes(pin.device) }
-        let id = try await api.post("/sas/open", fields).blob
+        let id = try await api.post("/sas/open", ["target": .bytes(request.account), "target_device": .bytes(target.peer.id),
+                                                   "room_context": target.outgoing.wire]).blob
         return try Self(api, id, .friend(own, request), nil)
     }
     static func requestDevice(_ api: APIClient) async throws -> DevicePairingSession {
@@ -132,10 +133,11 @@ import Observation
                 else if let initial { wire = initial } else { throw MLSError.invalid }
                 let peer = try DeviceBundle(CBOR.decode(wire))
                 let cert = try native.verify(peer)
-                guard peer.account != own.bundle.account, request.matches(TrustedDevice(peer, cert)) else {
+                guard peer.account != own.bundle.account, request.room.peer == TrustedDevice(peer, cert), peer == peerBundle else {
                     throw ClientFailure(.identityChanged)
                 }
-                try await api.requireCurrent(account: peer.account, device: cert.id, root: peer.root, fingerprint: cert.fingerprint)
+                let current = try await api.requireCurrent(account: peer.account, device: cert.id, root: peer.root, fingerprint: cert.fingerprint)
+                guard current.bundle == peer else { throw ClientFailure(.identityChanged) }
                 try live(); friend = TrustedDevice(peer, cert)
                 if start { try await send(native.startSAS(own: own.bundle, peer: peer, keys: own.keys)) }
                 else { let first = try await next("flight"); try await send(native.replySAS(own: own.bundle, peer: peer, keys: own.keys, first: first)) }
@@ -169,7 +171,7 @@ import Observation
         try DeviceIdentityStore.history(api.site, issuer.account).requireAllowed(native.verify(issuer).id)
         return PairingAttempt(account: issuer.account, device: id)
     }
-    func confirm() async throws -> Outcome {
+    func confirm(replacing: PairingSlots = .init()) async throws -> Outcome {
         try live()
         guard phase == .comparing, let code else { throw MLSError.rejected }
         if isDevicePairing { try api.networkClock.requireReady() }
@@ -182,12 +184,14 @@ import Observation
             switch purpose {
             case .friend:
                 guard let friend, proof == friend.fingerprint else { throw MLSError.rejected }
-                try await api.requireCurrent(account: friend.account, device: friend.id, root: friend.root, fingerprint: proof)
+                let current = try await api.requireCurrent(account: friend.account, device: friend.id, root: friend.root, fingerprint: proof)
+                guard current.bundle == peerBundle else { throw ClientFailure(.identityChanged) }
                 outcome = .trusted(friend)
             case let .candidate(keys, device, _):
                 guard let issuer = certified else { throw MLSError.rejected }
                 let claim = try await next("claim")
-                outcome = .child(try await api.collectChild(claim: claim, keys: keys, id: device, issuer: issuer, proof: proof))
+                outcome = .pickup(try PairingPickup(site: api.site, core: native, issuer: issuer, id: device,
+                                                     keys: keys, claim: claim, proof: proof, replacing: replacing))
             case let .issuer(old, candidate):
                 try await issueVerifiedChild(candidate, proof: proof, expected: old)
                 outcome = .issued

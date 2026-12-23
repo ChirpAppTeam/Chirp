@@ -16,6 +16,8 @@ import tempfile
 import time
 import uuid
 
+from apple_test_sources import copy_test_sources
+
 ROOT = Path(__file__).resolve().parents[1]
 APPLE = ROOT / "Client/apple"
 BUNDLE = "cn.youzifeile.chirp.join3acheck"
@@ -27,7 +29,8 @@ def prepare_project(work):
     """Give both hosts their own app container and preserve the system audio permissions."""
     directory = work / "project"
     directory.mkdir(parents=True, exist_ok=True)
-    for name in ("Audio", "Voice", "MLS", "Vendor", "Scripts", "Tests", "Shared", "LiveKitSupport", "macOS", "iOS"):
+    copy_test_sources(directory)
+    for name in ("Audio", "Voice", "MLS", "Vendor", "Scripts", "LiveKitSupport", "macOS", "iOS"):
         link = directory / name
         if not link.exists():
             link.symlink_to(APPLE / name, target_is_directory=True)

@@ -46,6 +46,24 @@ import Testing
     #expect(message.localized(in: Locale(identifier: "ja-JP")) == "Active: 你 %@ 小林")
 }
 
+#if !SWIFT_PACKAGE
+@MainActor @Test func pairSummaryNamesOnlyOutstandingWork() {
+    func summary(_ statuses: [RoomSecurity.Pair.Status]) -> LocalizedMessage {
+        var view = RoomSecurity()
+        view.others = statuses.enumerated().map { index, status in
+            .init(first: Data([0]), second: Data([UInt8(index + 1)]), status: status)
+        }
+        return view.otherPairSummary
+    }
+    let zh = AppLanguage.simplifiedChinese.locale, en = AppLanguage.english.locale
+    #expect(summary([.complete]).localized(in: zh) == "已全部核验")
+    #expect(summary([.complete]).localized(in: en) == "All verified")
+    #expect(summary([.pending, .complete]).localized(in: zh) == "1 对等待确认")
+    #expect(summary([.incomplete, .incomplete]).localized(in: en) == "Incomplete pairs · 2")
+    #expect(summary([.incomplete, .pending, .pending]).localized(in: zh) == "1 对未完成 · 2 对等待确认")
+}
+#endif
+
 @Test func administratorRoomNamesStayVerbatim() throws {
     let room = try LobbyRoom(.map(["room_id": .text("friends"), "display_name": .text("公开大厅"),
                                    "description": .text(""), "is_default": .bool(true),
@@ -181,4 +199,35 @@ import Testing
     #expect(!AdminRoomInput.validPassword("1234567\n"))
     #expect(AdminRoomInput.validPassword(String(repeating: "🍵", count: 128)))
     #expect(!AdminRoomInput.validPassword(String(repeating: "🍵", count: 129)))
+}
+
+@Test func noticePagesPreserveAllTextAndRespectGraphemeBoundaries() throws {
+    #expect(LicenseNotices.pages("").isEmpty)
+    let text = String(repeating: "许可👩‍💻e\u{301}\r\n", count: 37) + String(repeating: "字", count: 20)
+    for n in [1, 7, 13, 80] {
+        let pages = LicenseNotices.pages(text, size: n)
+        #expect(pages.allSatisfy { !$0.isEmpty && $0.count <= n })
+        #expect(pages.joined().utf8.elementsEqual(text.utf8))
+        #expect(pages.reduce(0) { $0 + $1.count } == text.count)
+    }
+}
+
+@Test func licenseReaderLoadsTheShippedNotices() throws {
+    for source in LicenseNotices.allCases {
+        #if SWIFT_PACKAGE
+        if source == .audio || source == .core { continue } // Xcode hosts the two package bundles.
+        #endif
+        let url = try #require(source.url)
+        let raw = try String(contentsOf: url, encoding: .utf8)
+        let pages = LicenseNotices.pages(raw)
+        #expect(!pages.isEmpty)
+        #expect(pages.joined().utf8.elementsEqual(raw.utf8))
+        let component = switch source {
+        case .core: "ChirpMLS"
+        case .swift: "swift-nio-http2"
+        case .media: "LiveKitWebRTC"
+        case .audio: "Copyright"
+        }
+        #expect(raw.contains(component))
+    }
 }

@@ -85,14 +85,60 @@ protocol CallAudioHardware: AnyObject {
     func selectOutput(_ id: String) async throws
     func preferOutput(_ output: CallAudioOutput) async throws
     func startTest(preset: AudioPreset) async throws
-    func finishTest(playSample: Bool) async throws
+    func finishTest(playSample: Bool, playbackPercent: Int) async throws
 }
 
 /// Serializes audio device changes and local microphone tests.
 @MainActor
 final class CallAudioController: ObservableObject {
-    let voiceActivation = VoiceActivationController(defaults: .standard)
+    let voiceActivation: VoiceActivationController
+    @Published private(set) var playbackPercent = 100
+    #if os(macOS)
+    @Published private(set) var inputPercent = 100
+    private static let inputKey = "audio-input-percent"
+    private static let playbackKey = "audio-playback-percent"
+    var onPlaybackChange: ((Int) -> Void)?
+
+    var volumeNotice: LocalizedMessage? {
+        if inputPercent == 0 && playbackPercent == 0 { return "麦克风和播放音量均为零。点按调整音量。" }
+        if inputPercent == 0 { return "麦克风音量为零。点按调整音量。" }
+        if playbackPercent == 0 { return "播放音量为零。点按调整音量。" }
+        return nil
+    }
+
+    private static func savedVolume(_ key: String, in defaults: UserDefaults) -> Int {
+        guard let value = defaults.object(forKey: key) as? NSNumber else { return 100 }
+        return MemberVolume.percent(for: value.doubleValue) ?? 100
+    }
+
+    func setInputVolume(_ value: Double) {
+        guard let next = MemberVolume.percent(for: value), next != inputPercent else { return }
+        inputPercent = next
+        voiceActivation.control.setInputPercent(next)
+        defaults.set(next, forKey: Self.inputKey)
+    }
+
+    func setPlaybackVolume(_ value: Double) {
+        guard testPhase != .stopping, testPhase != .playing,
+              let next = MemberVolume.percent(for: value), next != playbackPercent else { return }
+        playbackPercent = next
+        defaults.set(next, forKey: Self.playbackKey)
+        onPlaybackChange?(next)
+    }
+    #endif
     enum TestPhase { case idle, starting, measuring, stopping, playing }
+    private static let membershipKey = "room-membership-sounds"
+    private let defaults: UserDefaults
+    @Published private(set) var membershipSounds: Bool
+    var onMembershipSoundsChange: ((Bool) -> Void)?
+
+    func setMembershipSounds(_ enabled: Bool) {
+        guard membershipSounds != enabled else { return }
+        membershipSounds = enabled
+        defaults.set(enabled, forKey: Self.membershipKey)
+        onMembershipSoundsChange?(enabled)
+    }
+
     @Published private(set) var devices = CallAudioSnapshot()
     /// The picker follows the actual route, including changes made by iOS.
     var output: CallAudioOutput { devices.route.output }
@@ -115,8 +161,16 @@ final class CallAudioController: ObservableObject {
     var isAvailable: Bool { hardware != nil }
     var hasPendingWork: Bool { testPhase != .idle || isChangingDevice || stopID != nil }
 
-    init(hardware: (any CallAudioHardware)?) {
+    init(hardware: (any CallAudioHardware)?, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        membershipSounds = defaults.object(forKey: Self.membershipKey) as? Bool ?? true
         self.hardware = hardware
+        voiceActivation = VoiceActivationController(defaults: defaults)
+        #if os(macOS)
+        inputPercent = Self.savedVolume(Self.inputKey, in: defaults)
+        playbackPercent = Self.savedVolume(Self.playbackKey, in: defaults)
+        voiceActivation.control.setInputPercent(inputPercent)
+        #endif
         hardware?.setVoiceActivation(voiceActivation.control)
         hardware?.onEvent = { [weak self] event in
             guard let self else { return }
@@ -213,7 +267,10 @@ final class CallAudioController: ObservableObject {
         let task = Task { @MainActor [self] in
             await previous?.value
             _ = try? await pending?.value
-            do { try await hardware?.finishTest(playSample: playSample); cleanupFailed = false }
+            do {
+                try await hardware?.finishTest(playSample: playSample, playbackPercent: playbackPercent)
+                cleanupFailed = false
+            }
             catch { cleanupFailed = true; self.error = ClientFailure.capture(error, fallback: .microphoneTestFailed) }
             guard stopID == id else { return }
             stopID = nil; stopping = nil

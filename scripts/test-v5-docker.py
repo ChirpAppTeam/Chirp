@@ -13,6 +13,8 @@ import tempfile
 import time
 import uuid
 
+from apple_test_sources import copy_test_sources
+
 ROOT = Path(__file__).resolve().parents[1]
 APPLE = ROOT / "Client/apple"
 BUILD = ROOT / ".build"
@@ -20,7 +22,7 @@ PACKAGES = BUILD / "apple-packages"
 FIVE = "CHIRP_ROOM_REJOINS" in os.environ
 BASELINE = "CHIRP_ROOM_BASELINE" in os.environ
 WAITING = os.environ.get("CHIRP_ROOM_WAITING")
-ISOLATED = BASELINE or WAITING is not None
+STEADY = os.environ.get("CHIRP_ROOM_STEADY")
 LOG = BUILD / ("room-five-" + uuid.uuid4().hex[:10] if FIVE else "room-checks")
 IMAGE = "chirp-stage5:five-rejoins" if FIVE else "chirp-stage5:local"
 if BASELINE:
@@ -30,6 +32,11 @@ if BASELINE:
 if WAITING is not None:
     LOG = BUILD / ("room-waiting-" + uuid.uuid4().hex[:10])
     IMAGE = "chirp-stage5:waiting"
+
+if STEADY is not None:
+    LOG = BUILD / ("room-steady-" + uuid.uuid4().hex[:10])
+    IMAGE = "chirp-stage5:steady"
+    BUILD = BUILD / "room-steady-timing"
 
 # Optional, only on the temporary SFU's own egress. Both test hosts wait
 # between intervals and verify that every decoded path resumes.
@@ -42,6 +49,16 @@ NETWORK_CASES = [
     ("reorder", 10, "delay 35ms 8ms reorder 15% 50% duplicate 1%"),
     ("limited", 10, "limit 70 rate 720kbit"),
 ]
+
+# One impairment per run. Install only after both test hosts have observed
+# complete audio reports, so a slow setup cannot consume the control window.
+STEADY_NETWORK = {
+    "control-50ms": ("app", "delay 50ms"),
+    "control-150ms": ("app", "delay 150ms"),
+    "control-300ms": ("app", "delay 300ms"),
+    "media-loss-1": ("livekit", "loss 1%"),
+    "media-loss-5": ("livekit", "loss 5%"),
+}
 
 
 def output(*args, **kwargs):
@@ -89,14 +106,14 @@ def port(kind, address="127.0.0.1"):
 
 def xcode(platform, sim):
     mac = platform == "macOS"
-    bundle = "waiting" if WAITING else "baseline"
+    bundle = "waiting" if WAITING else "baseline" if BASELINE else "roomcheck"
     return ["xcodebuild", "-project", APPLE / "Chirp.xcodeproj", "-scheme", f"Chirp-{platform}-Room",
             "-destination", "platform=macOS,arch=arm64" if mac else "platform=iOS Simulator,id=" + sim,
             "-derivedDataPath", BUILD / ("DerivedData-mac" if mac else "DerivedData-ios-sim"),
             "-clonedSourcePackagesDirPath", PACKAGES, "-disableAutomaticPackageResolution",
             "-parallel-testing-enabled", "NO",
-            *(["OTHER_SWIFT_FLAGS=$(inherited) -DCHIRP_JOIN_TIMING"] if BASELINE else []),
-            *([f"PRODUCT_BUNDLE_IDENTIFIER=cn.youzifeile.chirp.{bundle}.$(TARGET_NAME:rfc1034identifier)"] if mac and ISOLATED else []),
+            *(["OTHER_SWIFT_FLAGS=$(inherited) -DCHIRP_JOIN_TIMING"] if BASELINE or STEADY else []),
+            *([f"PRODUCT_BUNDLE_IDENTIFIER=cn.youzifeile.chirp.{bundle}.$(TARGET_NAME:rfc1034identifier)"] if mac else []),
             *(["CODE_SIGN_IDENTITY=-", "CODE_SIGN_ENTITLEMENTS=", "DEVELOPMENT_TEAM="] if mac else [])]
 
 
@@ -114,21 +131,21 @@ def prepare_join_probes():
     source = ROOT / "Client/apple"
     APPLE = BUILD / "apple"
     APPLE.mkdir(parents=True, exist_ok=True)
+    copy_test_sources(APPLE)
     ignore = shutil.ignore_patterns(".build", ".swiftpm", "xcuserdata", "__pycache__")
     for name in ("Voice", "Chirp.xcodeproj"):
         shutil.copytree(source / name, APPLE / name, dirs_exist_ok=True, symlinks=True, ignore=ignore)
-    for name in ("Audio", "MLS", "Vendor", "Shared", "LiveKitSupport", "Tests", "iOS", "macOS", "Scripts"):
+    for name in ("Audio", "MLS", "Vendor", "LiveKitSupport", "iOS", "macOS", "Scripts"):
         if not (APPLE / name).exists():
             (APPLE / name).symlink_to(source / name, target_is_directory=True)
     relative = APPLE.relative_to(ROOT)
-    subprocess.run(["git", "apply", "--directory=" + str(relative), "--include=*/VoiceAdapter.swift",
+    subprocess.run(["git", "apply", "--directory=" + str(relative),
                     "scripts/room-waiting-timing.patch"], cwd=ROOT, check=True)
 
 
 @contextlib.contextmanager
-def services(directory, *, address="127.0.0.1", image=None, isolated=None):
+def services(directory, *, address="127.0.0.1", image=None, isolated=True):
     image = IMAGE if image is None else image
-    isolated = ISOLATED if isolated is None else isolated
     name = "chirp-check-" + uuid.uuid4().hex[:10]
     tcp, udp = port(socket.SOCK_STREAM, address), port(socket.SOCK_DGRAM, address)
     host = "localhost" if address == "127.0.0.1" else address
@@ -191,22 +208,56 @@ def services(directory, *, address="127.0.0.1", image=None, isolated=None):
         output("docker", "network", "rm", name)
 
 
-def measure_network(sfu, label, seconds, rule):
+def qos(container, entrypoint, *args):
     # No host network, host mounts, or privileges outside the test network
     # namespace. The optional helper image must already be built locally.
-    stats = output("docker", "run", "--rm", "--pull=never", "--read-only",
-                   "--network", "container:" + sfu, "--cap-drop", "ALL", "--cap-add", "NET_ADMIN",
-                   "--entrypoint", "sh", "chirp-synthetic-qos:local", "-ec",
-                   'tc qdisc add dev eth0 root netem "$@"\n'
-                   'trap "tc qdisc del dev eth0 root" EXIT\n'
-                   'sleep "$0"\n'
-                   'tc -s qdisc show dev eth0', str(seconds), *rule.split())
+    return output("docker", "run", "--rm", "--pull=never", "--read-only",
+                  "--network", "container:" + container, "--cap-drop", "ALL", "--cap-add", "NET_ADMIN",
+                  "--entrypoint", entrypoint, "chirp-synthetic-qos:local", *args)
+
+
+def measure_network(sfu, label, seconds, rule):
+    stats = qos(sfu, "sh", "-ec",
+                'tc qdisc add dev eth0 root netem "$@"\n'
+                'trap "tc qdisc del dev eth0 root" EXIT\n'
+                'sleep "$0"\n'
+                'tc -s qdisc show dev eth0', str(seconds), *rule.split())
     print("Measured SFU", label, seconds, stats, flush=True)
+
+
+@contextlib.contextmanager
+def steady_network(app, profile):
+    service, rule = STEADY_NETWORK[profile]
+    target = app.removesuffix("-app") + "-" + service
+    qos(target, "tc", "qdisc", "add", "dev", "eth0", "root", "netem", *rule.split())
+    print("Applying steady network profile", profile, flush=True)
+    try:
+        yield
+    finally:
+        try:
+            stats = qos(target, "tc", "-s", "qdisc", "show", "dev", "eth0")
+            (LOG / "netem.log").write_text(profile + "\n" + stats + "\n")
+            print("Measured steady network", profile, stats, flush=True)
+        finally:
+            qos(target, "tc", "qdisc", "del", "dev", "eth0", "root")
+    if "qdisc netem" not in stats or not re.search(r"Sent [1-9]\d* bytes", stats):
+        raise RuntimeError("No traffic measured through " + profile)
 
 
 def configuration():
     rotations = int(os.environ.get("CHIRP_ROOM_ROTATIONS", "0"))
-    if not 0 <= rotations <= 30:
+    profile = os.environ.get("CHIRP_ROOM_STEADY_NETEM")
+    if profile is not None and (not STEADY or profile not in STEADY_NETWORK):
+        raise ValueError("CHIRP_ROOM_STEADY_NETEM requires steady mode and one of " + ", ".join(STEADY_NETWORK))
+    if STEADY is not None:
+        if (STEADY not in ("2", "3", "10") or not 1 <= rotations <= 100 or BASELINE or FIVE or WAITING is not None
+                or os.environ.get("CHIRP_ROOM_NETEM") == "1"):
+            raise ValueError("Use CHIRP_ROOM_STEADY=2, 3 or 10 with CHIRP_ROOM_ROTATIONS=1..100 alone")
+        if os.environ.get("CHIRP_ROOM_SCENE", "verified") not in ("verified", "limited", "muted", "listening-off"):
+            raise ValueError("CHIRP_ROOM_SCENE must be verified, limited, muted or listening-off")
+        if os.environ.get("CHIRP_ROOM_DTX", "default") not in ("default", "on", "off"):
+            raise ValueError("CHIRP_ROOM_DTX must be default, on or off")
+    elif not 0 <= rotations <= 30:
         raise ValueError("CHIRP_ROOM_ROTATIONS must be 1..30 or unset")
     network = NETWORK_CASES.copy() if os.environ.get("CHIRP_ROOM_NETEM") == "1" else []
     rejoins = int(os.environ.get("CHIRP_ROOM_REJOINS", "0"))
@@ -235,10 +286,10 @@ def join_settings():
 
 def run(sim):
     rotations, network, rejoins, baseline = configuration()
+    profile = os.environ.get("CHIRP_ROOM_STEADY_NETEM")
     LOG.mkdir(parents=True, exist_ok=True)
-    if WAITING or BASELINE:
+    if WAITING or BASELINE or STEADY:
         settle_simulator(sim)
-    mac = Path.home() / "Library/Caches/ChirpRoomChecks"
     app = BUILD / "DerivedData-ios-sim/Build/Products/Debug-iphonesimulator/Chirp.app"
     simctl("install", sim, app)
 
@@ -247,15 +298,19 @@ def run(sim):
 
     with tempfile.TemporaryDirectory(prefix="gateway-", dir=LOG) as tmp, contextlib.ExitStack() as cleanup:
         directory = Path(tmp)
-        if ISOLATED:
-            home = directory / "home"
-            mac = home / "Library/Caches/ChirpRoomChecks"
+        home = directory / "home"
+        mac = home / "Library/Caches/ChirpRoomChecks"
         container, invite = cleanup.enter_context(services(directory))
         simctl("keychain", sim, "add-root-cert", directory / "ca.pem")
         mobile = ios()
         for d in (mac, mobile):
             d.mkdir(mode=0o700, parents=True)
             cleanup.callback(shutil.rmtree, d, ignore_errors=True)
+            if STEADY:
+                (d / "steady").write_text(STEADY)
+                (d / "scene").write_text(os.environ.get("CHIRP_ROOM_SCENE", "verified"))
+                if os.environ.get("CHIRP_ROOM_DTX") in ("on", "off"):
+                    (d / ("dtx-" + os.environ["CHIRP_ROOM_DTX"])).touch()
             if rotations:
                 (d / "rotations").write_text(str(rotations))
             if rejoins:
@@ -276,12 +331,15 @@ def run(sim):
             (d / "invite").write_text(invite)
             shutil.copyfile(directory / "anchor.der", d / "anchor.der")
         jobs = {}
+        readers = {}
+        suffix = {}
+        issue = "✘ Test roomThroughDocker() recorded an issue".encode()
         for platform in ("macOS", "iOS"):
             log = cleanup.enter_context((LOG / (platform + ".log")).open("w"))
             args = xcode(platform, sim)
             products = args[args.index("-derivedDataPath") + 1] / "Build/Products"
             spec = max(products.glob("Chirp-" + platform + "-Room_*.xctestrun"), key=lambda p: p.stat().st_mtime)
-            if ISOLATED and platform == "macOS":
+            if platform == "macOS":
                 # Keep __TESTROOT__ relative to Products, but give this host its own
                 # preferences, single-instance lock, support and attachment directories.
                 settings = plistlib.loads(spec.read_bytes())
@@ -294,9 +352,11 @@ def run(sim):
                        "-parallel-testing-enabled", "NO", "test-without-building"]
             proc = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
             jobs[platform] = proc
+            readers[platform] = cleanup.enter_context((LOG / (platform + ".log")).open("rb"))
+            suffix[platform] = b""
             cleanup.callback(stop, proc)
         # The ordinary run keeps one reservation through two real rotations.
-        waiting = not (baseline or rejoins)
+        waiting = not (baseline or rejoins or STEADY)
         deadline = time.monotonic() + 1000 + rotations * 125 + (180 if waiting else 0)
         if baseline:
             deadline += join_settings()[1] * 65 + baseline * 25
@@ -330,6 +390,9 @@ def run(sim):
                             raise
                         break
                     copied.add(path.name)
+            if profile and all((mac / f"out-setup-steady-reports-{peer}").exists() for peer in (0, 1)):
+                cleanup.enter_context(steady_network(container, profile))
+                profile = None
             if network:
                 label, seconds, rule = network[0]
                 if all((mac / f"out-ready-{label}-{peer}").exists() for peer in (0, 1)):
@@ -340,7 +403,11 @@ def run(sim):
             for platform, proc in jobs.items():
                 rc = proc.poll()
                 if rc is None:
-                    if "✘ Test roomThroughDocker() recorded an issue" in (LOG / (platform + ".log")).read_text(errors="replace"):
+                    # Long runs can produce hours of output. Keep a partial
+                    # marker across writes without rereading the entire file.
+                    chunk = suffix[platform] + readers[platform].read()
+                    suffix[platform] = chunk[1-len(issue):]
+                    if issue in chunk:
                         raise RuntimeError(f"{platform} room test failed, see {LOG / (platform + '.log')}")
                     finished = False
                 elif rc != 0:
@@ -350,13 +417,15 @@ def run(sim):
             time.sleep(.09)
         else:
             raise TimeoutError("Cross-platform room test")
-        if network:
+        if network or profile:
             raise RuntimeError("Missing network measurements")
         for platform in jobs:
             log = (LOG / (platform + ".log")).read_text(errors="replace")
             result = "no reservations" if WAITING == "empty" else "waiting"
             if waiting and platform == "macOS" and f"PASS {result} across two scheduled rotations" not in log:
                 raise RuntimeError("Missing waiting-room continuity result")
+            if STEADY and log.count("Measured steady round ") != rotations:
+                raise RuntimeError("Missing continuous rotation measurements")
             if WAITING and "PASS Stage 5 waiting comparison" not in log:
                 raise RuntimeError("Missing isolated comparison result")
             if ("PASS Stage 5" not in log or "Test roomThroughDocker() passed" not in log
@@ -384,6 +453,9 @@ def main():
     if WAITING:
         print("Waiting comparison", WAITING, "logs", LOG, flush=True)
     dockerfile, source = "deploy/Dockerfile", None
+    if STEADY:
+        print("Same roster measurement logs", LOG, flush=True)
+        prepare_join_probes()
     if baseline:
         print("Room baseline logs", LOG, flush=True)
         prepare_join_probes()

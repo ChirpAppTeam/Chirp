@@ -237,20 +237,21 @@ import Testing
     let seal = try #require(sender.attachSender("speaker"))
     let open = try #require(transform.attachReceiver("speaker"))
     try await Task.sleep(for: .milliseconds(2)) // The capture is newer than the binding, even at ms precision.
-    let capturedMS = DispatchTime.now().uptimeNanoseconds / 1_000_000
-    guard case .ignored = seal(sample, capturedMS) else { Issue.record("Unmuted before permission"); return }
+    let now = DispatchTime.now().uptimeNanoseconds / 1_000_000
+    let captured = AudioCaptureTime(historyMS: now, sourceMS: now)
+    guard case .ignored = seal(sample, captured) else { Issue.record("Unmuted before permission"); return }
     #expect(!transform.permitsPlayout(for: "speaker"))
     sender.session.restrict(microphone: true, listening: false)
     receiver.session.restrict(microphone: false, listening: true)
     #expect(transform.permitsPlayout(for: "speaker"))
-    guard case let .audio(frame, allowed) = seal(sample, capturedMS), allowed(),
+    guard case let .audio(frame, allowed) = seal(sample, captured), allowed(),
           case let .audio(plain, valid) = open(frame), valid() else {
         Issue.record("Authorized voice did not reach the receiver")
         return
     }
     #expect(plain == sample)
     guard case .ignored = open(frame) else { Issue.record("Duplicate reached decoder"); return }
-    guard case let .audio(pending, _) = seal(sample, capturedMS) else { Issue.record("No pending frame"); return }
+    guard case let .audio(pending, _) = seal(sample, captured) else { Issue.record("No pending frame"); return }
     manager.cleanUp(isFullReconnect: true)
     #expect(throws: MLSError.self) { try receiver.session.update(native: f.b.mediaSession(), entries: ["speaker": f.x]) }
     #expect(transform.isRetired && !valid())

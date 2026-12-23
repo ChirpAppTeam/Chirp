@@ -12,6 +12,8 @@ import re
 import shutil
 import subprocess
 
+from apple_test_sources import copy_test_sources
+
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_ID = "cn.youzifeile.chirp.identitycheck"
 
@@ -20,7 +22,8 @@ def prepare_project() -> Path:
     source = ROOT / "Client/apple"
     target = ROOT / ".build/identity-device-project"
     target.mkdir(parents=True, exist_ok=True)
-    for name in ("Shared", "Tests", "Audio", "MLS", "Vendor", "Scripts", "macOS"):
+    copy_test_sources(target)
+    for name in ("Audio", "Voice", "LiveKitSupport", "MLS", "Vendor", "Scripts", "macOS"):
         link = target / name
         if not link.exists():
             link.symlink_to(source / name, target_is_directory=True)

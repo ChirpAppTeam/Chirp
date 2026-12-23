@@ -2,6 +2,7 @@ import ChirpMLS
 import CryptoKit
 import Foundation
 import LocalAuthentication
+import Observation
 import Security
 import Testing
 #if SWIFT_PACKAGE
@@ -47,11 +48,21 @@ extension NativeIdentityChecks {
         }
         return (draft.device, file)
     }
-    func decide(_ api: APIClient, _ local: LocalDevice, _ approve: Bool) async throws {
+    func decide(_ api: APIClient, _ issuer: LocalDevice, _ local: LocalDevice, _ approve: Bool) async throws {
         let body: [String: CBOR] = ["request": .text(try #require(local.pendingRequest)),
                                    "fingerprint": .text(try api.native.verify(local.bundle).fingerprint.hexString)]
+        let own = try TrustedDevice(issuer.bundle, api.native.verify(issuer.bundle))
+        let pending = try await api.adminList("/admin/requests", parse: AdminApplication.init)
+        let row = try #require(pending.first { $0.id == local.pendingRequest })
+        #expect(row.account == local.bundle.account)
         let i = try await api.prepareAdmin(approve ? "/admin/approve" : "/admin/reject", body)
+        #expect(i.requiresPresence == approve)
+        try await api.recheckAdmin(.application(row), own: own)
         try await api.confirmAdmin(i)
+        await #expect(throws: ClientFailure(.adminExpired)) { try await api.confirmAdmin(i) }
+        await #expect(throws: ClientFailure(.adminTargetChanged)) {
+            try await api.recheckAdmin(.application(row), own: own)
+        }
     }
     #if os(iOS)
     func freshApp() async throws -> ApplicationSession {
@@ -64,6 +75,15 @@ extension NativeIdentityChecks {
     print("Swift ⇄ Go: registration and bootstrap")
     #if os(iOS)
     let applicant = try await freshApp()
+    let known = try #require(try DeviceIdentityStore.recentServers().entries.first)
+    #expect(known.site == site)
+    let other = try RecentServers.Entry(v6Invite())
+    let chooser = ApplicationSession(savedInvite: "", networkClock: time.makeClock())
+    await #expect(throws: ClientFailure(.serverConfigurationChanged)) { try await chooser.connect(to: other) }
+    #expect(chooser.api == nil && chooser.invite.isEmpty)
+    try await chooser.connect(to: known)
+    #expect(chooser.api?.site == site && !chooser.signedIn && chooser.takeLaunchInvitation() == nil)
+    chooser.disconnect()
     #else
     let applicant: ApplicationSession? = nil
     #endif
@@ -79,11 +99,11 @@ extension NativeIdentityChecks {
     }
     applicant.checkOnWake()
     #expect(try DeviceIdentityStore.selected(site) == old.bundle.account)
-    #expect(try DeviceIdentityStore.accountIndex(site).choices == [.init(id: old.bundle.account, hasPendingIdentity: true)])
+    #expect(try DeviceIdentityStore.accountIndex(site).account(old.bundle.account)?.pending?.request == old.pendingRequest)
     try await applicant.login()
     try #require(applicant.signedIn && applicant.isAdmin && applicant.device?.bundle == old.bundle)
     #expect(applicant.device?.application == nil)
-    #expect(try DeviceIdentityStore.accountIndex(site).choices == [.init(id: old.bundle.account, hasPendingIdentity: false)])
+    #expect(try DeviceIdentityStore.accountIndex(site).account(old.bundle.account)?.saved?.name == applicant.name)
     await applicant.logout()
     let returningAdmin = try await freshApp()
     try await returningAdmin.login()
@@ -102,14 +122,18 @@ extension NativeIdentityChecks {
     try #require(bootstrap.terminationStatus == 0)
     #endif
     try #require(await admin.authenticate(old).admin)
+    let bootstrapDevice = try TrustedDevice(old.bundle, admin.native.verify(old.bundle))
+    #expect(try await admin.listedDevices(own: bootstrapDevice, all: true).count == 1)
+    #expect(try await admin.listedDevices(own: bootstrapDevice, all: false).count == 1)
+    #expect(try await admin.listedRooms().contains { $0.isDefault })
     print("Swift ⇄ Go: member approval and KEM login")
     let (pal, backup) = try await register(member, "Member")
     #if os(iOS)
     try await checkFirstActivation(pal, member: member, backup: backup, password: password, freshApp: freshApp) {
-        try await decide(admin, pal, true)
+        try await decide(admin, old, pal, true)
     }
     #else
-    try await decide(admin, pal, true)
+    try await decide(admin, old, pal, true)
     #endif
     time.offset = -10
     await #expect(throws: ClientFailure(.networkTimeRequired)) { try await member.loginChallenge(pal) }
@@ -129,17 +153,17 @@ extension NativeIdentityChecks {
     #expect(try await member.request("/me").0 == 200)
     #if os(iOS)
     try await checkRegistrationRetry(newcomer, password: password, freshApp: freshApp) {
-        try await decide(admin, $0, false)
+        try await decide(admin, old, $0, false)
     }
     #else
     let (refused, _) = try await register(newcomer, "Declined")
-    try await decide(admin, refused, false)
+    try await decide(admin, old, refused, false)
     await #expect(throws: ClientFailure(.registrationRejected)) { try await newcomer.authenticate(refused) }
     #endif
     #expect(try await admin.post("/profiles").items.map(MemberChoice.init).count == 2)
 
     try await checkProfile(member, account: pal.bundle.account, reader: admin, readerAccount: old.bundle.account)
-    try await checkLobby(admin, member: member)
+    try await checkLobby(admin, member: member, current: bootstrapDevice)
 
     func send(_ a: APIClient, _ session: Data, _ v: Data, _ kind: String = "flight") async throws {
         try await a.post("/sas/send", ["id": .bytes(session), "kind": .text(kind), "wire": .bytes(v)])
@@ -149,67 +173,11 @@ extension NativeIdentityChecks {
         try #require(try m.field("kind").string == kind)
         return try m.field("wire").blob
     }
-    print("Swift ⇄ Go: certified friend verification")
-    let oldCert = try admin.native.verify(old.bundle), palCert = try member.native.verify(pal.bundle)
-    #if os(iOS)
-    let pin = try FriendCode(pal, core: member.native)
-    let left = try await DevicePairingSession.verifyFriend(admin, own: old, request: .init(account: pin.account, pin: pin))
-    let incoming = try await LobbySnapshot(member.post("/state")).invitations
-    let offer = try #require(incoming.first)
-    let right = try await DevicePairingSession.verifyFriend(member, own: pal, request: .init(account: offer.account, pin: offer.sender, invitationID: offer.id))
-    async let le: Void = left.exchange(), re: Void = right.exchange()
-    _ = try await (le, re)
-    try requireMatchingCodes(left.code, right.code)
-    async let lc = left.confirm(), rc = right.confirm()
-    guard case .trusted(let trustedPal) = try await lc, case .trusted(let trustedAdmin) = try await rc else { throw MLSError.invalid }
-    #expect(trustedPal.fingerprint == palCert.fingerprint && trustedAdmin.fingerprint == oldCert.fingerprint)
-    let good = try await admin.requireCurrent(account: pal.bundle.account, device: palCert.id, root: pal.bundle.root, fingerprint: palCert.fingerprint)
-    #else
-    let a = try MLSClient(sid: site.sid, origin: site.origin), b = try MLSClient(sid: site.sid, origin: site.origin)
-    let id = try await admin.post("/sas/open", ["target": .bytes(pal.bundle.account)]).blob
-    await #expect(throws: ClientFailure(.verificationPeerBusy, httpStatus: 409)) {
-        try await DevicePairingSession.verifyFriend(member, own: pal, request: .init(account: old.bundle.account))
-    }
-    let incoming = try await LobbySnapshot(member.post("/state")).invitations
-    try #require(incoming.first?.account == old.bundle.account && incoming.first?.id == id)
-    let presented = try await DeviceBundle(CBOR.decode(member.post("/sas/join", ["id": .bytes(id)]).blob))
-    let peer = try await DeviceBundle(CBOR.decode(next(admin, id, "peer")))
-    #expect(presented == old.bundle && peer == pal.bundle)
-    let good = try await admin.verifiedStatus(account: peer.account, device: palCert.id, root: peer.root, minimum: 0)
-    #expect(!good.banned && !good.revoked && good.bundle == peer)
-    let other = try await member.verifiedStatus(account: presented.account, device: oldCert.id, root: presented.root, minimum: 0)
-    #expect(!other.banned && !other.revoked && other.bundle == presented)
-    try await send(admin, id, a.startSAS(own: old.bundle, peer: peer, keys: old.keys))
-    try await send(member, id, b.replySAS(own: pal.bundle, peer: presented, keys: pal.keys, first: next(member, id)))
-    try await send(admin, id, a.receiveSAS(next(admin, id)))
-    try await send(member, id, b.receiveSAS(next(member, id)))
-    try #require(try await a.receiveSAS(next(admin, id)).isEmpty)
-    let code = try a.sasCode()
-    try requireMatchingCodes(b.sasCode(), code)
-    try await send(admin, id, a.confirmSAS(code), "tag")
-    try await send(member, id, b.confirmSAS(code), "tag")
-    #expect(try await a.finishSAS(next(admin, id, "tag")) == palCert.fingerprint)
-    #expect(try await b.finishSAS(next(member, id, "tag")) == oldCert.fingerprint)
-
-    #endif
-    try await checkRoomAudio(admin, old, member, pal, directory: dir)
-    print("Swift ⇄ Go: encrypted friend sync")
-    let trusted = try TrustedDevice(pal.bundle, palCert).named("Friend phone")
-    #if os(iOS)
-    let base = try DeviceIdentityStore.acceptFriends(await admin.post("/sync/get"), site: site, local: old)
-    let reply = try await admin.putFriend(.verify(trusted), local: old, base: base)
-    let updated = try DeviceIdentityStore.acceptFriends(reply, site: site, local: old)
-    #expect(updated.version == 1 && updated.devices == [trusted])
-    #else
-    let initial = try await FriendList.open(admin.post("/sync/get"), for: old, floor: 0)
-    #expect(initial.version == 0 && initial.devices.isEmpty)
-    let enc = try FriendList(version: initial.version, devices: [trusted]).seal(for: old)
-    let put: [String: CBOR] = ["version": .uint(0), "sealed": .bytes(enc)]
-    let ack = try await admin.post("/sync/put", put)
-    #expect(try FriendList.open(ack, for: old, floor: 0).devices == [trusted])
-    #expect(try await admin.request("/sync/put", .map(put)).0 == 409)
-
-    #endif
+    print("Swift ⇄ Go: device directory, room-bound verification and encrypted sync")
+    let palCert = try member.native.verify(pal.bundle)
+    let good = try await admin.verifiedStatus(account: pal.bundle.account, device: palCert.id, root: pal.bundle.root, minimum: 0)
+    #expect(!good.banned && !good.revoked && good.bundle == pal.bundle)
+    let trusted = try await checkRoomAudio(admin, old, member, pal, directory: dir)
 
     // The new phone uses the production pairing state machine. This non-UI
     // issuer exercises Rust FINISH, certificate issuance and box transfer against Go.
@@ -232,8 +200,8 @@ extension NativeIdentityChecks {
     try await candidateApp.updateAvatar(nil)
     #expect(candidateApp.ownProfile?.avatarRevision == nil)
     #expect(candidateApp.avatars.image(for: device.bundle.account) == nil)
-    try await checkLiveFriendVerification(candidateApp, sender: member, peer: pal, label: trusted.label)
     #else
+    let a = try MLSClient(sid: site.sid, origin: site.origin)
     let child = try await DevicePairingSession.requestDevice(newcomer)
     let pairingFile = dir.appending(path: "pairing.png")
     try child.pairingPNG().write(to: pairingFile, options: .atomic)
@@ -261,13 +229,17 @@ extension NativeIdentityChecks {
     let box = try #require(try AES.GCM.seal(old.syncKey, using: SymmetricKey(data: proof.suffix(32)), authenticating: childID).combined)
     let claim = try await admin.post("/pair", ["cert": .bytes(try #require(issued.chain.last)), "box": .bytes(box)]).blob
     try await send(admin, qr.session, claim, "claim")
-    guard case .child(let device) = try await finish.value else { throw MLSError.rejected }
+    guard case .pickup(let pickup) = try await finish.value else { throw MLSError.rejected }
+    let resumed = try PairingPickup(pickup.data, site: site, attempt: pickup.attempt)
+    let device = try await resumed.collect(newcomer)
     #expect(try await newcomer.authenticate(device).admin)
     let childAPI = newcomer
     #endif
     #expect(device.syncKey == old.syncKey && device.bundle.chain.count == old.bundle.chain.count + 1)
     #expect(try await admin.request("/me").0 == 403)
-    #expect(try await FriendList.open(childAPI.post("/sync/get"), for: device, floor: 1).devices == [trusted])
+    let childOwn = try TrustedDevice(device.bundle, childAPI.native.verify(device.bundle))
+    let synced = try await TrustBook.open(childAPI.post("/sync/get"), site: site, own: childOwn, key: device.syncKey, previous: nil)
+    #expect(synced.version >= 2 && synced.friends(identities: [trusted.id: trusted.device], removed: [:]).devices == [trusted])
 
     print("Swift ⇄ Go: account recovery and signed revocation")
     let replacement = try await connect()
@@ -287,20 +259,46 @@ extension NativeIdentityChecks {
     try visitor.selectLocalAccount(original.bundle.account, on: loginSite)
     try await visitor.login()
     #expect(visitor.device?.bundle == original.bundle)
-    try await checkWaitingVerification(candidateApp, visitor, label: trusted.label, dir: dir)
+    try await checkRoomVerification(candidateApp, visitor, label: trusted.label, dir: dir)
     await visitor.logout()
     let submitting = try await freshApp()
     submitting.draft = restored
     submitting.api?.close() // Force delivery failure after submit has staged the keys.
     await #expect(throws: ClientFailure(.networkFailure)) { try await submitting.submit() }
     submitting.disconnect()
-    func coldLogin(_ expected: LocalDevice) async throws {
+    func coldLogin(_ expected: LocalDevice, revokeOriginal: Bool = false) async throws {
         let fresh = try await freshApp()
         defer { fresh.disconnect() }
-        try await fresh.login()
+        let choices = try DeviceIdentityStore.accountIndex(site)
+        let row = try #require(choices.account(expected.bundle.account))
+        try #require(row.saved != nil && row.pending != nil)
+        await #expect(throws: ClientFailure(.deviceIdentityRequired)) { try await fresh.login() }
+        let target = try #require(row.target(site: site, pending: expected.application != nil))
+        try await fresh.login(target)
         let api = try #require(fresh.api)
         #expect(fresh.signedIn && fresh.device?.bundle == expected.bundle)
         #expect(try await api.post("/me").field("device").blob == api.native.verify(expected.bundle).id)
+        if revokeOriginal {
+            let owner = try TrustedDevice(expected.bundle, api.native.verify(expected.bundle))
+            let rows = try await api.listedDevices(own: owner, all: false)
+            let current = try #require(rows.first { $0.id == owner.id })
+            let target = try #require(rows.first { $0.id == palCert.id })
+            await #expect(throws: ClientFailure(.identityChanged)) {
+                try await fresh.revokeDevice(current, from: expected.bundle, on: api)
+            }
+            let mismatched = try AdminDevice(.map([
+                "account": .bytes(target.account), "device": .bytes(target.id), "name": .text(target.name),
+                "fingerprint": .bytes(current.fingerprint), "banned": .bool(false), "revoked": .bool(false)
+            ]))
+            await #expect(throws: ClientFailure(.identityChanged)) {
+                try await fresh.revokeDevice(mismatched, from: expected.bundle, on: api)
+            }
+            try await fresh.revokeDevice(target, from: expected.bundle, on: api)
+            #expect(try DeviceIdentityStore.history(site, owner.account).revoked.contains(target.id))
+            let updated = try await api.listedDevices(own: owner, all: false)
+            #expect(updated.first { $0.id == target.id }?.revoked == true)
+            print("Recovered device: self and changed fingerprint rejected, reviewed device revoked")
+        }
         await fresh.logout()
     }
     try await coldLogin(original)
@@ -312,9 +310,9 @@ extension NativeIdentityChecks {
     #if os(iOS)
     try await coldLogin(original)
     #endif
-    try await decide(childAPI, recovered, true)
+    try await decide(childAPI, device, recovered, true)
     #if os(iOS)
-    try await coldLogin(recovered)
+    try await coldLogin(recovered, revokeOriginal: true)
     let readAuth = try await DeviceIdentityStore.authorize()
     #expect(try DeviceIdentityStore.load(replacement.site, account: recovered.bundle.account, context: readAuth).bundle == recovered.bundle)
     #expect(try DeviceIdentityStore.pending(replacement.site, account: recovered.bundle.account, context: readAuth) == nil)
@@ -322,8 +320,10 @@ extension NativeIdentityChecks {
     print("Approved recovery after interrupted submission: fresh login promoted candidate")
     #endif
     #expect(try await replacement.authenticate(recovered).name == "Member")
+    #if !os(iOS)
     let statement = try replacement.native.revoke(signer: recovered.bundle, keys: recovered.keys, target: pal.bundle)
     try await replacement.post("/revoke", ["device": .bytes(palCert.id), "statement": .bytes(statement)])
+    #endif
     let nonce = try MLSClient.randomID()
     let snapshot = try await childAPI.post("/status", ["account": .bytes(pal.bundle.account), "device": .bytes(palCert.id), "nonce": .bytes(nonce)]).blob
     func check(_ bytes: Data, _ n: Data, _ floor: UInt64) throws -> DeviceStatus {
@@ -338,17 +338,24 @@ extension NativeIdentityChecks {
     // Open two different encrypted lists locally, without changing the gateway
     // or the authenticated requester. Record every actual status target in order.
     func inspect(_ peers: [FriendDevice]) async throws -> ([Data], Set<Data>) {
-        let sealed = try FriendList(version: 0, devices: peers).seal(for: device)
-        let list = try FriendList.open(.map(["version": .uint(1), "sealed": .bytes(sealed)]), for: device, floor: 1)
-        var queries = [Data]()
         let own = try TrustedDevice(device.bundle, childAPI.native.verify(device.bundle))
-        let result = try await AuthorizationRefresh.read(own: own, core: childAPI.native) {
+        var pins = TrustBook()
+        for friend in peers {
+            try pins.pin([friend.device])
+            try pins.verify(friend, previousLabel: pins.label(friend.device.account))
+        }
+        let packet = try pins.seal(site: site, own: own, key: device.syncKey)
+        pins = try TrustBook.open(.map(["version": .uint(1), "sealed": packet.field("sealed")]),
+                                  site: site, own: own, key: device.syncKey, previous: nil)
+        var queries = [Data]()
+        let result = try await AuthorizationRefresh.read(own: own, core: childAPI.native, pins: pins) {
             queries.append(Data("/status/targets".utf8))
-            return try await childAPI.post("/status/targets")
+            return try await childAPI.statusTargets(own: own)
         } status: { account, id, root in
             queries.append(account + id)
             return try await childAPI.verifiedStatus(account: account, device: id, root: root, minimum: 0)
         }
+        let list = pins.friends(identities: result.identities, removed: [:])
         return (queries, result.revoked(in: list))
     }
     let current = try TrustedDevice(recovered.bundle, replacement.native.verify(recovered.bundle))
@@ -380,10 +387,15 @@ extension NativeIdentityChecks {
     await #expect(throws: ClientFailure(.denied, httpStatus: 403)) { try await deniedAPI.loginChallenge(original) }
     let revoked = try await childAPI.checkedStatus(account: original.bundle.account, device: palCert.id, root: original.bundle.root)
     #expect(revoked.revoked)
-    await #expect(throws: ClientFailure(.identityBlacklisted)) { try await denied.login() }
+    let row = try #require(try DeviceIdentityStore.accountIndex(site).account(original.bundle.account))
+    let revokedTarget = try #require(row.target(site: site, pending: false))
+    let applying = try #require(row.target(site: site, pending: true))
+    await #expect(throws: ClientFailure(.registrationPending)) { try await denied.login(applying) }
+    #expect(denied.receipt?.id == applying.identity.request && !denied.signedIn)
+    await #expect(throws: ClientFailure(.identityBlacklisted)) { try await denied.login(revokedTarget) }
     #expect(!denied.signedIn && denied.device == nil)
     denied.disconnect()
-    try await decide(childAPI, withReceipt, true)
+    try await decide(childAPI, device, withReceipt, true)
     try await coldLogin(withReceipt)
     print("Pending recovery plus revoked original: no login; normal approval enabled new credentials")
     try await checkSilentRecovery(site: site, dir: dir, device: device, trusted: trusted, revokedID: palCert.id)
@@ -403,7 +415,8 @@ extension NativeIdentityChecks {
     try await newer.post("/logout")
     newer.close()
 
-    // Leave a pre-submission Keychain record for the next real app launch.
+    // A pending recovery disables automatic sign-in until the owner
+    // explicitly selects a usable account and resolves the pending entry.
     // Only public IDs cross the process boundary via the fixture directory.
     let interrupted = try await freshApp()
     let transport = try #require(interrupted.api)
@@ -414,6 +427,41 @@ extension NativeIdentityChecks {
     transport.close()
     await #expect(throws: ClientFailure(.networkFailure)) { try await interrupted.submit() }
     interrupted.disconnect()
+    #expect(try DeviceIdentityStore.lastSignIn(for: site) == nil)
+    let pendingLaunch = ApplicationSession(networkClock: time.makeClock())
+    pendingLaunch.resumeOnLaunch()
+    try await until { !pendingLaunch.resumingLaunch }
+    #expect(!pendingLaunch.signedIn && pendingLaunch.api == nil)
+    let relaunch = try await freshApp()
+    await #expect(throws: ClientFailure(.applicationNotReceived)) { try await relaunch.checkApplication() }
+    #expect(relaunch.draft?.device.pendingRequest == unsent.device.pendingRequest)
+    let slots = try #require(try DeviceIdentityStore.accountIndex(site).account(unsent.device.bundle.account))
+    let staged = try #require(slots.target(site: site, pending: true))
+    let recoveryReview = try await relaunch.reviewRemoval(staged)
+    try await relaunch.discardPending(#require(recoveryReview))
+    #expect(relaunch.draft == nil && !relaunch.signedIn)
+    try await relaunch.login(automatic: true)
+    let relaunchAPI = try #require(relaunch.api)
+    try #require(relaunch.device?.bundle == withReceipt.bundle)
+    let saved = try #require(try DeviceIdentityStore.lastSignIn(for: site))
+    let check = try await DeviceIdentityStore.authorize()
+    let matched = try DeviceIdentityStore.loginMarker(saved, site: site, context: check) == relaunchAPI.loginContinuity
+    let markerQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: DeviceIdentityStore.identityService,
+        kSecAttrAccount as String: "launch-session", kSecUseAuthenticationContext as String: check,
+        kSecUseDataProtectionKeychain as String: true, kSecReturnAttributes as String: true
+    ]
+    var attributes: CFTypeRef?
+    try #require(SecItemCopyMatching(markerQuery as CFDictionary, &attributes) == errSecSuccess)
+    let protection = try #require(attributes as? [String: Any])
+    try #require(protection[kSecAttrAccessible as String] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+    try #require(protection[kSecAttrAccessControl as String] != nil && protection[kSecAttrSynchronizable as String] as? Bool != true)
+    check.invalidate()
+    try #require(matched && saved.enabled)
+    // A killed process only loses the tunnel. The next process must prove
+    // continuity with the same device. A logout would erase the server marker.
+    relaunch.disconnect()
+    print("iOS protected launch choice saved and interrupted without signing out")
     try [String(getpid()), withReceipt.bundle.account.hexString, originalID.hexString, unsentID.hexString]
         .joined(separator: "\n").write(to: dir.appending(path: "recovery-relaunch"), atomically: true, encoding: .utf8)
     #endif
@@ -433,87 +481,47 @@ private func until(timeout: Duration = .seconds(5), source: SourceLocation = #_s
     }
 }
 
-private func checkRoomAudio(_ a: APIClient, _ local: LocalDevice, _ b: APIClient, _ peer: LocalDevice, directory: URL) async throws {
+private func checkRoomAudio(_ a: APIClient, _ local: LocalDevice, _ b: APIClient, _ peer: LocalDevice, directory: URL) async throws -> FriendDevice {
     func trust(_ api: APIClient, _ own: LocalDevice, _ friend: LocalDevice?) async throws -> RoomTrust {
         let start = ContinuousClock.now
         let me = try TrustedDevice(own.bundle, api.native.verify(own.bundle))
         let status = try await AuthorizationRefresh.read(own: me, core: api.native, targets: {
-            try await api.post("/status/targets")
+            try await api.statusTargets(own: me)
         }, status: { account, device, root in
             try await api.verifiedStatus(account: account, device: device, root: root, minimum: 0)
         })
         let saved = try friend.map { try TrustedDevice($0.bundle, api.native.verify($0.bundle)).named("Verified friend") }
         return RoomTrust(status, friends: FriendList(version: 0, devices: saved.map { [$0] } ?? []),
-                         expires: start + .seconds(60))
+                         pins: .init(), expires: start + .seconds(60))
     }
+    let aPins = try FixturePins(a, local), bPins = try FixturePins(b, peer)
     func join(_ api: APIClient, _ own: LocalDevice, _ friend: LocalDevice?) async throws -> GroupSession {
         let current = try await trust(api, own, friend)
         let entry = try await api.reserve(room: "friends", password: "")
-        return try GroupSession(api: api, admission: entry, local: own, trust: current)
+        let group = try GroupSession(api: api, admission: entry, local: own, trust: current)
+        (api === a ? aPins : bPins).install(group)
+        group.failed = { error in Issue.record("Room failure: \(error)") }
+        return group
     }
     let active = RoomAudioStatus(microphone: true, listening: true)
     let paused = RoomAudioStatus(microphone: false, listening: false)
-    let left = try await join(a, local, peer)
+    let left = try await join(a, local, nil)
     defer { left.stop() }
     left.localAudio = { active }
     left.start()
     try await until { left.permitted && left.activeMembers.count == 1 }
 
+    // A reservation grants neither media nor a verification invitation.
     let right = try await join(b, peer, nil)
     defer { right.stop() }
     right.localAudio = { paused }
-    // A can report before D subscribes. D's first view must include A's answer.
-    try await until { left.requests.first?.pairs.first?.memberResult == .trusted }
-    var sawFirst = false
-    right.changed = {
-        if !sawFirst {
-            try #require(right.requests.first?.pairs.first?.memberResult == .trusted)
-            sawFirst = true
-        }
-    }
-    defer { right.changed = {} }
-    right.start()
-    try await until { right.awaitingVerification && left.verificationPeers.count == 1 }
-    try #require(sawFirst && left.permitted && !left.awaitingVerification && right.verificationPeers.count == 1)
-    try #require(left.requests.first?.id == right.admission.entry && left.requests.first?.pairs.first?.waitingResult == .missing)
-    try #require(!right.permitted && right.active == nil && right.media == nil && right.audience == nil)
-    try #require(right.members.allSatisfy { $0.alias == nil })
+    try await until { left.requests.first?.id == right.admission.entry }
+    try #require(left.verificationTargets.isEmpty && right.verificationTargets.isEmpty && right.audience == nil)
     #expect(throws: MLSError.self) { try right.core.sealText("not admitted") }
     let round = try #require(left.active)
     let session = try #require(left.audience?.session)
     await #expect(throws: ClientFailure(.denied, httpStatus: 403)) {
-        try await b.permit(right.admission, session: session, round: round, boxes: .array([]))
-    }
-    // Run this even when normal addition is available. The same reservation
-    // must survive both scheduled switches and independent trust refreshes.
-    for number in 2...3 {
-        let old = try #require(left.active)
-        var lostBeforeRotation = false
-        var grants = 0
-        var previous = left.lease
-        left.changed = {
-            guard left.active == old else { return }
-            if !left.permitted { lostBeforeRotation = true }
-            if left.lease != previous { grants += 1; previous = left.lease }
-        }
-        defer { left.changed = {} }
-        let deadline = ContinuousClock.now + .seconds(80)
-        while left.active == old && ContinuousClock.now < deadline {
-            left.updateTrust(try await trust(a, local, peer))
-            right.updateTrust(try await trust(b, peer, nil))
-            let refresh = min(deadline, ContinuousClock.now + .seconds(20))
-            while left.active == old && ContinuousClock.now < refresh {
-                try #require(left.permitted && !right.permitted && right.awaitingVerification)
-                try await Task.sleep(for: .milliseconds(200))
-            }
-        }
-        try await until { left.permitted && left.active != old }
-        guard case let .current(info, _) = left.rotationStatus else { throw MLSError.rejected }
-        try #require(info.reason == .scheduled && info.number == number && info.members == 1)
-        try #require(!lostBeforeRotation && grants > 0 && left.verificationPeers.count == 1)
-        try #require(left.requests.map(\.id) == [right.admission.entry] && right.awaitingVerification)
-        try #require(right.active == nil && right.media == nil && right.audience == nil)
-        print("Waiting across scheduled rotation", number, "observed lease changes", grants)
+        try await b.permit(right.admission, session: session, round: round, boxes: .array([]), trustBoxes: .array([]))
     }
     #if os(macOS) && SWIFT_PACKAGE && DEBUG
     let hold = directory.appending(path: "hold-permit-replies")
@@ -531,9 +539,7 @@ private func checkRoomAudio(_ a: APIClient, _ local: LocalDevice, _ b: APIClient
     }
     defer { left.measureStage = nil; try? FileManager.default.removeItem(at: hold) }
     #endif
-    left.updateTrust(try await trust(a, local, peer))
-    right.updateTrust(try await trust(b, peer, nil))
-    right.updateTrust(try await trust(b, peer, local))
+    right.start()
     #if os(macOS) && SWIFT_PACKAGE && DEBUG
     try await until(timeout: .seconds(8)) { attempts.count >= 2 || left.stopped }
     try #require(attempts.count == 2)
@@ -560,55 +566,155 @@ private func checkRoomAudio(_ a: APIClient, _ local: LocalDevice, _ b: APIClient
     left.localAudio = { active }
     try await until { right.memberAudio?[left.admission.entryID] == active }
     try #require(left.active == right.active && left.entries == right.entries && left.entries.count == 2)
+    try await until { left.security.level == .limited && right.security.level == .limited }
+    let firstScope = try #require(left.audience)
+    let fromA = try #require(left.verificationTargets.first), fromB = try #require(right.verificationTargets.first)
+    try #require(fromA.outgoing == fromB.incoming && fromB.outgoing == fromA.incoming)
+    try #require(aPins.book.records[fromA.peer.id]?.verified == false && bPins.book.records[fromB.peer.id]?.verified == false)
+    try #require(left.identity(for: #require(left.members.first { $0.entry == fromA.peerEntry })).isPeer)
+    var messages = [Data]()
+    right.received = { member, file, body in
+        try #require(!file && member.entry == fromA.localEntry)
+        messages.append(body)
+    }
+    defer { right.received = { _, _, _ in } }
+    func chat(_ text: String) async throws {
+        let idx = messages.count
+        let round = try #require(left.active)
+        _ = try await a.group(left.admission, "chat", round: round, fields: ["data": .bytes(try left.core.sealText(text))])
+        try await until { messages.count == idx + 1 }
+        #expect(messages.last == Data(text.utf8))
+    }
+    try await chat("before verification")
+    let first = try await DevicePairingSession.verifyFriend(a, own: local, request: .init(room: fromA))
+    first.peerBundle = peer.bundle
+    await #expect(throws: ClientFailure(.verificationPeerBusy, httpStatus: 409)) {
+        try await DevicePairingSession.verifyFriend(b, own: peer, request: .init(room: fromB))
+    }
+    let incoming = try await LobbySnapshot(b.post("/state")).invitations
+    let selection = try #require(VerificationOptions(targets: [fromB], invitations: incoming).incoming.first)
+    try #require(selection.invitationID == first.id)
+    #if os(iOS)
+    let second = try await DevicePairingSession.verifyFriend(b, own: peer, request: selection)
+    second.peerBundle = local.bundle
+    async let le: Void = first.exchange(), re: Void = second.exchange()
+    _ = try await (le, re)
+    try requireMatchingCodes(first.code, second.code)
+    async let lc = first.confirm(), rc = second.confirm()
+    guard case .trusted(let trustedPal) = try await lc, case .trusted(let trustedAdmin) = try await rc else { throw MLSError.invalid }
+    #expect(trustedPal == fromA.peer && trustedAdmin == fromB.peer)
+    #else
+    // The package runs without app Keychain entitlements. Check the room
+    // context on the real gateway, then the exchange on two native clients.
+    let id = first.id
+    func send(_ api: APIClient, _ value: Data, _ kind: String = "flight") async throws {
+        try await api.post("/sas/send", ["id": .bytes(id), "kind": .text(kind), "wire": .bytes(value)])
+    }
+    func next(_ api: APIClient, _ kind: String = "flight") async throws -> Data {
+        let row = try await api.post("/sas/next", ["id": .bytes(id)])
+        try #require(try row.field("kind").string == kind)
+        return try row.field("wire").blob
+    }
+    let presented = try await DeviceBundle(CBOR.decode(b.post("/sas/join", [
+        "id": .bytes(id), "room_context": fromB.incoming.wire
+    ]).blob))
+    let remote = try await DeviceBundle(CBOR.decode(next(a, "peer")))
+    try #require(presented == local.bundle && remote == peer.bundle)
+    let one = try MLSClient(sid: a.site.sid, origin: a.site.origin)
+    let two = try MLSClient(sid: b.site.sid, origin: b.site.origin)
+    try await send(a, one.startSAS(own: local.bundle, peer: remote, keys: local.keys))
+    try await send(b, two.replySAS(own: peer.bundle, peer: presented, keys: peer.keys, first: next(b)))
+    try await send(a, one.receiveSAS(next(a)))
+    try await send(b, two.receiveSAS(next(b)))
+    try #require(try await one.receiveSAS(next(a)).isEmpty)
+    let code = try one.sasCode()
+    try requireMatchingCodes(two.sasCode(), code)
+    try await send(a, one.confirmSAS(code), "tag")
+    try await send(b, two.confirmSAS(code), "tag")
+    #expect(try await one.finishSAS(next(a, "tag")) == fromA.peer.fingerprint)
+    #expect(try await two.finishSAS(next(b, "tag")) == fromB.peer.fingerprint)
+    #endif
+    let platform = try #require(left.members.first { $0.entry == fromA.peerEntry }?.platform)
+    let trusted = try FriendDevice(fromA.peer, label: "Friend phone", platform: platform)
+    try await aPins.save(trusted)
+    left.updateTrust(try await trust(a, local, peer))
+    try await until { left.security.mine.first?.status == .waiting && right.security.mine.first?.status == .checkDevice }
+    right.updateTrust(try await trust(b, peer, local))
+    try await until { left.security.level == .verified && right.security.level == .verified }
+    try #require(left.audience == firstScope && right.audience == firstScope)
+    try await chat("verified")
+    print("Swift ⇄ Go: unverified admission, pinning, room SAS, reports, encrypted trust and chat passed")
+    #if os(macOS) && SWIFT_PACKAGE && DEBUG
+    let nativeReceiver = try #require(right.media)
+    try #require(nativeReceiver.restrict(microphone: false, listening: true))
+    let rx = try nativeReceiver.bind(entry: left.admission.entry, transmit: false)
+    let sample = Data([0xf8, 0xff, 0xfe])
+    for _ in 0..<2 {
+        let base = try #require(left.active)
+        let oldID = try Data(hex: base, count: 32)
+        let end = ContinuousClock.now + .seconds(80)
+        var refresh = ContinuousClock.now, count = 0
+        while left.active == base && ContinuousClock.now < end {
+            if refresh <= .now {
+                left.updateTrust(try await trust(a, local, peer))
+                right.updateTrust(try await trust(b, peer, local))
+                refresh = .now + .seconds(15)
+            }
+            if left.active == base && right.active == base {
+                guard case let .frame(packet, valid) = tx.process(sample, capturedRound: oldID), valid(),
+                      case let .frame(decoded, playable) = rx.process(packet), decoded == sample, playable() else {
+                    throw MLSError.rejected
+                }
+                count += 1
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await until { left.active != base && right.active == left.active && left.permitted && right.permitted }
+        try #require(left.continuousFrom == base && right.continuousFrom == base && count > 0)
+        try #require(left.verificationTargets == [fromA] && right.verificationTargets == [fromB])
+        try #require(left.audience == firstScope && right.audience == firstScope && tx.permitted && rx.permitted)
+        if case .frame = tx.process(sample, capturedRound: oldID) { Issue.record("Stale capture accepted after switch") }
+        try await until { left.security.level == .verified && right.security.level == .verified }
+        try await chat("after scheduled rotation")
+        print("Swift ⇄ Go: scheduled rotation kept both bindings and the exact audience after", count, "voice frames")
+    }
+    #endif
     try #require(try await right.withdraw().value == .admission)
     try await until { left.permitted && left.entries == [left.admission.entry] }
-    let rotated = try #require(left.active)
-
-    // Withdraw trust on the first selection, before this member can accept.
-    let missing = try await trust(a, local, nil)
-    let selected = try await join(b, peer, local)
-    defer { selected.stop() }
-    var interrupted = false
-    left.changed = {
-        if !interrupted && left.requests.first?.status == .preparing {
-            interrupted = true
-            left.updateTrust(missing)
-        }
-    }
-    selected.start()
-    try await until { interrupted && selected.awaitingVerification && left.verificationPeers.count == 1 }
-    left.changed = {}
-    try #require(left.permitted && left.active == rotated && selected.active == nil)
-    try #require(try await selected.withdraw().value == .reservation)
+    try #require(left.verificationTargets.isEmpty && left.security.level == .solo)
+    // Withdraw an unstarted reservation, and reject stale leave against a fresh one.
+    let cancelled = try await join(b, peer, nil)
+    try await until { left.requests.first?.id == cancelled.admission.entry }
+    try #require(try await b.leaveRoom(cancelled.admission) == .reservation)
+    cancelled.stop()
     try await until { left.requests.isEmpty }
-    try #require(try await b.leaveRoom(selected.admission) == .absent)
     for kick in [false, true] {
         let visitor = try await join(b, peer, nil)
         defer { visitor.stop() }
         visitor.start()
-        try await until { visitor.awaitingVerification && left.requests.first?.id == visitor.admission.entry }
-        try #require(try await b.leaveRoom(selected.admission) == .absent)
+        try await until { visitor.permitted && left.permitted && left.entries.count == 2 }
+        try #require(try await b.leaveRoom(cancelled.admission) == .absent)
+        try #require(!left.verificationTargets.contains(fromA) && left.audience != firstScope)
         if kick {
+            // A deliberate kick closes the room stream, or a pending
+            // heartbeat/permit observes the denial before EOF arrives.
+            var ended = false
+            visitor.failed = { _ in ended = true }
             try await a.confirmAdmin(a.prepareAdmin("/admin/room/kick", visitor.admission.fields))
-            try await until { visitor.stopped }
-        } else {
-            visitor.stop()
-        }
-        try await until { left.requests.isEmpty }
-        try #require(left.permitted && left.active == rotated)
+            try await until { visitor.stopped && ended }
+            try #require(!visitor.permitted && visitor.media == nil)
+        } else { visitor.stop() }
+        try await until(timeout: .seconds(20)) { left.entries == [left.admission.entry] && left.permitted }
     }
+    try #require(try await left.withdraw().value == .admission)
     let again = try await join(b, peer, nil)
     defer { again.stop() }
     again.start()
-    try await until { left.requests.first?.id == again.admission.entry && again.awaitingVerification }
-    let old = try await GroupSnapshot(b.group(again.admission, "state"))
-    try #require(try await left.withdraw().value == .admission)
     try await until { again.permitted && again.activeMembers.count == 1 }
-    let fresh = try await GroupSnapshot(b.group(again.admission, "state"))
-    #expect(old.session != fresh.session && fresh.active == again.active && fresh.active != rotated)
+    try #require(firstScope.session != again.audience?.session)
     try #require(try await again.withdraw().value == .admission)
-    print("Swift ⇄ Go selection, loss of trust, withdrawal, stream loss, removal and fresh session passed")
-    print("Swift ⇄ Go encrypted room indicators, withdrawal and recovery passed")
+    print("Swift ⇄ Go: withdrawal, stream loss, kick, readmission and fresh session passed")
+    return trusted
 }
 
 private func checkProfile(_ member: APIClient, account: Data, reader admin: APIClient, readerAccount: Data) async throws {
@@ -657,7 +763,7 @@ private func checkProfile(_ member: APIClient, account: Data, reader admin: APIC
     print("Swift ⇄ Go: uploaded, replaced, verified and removed a profile photo across accounts")
 }
 
-private func checkLobby(_ admin: APIClient, member: APIClient) async throws {
+private func checkLobby(_ admin: APIClient, member: APIClient, current: TrustedDevice) async throws {
     func action(_ api: APIClient, _ path: String, _ body: [String: CBOR]) async throws {
         print("Admin operation", path)
         try await api.confirmAdmin(api.prepareAdmin(path, body))
@@ -677,6 +783,8 @@ private func checkLobby(_ admin: APIClient, member: APIClient) async throws {
     let edited = try #require(try directory.first { try $0.field("room_id").string == room.id })
     #expect(try edited.field("display_name").string == "Reading")
     #expect(try edited.field("description").string == "读书会")
+    try await action(admin, "/admin/room/description", ["room": .text(room.id), "description": .text("")])
+    #expect(try await admin.listedRooms().first { $0.id == room.id }?.description == AdminRoomInput.defaultDescription)
     try await action(admin, "/admin/room/password", ["room": .text(room.id), "password": .text("test room password")])
     #expect(try await LobbyRoom.rooms(admin.post("/state")).first { $0.id == room.id }?.passwordRequired == true)
     await #expect(throws: ClientFailure(.denied, httpStatus: 403)) {
@@ -714,7 +822,18 @@ private func checkLobby(_ admin: APIClient, member: APIClient) async throws {
     try await action(admin, "/admin/registration", ["open": .bool(true)])
     let revision = try await admin.post("/admin/settings").field("maintenance").field("revision").number
     try await action(admin, "/admin/maintenance", ["revision": .uint(revision), "minutes": .uint(5)])
-    try await action(admin, "/admin/maintenance", ["revision": .uint(revision + 1), "minutes": .uint(0)])
+    let original = try await LobbyMaintenance(admin.post("/admin/settings").field("maintenance"))
+    try #require(original.active && original.revision == revision + 1)
+    let reviewed = AdminTarget.maintenance(revision: original.revision, active: true)
+    try await admin.recheckAdmin(reviewed, own: current)
+    try await action(admin, "/admin/maintenance", ["revision": .uint(original.revision), "minutes": .uint(10)])
+    let updated = try await LobbyMaintenance(admin.post("/admin/settings").field("maintenance"))
+    try #require(updated.active && updated.started == original.started && updated.revision == revision + 2)
+    let originalEnd = try #require(original.deadline), updatedEnd = try #require(updated.deadline)
+    #expect(updatedEnd.timeIntervalSince(originalEnd) >= 300)
+    await #expect(throws: ClientFailure(.adminTargetChanged)) { try await admin.recheckAdmin(reviewed, own: current) }
+    try await action(admin, "/admin/maintenance", ["revision": .uint(updated.revision), "minutes": .uint(0)])
+    print("Maintenance started, extended and ended. Superseded review rejected.")
     events.cancel()
     await #expect(throws: CancellationError.self) { try await events.value }
     #expect(try await admin.request("/me").0 == 200)
@@ -740,8 +859,22 @@ private func checkFirstActivation(_ pal: LocalDevice, member: APIClient, backup:
     #expect(pending.bannerFailure == nil)
     #expect(pending.receipt?.id == pal.pendingRequest)
     #expect(pending.receipt?.approved == false)
-    pending.disconnect()
+    let registration = try #require(try DeviceIdentityStore.accountIndex(member.site).account(pal.bundle.account))
+    let registrationTarget = try #require(registration.target(site: member.site, pending: true))
+    let connection = try #require(pending.api)
+    let accounts = try DeviceIdentityStore.accountIndex(member.site)
+    let alternate = try #require(accounts.choices.first { $0.id != pal.bundle.account })
+    try pending.selectLocalAccount(alternate.id, on: connection)
+    #expect(pending.receipt == nil)
+    try pending.selectLocalAccount(pal.bundle.account, on: connection)
+    #expect(pending.receipt?.state == .pending && pending.receipt?.id == pal.pendingRequest)
+    let review = try await pending.reviewRemoval(registrationTarget)
+    #expect(review?.registration == .pending)
     try await approve()
+    try await pending.discardPending(#require(review))
+    #expect(pending.receipt?.approved == true && !pending.signedIn)
+    #expect(try DeviceIdentityStore.accountIndex(member.site).account(pal.bundle.account) == registration)
+    pending.disconnect()
     let approved = try await freshApp()
     approved.draft = sameAccount
     await #expect(throws: ClientFailure(.activationRequired)) { try await approved.submit() }
@@ -784,89 +917,25 @@ private func checkRegistrationRetry(_ newcomer: APIClient, password: Data,
     try await reject(refused)
     await #expect(throws: ClientFailure(.registrationRejected)) { try await newcomer.authenticate(refused) }
     await #expect(throws: ClientFailure(.registrationRejected)) { try await retryRegistration.login() }
+    #expect(retryRegistration.receipt?.rejected == true)
+    let rejected = try #require(try DeviceIdentityStore.accountIndex(newcomer.site).account(refused.bundle.account))
+    let target = try #require(rejected.target(site: newcomer.site, pending: true))
+    let review = try await retryRegistration.reviewRemoval(target)
+    #expect(review?.registration == .rejected)
+    try await retryRegistration.discardPending(#require(review))
     #expect(try DeviceIdentityStore.selected(newcomer.site) == nil)
     #expect(try !DeviceIdentityStore.accountIndex(newcomer.site).choices.contains { $0.id == refused.bundle.account })
     retryRegistration.disconnect()
-}
-
-private func checkLiveFriendVerification(_ app: ApplicationSession, sender: APIClient, peer: LocalDevice,
-                                         label: String) async throws {
-    let own = try #require(app.device)
-    func invite() async throws -> DevicePairingSession {
-        let start = ContinuousClock.now
-        let request = try await DevicePairingSession.verifyFriend(sender, own: peer, request: .init(account: own.bundle.account))
-        try await until(timeout: .seconds(2)) { app.invitations.first?.id == request.id }
-        print("Friend invitation visible after", start.duration(to: .now))
-        return request
-    }
-    let withdrawn = try await invite()
-    let pin = try FriendCode(peer, core: sender.native)
-    var wrong = pin.fingerprint
-    wrong[wrong.index(before: wrong.endIndex)] ^= 1
-    let different = try FriendCode(account: pin.account, device: pin.device, fingerprint: wrong)
-    try await app.verifyFriend(.init(account: pin.account, pin: different))
-    try #require(app.busyInvitation?.matches.isEmpty == true && app.pairing == nil)
-    try await app.verifyFriend(.init(account: pin.account, pin: pin))
-    let conflict = try #require(app.busyInvitation)
-    let stale = try #require(conflict.continuation)
-    #expect(app.pairing == nil && stale.pin == pin && stale.invitationID == withdrawn.id)
-    let withdrawal = ContinuousClock.now
-    withdrawn.cancel()
-    try await until(timeout: .seconds(2)) { app.invitations.isEmpty }
-    print("Friend invitation removed after", withdrawal.duration(to: .now))
-
-    let replacement = try await invite()
-    await #expect(throws: ClientFailure(.verificationEnded)) { try await app.verifyFriend(stale) }
-    try #require(app.pairing == nil && app.invitations.first?.id == replacement.id)
-    replacement.cancel()
-    try await until { app.invitations.isEmpty }
-    try await app.verifyFriend(conflict.original)
-    let retried = try #require(app.pairing)
-    #expect(app.busyInvitation == nil && retried.id != withdrawn.id)
-    try await sender.post("/sas/join", ["id": .bytes(retried.id)])
-    try await sender.post("/sas/cancel", ["id": .bytes(retried.id)])
-    try await until { app.pairing == nil }
-    app.failure = nil
-
-    func compare() async throws -> DevicePairingSession {
-        let request = try await invite()
-        try await app.verifyFriend(.init(account: pin.account, pin: pin))
-        let existing = try #require(app.busyInvitation?.continuation)
-        try #require(existing.invitationID == request.id && existing.pin == pin && app.pairing == nil)
-        try await app.verifyFriend(existing)
-        try await request.exchange()
-        try await until { app.pairing?.phase == .comparing && app.invitations.isEmpty }
-        try requireMatchingCodes(app.pairing?.code, request.code)
-        return request
-    }
-    let cancelled = try await compare()
-    let cancellation = ContinuousClock.now
-    cancelled.cancel()
-    try await until(timeout: .seconds(2)) { app.pairing == nil }
-    print("Friend comparison closed after", cancellation.duration(to: .now))
-    #expect(app.failure == ClientFailure(.verificationEnded))
-    app.failure = nil
-
-    // The cancellation watch must leave the first confirmation for the normal reader.
-    let approved = try await compare()
-    let confirmation = Task { try await approved.confirm() }
-    defer { confirmation.cancel() }
-    try await until { approved.phase == .confirming }
-    try await app.confirmPairing(friendLabel: label)
-    guard case .trusted = try await confirmation.value else { throw MLSError.rejected }
-    #expect(app.pairing == nil && app.failure == nil)
 }
 
 // Exercise the production app, Keychain, signed directory, friend CAS and
 // room reports together. No LiveKit connection or audio devices are needed.
 @MainActor private final class VerificationMedia: CallMedia {
     var isConnected = false
-    let isMicrophoneEnabled = false
+    var isMicrophoneEnabled = false
     var isAudioReady: Bool { isConnected }
     func connect(api: APIClient, admission: RoomAdmission) async throws { isConnected = true }
-    var familiar = false
     func update(_ group: GroupSession) throws {
-        if familiar { try #require(!group.awaitingVerification) }
         if group.active == nil && group.entries.isEmpty && !isConnected {
             try #require(!group.permitted && group.audience == nil)
         }
@@ -875,8 +944,11 @@ private func checkLiveFriendVerification(_ app: ApplicationSession, sender: APIC
     func stop() async {}
     func suspendAudio() {}
     func resumeAudio() async throws {}
-    func revokeMicrophone() {}
-    func setMicrophone(enabled: Bool, authorized: @escaping @MainActor () -> Bool) async throws {}
+    func revokeMicrophone() { isMicrophoneEnabled = false }
+    func suppressMicrophone(until deadline: ContinuousClock.Instant?) {}
+    func setMicrophone(enabled: Bool, authorized: @escaping @MainActor () -> Bool) async throws {
+        isMicrophoneEnabled = enabled && authorized()
+    }
     func applyAudioPreset(_ next: AudioPreset, microphoneEnabled: Bool) async throws {}
     func setVoiceActivation(_ control: VoiceActivationControl) {}
     func retryAudio(for entries: Set<String>) {}
@@ -886,6 +958,8 @@ private func checkLiveFriendVerification(_ app: ApplicationSession, sender: APIC
 @MainActor private final class VerificationCue: RoomSoundPlaying {
     var starts = 0
     var isPlaying = false
+    var volume: Float = 1
+    var hasAudibleSamples: Bool { true }
     let hold: Bool
     init(hold: Bool) { self.hold = hold }
     func playFromStart() -> Bool { starts += 1; isPlaying = hold; return true }
@@ -893,44 +967,58 @@ private func checkLiveFriendVerification(_ app: ApplicationSession, sender: APIC
     func setOutputDeviceID(_ id: String?) {}
 }
 
-private func checkWaitingVerification(_ b: ApplicationSession, _ d: ApplicationSession, label: String, dir: URL) async throws {
-    let cue = VerificationCue(hold: true)
-    func join(_ app: ApplicationSession, _ folder: String, expectNegotiation: Bool = false) async throws -> CallController {
+private func checkRoomVerification(_ b: ApplicationSession, _ d: ApplicationSession, label: String, dir: URL) async throws {
+    let restored = VerificationCue(hold: false)
+    let warning = VerificationCue(hold: false)
+    func join(_ app: ApplicationSession, _ folder: String) async throws -> CallController {
         let room = try #require(app.rooms.first { $0.id == "friends" })
-        let member = app === b
         let sounds = RoomPresenceSounds(makePlayer: { sound in
-            guard sound == .verification else { return VerificationCue(hold: false) }
-            try #require(member)
-            return cue
+            if app === b && sound == .restored { return restored }
+            if app === b && sound == .limited { return warning }
+            return VerificationCue(hold: false)
         })
-        let media = VerificationMedia()
-        media.familiar = expectNegotiation
-        let call = CallController(media: media, cache: AttachmentCache(directory: dir.appending(path: folder)),
-                                  sounds: sounds)
+        let call = CallController(media: VerificationMedia(), cache: AttachmentCache(directory: dir.appending(path: folder)),
+                                  sounds: sounds, requestMicrophoneAccess: { true })
         try #require(call.entry.screen == .negotiating)
         try await app.join(room, password: "") { call }
+        try await until(timeout: .seconds(20)) { call.isConnected && call.isMicrophoneEnabled }
         return call
     }
     func options(_ app: ApplicationSession) throws -> VerificationOptions {
         let call = try #require(app.call)
         return call.verificationOptions(in: app)
     }
+    // A roster change delivers the security rows before each endpoint
+    // independently obtains its first permit. Wait for both before SAS.
+    func admitted(_ first: CallController, _ second: CallController, level: RoomSecurity.Level) async throws {
+        try await until {
+            first.security.level == level && second.security.level == level &&
+                first.isConnected && second.isConnected
+        }
+        try #require(first.entry.screen == .call && second.entry.screen == .call)
+        try #require(first.chat.isReady && second.chat.isReady && first.canVerify && second.canVerify)
+    }
     let member = try await join(b, "member-cache")
     defer { member.leave() }
-    try await until { member.isConnected }
-    try #require(member.entry.screen == .call && member.isMuted && member.canToggleMicrophone)
+    let solo = try #require(member.chatAudience)
+    try #require(member.entry.screen == .call && !member.isMuted && member.canToggleMicrophone)
     let previous = try await join(d, "previous-cache")
     defer { previous.leave() }
-    try await until { member.needsVerification && previous.needsVerification }
-    try #require(previous.entry.screen == .verifying && !previous.canToggleMicrophone && !previous.chat.isReady)
-    let firstEntry = try #require(previous.ownRequest?.id)
-    try await until { cue.isPlaying }
-    member.muteReminder(firstEntry)
-    try #require(!cue.isPlaying && cue.starts == 1)
-    try #require(member.mutedReminders == [firstEntry] && member.entry.screen == .call && member.canToggleMicrophone)
+    try await admitted(member, previous, level: .limited)
+    try #require(b.trust.devices.count == 1 && d.trust.devices.isEmpty)
+    // The earlier room pinned the issuing device. Its paired child has
+    // a separate pin in this room, so only the absent issuer is removable.
+    let current = try #require(try options(d).outgoing.first?.room.peer)
+    let absent = try #require(d.cleanupCandidates.first)
+    try #require(d.cleanupCandidates.count == 1 && absent.id != current.id && absent.account == current.account)
+    try #require(d.previewCleanup([absent, current]) == nil)
+    let preview = try #require(d.previewCleanup([absent]))
+    try #require(preview.lostRoots.isEmpty && preview.released > 0)
+    try await d.forgetSeen(preview)
+    try #require(d.cleanupCandidates.isEmpty && d.trust.devices.isEmpty)
+    let firstEntry = try #require(previous.localEntry)
     try await b.verifyFriend(#require(try options(b).outgoing.first))
-    try await until { !d.invitations.isEmpty }
-    try #require(previous.verificationStatus(in: d) == .invitation)
+    try await until { !d.activeInvitations.isEmpty }
     let stale = try #require(try options(d).incoming.first)
     try await d.verifyFriend(stale)
     try await until { b.pairing?.phase == .comparing && d.pairing?.phase == .comparing }
@@ -938,35 +1026,24 @@ private func checkWaitingVerification(_ b: ApplicationSession, _ d: ApplicationS
     let before = b.trust.version
     let interrupted = Task { try await b.confirmPairing(friendLabel: label) }
     defer { interrupted.cancel() }
-    try await until {
-        b.pairing?.phase == .confirming && previous.requests.first?.pairs.first?.memberResult == .missing
-    }
+    try await until { b.pairing?.phase == .confirming }
     try #require(d.pairing?.phase == .comparing && b.trust.version == before && d.trust.devices.isEmpty)
     previous.leave()
     await previous.cleanup?.value
     await #expect(throws: (any Error).self) { try await interrupted.value }
-    try await until { member.requests.isEmpty && b.pairing == nil && d.invitations.isEmpty }
-    try #require(member.mutedReminders.isEmpty && member.entry.screen == .call)
+    try await until { member.isConnected && member.security.level == .solo && b.pairing == nil && d.activeInvitations.isEmpty }
     try #require(d.pairing == nil && b.trust.version == before && d.trust.devices.isEmpty)
     b.failure = nil
     d.failure = nil
-    let waiting = try await join(d, "waiting-cache")
-    defer { waiting.leave() }
-    try await until {
-        member.requests.first?.pairs.first?.memberResult == .trusted &&
-        waiting.requests.first?.pairs.first?.waitingResult == .missing &&
-        member.needsVerification && waiting.needsVerification
-    }
+    let guest = try await join(d, "guest-cache")
+    defer { guest.leave() }
+    try await admitted(member, guest, level: .limited)
     await #expect(throws: ClientFailure(.groupStateChanged)) { try await d.verifyFriend(stale) }
-    let original = member.chatAudience
-    let currentEntry = try #require(waiting.ownRequest?.id)
-    try #require(currentEntry != firstEntry && waiting.entry.screen == .verifying)
-    try await until { cue.isPlaying && cue.starts == 2 }
-    cue.isPlaying = false
-    try await until(timeout: .seconds(8)) { cue.isPlaying && cue.starts == 3 }
+    let original = try #require(member.chatAudience)
+    let currentEntry = try #require(guest.localEntry)
+    try #require(currentEntry != firstEntry && original != solo && guest.chatAudience == original)
     let fromB = try #require(try options(b).outgoing.first)
     let fromD = try #require(try options(d).outgoing.first)
-    try #require(member.verificationStatus(in: b) == .devices(1) && waiting.verificationStatus(in: d) == .devices(1))
     try await b.verifyFriend(fromB)
     let unanswered = try #require(b.pairing)
     b.pairingCollapsed = true
@@ -974,22 +1051,31 @@ private func checkWaitingVerification(_ b: ApplicationSession, _ d: ApplicationS
     b.pairingCollapsed = false
     try #require(b.showingPairing && unanswered.phase == .waiting)
     await #expect(throws: CancellationError.self) { try await b.verifyFriend(fromB) }
-    try #require(b.pairing === unanswered)
-    try await until { d.invitations.first?.id == unanswered.id }
+    try await until { d.activeInvitations.first?.invitationID == unanswered.id }
     try await d.verifyFriend(#require(try options(d).incoming.first), decline: true)
-    try await until { b.pairing == nil && d.invitations.isEmpty }
-    try #require(waiting.needsVerification && member.isConnected)
+    try await until { b.pairing == nil && d.activeInvitations.isEmpty }
+    try #require(guest.security.level == .limited && member.isConnected)
     b.failure = nil
 
     try await d.verifyFriend(fromD)
-    try await until { !b.invitations.isEmpty }
+    try await until { !b.activeInvitations.isEmpty }
+    let withdrawn = try #require(b.activeInvitations.first)
+    d.stopPairing()
+    try await until { b.activeInvitations.isEmpty }
+    try await d.verifyFriend(fromD)
+    try await until { !b.activeInvitations.isEmpty }
+    await #expect(throws: ClientFailure(.verificationEnded)) { try await b.verifyFriend(withdrawn) }
     try await b.verifyFriend(#require(try options(b).incoming.first))
     try await until { b.pairing?.phase == .comparing && d.pairing?.phase == .comparing }
-    b.stopPairing() // The same action as reporting a mismatch.
-    try await until { d.pairing == nil && b.invitations.isEmpty }
-    try #require(waiting.needsVerification && d.trust.devices.isEmpty)
+    b.stopPairing()
+    try await until { d.pairing == nil && b.activeInvitations.isEmpty }
+    try #require(guest.security.level == .limited && d.trust.devices.isEmpty)
     d.failure = nil
 
+    // Revoking trust is local. A one-sided successful save must not restore
+    // this device, even when the old private label is still in the synced book.
+    try await b.forget(fromB.room.peer)
+    try #require(b.trust.devices.isEmpty && b.trust.version == before && b.cleanupCandidates.isEmpty)
     async let first: Void = b.verifyFriend(fromB)
     async let second: Void = d.verifyFriend(fromD)
     _ = try await (first, second)
@@ -1001,62 +1087,57 @@ private func checkWaitingVerification(_ b: ApplicationSession, _ d: ApplicationS
     try await until { b.pairing?.phase == .comparing && d.pairing?.phase == .comparing }
     let comparison = try #require(b.pairing)
     try requireMatchingCodes(comparison.code, d.pairing?.code)
-    try #require(comparison.id == existing.invitationID && d.pairing?.id == comparison.id)
-
-    // Interrupt the already-trusting side exactly between tag exchange and
-    // its friend write. The other end really saves. The old yes must not count.
-    try await member.requireSave(#require(fromB.room), exchange: comparison.id)
     let confirm = Task { try await d.confirmPairing(friendLabel: "Other device") }
     defer { confirm.cancel() }
     try await until { d.pairing?.phase == .confirming }
-    try #require(d.trust.devices.isEmpty && comparison.phase == .comparing)
     guard case .trusted = try await comparison.confirm() else { throw MLSError.rejected }
     b.stopPairing()
     try await confirm.value
-    try await until { waiting.requests.first?.pairs.first?.waitingResult == .trusted }
-    try #require(b.trust.version == before && d.trust.devices.count == 1)
-    try #require(waiting.requests.first?.pairs.first?.memberResult == .missing && waiting.needsVerification)
-    try #require(cue.isPlaying)
-    try #require(waiting.entry.screen == .verifying && waiting.ownRequest?.pairs.first?.complete == false)
-    try #require(member.isConnected && member.chatAudience == original && !waiting.isConnected)
+    try await until { guest.security.mine.first?.status == .waiting && member.security.mine.first?.status == .checkDevice }
+    try #require(b.trust.version == before && b.trust.devices.isEmpty && d.trust.devices.count == 1)
+    try #require(member.isConnected && member.chatAudience == original && guest.isConnected)
     b.failure = nil
 
-    try await b.verifyFriend(fromB)
-    try await until { !d.invitations.isEmpty }
-    try await d.verifyFriend(#require(try options(d).incoming.first))
-    try await until { b.pairing?.phase == .comparing && d.pairing?.phase == .comparing }
-    try #require(b.pairing?.id != comparison.id)
-    try requireMatchingCodes(b.pairing?.code, d.pairing?.code)
-    async let left: Void = b.confirmPairing(friendLabel: label)
-    async let right: Void = d.confirmPairing(friendLabel: "Other device")
-    _ = try await (left, right)
-    // A request may wait for rotation or go straight to the decision.
-    try await until(timeout: .seconds(75)) { member.isConnected && waiting.isConnected }
-    try #require(!cue.isPlaying && cue.starts == 3)
-    try #require(b.trust.version == before + 1 && d.trust.devices.count == 1)
-    try #require(!member.needsVerification && !waiting.needsVerification && member.requests.isEmpty && waiting.requests.isEmpty)
-    try #require(member.entry.screen == .call && waiting.entry.screen == .call && waiting.isMuted)
-    try #require(waiting.chat.admission?.entry == currentEntry && member.members.contains { $0.id == currentEntry.hexString })
-    try #require(member.chatAudience != original && member.chatAudience == waiting.chatAudience && b.pairing == nil && d.pairing == nil)
-    waiting.setChatDraft("joined", entryID: currentEntry.hexString)
-    try #require(waiting.sendChat(to: waiting.chatAudience))
+    func verifyBoth() async throws {
+        try await b.verifyFriend(fromB)
+        try await until { !d.activeInvitations.isEmpty }
+        try await d.verifyFriend(#require(try options(d).incoming.first))
+        try await until { b.pairing?.phase == .comparing && d.pairing?.phase == .comparing }
+        try #require(b.pairing?.id != comparison.id)
+        try requireMatchingCodes(b.pairing?.code, d.pairing?.code)
+        async let left: Void = b.confirmPairing(friendLabel: label)
+        async let right: Void = d.confirmPairing(friendLabel: "Other device")
+        _ = try await (left, right)
+        try await until { member.security.level == .verified && guest.security.level == .verified }
+    }
+    guest.setChatDraft("joined", entryID: currentEntry.hexString)
+    try #require(guest.sendChat(to: guest.chatAudience))
     try await until { member.chat.messages.last?.text == "joined" }
-    waiting.leave()
-    await waiting.cleanup?.value
-    try await until { member.isConnected && member.chatAudience == original }
-    let familiar = try await join(d, "familiar-cache", expectNegotiation: true)
+    let message = try #require(member.chat.messages.last)
+    guard case .guest = message.identity else { throw MLSError.rejected }
+    try await verifyBoth()
+    try await until { restored.starts == 1 }
+    try #require(b.trust.devices.first?.device == fromB.room.peer && d.trust.devices.count == 1)
+    try #require(member.currentAuthor(of: message) != nil && member.chat.messages.last == message)
+    try #require(member.chatAudience == original && member.chatAudience == guest.chatAudience)
+    try await b.forget(fromB.room.peer)
+    try await until { member.security.level == .limited && guest.security.level == .limited && warning.starts == 1 }
+    try await verifyBoth()
+    guest.leave()
+    await guest.cleanup?.value
+    try await until { member.isConnected && member.chatAudience == solo }
+    let familiar = try await join(d, "familiar-cache")
     defer { familiar.leave() }
-    try await until(timeout: .seconds(75)) { familiar.isConnected && member.isConnected }
-    try #require(familiar.chat.admission?.entry != currentEntry && familiar.entry.screen == .call && familiar.isMuted)
-    try #require(familiar.verificationStatus(in: d) == nil && member.chatAudience != original && member.chatAudience == familiar.chatAudience)
-    try #require(familiar.chat.messages.isEmpty)
+    try await admitted(member, familiar, level: .verified)
+    try #require(familiar.chat.admission?.entry != currentEntry && familiar.chat.messages.isEmpty)
+    try #require(member.currentAuthor(of: message) == nil && member.chat.messages.last == message)
+    try #require(member.chatAudience != original && member.chatAudience == familiar.chatAudience)
     familiar.leave()
     await familiar.cleanup?.value
-    try await until { member.isConnected && member.chatAudience == original }
-    try #require(!cue.isPlaying && cue.starts == 3)
+    try await until { member.isConnected && member.chatAudience == solo }
     try await checkRoomSwitch(b, from: member, dir: dir)
-    print("Swift ⇄ Go: member reminder, mute, repeat, promotion, chat and silent familiar rejoin passed")
-    print("Swift ⇄ Go: crossed invitations, decline, cancellation, one-sided save and retry passed")
+    print("Swift ⇄ Go: in-room verification, crossed invitations, decline, cancellation, local removal and re-verification passed")
+    print("Swift ⇄ Go: security cues, default mic, immutable chat byline and familiar readmission passed")
 }
 
 private func checkRoomSwitch(_ app: ApplicationSession, from old: CallController, dir: URL) async throws {
@@ -1076,7 +1157,7 @@ private func checkRoomSwitch(_ app: ApplicationSession, from old: CallController
     func makeCall() -> CallController {
         #expect(app.call == nil && !old.hasSession)
         return CallController(media: VerificationMedia(), cache: AttachmentCache(directory: dir.appending(path: "switch-cache")),
-                              sounds: RoomPresenceSounds(makePlayer: { _ in VerificationCue(hold: false) }))
+                              sounds: RoomPresenceSounds(makePlayer: { _ in VerificationCue(hold: false) }), requestMicrophoneAccess: { true })
     }
     await #expect(throws: ClientFailure(.groupStateChanged)) {
         try await app.join(preview, password: "", replacing: source, makeController: makeCall)
@@ -1088,12 +1169,12 @@ private func checkRoomSwitch(_ app: ApplicationSession, from old: CallController
     try await app.join(target, password: password, replacing: source, makeController: makeCall)
     let next = try #require(app.call)
     defer { next.leave() }
-    try await until { next.isConnected }
-    try #require(next.chat.admission?.roomID == target.id && next.chat.draft.isEmpty && next.isMuted)
+    try await until { next.isConnected && next.isMicrophoneEnabled }
+    try #require(next.chat.admission?.roomID == target.id && next.chat.draft.isEmpty && !next.isMuted)
     next.leave()
     await next.cleanup?.value
     try await api.confirmAdmin(api.prepareAdmin("/admin/room/delete", ["room": .text(target.id)]))
-    print("Swift ⇄ Go: changed destination preserved the old call, confirmed switch entered muted")
+    print("Swift ⇄ Go: changed destination preserved the old call, confirmed switch started the microphone after admission")
 }
 
 private func pauseSensor(_ dir: URL) async throws {
@@ -1149,10 +1230,14 @@ private func checkSilentRecovery(site: ServerConnection, dir: URL, device: Local
     try await until { app.revoked.contains(revokedID) }
     try await app.rename(trusted, to: "Former phone")
     #expect(app.trust.devices.first?.label == "Former phone" && app.revoked.contains(revokedID))
+    await #expect(throws: ClientFailure(.trustChanged)) { try await app.rename(trusted, to: "Stale label") }
     try await app.forget(trusted.device)
     let editedAPI = try #require(app.api)
-    let savedFriends = try await FriendList.open(editedAPI.post("/sync/get"), for: device, floor: app.trust.version)
-    #expect(savedFriends.devices.isEmpty && app.trust.devices.isEmpty)
+    let own = try TrustedDevice(device.bundle, editedAPI.native.verify(device.bundle))
+    let saved = try await TrustBook.open(editedAPI.post("/sync/get"), site: site, own: own, key: device.syncKey,
+                                         previous: app.book.record)
+    #expect(saved.records[trusted.id]?.label == "Former phone" && app.trust.devices.isEmpty)
+    #expect(try DeviceIdentityStore.removals(site, own: own)[trusted.id] == trusted.device.fingerprint)
     await app.logout()
     #expect(!app.signedIn && app.device == nil && app.api == nil)
 }
@@ -1220,6 +1305,12 @@ private func checkBiometricRecovery(site: ServerConnection, dir: URL, device: Lo
     try await changed.login()
     #expect(changed.signedIn && !changed.needsManualSignIn)
     await changed.logout()
+    let choice = try #require(try DeviceIdentityStore.lastSignIn(for: site))
+    let auth = try await DeviceIdentityStore.authorize()
+    let removed = try DeviceIdentityStore.loginMarker(choice, site: site, context: auth) == nil
+    auth.invalidate()
+    try #require(removed && !choice.enabled)
+    print("iOS rejected a different local device, then cleared the protected marker on explicit logout")
 }
 
 private func pairDevice(_ candidateApp: ApplicationSession, admin: APIClient, old: LocalDevice,
@@ -1263,29 +1354,89 @@ private func pairDevice(_ candidateApp: ApplicationSession, admin: APIClient, ol
     #expect(try await candidateAPI.request("/login/challenge", .map(["account": .bytes(old.bundle.account), "device": .bytes(deniedID)])).0 == 403)
     print("New-device unlock cancelled: enrollment unchanged, candidate KEM challenge denied")
 
+    // A valid protected ticket with an unknown claim exercises the same
+    // NOT_FOUND path as expiry. Discarding it must preserve the active device.
+    let unknown = try PairingAttempt(account: old.bundle.account, device: MLSClient.randomID())
+    let ticketAuth = try await DeviceIdentityStore.authorize()
+    let dated = try PairingPickup(site: site, core: admin.native, issuer: old.bundle, id: unknown.device,
+                                  keys: admin.native.newDevice(), claim: MLSClient.randomID(),
+                                  proof: admin.native.verify(old.bundle).fingerprint + MLSClient.randomID(),
+                                  replacing: DeviceIdentityStore.pairingSlots(unknown, site: site, context: ticketAuth))
+    try DeviceIdentityStore.rememberAttempt(unknown, site: site)
+    try DeviceIdentityStore.hold(dated, site: site, context: ticketAuth)
+    ticketAuth.invalidate()
+    candidateApp.disconnect()
+    try await candidateApp.connect()
+    #expect(candidateApp.pairingAttempt == dated.attempt)
+    await #expect(throws: ClientFailure(.pickupExpired, httpStatus: 404)) {
+        try await candidateApp.reviewPairing(dated.attempt, action: .collect)
+    }
+    await #expect(throws: ClientFailure(.identityChanged)) {
+        try await candidateApp.reviewPairing(unknown, action: .discard)
+    }
+    try await candidateApp.reviewPairing(dated.attempt, action: .discard)
+    #expect(try DeviceIdentityStore.pairingAttempt(site) == nil)
+    #expect(try await admin.post("/devices") == before)
+
     let (approvedChild, issuer) = try await comparePair()
     // Both codes are visible but the new device has no open HTTP/2 stream.
     // Cross the former one-minute idle limit on the original pairing tunnel.
     try await Task.sleep(for: .seconds(65))
+    let toInterrupt = try #require(candidateApp.api)
+    // Pairing is dismissed only after the claim is in the protected item.
+    // Drop the tunnel at that boundary without substituting an API response.
+    withObservationTracking {
+        _ = candidateApp.pairing
+    } onChange: {
+        MainActor.assumeIsolated { toInterrupt.close(URLError(.networkConnectionLost)) }
+    }
     async let onOld = issuer.confirm()
-    try await candidateApp.confirmPairing()
+    await #expect(throws: ClientFailure(.networkFailure)) { try await candidateApp.confirmPairing() }
     guard case .issued = try await onOld else { throw MLSError.rejected }
+    let waitingTicket = try #require(try DeviceIdentityStore.pairingAttempt(site))
+    try #require(waitingTicket.awaitingPickup && waitingTicket.device == approvedChild.candidateID)
+    candidateApp.disconnect()
+    try await candidateApp.connect()
+    let resumedAPI = try #require(candidateApp.api)
+    #expect(try DeviceIdentityStore.lastSignIn(for: site) == nil)
+    #expect(candidateApp.pairingAttempt == waitingTicket && !candidateApp.signedIn)
+    await #expect(throws: ClientFailure(.pickupPending)) { try await candidateApp.requestDevicePairing() }
+
+    let intervening = try await DeviceIdentityStore.authorize()
+    try DeviceIdentityStore.stage(old, site: site, context: intervening)
+    intervening.invalidate()
+    await #expect(throws: ClientFailure(.identityChanged)) {
+        try await candidateApp.reviewPairing(waitingTicket, action: .collect)
+    }
+    let restore = try await DeviceIdentityStore.authorize()
+    try DeviceIdentityStore.finishPending(site, device: old, context: restore)
+    restore.invalidate()
+    try await candidateApp.reviewPairing(waitingTicket, action: .collect)
     let attempt = try #require(try DeviceIdentityStore.pairingAttempt(site))
+    #expect(attempt == waitingTicket.reminder)
+    await #expect(throws: ClientFailure(.identityChanged)) {
+        try await candidateApp.reviewPairing(waitingTicket, action: .discard)
+    }
+    print("iOS certificate pickup: 404/discard, tunnel loss, changed pending identity and resumed collection passed")
     #expect(attempt.device == approvedChild.candidateID && candidateApp.pairingSaved == true)
     let stagedAuth = try await DeviceIdentityStore.authorize()
-    let staged = try #require(try DeviceIdentityStore.pending(candidateAPI.site, account: attempt.account, context: stagedAuth))
-    #expect(try DeviceIdentityStore.load(candidateAPI.site, account: attempt.account, context: stagedAuth).bundle == old.bundle)
+    let staged = try #require(try DeviceIdentityStore.pending(resumedAPI.site, account: attempt.account, context: stagedAuth))
+    #expect(try DeviceIdentityStore.load(resumedAPI.site, account: attempt.account, context: stagedAuth).bundle == old.bundle)
     stagedAuth.invalidate()
-    let fingerprintToCheck = try candidateAPI.native.verify(staged.bundle).fingerprint
+    let fingerprintToCheck = try resumedAPI.native.verify(staged.bundle).fingerprint
     #expect(try DeviceIdentityStore.issuedFingerprints(site, account: attempt.account).contains(fingerprintToCheck))
-    try await candidateApp.login()
+    let row = try #require(try DeviceIdentityStore.accountIndex(site).account(attempt.account))
+    let selected = try #require(row.target(site: site, pending: true))
+    try #require(selected.replacing != nil && selected.identity.pin.fingerprint == fingerprintToCheck)
+    await #expect(throws: ClientFailure(.deviceIdentityRequired)) { try await candidateApp.login() }
+    try await candidateApp.login(selected, paired: attempt)
     #expect(try DeviceIdentityStore.pairingAttempt(site) == nil)
     let device = try #require(candidateApp.device)
     #expect(candidateApp.isAdmin && candidateApp.signedIn)
-    #expect(try candidateAPI.native.verify(device.bundle).id == approvedChild.candidateID)
-    #expect(try await candidateAPI.post("/devices").items.count == before.items.count + 1)
+    #expect(try resumedAPI.native.verify(device.bundle).id == approvedChild.candidateID)
+    #expect(try await resumedAPI.post("/devices").items.count == before.items.count + 1)
     // Use this signed-in tunnel for the remainder of the integration.
-    return (device, candidateAPI)
+    return (device, resumedAPI)
 }
 #endif
 }

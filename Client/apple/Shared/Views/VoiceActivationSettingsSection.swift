@@ -84,7 +84,15 @@ struct VoiceInputMeter: View {
         let hasInput = capturing && reading.isProcessing
         let value = hasInput ? "\(Int(reading.inputDBFS.rounded())) dBFS" : "—"
         VStack(spacing: 8) {
-            LabeledContent("输入音量") { Text(verbatim: value).monospacedDigit().foregroundStyle(ChirpTheme.secondary) }
+            HStack(spacing: 8) {
+                Text("输入音量")
+                Spacer(minLength: 0)
+                if hasInput && activation.settings.enabled {
+                    ChirpStatusPill(reading.isOpen ? "已激活" : "未触发",
+                                    tone: reading.isOpen ? ChirpTheme.success : .init(foreground: ChirpTheme.secondary, background: ChirpTheme.surfaceSubtle, border: ChirpTheme.separator))
+                }
+                Text(verbatim: value).monospacedDigit().foregroundStyle(ChirpTheme.secondary)
+            }
             AudioInputLevelMeter(level: hasInput ? reading.level : 0,
                                  isOpen: hasInput && activation.settings.enabled && reading.isOpen,
                                  thresholdDBFS: activation.settings.enabled ? activation.settings.thresholdDBFS : nil)

@@ -8,7 +8,7 @@ struct LocalDevice: Sendable {
     let bundle: DeviceBundle
     let keys: DeviceKeys
     let syncKey: Data
-    struct Application: Sendable {
+    struct Application: Sendable, Equatable {
         let id: String
         var name: String? // Only a registration supplies a nickname.
     }
@@ -88,12 +88,15 @@ struct AuthorizationHistory: Equatable {
 struct PairingAttempt: Equatable {
     let account: Data
     let device: Data
+    var awaitingPickup = false
+
+    var reminder: Self { PairingAttempt(account: account, device: device) }
 }
 
 /// Private items have a user-presence ACL. Public pins and authorization history
 /// are also device-only and never synchronized. No room key is accepted here.
 @MainActor enum DeviceIdentityStore {
-    nonisolated private static let identityService = "cn.youzifeile.chirp.identity.v6"
+    nonisolated static let identityService = "cn.youzifeile.chirp.identity.room-security-v1"
 
     nonisolated private static func serviceQuery(_ service: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
@@ -112,9 +115,10 @@ struct PairingAttempt: Equatable {
         try delete(serviceQuery(service))
     }
 
-    static func authorize(_ context: LAContext = LAContext(), forRecovery: Bool = false) async throws -> LAContext {
+    static func authorize(_ context: LAContext = LAContext(), forRecovery: Bool = false,
+                          purpose: LocalizedMessage? = nil) async throws -> LAContext {
         let locale = AppLanguage.load().locale
-        let reason: LocalizedMessage = forRecovery ? "验证身份以重新登录 Chirp" : "验证身份以使用本机设备密钥"
+        let reason: LocalizedMessage = purpose ?? (forRecovery ? "验证身份以重新登录 Chirp" : "验证身份以使用本机设备密钥")
         let policy: LAPolicy = forRecovery ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication
         if forRecovery { context.localizedFallbackTitle = LocalizedMessage("手动登录").localized(in: locale) }
         do {
@@ -170,12 +174,31 @@ struct PairingAttempt: Equatable {
         guard g > 0, g >= floor else { throw ClientFailure(.serverConfigurationChanged) }
         if g > floor { try write("server/" + site.pinAuthority, data: CBOR.array([.bytes(site.sid), .bytes(site.pin), .uint(g)]).data) }
     }
-    struct AccountChoice: Identifiable, Equatable {
-        let id: Data
-        let hasPendingIdentity: Bool
+
+    static func recentServers() throws -> RecentServers {
+        try RecentServers(read("servers"))
     }
 
-    static func accountScope(_ site: ServerConnection) -> String {
+    static func rememberServer(_ server: RecentServers.Entry) throws {
+        guard try generation(server.site) > 0 else { throw ClientFailure(.serverConfigurationChanged) }
+        var history = try recentServers()
+        guard history.entries.first != server else { return }
+        history.remember(server)
+        try write("servers", data: history.data)
+    }
+
+    struct AccountChoice: Identifiable, Equatable {
+        let id: Data
+        let saved: LoginIdentity?
+        let pending: LoginIdentity?
+
+        func target(site: ServerConnection, pending usePending: Bool) -> LoginTarget? {
+            guard let slot = usePending ? pending : saved else { return nil }
+            return LoginTarget(site: site, identity: slot, active: saved)
+        }
+    }
+
+    nonisolated static func accountScope(_ site: ServerConnection) -> String {
         let scope = CBOR.array([.bytes(site.sid), .text(site.origin), .bytes(site.pin)])
         return Data(SHA384.hash(data: scope.data)).hexString
     }
@@ -185,41 +208,42 @@ struct PairingAttempt: Equatable {
     // record for this site. Neither authorizes access to the keys.
     struct AccountIndex {
         fileprivate(set) var selected: Data?
-        fileprivate var saved = Set<Data>()
-        fileprivate var pending = Set<Data>()
+        fileprivate var saved = [Data: LoginIdentity]()
+        fileprivate var pending = [Data: LoginIdentity]()
 
         var choices: [AccountChoice] {
-            saved.union(pending).sorted { $0.lexicographicallyPrecedes($1) }.map {
-                AccountChoice(id: $0, hasPendingIdentity: pending.contains($0))
-            }
+            Set(saved.keys).union(pending.keys).sorted { $0.lexicographicallyPrecedes($1) }.compactMap(account)
         }
 
-        fileprivate func contains(_ id: Data) -> Bool { saved.contains(id) || pending.contains(id) }
+        func account(_ id: Data) -> AccountChoice? {
+            guard saved[id] != nil || pending[id] != nil else { return nil }
+            return AccountChoice(id: id, saved: saved[id], pending: pending[id])
+        }
 
         init(_ data: Data? = nil) throws {
             guard let data else { return }
             let fields = try CBOR.decode(data).items
             guard fields.count == 3 else { throw MLSError.invalid }
-            func ids(_ field: CBOR) throws -> Set<Data> {
-                var ids = Set<Data>()
+            func identities(_ field: CBOR, pending: Bool) throws -> [Data: LoginIdentity] {
+                var result = [Data: LoginIdentity]()
                 for value in try field.items {
-                    let id = try value.blob
-                    guard id.count == 32, ids.insert(id).inserted else { throw MLSError.invalid }
+                    let row = try LoginIdentity(value, pending: pending)
+                    guard result.updateValue(row, forKey: row.pin.account) == nil else { throw MLSError.invalid }
                 }
-                return ids
+                return result
             }
-            saved = try ids(fields[1])
-            pending = try ids(fields[2])
+            saved = try identities(fields[1], pending: false)
+            pending = try identities(fields[2], pending: true)
             if fields[0] != .null {
                 let id = try fields[0].blob
-                guard contains(id) else { throw MLSError.invalid }
+                guard account(id) != nil else { throw MLSError.invalid }
                 selected = id
             }
         }
 
         var data: Data {
-            func list(_ ids: Set<Data>) -> CBOR {
-                .array(ids.sorted { $0.lexicographicallyPrecedes($1) }.map(CBOR.bytes))
+            func list(_ entries: [Data: LoginIdentity]) -> CBOR {
+                .array(entries.values.sorted { $0.pin.account.lexicographicallyPrecedes($1.pin.account) }.map(\.cbor))
             }
             return CBOR.array([selected.map(CBOR.bytes) ?? .null, list(saved), list(pending)]).data
         }
@@ -231,7 +255,7 @@ struct PairingAttempt: Equatable {
 
     static func select(_ account: Data, site: ServerConnection) throws {
         var index = try accountIndex(site)
-        guard index.contains(account) else { throw ClientFailure(.deviceIdentityRequired) }
+        guard index.account(account) != nil else { throw ClientFailure(.deviceIdentityRequired) }
         index.selected = account
         try write("accounts/" + accountScope(site), data: index.data)
     }
@@ -240,19 +264,66 @@ struct PairingAttempt: Equatable {
         try accountIndex(site).selected
     }
 
-    // Only public identifiers survive an interrupted exchange. Neither a
-    // reminder nor a directory match authorizes login, pickup or revocation.
+    // A public reminder blocks automatic login and another pairing. Reading
+    // this marker never requires presence and cannot authorize a pickup.
     static func pairingAttempt(_ site: ServerConnection) throws -> PairingAttempt? {
         guard let data = try read("pair-attempt/" + accountScope(site)) else { return nil }
-        guard data.count == 64 else { throw MLSError.invalid }
-        return PairingAttempt(account: data.prefix(32), device: Data(data.suffix(32)))
+        let row = try CBOR.decode(data).items
+        guard row.count == 3, try row[0].blob.count == 32, try row[1].blob.count == 32 else { throw MLSError.invalid }
+        return try PairingAttempt(account: row[0].blob, device: row[1].blob, awaitingPickup: row[2].flag)
     }
-    static func rememberAttempt(_ attempt: PairingAttempt?, site: ServerConnection) throws {
+
+    private static func writeAttempt(_ attempt: PairingAttempt?, site: ServerConnection) throws {
         let key = "pair-attempt/" + accountScope(site)
         guard let attempt else { return try remove(key) }
         guard attempt.account.count == 32, attempt.device.count == 32 else { throw MLSError.invalid }
-        try write(key, data: attempt.account + attempt.device)
+        try write(key, data: CBOR.array([.bytes(attempt.account), .bytes(attempt.device), .bool(attempt.awaitingPickup)]).data)
     }
+
+    static func rememberAttempt(_ attempt: PairingAttempt, site: ServerConnection) throws {
+        guard !attempt.awaitingPickup, try pairingAttempt(site) == nil else { throw ClientFailure(.pickupPending) }
+        try writeAttempt(attempt, site: site)
+    }
+
+    private static func pickupKey(_ attempt: PairingAttempt, _ site: ServerConnection) -> String {
+        "pair-pickup/" + accountScope(site) + "/" + attempt.device.hexString
+    }
+
+    static func hold(_ ticket: PairingPickup, site: ServerConnection, context: LAContext) throws {
+        let attempt = ticket.attempt
+        guard try pairingAttempt(site) == attempt.reminder else { throw ClientFailure(.identityChanged) }
+        try write(pickupKey(attempt, site), data: ticket.data, context: context)
+        try writeAttempt(attempt, site: site)
+    }
+
+    // If the process stopped between the two writes above, an explicit
+    // review of the device also discovers the protected item.
+    static func pickup(_ attempt: PairingAttempt, site: ServerConnection, context: LAContext) throws -> PairingPickup? {
+        guard try pairingAttempt(site) == attempt else { throw ClientFailure(.identityChanged) }
+        guard let data = try read(pickupKey(attempt, site), context) else { return nil }
+        let ticket = try PairingPickup(data, site: site, attempt: attempt)
+        if !attempt.awaitingPickup { try writeAttempt(ticket.attempt, site: site) }
+        return ticket
+    }
+
+    static func finishPickup(_ attempt: PairingAttempt, site: ServerConnection, context: LAContext,
+                             keepReminder: Bool) throws {
+        guard try pairingAttempt(site) == attempt else { throw ClientFailure(.identityChanged) }
+        try remove(pickupKey(attempt, site), context: context)
+        try writeAttempt(keepReminder ? attempt.reminder : nil, site: site)
+    }
+
+    static func pairingSlots(_ attempt: PairingAttempt, site: ServerConnection, context: LAContext) throws -> PairingSlots {
+        let core = try MLSClient(sid: site.sid, origin: site.origin)
+        let current = try saved(site, account: attempt.account, context: context)
+        let staged = try pending(site, account: attempt.account, context: context)
+        let slots = try PairingSlots(active: current.map { try LoginIdentity($0, core: core, pending: false) },
+                                     pending: staged.map { try LoginIdentity($0, core: core, pending: true) })
+        let index = try accountIndex(site).account(attempt.account)
+        try slots.requireCurrent(PairingSlots(active: index?.saved, pending: index?.pending))
+        return slots
+    }
+
     static func issuedFingerprints(_ site: ServerConnection, account: Data) throws -> [Data] {
         guard let data = try read("pair-review/" + accountScope(site) + "/" + account.hexString) else { return [] }
         return try CBOR.decode(data).items.map {
@@ -292,33 +363,68 @@ struct PairingAttempt: Equatable {
         let scope = accountScope(site), account = device.bundle.account
         var index = try accountIndex(site)
         let prefix = pending ? "pending/" : "keys/"
-        try write(prefix + scope + "/" + account.hexString, data: device.cbor.data, context: context)
-        if pending { index.pending.insert(account) } else { index.saved.insert(account) }
+        let core = try MLSClient(sid: site.sid, origin: site.origin)
+        let slot = try LoginIdentity(device, core: core, pending: pending)
+        if pending { index.pending[account] = slot } else { index.saved[account] = slot }
         index.selected = account
-        try write("accounts/" + scope, data: index.data)
+        let encoded = index.data
+        guard encoded.count <= CBOR.limit else { throw ClientFailure(.localUnlockFailed) }
+        try write(prefix + scope + "/" + account.hexString, data: device.cbor.data, context: context)
+        try write("accounts/" + scope, data: encoded)
     }
     static func pending(_ site: ServerConnection, account: Data, context: LAContext) throws -> LocalDevice? {
         guard let data = try read("pending/" + accountScope(site) + "/" + account.hexString, context) else { return nil }
         return try LocalDevice(data, core: MLSClient(sid: site.sid, origin: site.origin), account: account)
     }
     static func finishPending(_ site: ServerConnection, device: LocalDevice, context: LAContext) throws {
-        guard let p = try pending(site, account: device.bundle.account, context: context), p.bundle == device.bundle else { return }
         let scope = accountScope(site), account = device.bundle.account
         var index = try accountIndex(site)
-        index.pending.remove(account)
-        if index.selected == account && !index.saved.contains(account) { index.selected = nil }
+        guard let p = try pending(site, account: account, context: context),
+              p.bundle == device.bundle, p.application == device.application,
+              let slot = index.pending[account] else { throw ClientFailure(.identityChanged) }
+        try slot.requireMatch(p, core: MLSClient(sid: site.sid, origin: site.origin))
+        index.pending[account] = nil
+        if index.selected == account && index.saved[account] == nil { index.selected = nil }
         // Remove the selection before deleting a rejected account's last
         // identity so an interruption cannot cause an unintended unlock.
         try write("accounts/" + scope, data: index.data)
         try remove("pending/" + scope + "/" + account.hexString, context: context)
     }
 
-    static func acceptFriends(_ response: CBOR, site: ServerConnection, local: LocalDevice) throws -> FriendList {
-        let key = "sync/" + site.sid.hexString + "/" + local.bundle.account.hexString
-        let previous = try read(key)
-        let (list, record) = try FriendList.checked(response, for: local, previous: previous)
-        if let record, record != previous { try write(key, data: record) }
-        return list
+    static func acceptBook(_ response: CBOR, site: ServerConnection, own: TrustedDevice, key: Data) throws -> TrustBook {
+        let name = "sync/" + accountScope(site) + "/" + own.account.hexString
+        let previous = try read(name)
+        let book = try TrustBook.open(response, site: site, own: own, key: key, previous: previous)
+        if let record = book.record, record != previous { try write(name, data: record) }
+        return book
+    }
+
+    private static func removalKey(_ site: ServerConnection, _ own: TrustedDevice) -> String {
+        "removed/" + accountScope(site) + "/" + own.account.hexString + "/" + own.id.hexString
+    }
+
+    static func removals(_ site: ServerConnection, own: TrustedDevice) throws -> [Data: Data] {
+        guard let data = try read(removalKey(site, own)) else { return [:] }
+        var removed = [Data: Data]()
+        for row in try CBOR.decode(data).items {
+            let pair = try row.items
+            guard pair.count == 2, case .bytes(let id) = pair[0], id.count == 32,
+                  case .bytes(let hash) = pair[1], hash.count == 48, removed[id] == nil else { throw MLSError.invalid }
+            removed[id] = hash
+        }
+        return removed
+    }
+
+    static func setRemoved(_ removed: Bool, peer: TrustedDevice, site: ServerConnection, own: TrustedDevice) throws -> [Data: Data] {
+        var records = try removals(site, own: own)
+        if let hash = records[peer.id], hash != peer.fingerprint { throw ClientFailure(.identityChanged) }
+        records[peer.id] = removed ? peer.fingerprint : nil
+        let encoded = CBOR.array(records.keys.sorted { $0.lexicographicallyPrecedes($1) }.map {
+            .array([.bytes($0), .bytes(records[$0]!)])
+        }).data
+        guard encoded.count <= CBOR.limit else { throw ClientFailure(.trustStoreFull) }
+        try write(removalKey(site, own), data: encoded)
+        return records
     }
 
     private static func historyKey(_ site: ServerConnection, _ account: Data) -> String {
@@ -341,5 +447,124 @@ struct PairingAttempt: Equatable {
         // have advanced it. Keep any verified denial, but reject the late snapshot.
         if let revision, revision < old.revision { throw ClientFailure(.authorizationStale) }
         return next.banned != old.banned || next.revoked != old.revoked
+    }
+}
+
+/// A cold launch can only try the last promoted device. These public fields
+/// are not credentials. The separate marker requires the same local unlock
+/// as the device keys and is never part of the preview or preferences.
+struct SavedSignIn: Equatable, Sendable {
+    let scope: String
+    let pin: PeerPin
+    var name: String
+    var enabled: Bool
+    var portrait: SignInPortrait?
+
+    @MainActor init(site: ServerConnection, own: TrustedDevice, name: String, enabled: Bool) {
+        scope = DeviceIdentityStore.accountScope(site)
+        pin = PeerPin(own)
+        self.name = name
+        self.enabled = enabled
+    }
+
+    init(_ bytes: Data) throws {
+        let fields = try CBOR.decode(bytes).items
+        guard fields.count == 7 else { throw MLSError.invalid }
+        scope = try fields[0].string
+        _ = try Data(hex: scope, count: 48)
+        pin = try PeerPin(account: fields[1].blob, device: fields[2].blob, fingerprint: fields[3].blob)
+        name = try fields[4].string
+        guard NicknameInput.value(name) == name else { throw MLSError.invalid }
+        enabled = try fields[5].flag
+        if case let .array(pair) = fields[6], pair.count == 2,
+           case let .bytes(revision) = pair[0], case let .bytes(jpeg) = pair[1] {
+            portrait = SignInPortrait(revision: revision, jpeg: jpeg)
+        }
+    }
+
+    mutating func refresh(_ profile: MemberChoice) {
+        guard pin.account == profile.id else { return }
+        if let value = NicknameInput.value(profile.name) { name = value }
+        if portrait?.revision != profile.avatarRevision { portrait = nil }
+    }
+
+    var data: Data {
+        CBOR.array([.text(scope), .bytes(pin.account), .bytes(pin.device), .bytes(pin.fingerprint),
+                    .text(name), .bool(enabled), portrait.map { .array([.bytes($0.revision), .bytes($0.jpeg)]) } ?? .null]).data
+    }
+
+    // Changing the public nickname or the automatic prompt preference does
+    // not change which exact device may attempt this conditional login.
+    func protectedSession(_ marker: Data) throws -> Data {
+        guard marker.count == 32 else { throw MLSError.invalid }
+        return CBOR.array([.text(scope), .bytes(pin.account), .bytes(pin.device), .bytes(pin.fingerprint),
+                           .bytes(marker)]).data
+    }
+
+    func marker(from session: Data) throws -> Data {
+        let fields = try CBOR.decode(session).items
+        guard fields.count == 5, try fields[0].string == scope, try fields[1].blob == pin.account,
+              try fields[2].blob == pin.device, try fields[3].blob == pin.fingerprint,
+              try fields[4].blob.count == 32 else { throw ClientFailure(.identityChanged) }
+        return try fields[4].blob
+    }
+
+    @MainActor func matches(_ site: ServerConnection, index: DeviceIdentityStore.AccountIndex, pairing: Bool) -> Bool {
+        guard !pairing, scope == DeviceIdentityStore.accountScope(site), index.selected == pin.account,
+              index.saved[pin.account]?.pin == pin, index.pending[pin.account] == nil else { return false }
+        return true
+    }
+}
+
+extension DeviceIdentityStore {
+    static func recentSignIn(for site: ServerConnection) throws -> SavedSignIn? {
+        guard let bytes = try read("launch"), try generation(site) > 0 else { return nil }
+        let saved = try SavedSignIn(bytes)
+        guard saved.scope == accountScope(site),
+              try accountIndex(site).account(saved.pin.account)?.saved?.pin == saved.pin else { return nil }
+        return saved
+    }
+
+    static func lastSignIn(for site: ServerConnection) throws -> SavedSignIn? {
+        guard let saved = try recentSignIn(for: site),
+              try saved.matches(site, index: accountIndex(site), pairing: pairingAttempt(site) != nil),
+              try !history(site, saved.pin.account).denies(saved.pin.device) else { return nil }
+        return saved
+    }
+
+    static func loginMarker(_ saved: SavedSignIn, site: ServerConnection, context: LAContext) throws -> Data? {
+        guard try lastSignIn(for: site) == saved else { throw ClientFailure(.identityChanged) }
+        guard var protected = try read("launch-session", context) else { return nil }
+        defer { protected.resetBytes(in: protected.indices) }
+        return try saved.marker(from: protected)
+    }
+
+    static func rememberLogin(_ saved: SavedSignIn, marker: Data, context: LAContext) throws {
+        var protected = try saved.protectedSession(marker)
+        defer { protected.resetBytes(in: protected.indices) }
+        try write("launch-session", data: protected, context: context)
+        try rememberSignIn(saved)
+    }
+
+    static func discardLoginMarker() throws {
+        let context = LAContext()
+        defer { context.invalidate() }
+        context.interactionNotAllowed = true
+        try remove("launch-session", context: context)
+    }
+
+    static func rememberSignIn(_ saved: SavedSignIn) throws {
+        let key = "accounts/" + saved.scope
+        var index = try AccountIndex(read(key))
+        let account = saved.pin.account
+        guard var slot = index.saved[account], slot.pin == saved.pin else { throw ClientFailure(.identityChanged) }
+        if slot.name != saved.name {
+            try slot.update(saved)
+            index.saved[account] = slot
+            let data = index.data
+            guard data.count <= CBOR.limit else { throw ClientFailure(.localUnlockFailed) }
+            try write(key, data: data)
+        }
+        try write("launch", data: saved.data)
     }
 }

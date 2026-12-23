@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import NIOCore
 import NIOEmbedded
 import NIOHPACK
@@ -8,7 +9,7 @@ import NIOHTTP2
 /// on the main actor keeps NIO's synchronous in-memory event loop on one thread.
 @MainActor public final class TunnelHTTP2 {
     public enum Event {
-        case headers(Int, Int, String?, Bool), data(Int, Data, Bool), reset(Int)
+        case headers(Int, Int, String?, Int?, Bool), data(Int, Data, Bool), reset(Int)
     }
     private let channel: EmbeddedChannel
     private var next = 1
@@ -32,15 +33,32 @@ import NIOHTTP2
         // its window. Never block the loop waiting for the write promise.
         channel.writeAndFlush(HTTP2Frame(streamID: id, payload: payload), promise: nil)
     }
-    public func request(authority: String, path: String, body: Data, intent: String? = nil) throws -> Int {
-        guard !closed, next <= Int(Int32.max), path.first == "/", body.count <= 256 * 1024 else { throw MLSError.invalid }
+    /// The final DATA can be blocked on either HTTP/2 flow-control window.
+    /// This marker covers the codec only. The caller also waits for its socket.
+    public final class BodyWrite: Sendable {
+        private let complete = Mutex(false)
+        public init() {}
+        public var drained: Bool { complete.withLock { $0 } }
+        fileprivate func mark() { complete.withLock { $0 = true } }
+    }
+
+    public func request(authority: String, path: String, body: Data, intent: String? = nil,
+                        marker: BodyWrite? = nil) throws -> Int {
+        guard !closed, next <= Int(Int32.max), path.first == "/", body.count <= CBOR.limit else { throw MLSError.invalid }
         let id = next; next += 2
         var h = HPACKHeaders([(":method", "POST"), (":scheme", "https"), (":authority", authority),
                               (":path", path), ("content-type", "application/cbor"), ("content-length", String(body.count))])
         if let intent { h.add(name: "chirp-intent", value: intent, indexing: .neverIndexed) }
         frame(HTTP2StreamID(id), .headers(.init(headers: h, endStream: body.isEmpty)))
         if !body.isEmpty {
-            frame(HTTP2StreamID(id), .data(.init(data: .byteBuffer(ByteBuffer(bytes: body)), endStream: true)))
+            let payload = HTTP2Frame.FramePayload.data(.init(data: .byteBuffer(ByteBuffer(bytes: body)), endStream: true))
+            if let marker {
+                let promise = channel.eventLoop.makePromise(of: Void.self)
+                promise.futureResult.whenSuccess { marker.mark() }
+                channel.writeAndFlush(HTTP2Frame(streamID: HTTP2StreamID(id), payload: payload), promise: promise)
+            } else {
+                frame(HTTP2StreamID(id), payload)
+            }
         }
         try channel.throwIfErrorCaught()
         return id
@@ -96,7 +114,11 @@ import NIOHTTP2
             case .headers(let h):
                 let status = h.headers[":status"], type = h.headers["content-type"]
                 guard status.count == 1, status[0].utf8.count == 3, let code = Int(status[0]), type.count <= 1 else { throw MLSError.invalid }
-                events.append(.headers(id, code, type.first, h.endStream))
+                let lengths = h.headers["content-length"]
+                let length = lengths.first.flatMap(Int.init)
+                guard lengths.isEmpty || (lengths.count == 1 && length.map { $0 >= 0 && String($0) == lengths.first } == true)
+                    else { throw MLSError.invalid }
+                events.append(.headers(id, code, type.first, length, h.endStream))
             case .data(let d):
                 guard case .byteBuffer(let b) = d.data else { throw MLSError.invalid }
                 events.append(.data(id, Data(b.readableBytesView), d.endStream))

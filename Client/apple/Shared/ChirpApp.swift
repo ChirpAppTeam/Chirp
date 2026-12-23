@@ -208,7 +208,7 @@ enum MacAppInstance {
                     delegate.openWindow = openWindow
                 }
         }
-            .defaultSize(width: 1080, height: 720)
+            .defaultSize(width: 1120, height: 700)
             .commands { WorkspaceCommands() }
         #else
         WindowGroup { root }
@@ -220,7 +220,7 @@ enum MacAppInstance {
         #else
         let content = ContentView(app: application)
         #endif
-        return content.withAppLanguage()
+        return content.withPresentationPreferences()
             .tint(ChirpTheme.accent)
     }
 }

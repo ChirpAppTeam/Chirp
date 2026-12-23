@@ -1,6 +1,6 @@
 --- a/Voice/LiveKitAdapter/Sources/ChirpVoiceAdapter/VoiceAdapter.swift
 +++ b/Voice/LiveKitAdapter/Sources/ChirpVoiceAdapter/VoiceAdapter.swift
-@@ -3,5 +3,110 @@
+@@ -3,5 +3,140 @@
  import VoiceCore
  
 +// Disposable measurement build only. Keep the WebRTC callback numeric.
@@ -9,7 +9,22 @@
 +    private let lock = NSLock()
 +    // Codes distinguish passing the transform, a closed gate, a stale capture
 +    // after reopening, and a later binding/native rejection. Keep no payload.
++    private var deniedCopies = [UInt64]()
++    private var results = [(when: UInt64, invalid: Bool)]()
++    public func missedFrames() -> [(when: UInt64, invalid: Bool)] {
++        lock.withLock { results }
++    }
++    private func miss(at instant: UInt64, invalid: Bool) {
++        lock.withLock {
++            if results.count >= 8192 { results.removeFirst(4096) }
++            results.append((instant, invalid))
++        }
++    }
 +    private var sendStates = [(when: UInt64, ageMS: Int64, reason: Int)]()
++
++    public func rejectedCopies() -> [UInt64] {
++        lock.withLock { deniedCopies }
++    }
 +    public func packets() -> [(when: UInt64, ageMS: Int64, reason: Int)] {
 +        lock.withLock { sendStates }
 +    }
@@ -18,7 +33,9 @@
 +        let when = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
 +        let age = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000) - Int64(captured)
 +        lock.withLock {
-+            if sendStates.count >= 2048 { sendStates.removeFirst(1024) }
++            // Retain both 10 s windows even at 100 frames/s, including
++            // the 20 s lead-in and time spent collecting trailing data.
++            if sendStates.count >= 8192 { sendStates.removeFirst(4096) }
 +            sendStates.append((when, age, reason))
 +        }
 +    }
@@ -34,13 +51,15 @@
 +    }
 +
 +    init() {
-+        input.reserveCapacity(16384)
-+        accepted.reserveCapacity(16384)
++        sendStates.reserveCapacity(8192)
++        input.reserveCapacity(32768)
++        accepted.reserveCapacity(32768)
 +    }
 +
 +    @inline(never) func enter() -> UInt64 {
 +        let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
 +        lock.lock()
++        if input.count >= 32768 { input.removeFirst(16384) }
 +        input.append(now)
 +        lock.unlock()
 +        return now
@@ -71,9 +90,16 @@
 +            longestCheck = max(longestCheck, now - start)
 +            if now - start >= 100_000_000 { slow.append((true, start, now - start)) }
 +            if ok {
-+                if frame.passedBeforeCopy { accepted.append(now) }
++                if frame.passedBeforeCopy {
++                    if accepted.count >= 32768 { accepted.removeFirst(16384) }
++                    accepted.append(now)
++                }
 +                frame.passedBeforeCopy = true
-+            } else { denied += 1 }
++            } else {
++                denied += 1
++                if deniedCopies.count >= 8192 { deniedCopies.removeFirst(4096) }
++                deniedCopies.append(now)
++            }
 +            lock.unlock()
 +            return ok
 +        }
@@ -83,8 +109,12 @@
 +        let start = enter()
 +        defer { finish(start) }
 +        let result = body()
-+        guard case let .audio(data, valid) = result else { return result }
-+        return .audio(data, valid: check(valid))
++        switch result {
++        case let .audio(data, valid): return .audio(data, valid: check(valid))
++        case .ignored: miss(at: start, invalid: false)
++        case .invalid: miss(at: start, invalid: true)
++        }
++        return result
 +    }
 +
 +    public func read() -> ([UInt64], [UInt64], Int, UInt64, UInt64) {
@@ -110,8 +140,8 @@
 +    }
 +
      public let session: VoiceSession
-     private let captureRound: @Sendable (UInt64) -> Data?
-@@ -19,6 +124,7 @@
+     private let captureRound: @Sendable (AudioCaptureTime) -> Data?
+@@ -21,6 +156,7 @@
      public func attachReceiver(_ identity: String) -> (@Sendable (Data) -> ReceivedAudioFrame)? {
          guard let track = session.attach(identity, transmit: false) else { return nil }
 +        let times = register(identity)
@@ -120,271 +150,61 @@
 +            times.measure { Self.output(session.process(frame, from: identity, track: track)) }
          }
      }
-@@ -26,9 +132,20 @@
-     public func attachSender(_ identity: String) -> (@Sendable (Data, UInt64) -> ReceivedAudioFrame)? {
+@@ -28,9 +164,20 @@
+     public func attachSender(_ identity: String) -> SendAudioFrame? {
          guard let track = session.attach(identity, transmit: true) else { return nil }
 +        let times = register(identity)
-         return { [session, captureRound] frame, capturedMS in
--            guard let round = captureRound(capturedMS) else { return .ignored }
--            let result = session.process(frame, from: identity, track: track, capturedRound: round, earliestCaptureMS: capturedMS)
+         return { [session, captureRound] frame, captured in
+-            guard let round = captureRound(captured) else { return .ignored }
+-            let result = session.process(frame, from: identity, track: track, capturedRound: round, earliestCaptureMS: captured.historyMS)
 -            guard case let .audio(wire, valid) = result else { return Self.output(result) }
--            return .audio(wire) { captureRound(capturedMS) == round && valid() }
+-            return .audio(wire) { valid() && captureRound(captured) == round }
 +            times.measure {
-+                guard let round = captureRound(capturedMS) else {
++                guard let round = captureRound(captured) else {
 +                    let current = DispatchTime.now().uptimeNanoseconds / 1_000_000
-+                    times.packet(capturedMS, captureRound(current) == nil ? 1 : 2)
++                    times.packet(captured.sourceMS, captureRound(.init(historyMS: current, sourceMS: current)) == nil ? 1 : 2)
 +                    return .ignored
 +                }
-+                let result = session.process(frame, from: identity, track: track, capturedRound: round, earliestCaptureMS: capturedMS)
++                let result = session.process(frame, from: identity, track: track, capturedRound: round, earliestCaptureMS: captured.historyMS)
 +                guard case let .audio(wire, valid) = result else {
-+                    times.packet(capturedMS, 3)
++                    times.packet(captured.sourceMS, 3)
 +                    return Self.output(result)
 +                }
-+                times.packet(capturedMS, 0)
-+                return .audio(wire) { captureRound(capturedMS) == round && valid() }
++                times.packet(captured.sourceMS, 0)
++                return .audio(wire) { valid() && captureRound(captured) == round }
 +            }
          }
      }
---- a/Scripts/Stage5Integration.swift
-+++ b/Scripts/Stage5Integration.swift
-@@ -62,4 +62,5 @@
-     private let threshold: Float
-     private let frequency: Double?
-+    let renders = Mutex([Instant]())
-     private let historyLimit: Int
-     private var count = 0
-@@ -127,8 +128,9 @@
-             detected = containsSignal { Float(samples[0][$0 * stride]) / 32_768 }
-         } else { detected = false }
-+        if historyLimit > 4096 { renders.withLock { $0.append(.now) } }
-         if detected {
-             lock.withLock {
--                if self.count == 0 { firstSignal = .now }
-                 let now = ContinuousClock.now
-+                if self.count == 0 { firstSignal = now }
-                 if let last {
-                     let gap = last.duration(to: now)
-@@ -374,5 +376,7 @@
-                                           dtx: measured, red: false)
-         if measured { print("Preparing measured publisher", n) }
-+        if getenv("CHIRP_TEST_PUBLISH_TIMING") != nil { print("Measured publish begin", DispatchTime.now().uptimeNanoseconds) }
-         let publication = try await room.localParticipant.publish(audioTrack: track, options: options)
-+        if getenv("CHIRP_TEST_PUBLISH_TIMING") != nil { print("Measured publish returned", DispatchTime.now().uptimeNanoseconds) }
-         if measured { print("Published measured track", n) }
-         let manager = try #require(room.e2eeManager)
-@@ -398,4 +402,5 @@
-             return publication()?.track is RemoteAudioTrack
-         }
-+        if getenv("CHIRP_TEST_PUBLISH_TIMING") != nil { print("Measured publish subscribed", n, DispatchTime.now().uptimeNanoseconds) }
-         let pub = try #require(publication())
-         try #require(pub.encryptionType == .gcm)
-@@ -1031,4 +1036,9 @@
-     private var request: Instant?
-     private var expiry: Instant?
-+    private var sent: Instant?
-+    private var returned: Instant?
-+    private var prepare = Duration.zero
-+    private var roundTrip = Duration.zero
-+    private var install = Duration.zero
-     private var requests = 0
-     private var grants = 0
-@@ -1055,5 +1065,14 @@
-                 requests += 1
-                 request = now
-+            case "sending":
-+                sent = now
-+            case "returned":
-+                returned = now
-             case "grant":
-+                if let request, let sent, let returned {
-+                    prepare = max(prepare, request.duration(to: sent))
-+                    roundTrip = max(roundTrip, sent.duration(to: returned))
-+                    install = max(install, returned.duration(to: now))
-+                }
-                 if let request {
-                     grants += 1
-@@ -1075,4 +1094,5 @@
- 
-     func report(_ index: Int, from start: Instant) {
-+        print("Measured permit maxima us", index, us(prepare), us(roundTrip), us(install))
-         print("Measured waiting peer", index, "requests", requests, "completed", grants,
-               "max request to grant us", us(longest), "min previous remaining us", remaining.map { String(us($0)) } ?? "missing",
-@@ -1159,5 +1179,19 @@
-     // ahead. A late test task must not turn a continuous sine into silence.
-     // Capture, authorization and remote decode still run in real time.
--    let tone = try syntheticVoice(lead: .milliseconds(150))
-+    // One shared manual input. Observe the SDK capture callback after
-+    // scheduling the synthetic buffers, before the three encoders.
-+    let capture = ProbeAudioSink(threshold: 0.004, frequency: 528, historyLimit: 32768)
-+    AudioManager.shared.add(localAudioRenderer: capture)
-+    defer { AudioManager.shared.remove(localAudioRenderer: capture) }
-+    let injection = Mutex([Instant]())
-+    let tone = try syntheticVoice(lead: .milliseconds(150)) { injection.withLock { $0.append(.now) } }
-+    let main = Mutex([Instant]())
-+    let pulse = Task { @MainActor in
-+        while !Task.isCancelled {
-+            main.withLock { $0.append(.now) }
-+            try await Task.sleep(for: .milliseconds(10))
-+        }
+--- a/Shared/GroupSession.swift
++++ b/Shared/GroupSession.swift
+@@ -150,7 +150,19 @@
+     #if DEBUG
+     var measureStage: ((String) -> Void)?
++    struct RotationSample {
++        let challenge, frozen, decision, activated, previousEnd: ContinuousClock.Instant
++        let grantedUntil, proofUntil: ContinuousClock.Instant?
 +    }
-+    defer { pulse.cancel() }
-     defer { tone.cancel() }
-     func switchesReported(_ g: GroupSession) -> Bool {
-@@ -1235,4 +1269,5 @@
-     let lastSwitch = try #require(permits.compactMap { $0.switches.last }.max())
-     let end = max(Instant.now, lastSwitch + .seconds(1))
-+    try await Task.sleep(until: end + .milliseconds(250), clock: .continuous)
-     try await until("fresh authenticated tone through the end of the measurement") {
-         zip(paths, last).allSatisfy { path, previous in
-@@ -1243,4 +1278,52 @@
-     for g in groups { g.measureStage = nil }
++    private(set) var rotationSample: RotationSample?
++    private(set) var earlyPermits = [(request: Bool, instant: ContinuousClock.Instant)]()
      #endif
-+    // Use one Mac process clock. Report counts, maximum and every overrun.
-+    // Unlike the required tone window, note any missing edge in these probes.
-+    let ref = Instant.now
-+    let raw = Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))
-+    func instant(_ n: UInt64) -> Instant { ref + .nanoseconds(Int64(n) - raw) }
-+    func report(_ label: String, _ ticks: [Instant]) {
-+        let gaps = zip(ticks, ticks.dropFirst()).map { (end: $1, length: $0.duration(to: $1)) }
-+        guard let window = try? ToneWindow(gaps, start...end) else {
-+            print("Measured missing edge", label, ticks.count)
-+            return
-+        }
-+        window.report(label, relativeTo: start, series: "stage")
-+    }
-+    report("injection", injection.withLock { $0 })
-+    report("capture", capture.renders.withLock { $0 })
-+    if let captured = try? capture.sample(start...end) {
-+        captured.report("capture-tone", relativeTo: start, series: "stage")
-+    } else {
-+        print("Measured missing edge capture-tone", capture.voicedBuffers)
-+    }
-+    report("main", main.withLock { $0 })
-+    for (i, p) in abc.enumerated() {
-+        let adapter = try #require(p.media.room.e2eeManager?.options?.encodedAudio as? VoiceAdapter)
-+        for (j, source) in groups.enumerated() {
-+            let alias = try #require(source.activeMembers.first { $0.entry == source.admission.entry }?.alias)
-+            let label = i == j ? "tx-\(i)" : "rx-\(j)-\(i)"
-+            let tracks = adapter.times(for: alias)
-+            print("Measured bindings", label, tracks.count)
-+            for track in tracks {
-+                let (input, accepted, denied, transform, check) = track.read()
-+                print("Measured longest call ns", label, transform, check)
-+                for call in track.slowCalls() {
-+                    let first = instant(call.start), last = instant(call.start + call.elapsed)
-+                    if last >= start && first <= end {
-+                        print("Measured slow call", label, call.isCheck ? "receipt" : "transform",
-+                              "from_us", us(start.duration(to: first)), "to_us", us(start.duration(to: last)))
-+                    }
-+                }
-+                print("Measured rejected receipts", label, denied)
-+                report(label + "-input", input.map(instant))
-+                report(label + "-receipt", accepted.map(instant))
+     private func measured(_ stage: String) {
+         #if DEBUG
++        if stage == "request" || stage == "grant", let sample = rotationSample {
++            let now = ContinuousClock.now
++            if sample.activated.duration(to: now) <= .milliseconds(1500), earlyPermits.count < 8 {
++                earlyPermits.append((stage == "request", now))
 +            }
 +        }
-+    }
-+    for (i, path) in paths.enumerated() {
-+        let receiver = try #require(abc.firstIndex { $0 === path.0 })
-+        report("render-\(i / 2)-\(receiver)", path.2.renders.withLock { $0 })
-+    }
-     reportContinuity(control ? "no reservations" : "waiting across two rotations", paths.map { $0.2 })
-     for (i, path) in paths.enumerated() {
-@@ -1597,4 +1680,8 @@
- // Baseline measurements are relative to a local origin only. The two hosts
- // exchange barriers, never clock readings. Keep full intervals at both edges.
-+@MainActor private final class PermitStageTimes {
-+    var events = [(String, ContinuousClock.Instant)]()
-+}
-+
- typealias Instant = ContinuousClock.Instant
- typealias Gap = (end: Instant, length: Duration)
-@@ -2048,4 +2135,5 @@
-         return peers.allSatisfy { $0.media.room.remoteParticipants.count == 9 && $0.group?.activeMembers.compactMap(\.alias).count == 10 }
-     }
-+    setenv("CHIRP_TEST_PUBLISH_TIMING", "1", 1)
-     print("PASS ten admitted, ten LiveKit sessions over /room/signal", indices)
-     let g = try #require(main.group)
-@@ -2068,10 +2156,21 @@
-         listener.media.setPlayback(mix)
-     }
--    let tone = try syntheticVoice(frequency: main.n == 0 ? 528 : 880)
-+    // The clocks on the two hosts have separate origins.
-+    let origin = Instant.now, rawOrigin = Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))
-+    let injection = Mutex([Instant]())
-+    let capture = ProbeAudioSink(threshold: 0.004, frequency: main.n == 0 ? 528 : 880, historyLimit: 32768)
-+    AudioManager.shared.add(localAudioRenderer: capture)
-+    defer { AudioManager.shared.remove(localAudioRenderer: capture) }
-+    let permits = peers.map { _ in PermitStageTimes() }
-+    for (i, peer) in peers.enumerated() {
-+        let stages = permits[i]
-+        peer.group?.measureStage = { stage in stages.events.append((stage, .now)) }
-+    }
-+    let tone = try syntheticVoice(frequency: main.n == 0 ? 528 : 880) { injection.withLock { $0.append(.now) } }
-     defer { tone.cancel() }
-     try await main.publishVoice()
-     var paths = [(Peer, String, ProbeAudioSink)]()
-     for p in peers {
--        let sink = ProbeAudioSink(threshold: 0.004, frequency: other == 0 ? 528 : 880)
-+        let sink = ProbeAudioSink(threshold: 0.004, frequency: other == 0 ? 528 : 880, historyLimit: 32768)
-         paths.append((p, try await p.listen(other, sink), sink))
-     }
-@@ -2126,4 +2225,59 @@
-     reportRTP("ten end", peers, since: measuredFrom)
-     reportContinuity("ten", sinks)
-+    let measureEnd = Instant.now
-+    try await Task.sleep(for: .milliseconds(250))
-+    func report(_ label: String, ticks: [Instant]) {
-+        guard let first = ticks.first, first < measureEnd else { print("Measured ten missing", label); return }
-+        let gaps = zip(ticks, ticks.dropFirst()).map { (end: $1, length: $0.duration(to: $1)) }
-+        guard let window = try? ToneWindow(gaps, first...measureEnd) else { print("Measured ten missing", label); return }
-+        window.report(label, relativeTo: origin, series: "ten")
-+    }
-+    func reportTone(_ label: String, _ sink: ProbeAudioSink) {
-+        guard let first = sink.firstSignalAt, first < measureEnd,
-+              let window = try? sink.sample(first...measureEnd) else { print("Measured ten missing", label); return }
-+        window.report(label, relativeTo: origin, series: "ten")
-+    }
-+    report("inject", ticks: injection.withLock { $0 })
-+    report("capture", ticks: capture.renders.withLock { $0 })
-+    reportTone("capture-tone", capture)
-+    for (n, path) in paths.enumerated() {
-+        let (p, alias, sink) = path
-+        let adapter = try #require(p.media.room.e2eeManager?.options?.encodedAudio as? VoiceAdapter)
-+        let sender = n < peers.count ? other : 0
-+        let label = "\(sender)-\(p.n)"
-+        reportTone("decoded-" + label, sink)
-+        report("render-" + label, ticks: sink.renders.withLock { $0 })
-+        let localAlias = try #require(p.media.room.localParticipant.identity?.stringValue)
-+        let directions = p === main && n == 0 ? [("tx-\(p.n)", localAlias), ("rx-" + label, alias)] : [("rx-" + label, alias)]
-+        for (direction, identity) in directions {
-+            let tracks = adapter.times(for: identity)
-+            print("Measured ten bindings", direction, tracks.count)
-+            for track in tracks {
-+                let (input, accepted, denied, _, _) = track.read()
-+                func instant(_ raw: UInt64) -> Instant { origin + .nanoseconds(Int64(raw) - rawOrigin) }
-+                report(direction + "-input", ticks: input.map(instant))
-+                report(direction + "-receipt", ticks: accepted.map(instant))
-+                print("Measured ten rejected checks", direction, denied)
-+            }
-+        }
-+    }
-+    for (i, peer) in peers.enumerated() {
-+        var activated: Instant?, request: Instant?
-+        for (stage, time) in permits[i].events {
-+            switch stage {
-+            case "activated": activated = time
-+            case "request": request = time
-+            case "grant":
-+                if let start = activated ?? request, activated != nil || start.duration(to: time) >= .milliseconds(100) {
-+                    print("Measured ten permit", peer.n, activated == nil ? "renew" : "switch",
-+                          "from_us", us(origin.duration(to: start)), "to_us", us(origin.duration(to: time)))
-+                }
-+                activated = nil
-+                request = nil
-+            default: break
-+            }
-+        }
-+        peer.group?.measureStage = nil
-+    }
-     try #require(worst < .milliseconds(100))
-     if main.n == 0 {
+         measureStage?(stage)
+         #endif
+@@ -800,4 +812,10 @@
+             }
+             try checkDeadlines()
++            earlyPermits.removeAll(keepingCapacity: true)
++            if let first, let challenge = c.exchange.requested, let frozen = c.exchange.frozen {
++                rotationSample = RotationSample(challenge: challenge, frozen: frozen, decision: receivedAt,
++                                                activated: .now, previousEnd: oldGrant,
++                                                grantedUntil: first.lease, proofUntil: first.proof)
++            } else { rotationSample = nil }
+             measured("activated")
+             if let previous { retiredChatRound = previous }

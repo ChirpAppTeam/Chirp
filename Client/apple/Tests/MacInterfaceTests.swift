@@ -7,7 +7,7 @@ import Testing
 @testable import Chirp
 
 /// These checks need the hosted application, which owns the SwiftUI views.
-@MainActor struct MacInterfaceTests {
+@MainActor @Suite(.serialized) struct MacInterfaceTests {
     @Test(arguments: [true, false])
     func quitCancelsPendingRoomWorkAndRepliesOnce(evenIfServerStalls: Bool) async throws {
         let delegate = ChirpAppDelegate()
@@ -247,26 +247,26 @@ import Testing
         return nil
     }
 
-    @Test func reopeningRegistrationAsksForThePasswordOnlyAfterExport() async throws {
+    @Test func reopeningCheckedRegistrationDoesNotAskForOrRetainPassword() async throws {
         let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { _, _, _ in throw URLError(.badURL) }
         defer { api.close() }
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
         let app = ApplicationSession(savedInvite: "")
-        app.draft = try await Enrollment.register(api.native, name: "Robin", password: Data("test registration password".utf8))
-        let request = try #require(app.draft?.device.pendingRequest)
-        for saved in [false, true] {
-            if saved { app.draft?.didExportBackup(for: request) }
-            // A new window has the same draft but no password in its view state.
-            let form = IdentitySetupView(app: app, api: api, mode: .register) {}
-            let host = NSHostingView(rootView: form.frame(width: 420))
-            let window = showWindow(host, size: host.fittingSize)
-            defer { window.orderOut(nil) }
-            if saved { try await wait { findEditor(in: host) != nil } }
-            else { #expect(findEditor(in: host) == nil) }
-        }
+        app.draft = try await RecoveryFile.register(api.native, name: "Robin", keyFolder: folder, passwordFolder: folder,
+                                                    confirmedSameFolder: true)
+        let form = IdentitySetupView(app: app, api: api, mode: .register) {}
+        let host = NSHostingView(rootView: form.frame(width: 420))
+        let window = showWindow(host, size: host.fittingSize)
+        defer { window.orderOut(nil) }
+        #expect(app.draft?.checked == true)
+        #expect(findEditor(in: host) == nil)
     }
 
-    @Test func rotatingKeysKeepsTheChatEditorAndMarkedText() async throws {
-        try await withRotatingChatRoom { call, rotate in
+    @Test(arguments: [true, false])
+    func rotatingKeysKeepsTheChatEditorAndMarkedText(continuous: Bool) async throws {
+        try await withRotatingChatRoom(continuous: continuous) { call, rotate in
             let app = ApplicationSession(savedInvite: "")
             let host = NSHostingView(rootView: RoomStageView(call: call, title: "Room", app: app).environment(app))
             let window = showWindow(host, size: CGSize(width: 920, height: 720))
@@ -287,7 +287,7 @@ import Testing
                 #expect(editor.convert(editor.bounds, to: nil) == original)
                 editor.insertText("来", replacementRange: editor.markedRange())
                 try await wait { call.chat.draft == "等你来" }
-                #expect(!call.canSendChat)
+                #expect(call.canSendChat == continuous)
             }
             host.layoutSubtreeIfNeeded()
             #expect(window.firstResponder === editor && editor.string == "等你来")
@@ -333,30 +333,27 @@ import Testing
             let call = show(RoomStageView(call: member, title: "Room", app: app))
             defer { call.orderOut(nil) }
             let request = try #require(visitor.ownRequest)
-            try #require(request.progress.localized(in: Locale(identifier: "en")) == "Verified 2/3")
-            // At this width the transcript and roster share the window.
-            // Open Waiting, silence just this request, then use the call footer.
-            try click(CGPoint(x: 240, y: size.height - 100), in: call)
-            try await Task.sleep(for: .milliseconds(100))
-            call.contentView?.layoutSubtreeIfNeeded()
-            try click(CGPoint(x: 96, y: size.height - 259), in: call)
-            #expect(member.mutedReminders == [request.id])
+            #expect(request.status == .checking && request.pairs.count == 3)
+            #expect(visitor.verificationTargets.isEmpty && !visitor.canToggleMicrophone)
+            #expect(member.verificationTargets.count == 2)
+            // The original call remains usable while a third device waits.
             try click(CGPoint(x: 180, y: 32), in: call)
             #expect(!member.listening && member.isConnected && member.canToggleMicrophone)
             try click(CGPoint(x: 180, y: 32), in: call)
             #expect(member.listening && member.chat.isReady && member.canSendAttachment)
 
-            let waiting = show(ApplicantWaitingView(call: visitor, title: "Room", app: app))
+            let waiting = show(RoomJoinControls(call: visitor, cancelling: false) { visitor.leave() }
+                .frame(width: size.width, height: size.height, alignment: .bottom))
             defer { waiting.orderOut(nil) }
-            try click(CGPoint(x: size.width - 80, y: 32), in: waiting)
+            try click(CGPoint(x: size.width - 54, y: 16), in: waiting)
             #expect(visitor.phase == .idle && member.isConnected)
         }
     }
 
     @Test func waitingOpensAndClosesAcrossTheWholeRow() throws {
-        for status in [RoomVerificationStatus.devices(2), .invitation, .waiting] {
+        for count in [1, 2, 9] {
             var expanded = false
-            let notice = WaitingDisclosure(count: 2, status: status, expanded: Binding(get: { expanded }, set: { expanded = $0 }))
+            let notice = WaitingDisclosure(count: count, expanded: Binding(get: { expanded }, set: { expanded = $0 }))
             let host = NSHostingView(rootView: notice.frame(width: 760, alignment: .leading))
             let size = host.fittingSize
             let window = showWindow(host, size: size)
@@ -370,8 +367,8 @@ import Testing
     }
 
     @Test(arguments: ["zh-Hans", "en"])
-    func waitingSummaryWrapsWhenSpaceIsTight(language: String) {
-        let notice = WaitingDisclosure(count: 9, status: .devices(9), expanded: .constant(false))
+    func securitySummaryWrapsWhenSpaceIsTight(language: String) {
+        let notice = RoomSecurityBar(security: .init(level: .pending), invitation: true, resume: false) {}
             .environment(\.locale, Locale(identifier: language))
         let wide = NSHostingView(rootView: notice.frame(width: 760, alignment: .leading)).fittingSize
         let narrow = NSHostingView(rootView: notice.frame(width: 145, alignment: .leading)).fittingSize

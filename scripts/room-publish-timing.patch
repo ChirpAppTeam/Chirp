@@ -50,17 +50,17 @@
  
 --- a/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
 +++ b/Sources/LiveKit/Core/Room+SignalClientDelegate.swift
-@@ -366,7 +366,9 @@
- 
-         do {
+@@ -368,7 +368,9 @@
              let publisher = try requirePublisher()
+             let sdp = requiresAdmission ? ChirpSignal.preferShortOpusPackets(in: answer.sdp) : answer.sdp
+             let remote = sdp == answer.sdp ? answer : RTC.createSessionDescription(type: answer.type, sdp: sdp)
 +            chirpMeasurePublish("publisher-answer-start")
-             try await publisher.set(remoteDescription: answer, offerId: offerId)
+             try await publisher.set(remoteDescription: remote, offerId: offerId)
 +            chirpMeasurePublish("publisher-answer-done")
  
              // Applying the answer re-enables every encoding, and the server only reports
              // qualities that changed, so nothing else brings the paused layers back.
-@@ -387,13 +389,17 @@
+@@ -389,13 +391,17 @@
          log("Received offer with offerId: \(offerId), creating & sending answer...")
  
          do {

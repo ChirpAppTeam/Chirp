@@ -112,7 +112,9 @@ final class CaptureAudioProcessor: NSObject, AudioCustomProcessingDelegate, @unc
             return
         }
         if window !== lastCaptureWindow {
-            guard pipeline.resetCaptureHistory() else {
+            // The encoder checks each frame against the fresh capture
+            // boundary. Keep filter convergence only for a continuous rotate.
+            guard window?.history === lastCaptureWindow?.history || pipeline.resetCaptureHistory() else {
                 silence()
                 reportFailure(ClientFailure(.noiseProcessingFailed))
                 return
@@ -125,12 +127,16 @@ final class CaptureAudioProcessor: NSObject, AudioCustomProcessingDelegate, @unc
         }
         let settings = voiceActivation.settings
         guard let reading = pipeline.process(frames: frames, channels: channels, enabled: settings.enabled,
-                                             thresholdDBFS: settings.thresholdDBFS, channelData: channelData) else {
+                                             thresholdDBFS: settings.thresholdDBFS, inputPercent: voiceActivation.inputPercent,
+                                             channelData: channelData) else {
             silence()
             reportFailure(ClientFailure(usesRNNoise ? .noiseProcessingFailed : .audioProcessingFailed))
             return
         }
-        if authorization?.captureWindow() !== window { silence(); return }
+        // The encoder separately checks the packet's immutable source stamp.
+        // A continuous rotation during this callback need not inject a silent
+        // block into the filter. Any real capture break changes the history.
+        if authorization?.captureWindow()?.history !== window?.history { silence(); return }
         voiceActivation.publish(inputDBFS: reading.inputDBFS, isOpen: reading.isOpen)
     }
 

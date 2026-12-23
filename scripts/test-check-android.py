@@ -93,10 +93,28 @@ class AndroidCheckTest(unittest.TestCase):
             with self.subTest(line=line):
                 self.reject("routes", tunnel, line, "// " + line, "production POST /session/profile")
 
+    def test_apple_must_send_the_profile_and_consume_a_finite_directory(self):
+        shared = check["ROOT"] / "Client/apple/Shared"
+        for file, call, reason in (
+            ("APIClient", "try await api.declareProfile()", "production POST /session/profile"),
+            ("APIClient", "request(ChirpProtocol.profilePath, ChirpProtocol.declaration,", "production POST /session/profile"),
+            ("StatusDirectory", "request(ChirpProtocol.directoryPath,", "finite Apple POST /status/targets"),
+            ("StatusDirectory", "return try directory.finish()", "finite Apple POST /status/targets"),
+            ("ApplicationSession", "api.statusTargets(own: own)", "finite Apple POST /status/targets"),
+            ("NativeAdministration", 'adminList("/admin/rooms",', "Apple call sites missing.*admin/rooms"),
+        ):
+            with self.subTest(file=file, call=call):
+                self.reject("routes", shared / (file + ".swift"), call, "/* " + call + " */", reason)
+
     def test_commented_or_renumbered_operation_is_missing(self):
         for changed in ("/* TRUST_CHECK(72) */", "TRUST_CHECK(71)"):
             with self.subTest(changed=changed):
                 self.reject("native", check["PKG"] / "data/NativeCore.kt", "TRUST_CHECK(72)", changed, "ABI op mismatch")
+        swift = check["ROOT"] / "Client/apple/MLS/Sources/ChirpMLS"
+        for file, op in (("Identity", "VERIFY_REVOKE"), ("Room", "ROTATE_ACTIVATE"), ("MLSClient", "TLS_ONLINE_EXPIRY")):
+            with self.subTest(op=op):
+                self.reject("native", swift / (file + ".swift"), "CHIRP_" + op, "/* CHIRP_" + op + " */",
+                            "Apple ABI calls missing.*" + op)
 
     def test_room_abi_rejects_retired_argument_counts(self):
         media = check["PKG"] / "media"
@@ -114,6 +132,21 @@ class AndroidCheckTest(unittest.TestCase):
         ):
             with self.subTest(before=before):
                 self.reject("room_buffers", media / "RoomReports.kt", before, after, expected)
+
+    def test_swift_room_buffers_include_the_rotation_and_first_permit(self):
+        swift = check["ROOT"] / "Client/apple/MLS/Sources/ChirpMLS"
+        for before, after, expected in (
+            ("round, roster.data, target.data", "round, roster.data", "ROUND_START needs 3 buffers"),
+            ("CHIRP_ROTATE_CHALLENGE, [round]", "CHIRP_ROTATE_CHALLENGE", "ROTATE_CHALLENGE needs 1 buffer"),
+            ("challenges.map(CBOR.bytes)).data, Data([state])", "challenges.map(CBOR.bytes)).data",
+             "ROTATE_REPORT needs 3 buffers"),
+            ("bigEndianBytes, initData.data]", "bigEndianBytes]", "ROTATE_ACTIVATE needs 5 buffers"),
+            ("boxes.data, trustBoxes.data]", "boxes.data]", "PERMIT_FINISH needs 6 buffers"),
+            ("CHIRP_RETIRE)", "CHIRP_RETIRE, [Data([1, 2])])", "RETIRE needs 0 buffers"),
+            ("CHIRP_TRUST_VIEW, [round]", "CHIRP_TRUST_VIEW, buffers", "expected a direct buffer list"),
+        ):
+            with self.subTest(before=before):
+                self.reject("room_buffers", swift / "Room.swift", before, after, expected)
 
     def test_an_unbound_sender_or_friend_scanner_is_rejected(self):
         for before, after in [('room.openBody()', 'fields("target" to room.peer.account.unhex())'),

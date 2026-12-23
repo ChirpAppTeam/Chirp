@@ -64,7 +64,8 @@ shared = set((APPLE / "Shared").rglob("*.swift"))
 tests = {path.resolve() for path in (APPLE / "Tests").glob("*.swift")}
 manifest = APPLE / "Shared/Resources/PrivacyInfo.xcprivacy"
 brand = APPLE / "Shared/Brand.xcassets"
-check_images(brand / "ChirpBrandMark.imageset")
+for name in ("ChirpBrandMark", "ChirpGulls", "ChirpSettingsGulls", "ChirpCoast", "ChirpWelcome"):
+    check_images(brand / f"{name}.imageset")
 for name in ("ChirpTide", "ChirpTidePanorama"):
     images = check_images(brand / f"{name}.imageset")
     require(any(not image.get("appearances") for image in images), f"{name}: missing daylight artwork")
@@ -103,9 +104,17 @@ for platform in ("macOS", "iOS"):
     for catalog in (brand, assets):
         require(catalog in resources, f'{app["name"]}: missing asset catalog {catalog.name}')
     check_images(assets / "AppIcon.appiconset")
-    for sound in ("JoinTheRoom.mp3", "LeftTheRoom.mp3", "VerificationNeeded.m4a"):
-        path = APPLE / f"Shared/Resources/Sounds/{sound}"
-        require(path.is_file() and path in resources, f'{app["name"]}: missing room sound {sound}')
+    require(APPLE / "Shared/Resources/Sounds/VerificationNeeded.m4a" in resources,
+            f'{app["name"]}: missing invitation cue')
+    for lang in ("CN", "EN"):
+        for cue in ("Join", "Left", "Warning", "SecurityRestored"):
+            sound = f"{cue}{lang}.mp3"
+            path = APPLE.parent / "VoiceFiles" / lang / sound
+            require(path.is_file() and path in resources, f'{app["name"]}: missing room sound {sound}')
+            require((APPLE / "Shared/Resources/Sounds" / sound).resolve() == path, f'SwiftPM sound differs: {sound}')
+    for name in ("SwiftNotices.txt", "MediaNotices.txt"):
+        notice = APPLE / "Shared/Resources" / name
+        require(notice in resources and notice.is_file(), f'{app["name"]}: missing bundled {name}')
     require(manifest in resources, f'{app["name"]}: missing application privacy manifest')
     require(APPLE / "Shared/Resources/AuthorizationTrust.json" not in resources,
             f'{app["name"]}: obsolete bundled authorization trust configuration')

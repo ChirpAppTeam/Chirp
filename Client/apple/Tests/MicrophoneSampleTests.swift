@@ -61,6 +61,43 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
     #expect(sample.finish(includeSample: true) == nil)
 }
 
+@Test func testReplayUsesAppVolumeWithSaturatingPCM() throws {
+    func rendered(_ percent: Int) throws -> [Int16] {
+        let sample = MicrophoneSample()
+        sample.append([0.5, 1, -1], sampleRate: 48_000)
+        let data = try #require(sample.finish(includeSample: true, playbackPercent: percent))
+        return data.dropFirst(44).withUnsafeBytes { bytes in
+            (0..<3).map { bytes.loadUnaligned(fromByteOffset: $0 * 2, as: Int16.self) }
+        }
+    }
+    #expect(try rendered(0) == [0, 0, 0])
+    #expect(try rendered(100) == [16_383, 32_767, -32_767])
+    #expect(try rendered(200) == [32_766, .max, .min])
+}
+
+#if os(macOS)
+@Test @MainActor func desktopVolumesAreIndependentAndRemembered() throws {
+    let domain = "audio-test-" + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: domain))
+    defer { defaults.removePersistentDomain(forName: domain) }
+    let audio = CallAudioController(hardware: nil, defaults: defaults)
+    #expect(audio.inputPercent == 100 && audio.playbackPercent == 100)
+    var applied = [Int]()
+    audio.onPlaybackChange = { applied.append($0) }
+    audio.setInputVolume(172)
+    audio.setInputVolume(.infinity)
+    audio.setPlaybackVolume(-2)
+    audio.setPlaybackVolume(.nan)
+    audio.setPlaybackVolume(0)
+    #expect(audio.voiceActivation.control.inputPercent == 170 && applied == [0])
+    let restored = CallAudioController(hardware: nil, defaults: defaults)
+    #expect(restored.inputPercent == 170 && restored.playbackPercent == 0)
+    restored.setInputVolume(0)
+    restored.setPlaybackVolume(500)
+    #expect(restored.voiceActivation.control.inputPercent == 0 && restored.playbackPercent == 200)
+}
+#endif
+
 @Test func aSilentMicrophoneFrameStillConfirmsThatCaptureIsRunning() {
     let sample = MicrophoneSample()
     sample.append(Array(repeating: 0, count: 480), sampleRate: 48_000)
@@ -93,7 +130,7 @@ func microphoneAuthorizationReturnsTheSystemDecision(allowed: Bool) async {
         recording = true
         recordingPreset = preset
     }
-    func finishTest(playSample: Bool) async throws {
+    func finishTest(playSample: Bool, playbackPercent: Int = 100) async throws {
         if failStop { throw ClientFailure(.microphoneTestFailed) }
         recording = false
         isTestPlaying = playSample

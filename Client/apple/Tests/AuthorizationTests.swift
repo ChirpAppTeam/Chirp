@@ -15,3 +15,12 @@ import Testing
     let alien = try MLSClient(sid: MLSClient.randomID(), origin: n.origin)
     #expect(throws: MLSError.self) { try alien.verify(d.bundle) }
 }
+
+@MainActor @Test func missingLocalDeviceStopsLoginWithoutReportingPermanentRevocation() async throws {
+    let core = try v6Core(), local = try v6Device(core)
+    let own = try TrustedDevice(local.bundle, core.verify(local.bundle))
+    await #expect(throws: ClientFailure(.identityChanged)) {
+        try await AuthorizationRefresh.read(own: own, core: core, targets: { [] },
+                                            status: { _, _, _ in throw ClientFailure(.unexpected) })
+    }
+}

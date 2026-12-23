@@ -64,6 +64,7 @@ public struct DeviceKeys: Sendable {
     var peer: Data { raw.suffix(64) }
 }
 public struct DeviceCertificate: Sendable {
+    public let account: Data
     public let id: Data
     public let signing: Data
     public let login: Data
@@ -105,7 +106,7 @@ extension MLSClient {
     public func verify(_ bundle: DeviceBundle) throws -> DeviceCertificate {
         let d = try CBOR.decode(call(CHIRP_VERIFY_DEVICE, [bundle.cbor.data])).items.map { try $0.blob }
         guard d.count == 6, d[0] == bundle.account, d[1].count == 32, d[5].count == 48 else { throw MLSError.invalid }
-        return DeviceCertificate(id: d[1], signing: d[2], login: d[3], peer: d[4], fingerprint: d[5])
+        return DeviceCertificate(account: d[0], id: d[1], signing: d[2], login: d[3], peer: d[4], fingerprint: d[5])
     }
     public func restore(file: Data, password: Data) throws -> AccountMaterial {
         try AccountMaterial(call(CHIRP_RESTORE, [Data("chirpkey".utf8), password, file]), core: self)
@@ -114,7 +115,12 @@ extension MLSClient {
         try call(CHIRP_LOGIN, [bundle.cbor.data, keys.login, challenge])
     }
     public func revoke(signer: DeviceBundle, keys: DeviceKeys, target: DeviceBundle) throws -> Data {
-        try call(CHIRP_REVOKE, [signer.cbor.data, keys.signing, target.cbor.data])
+        let statement = try call(CHIRP_REVOKE, [signer.cbor.data, keys.signing, target.cbor.data])
+        try verifyRevocation(statement, signer: signer, target: target)
+        return statement
+    }
+    func verifyRevocation(_ statement: Data, signer: DeviceBundle, target: DeviceBundle) throws {
+        _ = try call(CHIRP_VERIFY_REVOKE, [signer.cbor.data, target.cbor.data, statement])
     }
     public func status(_ signed: Data, account: Data, device: Data, root: Data, nonce: Data, floor: UInt64) throws -> DeviceStatus {
         let v = try CBOR.decode(call(CHIRP_VERIFY_STATUS, [signed, account, device, root, nonce, floor.bigEndianBytes])).items

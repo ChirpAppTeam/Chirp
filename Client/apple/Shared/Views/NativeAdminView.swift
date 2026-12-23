@@ -1,4 +1,5 @@
 import ChirpMLS
+import LocalAuthentication
 import Observation
 import SwiftUI
 
@@ -17,18 +18,8 @@ private struct MacRefreshItem: ToolbarContent {
 }
 #endif
 
-struct AdminDevice: Identifiable {
-    let account: Data, id: Data, fingerprint: Data
-    let name: String, blocked: Bool
-    init(_ row: CBOR) throws {
-        account = try row.field("account").blob; id = try row.field("device").blob; fingerprint = try row.field("fingerprint").blob
-        name = try row.field("name").string
-        let banned = try row.field("banned").flag, revoked = try row.field("revoked").flag
-        blocked = banned || revoked
-        guard account.count == 32, id.count == 32, fingerprint.count == 48 else { throw MLSError.invalid }
-    }
-}
 struct OwnDevicesView: View {
+    let app: ApplicationSession
     let api: APIClient, own: LocalDevice
     let pairingActive: Bool
     @State private var rows = [AdminDevice]()
@@ -44,12 +35,17 @@ struct OwnDevicesView: View {
         refreshing = true
         defer { refreshing = false }
         failure = nil
-        do { localID = try api.native.verify(own.bundle).id }
-        catch { localID = nil; failure = .capture(error) }
         do { reviews = try DeviceIdentityStore.issuedFingerprints(api.site, account: own.bundle.account) }
         catch { failure = .capture(error) }
-        do { rows = try await api.post("/devices").items.map(AdminDevice.init) }
-        catch { failure = .capture(error) }
+        do {
+            let current = try TrustedDevice(own.bundle, api.native.verify(own.bundle))
+            localID = current.id
+            rows = try await api.listedDevices(own: current, all: false)
+        } catch {
+            localID = nil
+            rows = []
+            failure = .capture(error)
+        }
     }
     private func dismissReview(_ fingerprint: Data) -> some View {
         Button("仅移除本机提醒") { reminderToRemove = fingerprint }
@@ -119,14 +115,6 @@ struct OwnDevicesView: View {
                 Text("展开设备可核对编号和完整指纹。撤销其他设备后，它将无法再登录。")
                     .foregroundStyle(ChirpTheme.secondary).containerValue(\.macFormRole, .plain)
             }
-            #else
-            Section {
-                Label("展开设备可核对编号和完整指纹。撤销其他设备后，它将无法再登录。", systemImage: "info.circle")
-                    .foregroundStyle(ChirpTheme.secondary).font(.subheadline)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.vertical, 6)
-            }
-            .listRowBackground(ChirpTheme.hero)
             #endif
             if let failure { ChirpFailureNotice(failure) }
             if rows.isEmpty && !refreshing && failure == nil {
@@ -164,28 +152,34 @@ struct OwnDevicesView: View {
                     if review { dismissReview(row.fingerprint) }
                 } label: {
                     VStack(alignment: .leading, spacing: 6) {
-                        #if os(iOS)
-                        Label {
-                            VStack(alignment: .leading, spacing: 4) {
-                                if row.blocked { Text("已封禁或撤销").foregroundStyle(ChirpTheme.warning.foreground) }
-                                else if row.id == localID { Text("本机") }
-                                else { Text("其他设备") }
-                                Text(verbatim: row.id.prefix(6).hexString)
-                                    .font(.subheadline.monospaced()).foregroundStyle(ChirpTheme.secondary)
-                            }
-                        } icon: {
+                        HStack(spacing: 8) {
+                            #if os(iOS)
                             Image(systemName: row.blocked ? "xmark.shield" : row.id == localID ? "iphone" : "display")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(row.blocked ? ChirpTheme.danger.foreground : ChirpTheme.accent)
+                            #else
+                            Image(systemName: row.blocked ? "xmark.shield" : row.id == localID ? "laptopcomputer" : "display")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(row.blocked ? ChirpTheme.danger.foreground : ChirpTheme.accent)
+                            #endif
+                            Text(row.blocked ? (row.banned ? "账号已封禁" : "设备已撤销") : row.id == localID ? "本机" : "其他设备")
+                                .font(.headline)
+                            Spacer(minLength: 0)
+                            if row.blocked {
+                                ChirpStatusPill(row.banned ? "账号已封禁" : "设备已撤销", tone: ChirpTheme.danger)
+                            } else if row.id == localID {
+                                ChirpStatusPill("当前设备", tone: ChirpTheme.success)
+                            } else if review {
+                                ChirpStatusPill("待核对", tone: ChirpTheme.warning)
+                            }
                         }
-                        .font(.headline)
-                        .labelStyle(PhoneSectionIcon(colors: row.blocked ? ChirpTheme.sand : ChirpTheme.teal))
-                        #else
-                        if row.blocked { Label("已封禁或撤销", systemImage: "xmark.shield") }
-                        else if row.id == localID { Label("本机", systemImage: "person.crop.circle") }
-                        else { Label("其他设备", systemImage: "display") }
-                        Text(verbatim: row.id.prefix(6).hexString).font(.subheadline.monospaced()).foregroundStyle(ChirpTheme.secondary)
-                        #endif
+                        Text(verbatim: row.id.prefix(6).hexString)
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(ChirpTheme.secondary)
                         if review && !row.blocked {
-                            Text("已登记，请核对新设备是否已保存").foregroundStyle(ChirpTheme.warning.foreground)
+                            Text("已登记，请核对新设备是否已保存")
+                                .font(.footnote)
+                                .foregroundStyle(ChirpTheme.warning.foreground)
                         }
                     }.padding(.vertical, 4)
                 }.privacySensitive()
@@ -256,34 +250,38 @@ struct OwnDevicesView: View {
     }
 
     private func revoke(_ row: AdminDevice) {
-        guard !revoking, let localID, row.id != localID, target?.id == row.id else { return }
+        guard !revoking, let localID, row.id != localID, target == row, rows.contains(row) else { return }
         target = nil
         revoking = true
         Task {
             defer { revoking = false }
             do {
-                let auth = try await DeviceIdentityStore.authorize()
-                defer { auth.invalidate() }
-                let issuer = try DeviceIdentityStore.load(api.site, account: own.bundle.account, context: auth)
-                guard issuer.bundle == own.bundle, row.account == own.bundle.account else { throw MLSError.rejected }
-                let status = try await api.requireCurrent(account: row.account, device: row.id,
-                                                          root: own.bundle.root, fingerprint: row.fingerprint)
-                let statement = try api.native.revoke(signer: issuer.bundle, keys: issuer.keys, target: status.bundle)
-                try await api.post("/revoke", ["device": .bytes(row.id), "statement": .bytes(statement)])
-                try api.recordAuthorization(account: row.account, device: row.id, revision: nil, banned: false, revoked: true)
+                try await app.revokeDevice(row, from: own.bundle, on: api)
                 await refresh()
             } catch { failure = .capture(error) }
         }
     }
 }
 
+private extension View {
+    func adminSearch(_ term: Binding<String>, prompt: LocalizedStringKey) -> some View {
+        #if os(iOS)
+        searchable(text: term, placement: .navigationBarDrawer(displayMode: .always), prompt: Text(prompt))
+        #else
+        searchable(text: term, prompt: Text(prompt))
+        #endif
+    }
+}
+
 struct NativeAdminView: View {
     let api: APIClient
-    let lobby: [LobbyRoom]
-    let certificateReminder: OnlineCertificateReminder?
-    let own: LocalDevice?
+    let app: ApplicationSession
+    private var lobby: [LobbyRoom] { app.rooms }
+    private var certificateReminder: OnlineCertificateReminder? { app.certificateReminder }
+    private var own: LocalDevice? { app.device }
     @Environment(\.locale) private var locale
     @Environment(\.timeZone) private var timeZone
+    @State private var tab = AdminTab.requests
     @State private var path = [Page]()
     @State private var loaded = false
     @State private var busy = false
@@ -291,69 +289,60 @@ struct NativeAdminView: View {
     @State private var failure: ClientFailure?
     @State private var review: AdminReview?
     @State private var open = false
-    @State private var maintenance = false
-    @State private var revision: UInt64 = 0
+    @State private var reviewedWindow: LobbyMaintenance?
+    private var maintenance: Bool { app.maintenance?.active ?? reviewedWindow?.active ?? false }
     @State private var duration = "30"
     @State private var pending = [RequestRow]()
     @State private var members = [AdminDevice]()
     @State private var rooms = [RoomRow]()
     @State private var newRoom = ""
     @State private var memberSearch = ""
+    @State private var requestSearch = ""
+    @State private var roomSearch = ""
     @State private var localID: Data?
     @State private var descriptionSave: UUID?
 
-    private enum Page: Hashable {
-        case requests, rooms, room(String), members, maintenance
+    private enum AdminTab: Hashable {
+        case requests, rooms, members, maintenance
     }
 
-    struct RequestRow: Identifiable {
-        let id: String, name: String, fingerprint: String, kind: String
-        init(_ v: CBOR) throws {
-            id = try v.field("request").string; name = try v.field("name").string; fingerprint = try v.field("fingerprint").string
-            kind = try v.field("kind").string
-            guard ["register", "recover"].contains(kind) else { throw MLSError.invalid }
-            _ = try Data(hex: id, count: 32)
-            _ = try Data(hex: fingerprint, count: 48)
-        }
+    private enum Page: Hashable {
+        case room(String)
     }
-    struct RoomRow: Identifiable {
-        let id: String, name: String, description: String, isDefault: Bool, hasPassword: Bool
-        init(_ v: CBOR) throws {
-            id = try v.field("room_id").string; name = try v.field("display_name").string
-            description = try v.field("description").string; isDefault = try v.field("is_default").flag; hasPassword = try v.field("password_required").flag
-        }
-    }
+
+    typealias RequestRow = AdminApplication
+    typealias RoomRow = RoomConfiguration
 
     var body: some View {
         NavigationStack(path: $path) {
             page("管理", root: true) {
-                #if os(macOS)
-                MacSpaceHeader(title: Text("空间管理"), server: api.site.authority) {
-                    Image(systemName: "slider.horizontal.3").font(.title2.weight(.medium))
-                        .foregroundStyle(ChirpTheme.accent)
-                        .frame(width: 48, height: 48).background(ChirpTheme.accentSubtle, in: .rect(cornerRadius: 14))
-                }
-                .containerValue(\.macFormRole, .heading)
-                #else
                 Section {
-                    Label {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("当前空间").font(.footnote).foregroundStyle(ChirpTheme.secondary)
-                            Text(verbatim: api.site.authority)
-                                .font(.system(.title3, design: .rounded, weight: .semibold))
-                                .textSelection(.enabled)
-                        }
-                    } icon: { Image(systemName: "server.rack") }
-                    .labelStyle(PhoneSectionIcon(colors: (ChirpTheme.surface, ChirpTheme.accent)))
-                    .padding(.vertical, 10)
-                    .privacySensitive()
+                    #if os(macOS)
+                    MacSpaceHeader(title: Text("空间管理"), server: api.site.authority) {
+                        Image(systemName: "slider.horizontal.3").font(.title2.weight(.medium))
+                            .foregroundStyle(ChirpTheme.accent)
+                            .frame(width: 48, height: 48).background(ChirpTheme.accentSubtle, in: .rect(cornerRadius: 14))
+                    }
+                    .containerValue(\.macFormRole, .heading)
+                    #endif
+                    Picker("空间管理分区", selection: $tab) {
+                        Text(pending.isEmpty ? "审批" : "审批 (\(pending.count))").tag(AdminTab.requests)
+                        Text("房间").tag(AdminTab.rooms)
+                        Text("成员").tag(AdminTab.members)
+                        Text("维护").tag(AdminTab.maintenance)
+                    }
+                    .pickerStyle(.segmented).labelsHidden()
+                    #if os(macOS)
+                    .frame(maxWidth: 460, alignment: .leading)
+                    .containerValue(\.macFormRole, .plain)
+                    #endif
                 }
-                .listRowBackground(ChirpTheme.hero)
-                #endif
                 if let certificateReminder {
-                    MessageLabel(certificateReminder.message(locale: locale, timeZone: timeZone), systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(ChirpTheme.warning.foreground)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Section {
+                        MessageLabel(certificateReminder.message(locale: locale, timeZone: timeZone), systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(ChirpTheme.warning.foreground)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 if !loaded, let failure {
                     // Keep the first failure and its retry action in the scrollable form.
@@ -366,79 +355,16 @@ struct NativeAdminView: View {
                         .accessibilityIdentifier("retry-admin-load")
                     }
                 } else if loaded {
-                    #if os(macOS)
-                    Section {
-                        NavigationLink(value: Page.requests) {
-                            LabeledContent {
-                                if pending.isEmpty { Text("暂无待审批申请").foregroundStyle(ChirpTheme.secondary) }
-                                else { MessageText("\(pending.count) 项待审批").foregroundStyle(ChirpTheme.warning.foreground) }
-                            } label: {
-                                SettingLinkLabel(title: "注册与审批", detail: open ? "已开放注册" : "已关闭注册", symbol: "person.badge.plus")
-                            }
-                        }
-                        .chirpNavigationRow()
-                        NavigationLink(value: Page.rooms) {
-                            LabeledContent {
-                                MessageText("\(rooms.count) 个房间").foregroundStyle(ChirpTheme.secondary)
-                            } label: {
-                                SettingLinkLabel(title: "房间管理", detail: "创建房间，编辑说明或设置密码", symbol: "waveform")
-                            }
-                        }
-                        .chirpNavigationRow()
-                        NavigationLink(value: Page.members) {
-                            LabeledContent {
-                                MessageText("\(members.count) 台设备").foregroundStyle(ChirpTheme.secondary)
-                            } label: {
-                                SettingLinkLabel(title: "成员与设备", detail: "核对设备，重置昵称或管理访问权限", symbol: "person.2")
-                            }
-                        }
-                        .chirpNavigationRow()
-                        NavigationLink(value: Page.maintenance) {
-                            LabeledContent {
-                                Text(maintenance ? "维护进行中" : "未开启维护")
-                                    .foregroundStyle(maintenance ? ChirpTheme.warning.foreground : ChirpTheme.secondary)
-                            } label: {
-                                SettingLinkLabel(title: "维护窗口", detail: "设置预计时长，手动开始和结束维护", symbol: "wrench.and.screwdriver")
-                            }
-                        }
-                        .chirpNavigationRow()
+                    switch tab {
+                    case .requests: approvals
+                    case .rooms: roomList
+                    case .members: memberList
+                    case .maintenance: maintenanceControls
                     }
-                    .labeledContentStyle(MacNavigationValueStyle())
-                    #else
-                    Section {
-                        NavigationLink(value: Page.requests) {
-                            adminLink("注册与审批", "person.badge.plus") {
-                                Text(open ? "已开放注册" : "已关闭注册")
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            if !pending.isEmpty {
-                                MessageText("\(pending.count) 项待审批")
-                                    .font(.footnote.weight(.semibold))
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .padding(.horizontal, 10).padding(.vertical, 6)
-                                    .chirpNotice(ChirpTheme.warning)
-                            }
-                        }
-                        NavigationLink(value: Page.rooms) {
-                            adminLink("房间管理", "waveform", colors: ChirpTheme.teal) { MessageText("\(rooms.count) 个房间") }
-                        }
-                        NavigationLink(value: Page.members) {
-                            adminLink("成员与设备", "person.2", colors: ChirpTheme.violet) { MessageText("\(members.count) 台设备") }
-                        }
-                        NavigationLink(value: Page.maintenance) {
-                            adminLink("维护窗口", "wrench.and.screwdriver", colors: ChirpTheme.sand) {
-                                Text(maintenance ? "维护进行中" : "未开启维护")
-                                    .foregroundStyle(maintenance ? ChirpTheme.warning.foreground : ChirpTheme.secondary)
-                            }
-                        }
-                    }
-                    #endif
                 }
             }
             .navigationDestination(for: Page.self) { destination in
                 switch destination {
-                case .requests: page("注册与审批") { approvals }
-                case .rooms: page("房间管理") { roomList }
                 case .room(let id):
                     page("编辑房间") {
                         if let room = rooms.first(where: { $0.id == id }) {
@@ -447,37 +373,38 @@ struct NativeAdminView: View {
                                 .id(id)
                         }
                     }
-                case .members:
-                    page("成员与设备") { memberList }
-                        #if os(iOS)
-                        .searchable(text: $memberSearch, placement: .navigationBarDrawer(displayMode: .always),
-                                    prompt: "搜索成员或设备")
-                        #else
-                        .searchable(text: $memberSearch, prompt: "搜索成员或设备")
-                        #endif
-                case .maintenance: page("维护窗口") { maintenanceControls }
                 }
             }
+            .modifier(AdminTabSearch(tab: tab, requests: $requestSearch, rooms: $roomSearch, members: $memberSearch))
         }
         .task { await reload() }
         .sheet(item: $review) { item in
-            AdminReviewView(item: item, server: api.site.authority, cancel: { review = nil }, confirm: { confirm(item) }).chirpSheet()
+            AdminReviewView(item: item, server: api.site.authority, cancel: {
+                api.dismissAdmin(item.intent)
+                review = nil
+            }, confirm: { confirm(item) }).chirpSheet()
         }
     }
 
-    #if os(iOS)
-    private func adminLink<Detail: View>(_ title: LocalizedStringKey, _ symbol: String,
-                                         colors: ChirpTheme.Swatch = (ChirpTheme.accentSubtle, ChirpTheme.accent),
-                                         @ViewBuilder detail: () -> Detail) -> some View {
-        Label {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.body.weight(.medium))
-                detail().font(.subheadline).foregroundStyle(ChirpTheme.secondary)
+    private struct AdminTabSearch: ViewModifier {
+        let tab: AdminTab
+        @Binding var requests: String
+        @Binding var rooms: String
+        @Binding var members: String
+
+        @ViewBuilder func body(content: Content) -> some View {
+            switch tab {
+            case .requests:
+                content.adminSearch($requests, prompt: "搜索昵称、申请编号或指纹")
+            case .rooms:
+                content.adminSearch($rooms, prompt: "搜索房间名称、编号或说明")
+            case .members:
+                content.adminSearch($members, prompt: "搜索成员或设备")
+            case .maintenance:
+                content
             }
-        } icon: { Image(systemName: symbol) }
-        .labelStyle(PhoneSectionIcon(colors: colors)).padding(.vertical, 5)
+        }
     }
-    #endif
 
     private func page<Content: View>(_ title: LocalizedStringKey, root: Bool = false,
                                      @ViewBuilder content: () -> Content) -> some View {
@@ -510,23 +437,24 @@ struct NativeAdminView: View {
                     MacNoticeTray { retryNotice(failure) }
                     #endif
                 } else if completed {
-                    HStack(spacing: 16) {
-                        Label("管理操作已完成", systemImage: "checkmark.circle")
+                    HStack(spacing: 12) {
+                        Label("管理操作已完成", systemImage: "checkmark.circle.fill")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(ChirpTheme.success.foreground)
                         Button { completed = false } label: {
-                            #if os(iOS)
-                            Text("关闭").frame(minWidth: 44, minHeight: 44)
-                            #else
                             Label("关闭", systemImage: "xmark").labelStyle(.iconOnly)
-                                .frame(width: 28, height: 28).contentShape(.rect)
-                            #endif
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(ChirpTheme.success.foreground)
+                                .frame(width: 26, height: 26).contentShape(Circle())
                         }
+                        .buttonStyle(.plain)
                         #if os(macOS)
-                        .buttonStyle(.plain).chirpPlainHover().help("关闭")
+                        .help("关闭")
                         #endif
                     }
-                    .padding(.horizontal, 18).padding(.vertical, 10)
-                    .chirpNotice(ChirpTheme.success, radius: 18)
-                    .shadow(color: ChirpTheme.shadow, radius: 6, y: 2).padding(10)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .glassEffect(.regular.tint(ChirpTheme.success.background.opacity(0.92)), in: .capsule)
+                    .padding(12)
                     .onAppear { AccessibilityNotification.Announcement(LocalizedMessage("管理操作已完成").localized(in: locale)).post() }
                 }
             }
@@ -553,23 +481,21 @@ struct NativeAdminView: View {
     private var approvals: some View {
         Group {
             Section {
-                #if os(macOS)
-                MacPageHeading(title: "注册与审批", symbol: "person.badge.plus")
-                #endif
                 #if os(iOS)
                 LabeledContent {
-                    Text(open ? "已开放注册" : "已关闭注册")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(open ? ChirpTheme.success.foreground : ChirpTheme.secondary)
+                    ChirpStatusPill(open ? "已开放注册" : "已关闭注册",
+                                    tone: open ? ChirpTheme.success : .init(foreground: ChirpTheme.secondary, background: ChirpTheme.surfaceSubtle, border: ChirpTheme.separator))
                 } label: {
                     Label("新账号注册", systemImage: "person.badge.plus").chirpSectionIcon()
                 }
                 .listRowSeparator(.hidden)
                 #endif
+                Text("已提交的申请仍可审批，恢复和设备配对不受影响。")
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
                 let title: LocalizedStringKey = open ? "关闭新注册" : "开放新注册"
                 Button(title) {
-                    change(AdminAction("registration", ["open": .bool(!open)], title, destructive: open,
-                                       consequence: open ? "关闭后，新用户将无法提交注册申请。" : "开放后，新用户可以提交注册申请，仍需管理员批准。"))
+                    change(AdminAction("registration", ["open": .bool(!open)], title, target: .registration(open: open), destructive: open,
+                                       consequence: open ? "关闭后暂停接收新注册。已提交的申请仍可审批，恢复和设备配对不受影响。" : "开放后，新用户可以提交注册申请，仍需管理员批准。"))
                 }
                 #if os(macOS)
                 .macAction(open ? .quietDanger : .secondary)
@@ -582,7 +508,14 @@ struct NativeAdminView: View {
                 #endif
             }
             Section(header: Text("待审批申请").foregroundStyle(ChirpTheme.secondary)) {
-                if pending.isEmpty {
+                let query = requestSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+                let matches = pending.filter {
+                    query.isEmpty || $0.name.localizedStandardContains(query) || $0.id.localizedStandardContains(query)
+                    || $0.account.hexString.localizedStandardContains(query) || $0.fingerprint.localizedStandardContains(query)
+                }
+                if matches.isEmpty && !query.isEmpty {
+                    ContentUnavailableView.search(text: query)
+                } else if matches.isEmpty {
                     Label("暂无待审批申请", systemImage: "tray").foregroundStyle(ChirpTheme.secondary)
                 } else {
                     #if os(iOS)
@@ -596,7 +529,7 @@ struct NativeAdminView: View {
                         .foregroundStyle(ChirpTheme.warning.foreground)
                     #endif
                 }
-                ForEach(pending) { request in
+                ForEach(matches) { request in
                     requestRow(request)
                 }
             }
@@ -615,6 +548,7 @@ struct NativeAdminView: View {
         let kind: LocalizedStringKey = request.kind == "register" ? "注册账号" : "恢复账号"
         let fields = [
             AdminField(kind, request.name),
+            AdminField("账号编号", request.account.hexString, identifier: true),
             AdminField("申请编号", request.id, identifier: true),
             AdminField("完整指纹", request.fingerprint, identifier: true)
         ]
@@ -628,12 +562,14 @@ struct NativeAdminView: View {
             #endif
             approvalLayout {
                 Button("批准申请") {
-                    change(AdminAction("approve", body, "批准申请", fields: fields,
-                                       consequence: "批准前，请通过可信渠道与申请人核对申请编号和完整指纹。"))
+                    change(AdminAction("approve", body, "批准申请", target: .application(request), fields: fields,
+                                       consequence: request.kind == "recover"
+                                           ? "批准恢复会新增一台设备，原设备仍可登录。请先核对申请编号和完整指纹。"
+                                           : "批准前，请通过可信渠道与申请人核对申请编号和完整指纹。"))
                 }
                 .chirpPrimaryAction()
                 ChirpDestructiveButton("拒绝申请") {
-                    change(AdminAction("reject", body, "拒绝申请", fields: fields, destructive: true,
+                    change(AdminAction("reject", body, "拒绝申请", target: .application(request), fields: fields, destructive: true,
                                        consequence: "拒绝后，申请人需要重新提交申请。"))
                 }
             }
@@ -663,9 +599,6 @@ struct NativeAdminView: View {
         Group {
             Section {
                 let name = AdminRoomInput.name(newRoom)
-                #if os(macOS)
-                MacPageHeading(title: "房间管理", symbol: "waveform")
-                #endif
                 AdminEditLine {
                     ChirpFormField(label: "新房间名称", invalid: !newRoom.isEmpty && name == nil) {
                         TextField("新房间名称", text: $newRoom, prompt: adminPrompt("新房间名称", hint: "例如，周末读书会"))
@@ -676,9 +609,9 @@ struct NativeAdminView: View {
                 } action: {
                     Button {
                         guard let name else { return }
-                        change(AdminAction("room/create", ["name": .text(name)], "创建房间",
+                        change(AdminAction("room/create", ["name": .text(name)], "创建房间", target: .createRoom,
                                            fields: [AdminField("房间名称", name)],
-                                           consequence: "新房间初始没有密码。创建后可在房间管理中设置。"))
+                                           consequence: "新房间创建后立即可见，初始没有密码。可在房间管理中设置。"))
                     } label: {
                         Label("创建房间", systemImage: "plus")
                     }
@@ -687,34 +620,41 @@ struct NativeAdminView: View {
                 }
             }
             Section(header: Text("房间").foregroundStyle(ChirpTheme.secondary)) {
-                if rooms.isEmpty { Text("暂无房间").foregroundStyle(ChirpTheme.secondary) }
-                ForEach(rooms) { room in
+                let query = roomSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+                let matches = rooms.filter {
+                    query.isEmpty || $0.name.localizedStandardContains(query) || $0.id.localizedStandardContains(query)
+                    || $0.description.localizedStandardContains(query)
+                }
+                if matches.isEmpty && !query.isEmpty { ContentUnavailableView.search(text: query) }
+                else if matches.isEmpty { Text("暂无房间").foregroundStyle(ChirpTheme.secondary) }
+                ForEach(matches) { room in
                     NavigationLink(value: Page.room(room.id)) {
-                        Label {
-                            VStack(alignment: .leading, spacing: 3) {
-                                #if os(macOS)
-                                HStack(spacing: 8) {
-                                    Text(verbatim: room.name).font(.body.weight(.medium))
+                        HStack(spacing: 12) {
+                            if let live = lobby.first(where: { $0.id == room.id }) {
+                                RoomThumbnail(room: live, active: false, size: 38)
+                            } else {
+                                Image(systemName: room.isDefault ? "house.fill" : room.hasPassword ? "lock.fill" : "waveform")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(ChirpTheme.accent)
+                                    .frame(width: 38, height: 38)
+                                    .background(ChirpTheme.accentSubtle, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: room.name).font(.body.weight(.semibold)).foregroundStyle(ChirpTheme.ink)
+                                HStack(spacing: 6) {
                                     if room.isDefault {
-                                        Text("默认房间").font(.callout).foregroundStyle(ChirpTheme.accent).fixedSize()
+                                        ChirpStatusPill("默认房间", tone: ChirpTheme.info)
+                                    }
+                                    if room.hasPassword {
+                                        ChirpStatusPill("已设置密码", symbol: "lock.fill", tone: ChirpTheme.warning)
+                                    } else {
+                                        Text("未设置密码").font(.caption).foregroundStyle(ChirpTheme.secondary)
                                     }
                                 }
-                                #else
-                                Text(verbatim: room.name).font(.body.weight(.medium))
-                                if room.isDefault {
-                                    Text("默认房间").font(.subheadline.weight(.medium)).foregroundStyle(ChirpTheme.accent)
-                                }
-                                #endif
-                                Text(room.hasPassword ? "已设置密码" : "未设置密码").font(.subheadline).foregroundStyle(ChirpTheme.secondary)
                             }
-                        } icon: {
-                            #if os(iOS)
-                            Image(systemName: room.isDefault ? "house.fill" : room.hasPassword ? "lock.fill" : "waveform")
-                            #else
-                            Image(systemName: room.hasPassword ? "lock.fill" : "waveform")
-                            #endif
+                            Spacer(minLength: 0)
                         }
-                        .chirpSectionIcon()
+                        .padding(.vertical, 3)
                     }
                     .chirpNavigationRow()
                 }
@@ -728,9 +668,6 @@ struct NativeAdminView: View {
             query.isEmpty || $0.name.localizedStandardContains(query) || $0.account.hexString.localizedStandardContains(query)
                 || $0.id.hexString.localizedStandardContains(query) || $0.fingerprint.hexString.localizedStandardContains(query)
         }
-        #if os(macOS)
-        MacPageHeading(title: "成员与设备", symbol: "person.2")
-        #endif
         if filtered.isEmpty && !query.isEmpty { ContentUnavailableView.search(text: query) }
         else if filtered.isEmpty { Text("暂无设备").foregroundStyle(ChirpTheme.secondary) }
         ForEach(filtered) { member in
@@ -741,25 +678,34 @@ struct NativeAdminView: View {
                                     AdminField("完整指纹", member.fingerprint.hexString, identifier: true)]
             DisclosureGroup {
                 ForEach(device.indices, id: \.self) { device[$0] }
-                ChirpDestructiveButton("重置昵称") {
-                    change(AdminAction("reset-name", ["account": .bytes(member.account)], "重置昵称",
-                                       fields: account, destructive: true,
+                Button("重置昵称") {
+                    change(AdminAction("reset-name", ["account": .bytes(member.account)], "重置昵称", target: .member(member),
+                                       fields: account, destructive: false,
                                        consequence: "服务器会为这个账号随机生成由字母和数字组成的 8 位昵称。成员之后可以自行修改。"))
                 }
+                #if os(macOS)
+                .macSecondaryAction()
+                #else
+                .phoneAction(.neutral, expand: true)
+                #endif
                 .accessibilityIdentifier("admin-reset-name")
                 if !member.blocked {
                     ChirpDestructiveButton("封禁设备") {
                         change(AdminAction("ban-device", ["account": .bytes(member.account), "device": .bytes(member.id)],
-                                           "封禁设备", fields: device, destructive: true,
+                                           "封禁设备", target: .member(member), fields: device, destructive: true,
                                            consequence: thisDevice ? "这是你正在使用的设备。封禁后你将退出登录，本机将永久失去此身份的登录权限。"
                                                : "这台设备将永久失去登录权限。请核对完整指纹。"))
                     }
+                    .accessibilityIdentifier("admin-ban-device")
+                }
+                if member.canBanAccount {
                     ChirpDestructiveButton("封禁账号") {
-                        change(AdminAction("ban-account", ["account": .bytes(member.account)], "封禁账号",
+                        change(AdminAction("ban-account", ["account": .bytes(member.account)], "封禁账号", target: .member(member),
                                            fields: account, destructive: true,
-                                           consequence: ownAccount ? "这是你的账号。封禁后你将退出登录，所有设备都将失去此账号的登录权限。"
-                                               : "此账号的所有设备都将失去登录权限。请核对账号编号。"))
+                                           consequence: ownAccount ? "这是你的账号。封禁后会退出登录，所有设备都将永久失去访问权限，且无法恢复账号。"
+                                               : "封禁后，所有设备都将永久失去访问权限，且无法恢复账号。请核对账号编号。"))
                     }
+                    .accessibilityIdentifier("admin-ban-account")
                 }
             } label: {
                 HStack(spacing: 12) {
@@ -776,67 +722,98 @@ struct NativeAdminView: View {
     }
 
     private func memberSummary(_ member: AdminDevice, thisDevice: Bool, ownAccount: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(verbatim: member.name).font(.headline)
-            if thisDevice { Label("本机", systemImage: "person.crop.circle") }
-            else if ownAccount { Label("我的账号", systemImage: "person.crop.circle") }
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(verbatim: member.name).font(.headline)
+                if thisDevice {
+                    ChirpStatusPill("本机", tone: ChirpTheme.success)
+                } else if ownAccount {
+                    ChirpStatusPill("我的账号", tone: ChirpTheme.info)
+                }
+                if member.blocked {
+                    ChirpStatusPill(member.banned ? "账号已封禁" : "设备已撤销", tone: ChirpTheme.danger)
+                }
+            }
             MessageText("设备指纹 \(member.fingerprint.prefix(6).hexString)")
                 #if os(iOS)
                 .font(.footnote.monospaced()).foregroundStyle(ChirpTheme.secondary)
                 #else
                 .font(.callout.monospaced()).foregroundStyle(ChirpTheme.secondary)
                 #endif
-            if member.blocked { Label("已封禁或撤销", systemImage: "xmark.shield").foregroundStyle(ChirpTheme.warning.foreground) }
         }
     }
 
-    private var maintenanceControls: some View {
+    private func localTime(_ date: Date) -> String {
+        date.formatted(Date.FormatStyle(date: .abbreviated, time: .standard, locale: locale, timeZone: timeZone))
+    }
+
+    @ViewBuilder private var maintenanceControls: some View {
         Section {
-            #if os(macOS)
-            MacPageHeading(title: "维护窗口", symbol: "wrench.and.screwdriver")
-            Label(maintenance ? "维护进行中" : "未开启维护", systemImage: maintenance ? "clock.fill" : "clock")
-                .font(.headline).foregroundStyle(maintenance ? ChirpTheme.warning.foreground : ChirpTheme.ink)
-            Text("维护期间暂停新入房和新附件。计划时长仅供参考，需手动结束维护。")
-            #else
-            VStack(alignment: .leading, spacing: 12) {
-                Label(maintenance ? "维护进行中" : "未开启维护", systemImage: "wrench.and.screwdriver")
-                    .font(.headline).labelStyle(PhoneSectionIcon(colors: ChirpTheme.sand))
-                Text("维护期间，成员无法加入房间或发送新附件。预计时长到了仍需手动结束维护。")
-                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.vertical, 6)
-            .listRowBackground(maintenance ? ChirpTheme.warning.background : ChirpTheme.surface)
-            #endif
-            if maintenance {
-                Button("结束维护") {
-                    change(AdminAction("maintenance", ["revision": .uint(revision), "minutes": .uint(0)], "结束维护"))
-                }
-                #if os(macOS)
-                .macSecondaryAction()
-                #else
-                .chirpPrimaryAction()
-                #endif
+            if let window = reviewedWindow, window == app.maintenance {
+                maintenanceEditor(window)
             } else {
-                let minutes = UInt64(duration)
-                let valid = minutes.map { (1...1440).contains($0) } ?? false
-                ChirpFormField(label: "维护时长（分钟）", needsDoneKey: true, invalid: !valid) {
-                    TextField("维护时长（分钟）", text: $duration, prompt: adminPrompt("维护时长（分钟）", hint: "1 到 1440"))
-                        #if os(iOS)
-                        .keyboardType(.numberPad)
-                        #endif
-                }
-                #if os(macOS)
-                .frame(maxWidth: 224, alignment: .leading)
-                #endif
-                if !valid { Text("请输入 1 到 1440 分钟。").foregroundStyle(ChirpTheme.danger.foreground) }
-                Button("开始维护", role: .destructive) {
-                    guard let minutes, valid else { return }
-                    change(AdminAction("maintenance", ["revision": .uint(revision), "minutes": .uint(minutes)],
-                                       "开始维护", fields: [AdminField("维护时长（分钟）", String(minutes))], destructive: true,
-                                       consequence: "维护期间暂停新入房和新附件。计划时长仅供参考，需手动结束维护。"))
-                }.chirpPrimaryAction(destructive: true).disabled(!valid)
+                Label("维护状态已变化，请刷新后再操作。", systemImage: "arrow.clockwise")
+                    .foregroundStyle(ChirpTheme.warning.foreground)
+                Button("刷新") { Task { await reload() } }.chirpBorderedButtons()
             }
+        }
+        if let expiry = app.certificateExpiry {
+            Section {
+                Label("服务器在线证书", systemImage: "checkmark.shield").chirpSectionIcon()
+                AdminField("有效至", localTime(expiry))
+                if let certificateReminder {
+                    MessageText(certificateReminder.message(locale: locale, timeZone: timeZone))
+                        .foregroundStyle(ChirpTheme.warning.foreground)
+                } else {
+                    Text("证书由服务器维护者负责续期。").font(.callout).foregroundStyle(ChirpTheme.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func maintenanceEditor(_ window: LobbyMaintenance) -> some View {
+        let active = window.active
+        let target = AdminTarget.maintenance(revision: window.revision, active: active)
+        let effect: LocalizedStringKey = active
+            ? "从现在起重新计算预计结束时间。入房和新附件预留仍会暂停，需手动结束维护。"
+            : "维护会取消候场，暂停新入房和新附件预留。到时仍需手动结束。"
+        Label(active ? "维护进行中" : "未开启维护", systemImage: active ? "clock.fill" : "clock")
+            .font(.headline).foregroundStyle(active ? ChirpTheme.warning.foreground : ChirpTheme.ink)
+        if let start = window.started, let deadline = window.deadline {
+            AdminField("开始时间", localTime(start))
+            AdminField("预计结束时间", localTime(deadline))
+        }
+        Text(effect).font(.callout).foregroundStyle(ChirpTheme.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        let minutes = UInt64(duration)
+        let valid = minutes.map { (1...1440).contains($0) } ?? false
+        ChirpFormField(label: "预计时长（分钟）", needsDoneKey: true, invalid: !valid) {
+            TextField("预计时长（分钟）", text: $duration, prompt: adminPrompt("预计时长（分钟）", hint: "1 到 1440"))
+                .accessibilityIdentifier("admin-maintenance-duration")
+                #if os(iOS)
+                .keyboardType(.numberPad)
+                #endif
+        }
+        #if os(macOS)
+        .frame(maxWidth: 224, alignment: .leading)
+        #endif
+        if !valid { Text("请输入 1 到 1440 分钟。").foregroundStyle(ChirpTheme.danger.foreground) }
+        let title: LocalizedStringKey = active ? "更新维护时长" : "开始维护"
+        Button(title, role: active ? nil : .destructive) {
+            guard let minutes, valid else { return }
+            change(AdminAction("maintenance", ["revision": .uint(window.revision), "minutes": .uint(minutes)],
+                               title, target: target, fields: [AdminField("预计时长（分钟）", String(minutes))],
+                               destructive: !active, consequence: effect))
+        }
+        .chirpPrimaryAction(destructive: !active).disabled(!valid)
+        .accessibilityIdentifier("admin-maintenance-schedule")
+        if active {
+            Button("结束维护") {
+                change(AdminAction("maintenance", ["revision": .uint(window.revision), "minutes": .uint(0)], "结束维护",
+                                   target: target, consequence: "结束后成员可再次申请入房和预留新附件。"))
+            }
+            .chirpBorderedButtons()
+            .accessibilityIdentifier("admin-maintenance-end")
         }
     }
 
@@ -852,22 +829,28 @@ struct NativeAdminView: View {
 
     private func refresh() async throws {
         let settings = try await api.post("/admin/settings")
-        let window = try settings.field("maintenance")
+        let window = try LobbyMaintenance(settings.field("maintenance"))
         let registration = try settings.field("registration").flag
-        let revision = try window.field("revision").number
-        let maintenance = try window.field("active").flag
-        let requests = try await api.post("/admin/requests").items.map(RequestRow.init)
-        let devices = try await api.post("/admin/members").items.map(AdminDevice.init)
-        let listed = try await api.post("/admin/rooms").items.map(RoomRow.init)
-        localID = try own.map { try api.native.verify($0.bundle).id }
+        let current = try app.administrator(on: api)
+        let requests = try await api.adminList("/admin/requests", parse: RequestRow.init)
+        let devices = try await api.listedDevices(own: current, all: true)
+        let listed = try await api.listedRooms()
+        guard try app.administrator(on: api) == current else { throw ClientFailure(.adminTargetChanged) }
+        localID = current.id
         open = registration
-        self.revision = revision
-        self.maintenance = maintenance
+        if reviewedWindow != window { duration = "30" }
+        reviewedWindow = window
         pending = requests
         members = devices
         rooms = listed
         loaded = true
         if case let .room(id)? = path.last, !listed.contains(where: { $0.id == id }) { path.removeLast() }
+    }
+
+    private func check(_ action: AdminAction) throws {
+        _ = try app.administrator(on: api)
+        guard action.target.matches(rooms: app.rooms, maintenance: app.maintenance)
+        else { throw ClientFailure(.adminTargetChanged) }
     }
 
     private func change(_ action: AdminAction) {
@@ -878,7 +861,10 @@ struct NativeAdminView: View {
         Task {
             defer { busy = false }
             do {
+                try check(action)
                 let intent = try await api.prepareAdmin("/admin/" + action.path, action.body)
+                do { try check(action) }
+                catch { api.dismissAdmin(intent); throw error }
                 review = AdminReview(intent: intent, action: action)
             } catch { failure = .capture(error) }
         }
@@ -889,12 +875,23 @@ struct NativeAdminView: View {
         review = nil
         busy = true
         Task {
-            defer { busy = false }
+            defer {
+                busy = false
+                api.dismissAdmin(item.intent)
+            }
             do {
+                try check(item.action)
+                if item.intent.requiresPresence {
+                    let context = try await DeviceIdentityStore.authorize(purpose: "验证身份以确认管理操作")
+                    context.invalidate()
+                }
+                try check(item.action)
+                try await api.recheckAdmin(item.action.target, own: app.administrator(on: api))
+                try check(item.action)
                 try await api.confirmAdmin(item.intent)
                 item.action.onConfirmed?()
                 completed = true
-                if item.action.path == "room/create" { newRoom = "" }
+                if item.action.path == "room/create" { newRoom = ""; roomSearch = "" }
                 try await refresh()
                 if item.action.path == "room/description" { descriptionSave = UUID() }
             } catch { failure = .capture(error) }
@@ -906,17 +903,19 @@ private struct AdminAction {
     let path: String
     let body: [String: CBOR]
     let title: LocalizedStringKey
+    let target: AdminTarget
     let fields: [AdminField]
     let destructive: Bool
     let consequence: LocalizedStringKey?
     let onConfirmed: (@MainActor () -> Void)?
 
-    init(_ path: String, _ body: [String: CBOR], _ title: LocalizedStringKey,
+    init(_ path: String, _ body: [String: CBOR], _ title: LocalizedStringKey, target: AdminTarget,
          fields: [AdminField] = [], destructive: Bool = false, consequence: LocalizedStringKey? = nil,
          onConfirmed: (@MainActor () -> Void)? = nil) {
         self.path = path
         self.body = body
         self.title = title
+        self.target = target
         self.fields = fields
         self.destructive = destructive
         self.consequence = consequence
@@ -927,7 +926,7 @@ private struct AdminAction {
 private struct AdminReview: Identifiable {
     let intent: AdminIntent
     let action: AdminAction
-    var id: String { intent.challenge }
+    var id: UUID { intent.id }
 }
 
 private struct AdminReviewView: View {
@@ -953,6 +952,10 @@ private struct AdminReviewView: View {
                     }
                     .padding(.vertical, 6)
                     #endif
+                    if item.intent.requiresPresence {
+                        Label("确认后，需要在本机验证身份。", systemImage: "person.badge.key")
+                            .foregroundStyle(ChirpTheme.secondary)
+                    }
                     if let consequence = item.action.consequence {
                         Label(consequence, systemImage: item.action.destructive ? "exclamationmark.triangle.fill" : "info.circle")
                             .foregroundStyle(item.action.destructive ? ChirpTheme.danger.foreground : ChirpTheme.ink)
@@ -1150,12 +1153,14 @@ private struct AdminRoomEditor: View {
     }
 
     private func edit(_ path: String, _ body: [String: CBOR], _ title: LocalizedStringKey,
+                      removing: LobbyRoom.Member? = nil,
                       fields: [AdminField] = [], destructive: Bool = false, consequence: LocalizedStringKey? = nil,
                       onConfirmed: (@MainActor () -> Void)? = nil) {
         var payload = body
         payload["room"] = .text(room.id)
         let roomFields = [AdminField("房间名称", room.name), AdminField("房间编号", room.id, identifier: true)]
-        change(AdminAction("room/" + path, payload, title, fields: roomFields + fields,
+        change(AdminAction("room/" + path, payload, title, target: .room(room, removing: removing),
+                           fields: roomFields + fields,
                            destructive: destructive, consequence: consequence, onConfirmed: onConfirmed))
     }
 
@@ -1236,7 +1241,7 @@ private struct AdminRoomEditor: View {
                     Text(verbatim: String(member.id.prefix(12))).font(.caption.monospaced()).foregroundStyle(ChirpTheme.secondary)
                     #endif
                     ChirpDestructiveButton("移出房间") {
-                        edit("kick", ["entry_id": .text(member.id)], "移出房间",
+                        edit("kick", ["entry_id": .text(member.id)], "移出房间", removing: member,
                              fields: [AdminField("昵称", member.name), AdminField("入房编号", member.id, identifier: true)],
                              destructive: true, consequence: "这会结束该成员本次通话。对方之后仍可重新加入。")
                     }

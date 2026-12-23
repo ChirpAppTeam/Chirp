@@ -47,12 +47,25 @@ struct AuthorizationRefresh {
     let origin: String
     let expires: UInt64
     let own: TrustedDevice
+    var bannedAccounts = Set<Data>()
+    var revokedDevices = Set<Data>()
+    var denied = [Data: TrustedDevice]()
+    var identities: [Data: TrustedDevice] { allowed.mapValues(\.peer).merging(denied) { _, newer in newer } }
     private(set) var allowed: [Data: (peer: TrustedDevice, bundle: DeviceBundle)]
 
     // Another request may have learned a denial while this directory was
     // being read. Also prune the live cache immediately on such a decision.
     @MainActor mutating func enforceHistory(_ site: ServerConnection) throws {
-        allowed = try allowed.filter { id, entry in try !DeviceIdentityStore.history(site, entry.peer.account).denies(id) }
+        var checked = Set<Data>()
+        for peer in identities.values where checked.insert(peer.account).inserted {
+            let history = try DeviceIdentityStore.history(site, peer.account)
+            if history.banned { bannedAccounts.insert(peer.account) }
+            revokedDevices.formUnion(history.revoked)
+        }
+        for (id, entry) in allowed where bannedAccounts.contains(entry.peer.account) || revokedDevices.contains(id) {
+            denied[id] = entry.peer
+            allowed[id] = nil
+        }
         guard allowed[own.id]?.peer == own else { throw ClientFailure(.identityBlacklisted) }
     }
 
@@ -74,27 +87,43 @@ struct AuthorizationRefresh {
     }
 
     @MainActor static func read(own: TrustedDevice, core: MLSClient,
-                                targets: () async throws -> CBOR,
+                                pins: TrustBook = TrustBook(),
+                                targets: () async throws -> [StatusDirectory.Account],
                                 status: (Data, Data, Data) async throws -> DeviceStatus) async throws -> Self {
         var allowed = [Data: (peer: TrustedDevice, bundle: DeviceBundle)]()
-        var seen = Set<Data>()
+        var seen = Set<Data>(), denied = [Data: TrustedDevice]()
+        var bannedAccounts = Set<Data>(), revokedDevices = Set<Data>()
         var expires = UInt64.max
-        for row in try await targets().items {
-            let account = try row.field("account").blob, root = try row.field("root").blob
-            for item in try row.field("devices").items {
-                let id = try item.blob
+        for row in try await targets() {
+            let account = row.account, root = row.root
+            for id in row.devices {
                 guard seen.insert(id).inserted else { throw MLSError.invalid }
+                guard pins.matches(account: account, root: root, id: id),
+                      account != own.account || root == own.root else { throw ClientFailure(.identityChanged) }
                 let s = try await status(account, id, root)
                 expires = min(expires, s.expires)
-                if !s.banned && !s.revoked {
-                    let cert = try core.verify(s.bundle)
-                    guard cert.id == id, s.bundle.account == account, s.bundle.root == root else { throw MLSError.rejected }
-                    allowed[id] = (TrustedDevice(s.bundle, cert), s.bundle)
-                }
+                let cert = try core.verify(s.bundle)
+                let peer = TrustedDevice(s.bundle, cert)
+                guard cert.id == id, s.bundle.account == account, s.bundle.root == root, pins.matches(peer)
+                else { throw ClientFailure(.identityChanged) }
+                if s.banned { bannedAccounts.insert(account) }
+                if s.revoked { revokedDevices.insert(id) }
+                if s.banned || s.revoked { denied[id] = peer }
+                else { allowed[id] = (peer, s.bundle) }
             }
         }
-        guard allowed[own.id]?.peer == own else { throw ClientFailure(.identityBlacklisted) }
-        return Self(sid: core.sid, origin: core.origin, expires: expires, own: own, allowed: allowed)
+        for (id, entry) in allowed where bannedAccounts.contains(entry.peer.account) {
+            denied[id] = entry.peer
+            allowed[id] = nil
+        }
+        // Only a signed denial or previously recorded revocation establishes
+        // a permanent block. A missing or different identity also stops login.
+        guard !bannedAccounts.contains(own.account), !revokedDevices.contains(own.id) else {
+            throw ClientFailure(.identityBlacklisted)
+        }
+        guard allowed[own.id]?.peer == own else { throw ClientFailure(.identityChanged) }
+        return Self(sid: core.sid, origin: core.origin, expires: expires, own: own,
+                    bannedAccounts: bannedAccounts, revokedDevices: revokedDevices, denied: denied, allowed: allowed)
     }
 }
 
@@ -105,9 +134,16 @@ struct RoomTrust {
     let verified: [Data: VerifiedFriend]
     let expires: ContinuousClock.Instant
 
-    init(_ authorization: AuthorizationRefresh, friends: FriendList, expires: ContinuousClock.Instant) {
+    // A different *pinned* device on the same account changes only the
+    // unverified badge. A directory listing alone must not cause it.
+    private let knownDevices: [Data: Set<Data>]
+
+    init(_ authorization: AuthorizationRefresh, friends: FriendList, pins: TrustBook, expires: ContinuousClock.Instant) {
         self.authorization = authorization
         verified = authorization.verified(in: friends)
+        knownDevices = pins.records.reduce(into: [:]) { result, entry in
+            result[entry.value.account, default: []].insert(entry.key)
+        }
         // Preserve the caller's request-start deadline. The signed wall
         // expiry may shorten it, including on a later friend-list edit.
         let remaining = Double(authorization.expires) - Date().timeIntervalSince1970
@@ -127,8 +163,27 @@ struct RoomTrust {
         return device
     }
 
+    func credential(_ member: RoomMember) -> (peer: TrustedDevice, bundle: DeviceBundle)? {
+        guard authorized(member) != nil else { return nil }
+        return authorization.allowed[member.device]
+    }
+
+    func identity(for member: RoomMember, localEntry: Data, pinned: DeviceBundle?, name: @autoclosure () -> String?) -> RoomIdentity {
+        if member.entry == localEntry { return .own }
+        guard let peer = credential(member), peer.bundle == pinned else { return .pending(account: member.account) }
+        if let friend = member.friend(in: verified), friend.bundle == peer.bundle {
+            return .friend(label: friend.peer.label, fingerprint: peer.peer.fingerprint, account: member.account)
+        }
+        let other = knownDevices[member.account]?.contains(where: { $0 != member.device }) == true
+        return .guest(name: name(), fingerprint: peer.peer.fingerprint, account: member.account, newDevice: other)
+    }
+
     func result(for member: RoomMember) -> TrustResult {
-        guard let device = authorized(member) else { return .unavailable }
-        return verified[member.device]?.peer.device == device ? .trusted : .missing
+        if authorization.denied[member.device] != nil { return .blocked }
+        guard let record = authorization.allowed[member.device] else { return .unavailable }
+        guard record.peer.account == member.account, record.peer.id == member.device,
+              record.bundle.account == member.account, record.bundle.root == record.peer.root, !record.bundle.chain.isEmpty
+        else { return .blocked }
+        return expires > .now ? .eligible : .unavailable
     }
 }

@@ -15,17 +15,70 @@ extension LocalDevice {
 
 struct Enrollment {
     struct Receipt: Equatable {
+        enum State: String { case pending, approved, rejected }
         let id: String
         let fingerprint: String
-        let approved: Bool
+        let state: State
+        var approved: Bool { state == .approved }
+        var rejected: Bool { state == .rejected }
+
+        func matches(_ identity: LoginIdentity) -> Bool {
+            identity.pending && id == identity.request && fingerprint == identity.pin.fingerprint.hexString
+        }
+    }
+
+    /// Only the public result for the current application lives in memory.
+    /// An account can have one pending device per server. Replacing that
+    /// device or request must not carry approval over to its successor.
+    struct Receipts {
+        private struct Key: Hashable {
+            let scope: String
+            let account: Data
+
+            init(_ site: ServerConnection, _ identity: LoginIdentity) {
+                scope = DeviceIdentityStore.accountScope(site)
+                account = identity.pin.account
+            }
+        }
+        private var checked = [Key: (LoginIdentity, Receipt)]()
+
+        subscript(_ site: ServerConnection, _ identity: LoginIdentity) -> Receipt? {
+            guard let (original, result) = checked[Key(site, identity)], original == identity else { return nil }
+            return result
+        }
+
+        mutating func update(_ result: Receipt?, for identity: LoginIdentity, on site: ServerConnection) throws {
+            let key = Key(site, identity)
+            if let result {
+                guard result.matches(identity) else { throw ClientFailure(.identityChanged) }
+                checked[key] = (identity, result)
+            } else if checked[key]?.0 == identity {
+                checked[key] = nil
+            }
+        }
+    }
+
+    struct Removal: Identifiable, Equatable {
+        let target: LoginTarget
+        let registration: Receipt.State?
+        var id: PeerPin { target.id }
+
+        /// A missing or refused application can be deleted after review.
+        /// If it became pending, the user must first see the activation warning.
+        func permits(_ latest: Receipt?) -> Bool {
+            guard target.identity.pending, registration != .approved else { return false }
+            guard target.identity.registering else { return latest == nil && registration == nil }
+            guard let latest else { return true }
+            guard latest.matches(target.identity), !latest.approved else { return false }
+            return latest.rejected || registration == .pending
+        }
     }
 
     private(set) var device: LocalDevice
     var name: String? { device.application?.name }
     let backup: Data?
-    // The draft can outlive the Mac window. Only a successful save of this
-    // request should offer read-back, and saving alone never permits submission.
-    private(set) var backupExported = false
+    private(set) var saved: RecoveryFile.Saved?
+    func reminder(at now: ContinuousClock.Instant = .now) -> Int { saved?.reminder(at: now) ?? 0 }
     private enum Stage { case needsBackup, ready, unsent, correctingNickname, awaitingReceipt }
     private var stage: Stage
     var checked: Bool { stage != .needsBackup }
@@ -55,8 +108,8 @@ struct Enrollment {
         device.application?.name = value
         stage = .unsent
     }
-    func prepared() throws -> Self {
-        guard checked, !needsNicknameCorrection, device.application != nil else { throw ClientFailure(.loginIncomplete) }
+    func prepared(at now: ContinuousClock.Instant = .now) throws -> Self {
+        guard checked, reminder(at: now) == 0, !needsNicknameCorrection, device.application != nil else { throw ClientFailure(.loginIncomplete) }
         if awaitingReceipt { return self }
         var copy = self
         if let name {
@@ -71,9 +124,9 @@ struct Enrollment {
         let secret = try core.newAccount()
         return try Self(makeDevice(secret, name: name), backup: secret.backup(password: password), stage: .needsBackup)
     }
-    mutating func didExportBackup(for request: String) {
-        guard stage == .needsBackup, device.pendingRequest == request else { return }
-        backupExported = true
+    mutating func completeBackup(_ names: RecoveryFile.Saved) {
+        precondition(checked && !staged && name != nil)
+        saved = names
     }
     @concurrent static func recover(_ core: MLSClient, file: Data, password: Data) async throws -> Self {
         let secret = try await RecoveryFile.unlock(core, file, password)

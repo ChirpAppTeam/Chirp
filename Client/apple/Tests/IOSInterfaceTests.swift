@@ -161,7 +161,7 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
         #expect(next.width <= 350 && pending.width <= 350)
         #expect(pending.height > next.height)
         #expect(size(.current(confirming, seconds: 0), width: 244).width <= 244 + pixel)
-        for state in [RoomRotationStatus.verifying, .establishing, .unavailable] {
+        for state in [RoomRotationStatus.establishing, .unavailable] {
             let notice = size(state)
             #expect(notice.width <= 350 && notice.height > 0 && notice.height < next.height)
         }
@@ -282,8 +282,8 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
     @Test(arguments: ["zh-Hans", "en"])
     func verificationFitsNarrowScreens(language: String) {
         let locale = Locale(identifier: language)
-        for status in [RoomVerificationStatus.devices(1), .devices(9), .invitation, .waiting] {
-            let notice = WaitingDisclosure(count: 9, status: status, expanded: .constant(false)).environment(\.locale, locale)
+        for status in [RoomSecurity.Level.limited, .verified, .pending, .unsafe, .solo] {
+            let notice = RoomSecurityBar(security: .init(level: status), invitation: status == .limited, resume: status == .pending) {}.environment(\.locale, locale)
             for type in [DynamicTypeSize.large, .xxxLarge] {
                 let size = measure(notice.dynamicTypeSize(type), width: 288)
                 #expect(size.width <= 288 + pixel, "\(status) \(type) \(size)")
@@ -294,11 +294,15 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
             .environment(\.locale, locale).dynamicTypeSize(.accessibility2)
         let size = measure(controls, width: 252)
         #expect(size.width <= 252 + pixel && size.height >= 94)
-        let tile = PhoneParticipantTile(identity: .pending(account: Data(count: 32), needsVerification: true),
+        let tile = PhoneParticipantTile(identity: .pending(account: Data(count: 32)),
                                         speaking: false, audio: nil)
         #expect(measure(tile, width: 156).width <= 156)
-        let row = VerificationRow(request: .init(account: Data(count: 32), invitationID: Data(count: 32)),
-                                  name: "Alex", context: .room, detail: "等待其他成员核验", decline: {}) {}
+        let guest = RoomIdentity.guest(name: nil, fingerprint: Data(repeating: 9, count: 48), account: Data(count: 32), newDevice: true)
+        let unverified = PhoneParticipantTile(identity: guest, speaking: false, audio: nil)
+            .environment(\.locale, locale)
+        #expect(measure(unverified, width: 156).width <= 156 + pixel)
+        #expect(measure(unverified.dynamicTypeSize(.accessibility2), width: 220).width <= 220 + pixel)
+        let row = WaitingDisclosure(count: 9, expanded: .constant(false))
             .environment(\.locale, locale)
         #expect(measure(row, width: 248).width <= 248 + pixel)
         #expect(measure(row.dynamicTypeSize(.accessibility2), width: 248).width <= 248 + pixel)
@@ -384,41 +388,50 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
     }
 
     #if DEBUG
-    @Test func rotatingKeysKeepsTheChatEditorAndMarkedText() async throws {
-        func findEditor(in view: UIView) -> UITextView? {
-            if let editor = view as? UITextView, editor.isEditable { return editor }
-            for child in view.subviews {
-                if let editor = findEditor(in: child) { return editor }
-            }
-            return nil
+    private func find<T: UIView>(_ type: T.Type, in view: UIView, matching matches: (T) -> Bool) -> T? {
+        if let match = view as? T, matches(match) { return match }
+        for child in view.subviews {
+            if let match = find(type, in: child, matching: matches) { return match }
         }
-        try await withRotatingChatRoom { call, rotate in
+        return nil
+    }
+
+    @Test(arguments: [true, false])
+    func rotatingKeysKeepsTheChatEditorAndMarkedText(continuous: Bool) async throws {
+        try await withRotatingChatRoom(continuous: continuous) { call, rotate in
             let app = ApplicationSession(savedInvite: "")
-            // Start in split view, then let focusing the field expand the chat.
             let host = UIHostingController(rootView: NavigationStack {
                 RoomStageView(call: call, title: "Room", app: app)
-                    .frame(width: 720).environment(\.verticalSizeClass, .compact)
             }.environment(app))
             let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
             let window = UIWindow(windowScene: scene)
             window.rootViewController = host
             window.makeKeyAndVisible()
             defer { window.isHidden = true }
-            try await wait { findEditor(in: host.view) != nil }
-            let editor = try #require(findEditor(in: host.view))
+            // Enter the chat through the same control the user sees on a phone.
+            @MainActor func chatPicker() -> UISegmentedControl? {
+                find(UISegmentedControl.self, in: host.view) { $0.numberOfSegments == 2 }
+            }
+            @MainActor func draftField() -> UITextView? { find(UITextView.self, in: host.view) { $0.isEditable } }
+            try await wait { chatPicker() != nil || draftField() != nil }
+            if let picker = chatPicker() {
+                picker.selectedSegmentIndex = 1
+                picker.sendActions(for: .valueChanged)
+            }
+            try await wait { draftField() != nil }
+            let editor = try #require(draftField())
             try #require(editor.becomeFirstResponder())
             editor.insertText("等你")
             try await wait { call.chat.draft == "等你" }
             editor.setMarkedText("lai", selectedRange: NSRange(location: 3, length: 0))
-            // Focus animates the chat from its 46% split column to full
-            // width. Measure only after that independent transition settles.
+            // Let the keyboard and focus animation settle before measuring.
             var original = CGRect.null
             var lastChange = ContinuousClock.now
             try await wait {
                 host.view.layoutIfNeeded()
                 let frame = editor.convert(editor.bounds, to: window)
                 if frame != original { original = frame; lastChange = .now }
-                return frame.width > 360 && lastChange.duration(to: .now) >= .milliseconds(100)
+                return frame.width > 0 && window.bounds.contains(frame) && lastChange.duration(to: .now) >= .milliseconds(300)
             }
             try await rotate {
                 try await Task.sleep(for: .milliseconds(250))
@@ -427,7 +440,7 @@ func filesAppShowsChirpThumbnailsWithoutAccountData(_ suffix: String, _ side: In
                 #expect(editor.convert(editor.bounds, to: window) == original)
                 editor.insertText("来")
                 try await wait { call.chat.draft == "等你来" }
-                #expect(!call.canSendChat)
+                #expect(call.canSendChat == continuous)
             }
             host.view.layoutIfNeeded()
             #expect(editor.isFirstResponder && editor.text == "等你来")

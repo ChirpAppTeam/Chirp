@@ -25,7 +25,10 @@ final class VoiceFixture {
                 afterFirstSwitch: ((Data) throws -> Void)? = nil) throws {
         let round = try MLSClient.randomID()
         let l = try a.verify(left.bundle), r = try b.verify(right.bundle)
-        for core in [a,b] { try core.startRound(round, members: [(x,l), (y,r)]) }
+        for core in [a,b] {
+            try core.startRound(round, members: [(x,l), (y,r)], kind: id.isEmpty ? "add" : "rotate",
+                                base: id.isEmpty ? nil : id, revision: 3)
+        }
         if id.isEmpty {
             let (i, j, p, q, m, n) = l.id.lexicographicallyPrecedes(r.id)
                 ? (a,b,left,right,x,y) : (b,a,right,left,y,x)
@@ -44,21 +47,42 @@ final class VoiceFixture {
             for core in [a,b] { try core.discardCandidate(round) }
             return
         }
-        for (core,tags) in [(a,joined.ready), (b,created.ready)] {
-            try core.verifyReady(round: round, hash: created.hash, tags: tags)
+        try a.setTrust(round: round, mask: 2)
+        try b.setTrust(round: round, mask: 1)
+        let toB = try a.trustReady(round: round), toA = try b.trustReady(round: round)
+        let challenges = try id.isEmpty ? [] : [a.rotationChallenge(round: round), b.rotationChallenge(round: round)]
+        for (core, tags, boxes) in [(a, joined.ready, toA), (b, created.ready, toB)] {
+            try core.verifyReady(round: round, hash: created.hash, tags: tags, trustBoxes: boxes)
+            try core.checkTrust(round: round)
         }
         let deadline = ContinuousClock.now + grace
-        try a.activate(round: round, hash: created.hash, tags: joined.ready, graceUntil: deadline)
-        try afterFirstSwitch?(round)
-        try b.activate(round: round, hash: created.hash, tags: created.ready, graceUntil: deadline)
-        id = round
-        if grant { try permit() }
+        if id.isEmpty {
+            try a.activate(round: round, hash: created.hash, tags: joined.ready, graceUntil: .now)
+            try afterFirstSwitch?(round)
+            try b.activate(round: round, hash: created.hash, tags: created.ready, graceUntil: .now)
+            id = round
+            if grant { try permit() }
+        } else {
+            let fromA = try a.rotationReport(round: round, challenges: challenges, state: 0)
+            let fromB = try b.rotationReport(round: round, challenges: challenges, state: 0)
+            let lease: CBOR = grant ? .array([.uint(3000), .uint(1000)]) : .null
+            for (index, core) in [a, b].enumerated() {
+                let result = try core.activateRotation(round: round, hash: created.hash,
+                    tags: index == 0 ? joined.ready : created.ready, graceUntil: deadline) { _ in
+                    .array([.bytes(index == 0 ? x : y), .bytes(challenges[index]), index == 0 ? fromB : fromA,
+                            lease, .uint(2), .uint(1), .uint(0), .uint(3000), .uint(1)])
+                }
+                guard try (result.items[0].number > 0) == grant else { throw MLSError.invalid }
+                if index == 0 { try afterFirstSwitch?(round) }
+            }
+            id = round
+        }
     }
 
     func permit(ttl: UInt64 = 3000) throws {
         let p = try a.beginPermit(round: id, state: 0), q = try b.beginPermit(round: id, state: 0)
-        _ = try a.finishPermit(round: id, ticket: p.ticket, ttl: ttl, refresh: 1000, boxes: q.boxes)
-        _ = try b.finishPermit(round: id, ticket: q.ticket, ttl: ttl, refresh: 1000, boxes: p.boxes)
+        _ = try a.finishPermit(round: id, ticket: p.ticket, ttl: ttl, refresh: 1000, boxes: q.boxes, trustBoxes: q.trustBoxes)
+        _ = try b.finishPermit(round: id, ticket: q.ticket, ttl: ttl, refresh: 1000, boxes: p.boxes, trustBoxes: p.trustBoxes)
     }
     func close() { a.leaveRoom(); b.leaveRoom() }
 }

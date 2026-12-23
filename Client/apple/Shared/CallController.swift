@@ -6,7 +6,10 @@ import Foundation
     let entry = RoomEntry()
     @Published private(set) var phase: CallPhase = .idle
     @Published private(set) var chat = RoomChat()
-    @Published private(set) var requests = [WaitingRequest]()
+    // Publish transitions for SwiftUI, but read expiring evidence against the
+    // current clock even when a redraw beats the scheduled expiry callback.
+    @Published private var displayedRequests = [WaitingRequest]()
+    var requests: [WaitingRequest] { group?.requests ?? [] }
     var ownRequest: WaitingRequest? { requests.first { $0.id == group?.admission.entry } }
     var joinDelayReason: LocalizedMessage? {
         guard let request = ownRequest else { return nil }
@@ -15,24 +18,22 @@ import Foundation
         }
         return request.delayReason
     }
-    @Published private var mutedReservations = Set<Data>()
-    var mutedReminders: Set<Data> { mutedReservations.intersection(requests.map(\.id)) }
-    var verificationPeers: [RoomMember] { group?.verificationPeers ?? [] }
-    var needsVerification: Bool { !verificationPeers.isEmpty }
     var verificationTargets: [RoomVerification] { group?.verificationTargets ?? [] }
+    var protectedDevices: Set<Data> { group?.protectedDevices ?? [] }
+    func platform(_ entry: Data) -> String? { group?.members.first { $0.entry == entry }?.platform }
     var onVerificationChange: (() -> Void)?
-
-    func requireSave(_ target: RoomVerification, exchange: Data) async throws {
-        guard let group else { throw ClientFailure(.groupStateChanged) }
-        try await group.requireSave(target, exchange: exchange)
-    }
-
-    func saved(_ target: RoomVerification, exchange: Data) throws {
-        guard let group else { throw ClientFailure(.groupStateChanged) }
-        try group.saved(target, exchange: exchange)
-    }
     @Published private(set) var members = [CallMember]()
+    @Published private var displayedSecurity = RoomSecurity()
+    var security: RoomSecurity { group?.security ?? .init() }
+    @Published private(set) var openingOnEntry = false
     @Published private(set) var isMuted = true
+    private var lastReport: RoomAudioStatus?
+    var wantsMicrophone: Bool { openingOnEntry || !isMuted }
+    var isAdmitted: Bool { attached && !closed }
+    var canVerify: Bool { isConnected && audioInterruption == nil && security.level != .unsafe }
+    var canSwitchRooms: Bool { !closed && entry.screen == .call && group != nil }
+    var encryptedHere: Bool { canVerify && !recoveringVoice }
+    var localEntry: Data? { group?.admission.entry }
     @Published private(set) var playback = CallPlayback()
     var listening: Bool { playback.listening }
     @Published private(set) var audioInterruption: CallAudioInterruption?
@@ -53,8 +54,8 @@ import Foundation
     private var waitingForAudio: Task<Void, Never>?
     @Published private(set) var audioStartDelayed = false
     private var presence = RoomPresenceTracker()
-    private var announcedReminders = Set<Data>()
     private let sounds: RoomPresenceSounds
+    private var warningID: UUID?
     private var participants = [CallMediaParticipant]()
     private var closed = false
     var onEnd: ((ClientFailure?) -> Void)?
@@ -111,12 +112,13 @@ import Foundation
     }
     private var microphoneAction: MicrophoneAction? {
         guard !closed else { return nil }
+        if openingOnEntry && attached { return .mute }
         return .available(isMuted: isMuted, connected: canPrepareMicrophone, interrupted: audioInterruption != nil,
                           changingPreset: isChangingAudioPreset, changingMicrophone: changingMicrophone)
     }
     var canToggleMicrophone: Bool { microphoneAction != nil }
     var status: LocalizedMessage {
-        if isConnected { return "端到端加密已就绪" }
+        if encryptedHere { return "端到端加密已就绪" }
         if isSwitchingKeys { return "正在换钥" }
         return recoveringVoice ? "正在恢复语音" : "安全连接更新中"
     }
@@ -168,6 +170,8 @@ import Foundation
         self.requestMicrophoneAccess = requestMicrophoneAccess
         media.setVoiceActivation(audio.voiceActivation.control)
         #if os(macOS)
+        applyPlaybackVolume(audio.playbackPercent)
+        audio.onPlaybackChange = { [weak self] in self?.applyPlaybackVolume($0) }
         self.sounds.setOutputDeviceID(audio.devices.outputID == "system" ? nil : audio.devices.outputID)
         audio.onOutputChange = { [weak self] id in
             guard let self, !closed else { return }
@@ -176,14 +180,21 @@ import Foundation
             catch { self.error = .capture(error, fallback: .audioDeviceChangeFailed) }
         }
         #endif
+        audio.onMembershipSoundsChange = { [weak self] enabled in
+            guard let self, !closed, !enabled else { return }
+            presence.discardJoin()
+            self.sounds.silenceMembership()
+        }
         audio.onSystemEvent = { [weak self] in self?.event(.audioSystem($0)) }
     }
 
-    func start(_ session: GroupSession) {
+    func start(_ session: GroupSession, openMicrophone: Bool) {
         guard !closed, group == nil else { return }
         phase = .securing
         group = session
+        openingOnEntry = openMicrophone
         chat.begin(session.admission)
+        session.securityChanged = { [weak self] level in self?.announce(level) }
         session.localAudio = { [weak self] in self?.localAudio }
         session.changed = { [weak self] in try self?.update() }
         session.failed = { [weak self] error in
@@ -204,19 +215,58 @@ import Foundation
         group?.updateTrust(trust)
     }
 
+    // Arm before a changed callback can install the next capture window.
+    // The gate also expires independently of audio output and the main actor.
+    private func announce(_ level: RoomSecurity.Level) {
+        guard !closed, group != nil else { return }
+        let audible = listening && audioInterruption == nil && media.isConnected
+        guard level == .limited else {
+            if audible { sounds.security(.restored) }
+            return
+        }
+        presence.discardJoin()
+        let id = UUID()
+        warningID = id
+        media.suppressMicrophone(until: .now + .milliseconds(300))
+        let release = { [weak self] in
+            guard let self, !closed, warningID == id else { return }
+            warningID = nil
+            media.suppressMicrophone(until: nil)
+        }
+        if audible { sounds.security(.limited, acknowledge: release) }
+        else { release() }
+    }
+
+    func updateInvitations(_ ids: [Data]) {
+        guard !closed, entry.screen == .call else { return }
+        sounds.invitations(ids, audible: listening && canVerify)
+    }
+
+    private func reportAudio() {
+        let current = localAudio
+        if current != lastReport {
+            lastReport = current
+            group?.audioChanged()
+        }
+    }
+
     private var localAudio: RoomAudioStatus? {
         guard isConnected else { return nil }
-        return RoomAudioStatus(microphone: !isMuted && !changingMicrophone && isMicrophoneEnabled,
-                               listening: listening && audioInterruption == nil)
+        let off = isMuted || audioInterruption != nil
+        guard off || (!changingMicrophone && isMicrophoneEnabled) else { return nil }
+        return RoomAudioStatus(microphone: !off, listening: listening && audioInterruption == nil)
     }
 
     private func refreshMembers() {
         guard let group else { return }
-        let reports = group.permitted ? group.memberAudio : nil
+        reportAudio()
+        guard attached else { return }
+        let reports = group.audioReports
         let next = group.members.map { member in
             let identity = group.identity(for: member)
+            let report = reports?[member.entry.hexString]
             return CallMember(member, identity: identity, participants: participants,
-                              audio: identity == .own ? localAudio : reports?[member.entry.hexString])
+                              audio: identity == .own ? localAudio : report?.status, expires: report?.expires)
         }
         guard next != members else { return }
         members = next
@@ -227,8 +277,9 @@ import Foundation
         guard let group, !closed else { return }
         // Apply withdrawals to the audio threads before publishing UI changes.
         try media.update(group)
-        if requests != group.requests { requests = group.requests }
-        onVerificationChange?()
+        let latestSecurity = group.security, latestRequests = group.requests
+        if displayedSecurity != latestSecurity { displayedSecurity = latestSecurity }
+        if displayedRequests != latestRequests { displayedRequests = latestRequests }
         if !group.permitted || audioInterruption != nil { participants.removeAll() }
         if !group.permitted || audioInterruption != nil || group.awaitingSwitch || reception.sample?.round != group.active {
             reception.reset()
@@ -268,19 +319,24 @@ import Foundation
             }
         }
         let connected = group.permitted && media.isConnected
-        entry.update(needsVerification: group.awaitingVerification, admitted: attached,
+        entry.update(admitted: attached,
                      ready: connected && connectionFinished && audioInterruption == nil && media.isAudioReady)
         let next: CallPhase = switch entry.screen {
-        case .verifying: .verifying
         case .negotiating, .connecting: .securing
         case .call: connected ? .active : .securing
         }
         if phase != next { phase = next }
+        // Consume the intent once. An interruption, manual cancellation,
+        // denial or subsequent re-key must never request a second unmute.
+        if openingOnEntry && isConnected && audioInterruption == nil && !changingMicrophone {
+            changeMicrophone(.unmute)
+        }
         watchAudioStart(waiting: entry.screen == .connecting && connected && connectionFinished && audioInterruption == nil)
         updateRecoveryNotice(waiting: entry.screen == .call && group.waitingForMediaPermit && audioInterruption == nil)
         refreshMembers()
         if chat.isReady != isConnected { chat.isReady = isConnected }
         confirmPresence()
+        onVerificationChange?()
         updateAttachmentPolicy()
     }
 
@@ -305,42 +361,16 @@ import Foundation
         }
     }
 
-    func muteReminder(_ id: Data) {
-        guard let request = requests.first(where: { $0.id == id }), request.status == .verification,
-              id != group?.admission.entry else { return }
-        mutedReservations.insert(id)
-        confirmPresence()
-    }
-
-    private func updateReminders(_ group: GroupSession, audible: Bool) {
-        let reserved = group.reservationIDs
-        let remaining = mutedReservations.intersection(reserved)
-        if remaining != mutedReservations { mutedReservations = remaining }
-        announcedReminders.formIntersection(reserved)
-        // Wait for the call's output on first entry. Count notices received
-        // with listening off or interrupted so recovery only resumes local work.
-        guard !audible || entry.screen == .call else { return }
-        var first = Set<Data>(), local = Set<Data>()
-        var active = [Data: ContinuousClock.Instant]()
-        for request in group.requests where request.id != group.admission.entry && request.status == .verification {
-            if announcedReminders.insert(request.id).inserted { first.insert(request.id) }
-            guard audible, !mutedReservations.contains(request.id) else { continue }
-            active[request.id] = request.expires
-            if request.pairs.contains(where: \.needsVerification) { local.insert(request.id) }
-        }
-        sounds.updateVerification(first: first, active: active, repeating: local)
-    }
-
     private func confirmPresence() {
         guard let group else { return }
         let audible = listening && audioInterruption == nil
-        updateReminders(group, audible: audible)
         // Reservations and candidate rounds can change the visible list before
         // cutover. Only a permitted roster establishes or advances the baseline.
         guard isConnected else { return }
-        let changes = presence.confirm(Set(group.entries.map(\.hexString)), localIdentity: group.admission.entryID)
-        guard audible else { return }
-        for sound in changes { sounds.enqueue(sound) }
+        let changes = presence.confirm(Set(group.entries.map(\.hexString)), localIdentity: group.admission.entryID,
+                                       level: security.level)
+        guard audible, audio.membershipSounds else { presence.discardJoin(); return }
+        for sound in changes { sounds.enqueue(sound, expiresAt: sound == .joined ? presence.joinDeadline : nil) }
     }
 
     private let reception = CallReception()
@@ -378,7 +408,7 @@ import Foundation
 
     func receivedTracks(for entryID: String, at now: ContinuousClock.Instant = .now) -> [CallTrackDiagnostic] {
         guard isConnected, audioInterruption == nil, listening, let group, !group.awaitingSwitch, let round = group.active,
-              let member = members.first(where: { $0.id == entryID }), case .friend = member.identity else { return [] }
+              let member = members.first(where: { $0.id == entryID }), member.identity.isPeer else { return [] }
         return reception.sample?.tracks(for: entryID, round: round, at: now) ?? []
     }
 
@@ -420,9 +450,9 @@ import Foundation
         members.removeAll()
         reception.reset()
         playback = CallPlayback()
-        requests.removeAll()
-        announcedReminders.removeAll()
-        mutedReservations.removeAll()
+        displayedRequests.removeAll()
+        displayedSecurity = RoomSecurity()
+        openingOnEntry = false
         phase = .idle
         isMuted = true
         audioInterruption = nil
@@ -456,7 +486,7 @@ import Foundation
                     leave(ClientFailure(.voiceConnectionFailed))
                     return
                 }
-                reception.record(sample)
+                reception.record(sample, continuingFrom: group.continuousFrom)
             } else if sample.round == nil || group?.permitted != true {
                 reception.reset()
             }
@@ -474,7 +504,7 @@ import Foundation
             sounds.stop()
             resuming?.cancel()
             media.suspendAudio()
-            if !isMuted || changingMicrophone { changeMicrophone(.mute) }
+            if wantsMicrophone || changingMicrophone { changeMicrophone(.mute) }
             audioInterruption = .needsUser
         case .audioStatus(let selected, let confirmed):
             guard !isMuted, isMicrophoneEnabled, !isChangingAudioPreset, selected == audioPreset else { return }
@@ -528,12 +558,18 @@ import Foundation
         changeMicrophone(.mute)
     }
 
+    func cancelPendingMicrophone() {
+        guard !closed, openingOnEntry || (changingMicrophone && !isMuted) else { return }
+        changeMicrophone(.mute)
+    }
+
     func muteForWindowClose() {
-        guard !closed, changingMicrophone || !isMuted else { return }
+        guard !closed, changingMicrophone || wantsMicrophone else { return }
         changeMicrophone(.mute)
     }
 
     private func changeMicrophone(_ action: MicrophoneAction, reason: ClientFailure? = nil) {
+        openingOnEntry = false
         changingMicrophone = true
         if presetState != .pending { presetState = .pending }
         microphoneChanges.apply(action, to: media, authorize: { [weak self] in
@@ -563,6 +599,14 @@ import Foundation
         media.setPlayback(next)
     }
 
+    #if os(macOS)
+    private func applyPlaybackVolume(_ percent: Int) {
+        guard !closed else { return }
+        sounds.setPlaybackVolume(percent)
+        changePlayback { $0.playbackPercent = percent }
+    }
+    #endif
+
     func setMemberVolume(_ percent: Double, for id: String) {
         changePlayback { $0.setVolume(percent, for: id, in: members) }
     }
@@ -577,16 +621,30 @@ import Foundation
         else { sounds.stop() }
         confirmPresence()
     }
-    func setChatDraft(_ text: String, entryID: String) { chat.setDraft(text, entryID: entryID) }
+    func setChatDraft(_ text: String, entryID: String) {
+        let bound = group?.permitted == true || isSwitchingKeys ? chatAudience : nil
+        chat.setDraft(text, entryID: entryID, audience: bound)
+    }
+
+    func currentAuthor(of message: ChatMessage) -> CallMember? {
+        guard let group, let scope = message.scope, let audience = group.audience,
+              scope.audience.sid == audience.sid, scope.audience.session == audience.session,
+              scope.author.id == message.sender, scope.author.identity.isPeer,
+              group.activeMembers.contains(where: scope.author.matches),
+              let member = members.first(where: { $0.id == message.sender }),
+              member.identity.fingerprint == scope.author.fingerprint else { return nil }
+        return member
+    }
     func markChatRead(through id: String) {
         guard chat.unreadCount > 0 else { return }
         chat.markRead(through: id)
     }
     func restoreFailedChat(_ id: UUID, entryID: String) { chat.restoreFailed(id, entryID: entryID) }
 
-    @discardableResult func sendChat(to displayed: RoomAudience?) -> Bool {
+    @discardableResult func sendChat(to displayed: RoomAudience?, review: DraftReview? = nil) -> Bool {
         guard canSendChat, let group, let round = group.active else { return false }
-        guard let displayed, group.audience == displayed else {
+        guard let displayed, group.audience == displayed,
+              review?.matches(chat.draft, audience: displayed) ?? (chat.draftAudience == displayed) else {
             chat.recipientsChanged()
             return false
         }
@@ -607,7 +665,10 @@ import Foundation
     private func send(_ group: GroupSession, round: String, file: AttachmentDescriptor?) throws -> Task<Void, Error> {
         try requirePermit()
         let (id, packet): (UUID, Data)
-        do { (id, packet) = try chat.prepare(core: group.core, file: file) }
+        do {
+            let scope = try group.chatScope(sender: group.admission.entry)
+            (id, packet) = try chat.prepare(core: group.core, file: file, scope: scope)
+        }
         catch MLSError.unavailable {
             leave(ClientFailure(.v6Verification))
             throw MLSError.unavailable
@@ -632,17 +693,18 @@ import Foundation
     private func receive(_ peer: RoomMember, file: Bool, data: Data) throws {
         guard let group, let audience = group.audience else { throw MLSError.rejected }
         let sender = peer.entry.hexString
-        let identity = group.identity(for: peer)
-        guard case .friend = identity else { throw MLSError.rejected }
+        let scope = try group.chatScope(sender: peer.entry)
+        let identity = scope.author.identity
+        guard scope.author.matches(peer), identity.isPeer else { throw MLSError.rejected }
         if file {
             guard chat.admission == group.admission else { throw MLSError.rejected }
             var descriptor = try AttachmentDescriptor(packet: data, audience: audience, room: group.admission.roomID, sender: sender)
             defer { descriptor.clearKey() }
             guard try attachments.receive(descriptor) else { return }
-            try chat.receive(sender: sender, identity: identity, text: "", attachment: descriptor.info)
+            try chat.receive(sender: sender, identity: identity, text: "", attachment: descriptor.info, scope: scope)
         } else {
             guard let text = String(data: data, encoding: .utf8) else { throw MLSError.invalid }
-            try chat.receive(sender: sender, identity: identity, text: text, attachment: nil)
+            try chat.receive(sender: sender, identity: identity, text: text, attachment: nil, scope: scope)
         }
     }
 }

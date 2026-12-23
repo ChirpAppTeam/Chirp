@@ -1,21 +1,22 @@
 import ChirpMLS
 import Observation
+import Foundation
 
 enum CallPhase: Sendable {
-    case idle, securing, verifying, active
+    case idle, securing, active
 }
 
 /// The lobby observes navigation separately from frequent call and audio updates.
 /// Once inside, a renewal, interruption or rebuild stays on the call screen.
 @MainActor @Observable final class RoomEntry {
-    enum Screen { case negotiating, verifying, connecting, call }
+    enum Screen { case negotiating, connecting, call }
     private(set) var screen: Screen = .negotiating
 
-    func update(needsVerification: Bool, admitted: Bool, ready: @autoclosure () -> Bool) {
+    func update(admitted: Bool, ready: @autoclosure () -> Bool) {
         guard screen != .call else { return }
         let next: Screen
         if admitted { next = ready() ? .call : .connecting }
-        else { next = needsVerification ? .verifying : .negotiating }
+        else { next = .negotiating }
         if next != screen { screen = next }
     }
 }
@@ -56,10 +57,14 @@ struct MemberVolume: Equatable, Sendable {
     var muteTogglePercent: Double { isMuted ? Double(lastAudiblePercent) : 0 }
     var gain: Double { Double(percent) / 100 }
 
+    static func percent(for value: Double) -> Int? {
+        guard value.isFinite else { return nil }
+        let bounded = min(range.upperBound, max(range.lowerBound, value))
+        return Int((bounded / step).rounded() * step)
+    }
+
     mutating func set(_ value: Double) {
-        guard value.isFinite else { return }
-        let bounded = min(Self.range.upperBound, max(Self.range.lowerBound, value))
-        let percent = Int((bounded / Self.step).rounded() * Self.step)
+        guard let percent = Self.percent(for: value) else { return }
         isMuted = percent == 0
         if !isMuted { lastAudiblePercent = percent }
     }
@@ -67,11 +72,12 @@ struct MemberVolume: Equatable, Sendable {
 
 struct CallPlayback: Equatable, Sendable {
     var listening = true
+    var playbackPercent = 100
     // Keep the entry across key rotations and verification pauses, never across departures.
     private var volumes = [String: MemberVolume]()
 
     func volume(for member: CallMember) -> MemberVolume? {
-        guard case .friend = member.identity else { return nil }
+        guard member.identity.isPeer else { return nil }
         return volumes[member.id] ?? MemberVolume()
     }
 
@@ -87,28 +93,42 @@ struct CallPlayback: Equatable, Sendable {
 
     func gain(for entryID: String?) -> Double {
         guard listening, let entryID else { return 0 }
-        return volumes[entryID]?.gain ?? 1
+        return (volumes[entryID]?.gain ?? 1) * (Double(playbackPercent) / 100)
     }
 }
 
 struct CallMember: Identifiable, Equatable, Sendable {
     let id: String
     let identity: RoomIdentity
+    let platform: String
+    let entry: Data
     let isSpeaking: Bool
-    let audio: RoomAudioStatus?
+    private let report: RoomAudioStatus?
+    private let reportExpiry: ContinuousClock.Instant?
+    var audio: RoomAudioStatus? { audio(at: .now) }
 
-    init(_ member: RoomMember, identity: RoomIdentity, participants: [CallMediaParticipant], audio: RoomAudioStatus? = nil) {
+    func audio(at now: ContinuousClock.Instant) -> RoomAudioStatus? {
+        if let reportExpiry, now >= reportExpiry { return nil }
+        return report
+    }
+
+    init(_ member: RoomMember, identity: RoomIdentity, participants: [CallMediaParticipant],
+         audio: RoomAudioStatus? = nil, expires: ContinuousClock.Instant? = nil) {
         id = member.entry.hexString
         self.identity = identity
+        entry = member.entry
+        platform = member.platform
         if case .pending = identity {
             isSpeaking = false
-            self.audio = nil
+            report = nil
+            reportExpiry = nil
         } else {
             let participant = participants.first { $0.identity == member.alias }
             isSpeaking = participant?.microphoneEnabled == true && participant?.speaking == true
             // Track signaling is controlled by the relay. Never substitute it
             // for a missing or expired authenticated audio report.
-            self.audio = audio
+            report = identity == .own || expires != nil ? audio : nil
+            reportExpiry = identity == .own ? nil : expires
         }
     }
 }

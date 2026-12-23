@@ -143,20 +143,25 @@ struct ProfileEditView: View {
                 HStack(spacing: 18) { preview; previewLabel }.fixedSize(horizontal: true, vertical: false)
                 VStack(alignment: .leading, spacing: 12) { preview; previewLabel }
             }
-            .padding(.vertical, 8)
+            .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(.rect)
+            .background { TidePanorama(placement: .roomCover) }
+            .background(ChirpTheme.sea)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-        .chirpPlainHover(padding: 4)
         .accessibilityLabel("更换头像")
         #if os(macOS)
         .help("更换头像")
+        .containerValue(\.macFormRole, .plain)
+        #else
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
         #endif
         .accessibilityValue(Text(verbatim: name ?? app.name))
         .accessibilityIdentifier("change-profile-avatar")
         .disabled(busy)
-        .listRowBackground(ChirpTheme.hero)
     }
 
     @ViewBuilder private var preview: some View {
@@ -164,10 +169,12 @@ struct ProfileEditView: View {
         if let image = draft.avatar.preview(saved: account.flatMap { app.avatars.image(for: $0) }) {
             Image(decorative: image, scale: 1).resizable().frame(width: 78, height: 78)
                 .mask { ZStack { Rectangle().opacity(0.45); Circle() } }
-                .overlay { Circle().strokeBorder(.white.opacity(0.8), lineWidth: 1) }
+                .overlay { Circle().strokeBorder(.white.opacity(0.85), lineWidth: 1.5) }
                 .privacySensitive()
         } else {
             ChirpInitial(name: name ?? app.name, key: account?.hexString ?? app.name, size: 78)
+                .padding(3)
+                .background(.white.opacity(0.22), in: .circle)
         }
     }
 
@@ -175,13 +182,8 @@ struct ProfileEditView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: name ?? app.name)
                 .font(.system(.title2, design: .rounded, weight: .bold))
-                .foregroundStyle(ChirpTheme.ink).lineLimit(2).privacySensitive()
-            HStack(spacing: 6) {
-                Image(systemName: "photo")
-                Text("更换头像")
-                Image(systemName: "chevron.down").font(.caption.weight(.bold)).accessibilityHidden(true)
-            }
-            .foregroundStyle(ChirpTheme.link)
+                .foregroundStyle(.white).lineLimit(2).privacySensitive()
+            ChirpCoverBadge("更换头像", symbol: "photo")
         }
     }
 

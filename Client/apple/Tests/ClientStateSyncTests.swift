@@ -27,7 +27,9 @@ private func maintenanceFields(revision: UInt64 = 0, active: Bool = false,
     let id = Data(repeating: 1, count: 32), account = Data(repeating: 2, count: 32)
     let device = Data(repeating: 3, count: 32), fingerprint = Data(repeating: 4, count: 48)
     let fields: [String: CBOR] = ["id": .bytes(id), "account": .bytes(account), "device": .bytes(device),
-                                  "fingerprint": .bytes(fingerprint)]
+                                  "fingerprint": .bytes(fingerprint),
+                                  "room_context": SASRoomContext(room: "study", session: device, from: id, to: account,
+                                                                fromHash: fingerprint, toHash: Data(count: 48)).wire]
     let offer = CBOR.map(fields)
     let profile = CBOR.map(["account": .bytes(id), "display_name": .text("River"), "profile_revision": .uint(3)])
     func snapshot(_ invitations: [CBOR]) throws -> LobbySnapshot {
@@ -35,7 +37,14 @@ private func maintenanceFields(revision: UInt64 = 0, active: Bool = false,
                                 "invitations": .array(invitations)]))
     }
     #expect(try snapshot([]).profile.revision == 3)
-    let incoming = try snapshot([offer]).invitations
+    let lobby = try snapshot([offer])
+    let recipient = TrustedDevice(account: id, root: Data(count: 2592), id: account, fingerprint: Data(count: 48))
+    try lobby.validateRecipient(recipient)
+    for other in [TrustedDevice(account: id, root: recipient.root, id: device, fingerprint: fingerprint),
+                  TrustedDevice(account: device, root: recipient.root, id: account, fingerprint: recipient.fingerprint)] {
+        #expect(throws: ClientFailure(.invalidResponse)) { try lobby.validateRecipient(other) }
+    }
+    let incoming = lobby.invitations
     #expect(incoming.count == 1 && incoming.first?.id == id && incoming.first?.account == account)
     #expect(incoming.first?.sender.device == device && incoming.first?.sender.fingerprint == fingerprint)
     for key in fields.keys {
@@ -57,7 +66,7 @@ func lobbyRoomFields(admitted: Int, waiting: UInt64, mine: Bool) -> [String: CBO
               "account": .bytes(Data(repeating: UInt8(index + 1), count: 32)), "display_name": .text("P")])
     }
     return [
-        "room_id": .text("r"), "display_name": .text("One"), "description": .text("Book club"),
+        "room_id": .text("friends"), "display_name": .text("One"), "description": .text("Book club"),
         "is_default": .bool(true), "max_members": .uint(10), "members": .array(members),
         "password_required": .bool(true), "waiting_count": .uint(waiting), "has_place": .bool(mine),
     ]
@@ -90,6 +99,25 @@ struct LobbyOccupancyTests {
         #expect(!released.isFull && released.canRequestPlace && released != outside)
         let waitingOnly = try snapshot(lobbyRoomFields(admitted: 0, waiting: 10, mine: false))
         #expect(waitingOnly.members.isEmpty && waitingOnly.isFull && !waitingOnly.canRequestPlace)
+    }
+
+    @Test func rejectsMalformedRoomsAndInvalidProfiles() throws {
+        let room = lobbyRoomFields(admitted: 1, waiting: 0, mine: false)
+        for (key, value) in [("is_default", CBOR.bool(false)), ("display_name", .text(" name ")),
+                             ("display_name", .text(String(repeating: "👋", count: 81))),
+                             ("description", .text("x\u{0}y")), ("extra", .uint(0))] {
+            var bad = room
+            bad[key] = value
+            #expect(throws: MLSError.self) { try snapshot(bad) }
+        }
+        let account = Data(count: 32)
+        for (key, value) in [("display_name", CBOR.text("\u{FEFF}")), ("profile_revision", .uint(.max)),
+                             ("unexpected", .array([]))] {
+            var profile = ["account": CBOR.bytes(account), "display_name": .text("Kai"), "profile_revision": .uint(1)]
+            profile[key] = value
+            #expect(throws: MLSError.self) { try MemberChoice(.map(profile)) }
+        }
+        #expect(throws: MLSError.self) { try LobbyMaintenance(maintenanceFields(revision: .max)) }
     }
 
     @Test func rejectsInvalidCountsAndInconsistentPersonalPlaces() throws {
@@ -136,7 +164,7 @@ struct LobbyOccupancyTests {
                                      "account": .bytes(Data(count: 32)), "display_name": .text(member)])]),
         ]))
     }
-    let rooms = try [room("Tea", member: "Élodie"), room("Book club", member: "小雨")]
+    let rooms = try [room("Tea", member: "Élodie"), room("Book-club", member: "小雨")]
     #expect(LobbyRoom.matching("  elodie ", in: rooms) == [rooms[0]])
     #expect(LobbyRoom.matching("小雨", in: rooms) == [rooms[1]])
     #expect(LobbyRoom.matching("book", in: rooms) == [rooms[1]])
@@ -148,6 +176,11 @@ struct LobbyOccupancyTests {
 @Test func nicknameInputTrimsAndCountsUnicodeScalars() {
     #expect(NicknameInput.value("　小林 🍊 \n") == "小林 🍊")
     #expect(NicknameInput.value("  ") == nil)
+    for invalid in ["\u{200B}", "\u{2800}", "\u{300}\u{301}", "Kai\u{202E}", "\u{2066}Ali\u{2069}", "\u{2060}\u{FE0F}"] {
+        #expect(NicknameInput.value(invalid) == nil)
+    }
+    #expect(NicknameInput.value("👩‍💻") == "👩‍💻")
+    #expect(NicknameInput.value("e\u{301}")?.utf8.elementsEqual("e\u{301}".utf8) == true)
     #expect(NicknameInput.value("a\u{2028}b") == nil)
     #expect(NicknameInput.value("a\nb") == nil)
     #expect(NicknameInput.value(String(repeating: "🍊", count: 80)) != nil)

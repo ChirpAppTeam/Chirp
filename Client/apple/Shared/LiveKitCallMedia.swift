@@ -41,6 +41,10 @@ final class RemoteVoiceActivity: NSObject, AudioRenderer, @unchecked Sendable {
 final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
     let room: Room
     var event: @MainActor (CallMediaEvent) -> Void
+    // CaptureStamp must prove the source of the previous Opus blocks at
+    // every boundary. Sparse DTX packets can move that proof hundreds of
+    // milliseconds apart. Keep a continuous packet clock while unmuted.
+    static let publishOptions = AudioPublishOptions(dtx: false, red: false)
     private var preset: AudioPreset
     private var closed = false
     private var activityTask: Task<Void, Never>?
@@ -144,11 +148,13 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         self.makeOutputPlayer = makeOutputPlayer
         let gate = contentGate
         adapter = VoiceAdapter(authorized: { [weak gate] in gate?.permitsReceiving() == true },
-                               captureRound: { [weak gate] in gate?.captureRound(at: $0) },
-                               onFailure: { [weak gate] in gate?.revoke() })
+                               captureRound: { [weak gate] in gate?.captureRound(at: $0.sourceMS, historyFrom: $0.historyMS) },
+                               receive: { [weak gate] round, peer, bound, deadline in
+                                   gate?.allowsSource(round, entry: peer, boundAt: bound, expires: deadline) == true
+                               }, onFailure: { [weak gate] in gate?.revoke() })
         _ = adapter.session.takeVoiceStats(generation: ClientLog.shared.recordingGeneration)
         room = Room(roomOptions: RoomOptions(defaultAudioCaptureOptions: preset.captureOptions,
-            defaultAudioPublishOptions: AudioPublishOptions(red: false),
+            defaultAudioPublishOptions: Self.publishOptions,
             encryptionOptions: EncryptionOptions(encodedAudio: adapter), reportRemoteTrackStatistics: true))
         super.init()
         room.add(delegate: self)
@@ -271,14 +277,24 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
             bindings = current
             scheduleTrackUpdate()
         }
-        if installedRound != round {
-            contentGate.microphone(false)
-            if group.graceUntil <= .now { contentGate.revoke(); captureProcessor?.resetGate() }
-            mediaReady = false
+        let connected = isConnected && local != nil && room.localParticipant.identity?.stringValue == local
+        let sending = connected && microphoneRequested && isMicrophoneEnabled
+        let switched = installedRound != round
+        if switched {
+            guard let hard = group.hardDeadline else { throw ClientFailure(.groupLeaseExpired) }
+            let continuous = connected && mediaReady && !bindingsChanged && group.continuousFrom == installedRound
+                && installedRound != nil && group.permitted
+            let base = try continuous ? installedRound.map { try Data(hex: $0, count: 32) } : nil
+            contentGate.switchRound(to: try Data(hex: round, count: 32), from: base, keyDeadline: hard,
+                                    grant: connected ? group.lease : nil, graceUntil: group.graceUntil,
+                                    peers: group.gracePeers, cutover: group.cutover, microphone: sending)
+            if !continuous {
+                mediaReady = false
+                captureProcessor?.resetGate()
+            }
             installedRound = round
         }
-        guard isConnected, let local, room.localParticipant.identity?.stringValue == local, group.permitted,
-              let deadline = group.lease, let hard = group.hardDeadline else {
+        guard connected, group.permitted, let deadline = group.lease, let hard = group.hardDeadline else {
             adapter.session.restrict(microphone: false, listening: mix.listening && group.graceUntil > .now)
             if group.graceUntil <= .now || mediaReady { contentGate.revoke() }
             mediaReady = false
@@ -287,14 +303,24 @@ final class LiveKitCallMedia: NSObject, CallMedia, RoomDelegate {
         let activate = !mediaReady
         if activate {
             receptionStartedNS = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
-            contentGate.install(round: try Data(hex: round, count: 32), keyDeadline: hard)
+            if !switched && !contentGate.permitsReceiving() {
+                contentGate.install(round: try Data(hex: round, count: 32), keyDeadline: hard)
+            }
         }
         guard contentGate.authorize(until: deadline) else { throw ClientFailure(.groupLeaseExpired) }
-        let sending = microphoneRequested && isMicrophoneEnabled
         adapter.session.restrict(microphone: sending, listening: mix.listening)
         contentGate.microphone(sending)
         mediaReady = true
         if activate { scheduleTrackUpdate() }
+        else if switched {
+            // Read the current publications at cutover. A reused sample would
+            // extend its age and could carry a removed track into a new round.
+            publishTrackDiagnostics()
+        }
+    }
+
+    func suppressMicrophone(until deadline: ContinuousClock.Instant?) {
+        contentGate.suppress(until: deadline)
     }
 
     func stop() async {

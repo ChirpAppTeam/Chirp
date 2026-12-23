@@ -16,21 +16,15 @@ import UIKit
 @Test func backupMustRoundTripFromDiskWithCorrectPassword() async throws {
     let core = try v6Core(), password = Data("independent recovery password".utf8)
     var draft = try await Enrollment.register(core, name: "Member", password: password)
-    #expect(!draft.backupExported && !draft.checked)
-    draft.didExportBackup(for: "another request")
-    #expect(!draft.backupExported)
     #expect(throws: ClientFailure(.loginIncomplete)) { try draft.prepared() }
     let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: dir) }
     let url = dir.appending(path: "account.chirpkey"), backup = try #require(draft.backup)
     try backup.write(to: url, options: .atomic)
-    draft.didExportBackup(for: try #require(draft.device.pendingRequest))
-    #expect(draft.backupExported && !draft.checked)
     #expect(throws: ClientFailure(.loginIncomplete)) { try draft.prepared() }
     let file = try RecoveryFile.read(url)
     await #expect(throws: ClientFailure(.identityChanged)) { try await draft.readBack(core, file: Data(), password: password) }
-    #expect(draft.backupExported && !draft.checked)
     await #expect(throws: MLSError.self) { try await draft.readBack(core, file: file, password: Data("incorrect password!".utf8)) }
     #expect(!draft.checked)
     try await draft.readBack(core, file: file, password: password)
@@ -174,7 +168,7 @@ import UIKit
     try Data([1]).write(to: lease.directory.appending(path: "attachment"))
     let exported = root.appending(path: "saved.chirpkey")
     try Data([2]).write(to: exported)
-    defaults.set("saved", forKey: "v6-selected-invitation")
+    defaults.set("saved", forKey: "room-security-v1-selected-invitation")
     defaults.set("en", forKey: AppLanguage.preferenceKey)
     defaults.set(true, forKey: ClientLog.preference)
     let app = ApplicationSession(defaults: defaults)
@@ -234,7 +228,7 @@ func enrollmentKeepsItsRequestAcrossALostReplyAndApproval(recovering: Bool) asyn
     let kind = recovering ? "recover" : "register"
     func receipt(_ request: String, _ state: String) -> CBOR {
         .map(["request": .text(request), "account": .bytes(local.bundle.account),
-              "kind": .text(kind), "fingerprint": .text(fingerprint), "state": .text(state)])
+              "kind": .text(kind), "name": .text("Robin"), "fingerprint": .text(fingerprint), "state": .text(state)])
     }
     var sends = 0
     let api = try APIClient(testSite: ServerConnection(invite: v6Invite())) { path, fields, _ in
@@ -262,7 +256,7 @@ func enrollmentKeepsItsRequestAcrossALostReplyAndApproval(recovering: Bool) asyn
     #expect(try restored.prepared().device.pendingRequest == id)
     #expect(try !api.checkReceipt(receipt(id, "pending"), for: staged).approved)
     #expect(try api.checkReceipt(receipt(id, "approved"), for: staged).approved)
-    #expect(throws: ClientFailure(.registrationRejected)) { try api.checkReceipt(receipt(id, "rejected"), for: staged) }
+    #expect(try api.checkReceipt(receipt(id, "rejected"), for: staged).rejected)
     #expect(throws: MLSError.self) { try api.checkReceipt(receipt("different", "approved"), for: staged) }
 }
 
@@ -294,7 +288,7 @@ func enrollmentKeepsItsRequestAcrossALostReplyAndApproval(recovering: Bool) asyn
     await #expect(throws: ClientFailure(.applicationNotReceived)) { try await check() }
     #expect(receipt == nil)
     func response(_ state: String, request: String) -> (Int, CBOR) {
-        (200, .map(["request": .text(request), "account": .bytes(device.bundle.account), "kind": .text("register"),
+        (200, .map(["request": .text(request), "account": .bytes(device.bundle.account), "kind": .text("register"), "name": .text("Robin"),
                     "fingerprint": .text(fingerprint), "state": .text(state)]))
     }
     lookup.reply = response("approved", request: "different")
@@ -302,13 +296,13 @@ func enrollmentKeepsItsRequestAcrossALostReplyAndApproval(recovering: Bool) asyn
     #expect(receipt == nil)
     lookup.reply = response("rejected", request: id)
     await #expect(throws: ClientFailure(.registrationRejected)) { try await check() }
-    #expect(receipt == nil)
+    #expect(receipt == .init(id: id, fingerprint: fingerprint, state: .rejected))
     lookup.reply = response("pending", request: id)
     await #expect(throws: ClientFailure(.registrationPending)) { try await check() }
-    #expect(receipt == .init(id: id, fingerprint: fingerprint, approved: false))
+    #expect(receipt == .init(id: id, fingerprint: fingerprint, state: .pending))
     lookup.reply = response("approved", request: id)
     await #expect(throws: ClientFailure(.notFound, httpStatus: 404)) { try await check() }
-    #expect(receipt == .init(id: id, fingerprint: fingerprint, approved: true))
+    #expect(receipt == .init(id: id, fingerprint: fingerprint, state: .approved))
 }
 #endif
 
@@ -356,3 +350,129 @@ func registrationShowsAnEditorOnlyAfterFormRejection(rejected: Bool) async throw
     #endif
 }
 #endif
+
+@Test func backupConfirmsSharedFolderBeforeCreatingEitherFileEvenUnderAnAlias() async throws {
+    let core = try v6Core()
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let folder = root.appending(path: "selected"), alias = root.appending(path: "alias")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+    for other in [folder, alias] {
+        await #expect(throws: RecoveryFile.LocationError.sameFolder) {
+            try await RecoveryFile.register(core, name: "Robin", keyFolder: folder, passwordFolder: other)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+    }
+    let result = try await RecoveryFile.register(core, name: "Robin", keyFolder: folder, passwordFolder: folder,
+                                                 confirmedSameFolder: true)
+    let saved = try #require(result.saved)
+    #expect(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) == [saved.key, saved.password])
+}
+
+@Test func registrationBackupChecksBothFilesAndHonorsReminder() async throws {
+    let core = try v6Core()
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let keys = root.appending(path: "keys"), secrets = root.appending(path: "secrets")
+    try FileManager.default.createDirectory(at: keys, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: secrets, withIntermediateDirectories: true)
+    let now = Date()
+    let name = "小林/海边"
+    let stem = RecoveryFile.filename(nickname: name, now: now).dropLast(".chirpkey".count)
+    let previous = secrets.appending(path: String(stem) + ".txt")
+    try Data("keep".utf8).write(to: previous)
+    let draft = try await RecoveryFile.register(core, name: name, keyFolder: keys, passwordFolder: secrets, now: now)
+    let saved = try #require(draft.saved)
+    #expect(draft.checked && draft.name == name && saved.key == "\(stem) (2).chirpkey")
+    #expect(saved.password == "\(stem) (2).txt")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: keys.path) == [saved.key])
+    #expect(try Data(contentsOf: previous) == Data("keep".utf8))
+    let copy = try RecoveryFile.read(keys.appending(path: saved.key))
+    let password = try RecoveryFile.read(secrets.appending(path: saved.password))
+    #expect(password.count == 20 && password.allSatisfy(RecoveryFile.alphabet.contains))
+    #expect(try core.restore(file: copy, password: password).account == draft.device.bundle.account)
+    #expect(draft.reminder(at: saved.confirmedAt) == 5)
+    #expect(draft.reminder(at: saved.confirmedAt + .milliseconds(4999)) == 1)
+    #expect(throws: ClientFailure(.loginIncomplete)) { try draft.prepared(at: saved.confirmedAt + .seconds(4)) }
+    #expect(try draft.prepared(at: saved.confirmedAt + .seconds(5)).awaitingReceipt)
+    await #expect(throws: ClientFailure(.backupSaveFailed)) {
+        try await RecoveryFile.register(core, name: "Robin", keyFolder: keys, passwordFolder: previous)
+    }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: keys.path) == [saved.key])
+    #expect(try Data(contentsOf: previous) == Data("keep".utf8))
+}
+
+@MainActor @Test func savedLoginIsBoundToTheLastPromotedDeviceAndSite() throws {
+    let core = try v6Core(), local = try v6Device(core)
+    let peer = try TrustedDevice(local.bundle, core.verify(local.bundle))
+    let site = try ServerConnection(invite: v6Invite())
+    let saved = SavedSignIn(site: site, own: peer, name: "Robin", enabled: false)
+    #expect(try SavedSignIn(saved.data) == saved)
+    let other = Data(repeating: 1, count: 32)
+    func index(_ selection: Data, pending: Bool) throws -> DeviceIdentityStore.AccountIndex {
+        let slot = try LoginIdentity(local, core: core, pending: false)
+        let otherSlot = CBOR.array([.bytes(other), .bytes(other), .bytes(Data(count: 48)), .null, .null])
+        return try DeviceIdentityStore.AccountIndex(CBOR.array([.bytes(selection), .array([slot.cbor, otherSlot]),
+                                                                .array(pending ? [slot.cbor] : [])]).data)
+    }
+    #expect(try saved.matches(site, index: index(peer.account, pending: false), pairing: false))
+    #expect(try !saved.matches(site, index: index(peer.account, pending: true), pairing: false))
+    #expect(try !saved.matches(site, index: index(other, pending: false), pairing: false))
+    #expect(try !saved.matches(site, index: index(peer.account, pending: false), pairing: true))
+    let alternate = try ServerConnection(invite: v6Invite().replacingOccurrences(of: site.pin.base64URL,
+                                                                               with: Data(count: 48).base64URL))
+    #expect(try !saved.matches(alternate, index: index(peer.account, pending: false), pairing: false))
+    #expect(throws: MLSError.self) { try SavedSignIn(CBOR.array([]).data) }
+    let marker = try MLSClient.randomID()
+    let session = try saved.protectedSession(marker)
+    #expect(!saved.data.contains(local.syncKey) && !saved.data.contains(marker))
+    #expect(try saved.marker(from: session) == marker)
+    var renamed = saved
+    renamed.name = "Robin 2"
+    renamed.enabled = true
+    #expect(try renamed.marker(from: session) == marker)
+    #expect(throws: MLSError.self) { try saved.protectedSession(marker.dropLast()) }
+    for index in 0..<5 {
+        var fields = try CBOR.decode(session).items
+        if index == 0 { fields[index] = .text(DeviceIdentityStore.accountScope(alternate)) }
+        else {
+            var bytes = try fields[index].blob
+            if index == 4 { bytes.removeLast() } else { bytes[bytes.startIndex] ^= 1 }
+            fields[index] = .bytes(bytes)
+        }
+        let tampered = CBOR.array(fields).data
+        #expect(throws: ClientFailure(.identityChanged)) { try saved.marker(from: tampered) }
+    }
+}
+
+@Test func pendingRegistrationRemovalChecksTheExactReceiptAfterConfirmation() throws {
+    let site = try ServerConnection(invite: v6Invite())
+    let core = try v6Core()
+    var device = try v6Device(core)
+    let id = try MLSClient.randomID().hexString
+    device.application = .init(id: id, name: "Robin")
+    let slot = try LoginIdentity(device, core: core, pending: true)
+    let target = LoginTarget(site: site, identity: slot, active: nil)
+    func review(_ state: Enrollment.Receipt.State?) -> Enrollment.Removal {
+        .init(target: target, registration: state)
+    }
+    func receipt(_ state: Enrollment.Receipt.State) -> Enrollment.Receipt {
+        .init(id: id, fingerprint: slot.pin.fingerprint.hexString, state: state)
+    }
+    let wrongFingerprint = Enrollment.Receipt(id: id, fingerprint: "wrong", state: .rejected)
+    let wrongRequest = Enrollment.Receipt(id: "wrong", fingerprint: slot.pin.fingerprint.hexString, state: .rejected)
+    for previous: Enrollment.Receipt.State? in [nil, .pending, .rejected] {
+        let action = review(previous)
+        #expect(!action.permits(receipt(.approved)))
+        #expect(action.permits(receipt(.pending)) == (previous == .pending))
+        #expect(action.permits(receipt(.rejected)))
+        #expect(action.permits(nil))
+        #expect(!action.permits(wrongFingerprint))
+        #expect(!action.permits(wrongRequest))
+    }
+    #expect(!review(.approved).permits(nil))
+    let active = try LoginIdentity(device, core: core, pending: false)
+    let invalid = Enrollment.Removal(target: LoginTarget(site: site, identity: active, active: active), registration: nil)
+    #expect(!invalid.permits(nil))
+}

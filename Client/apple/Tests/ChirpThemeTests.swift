@@ -7,6 +7,25 @@ import Testing
 struct ChirpThemeTests {
     private typealias T = ChirpTheme
 
+    @Test func pendingReportAndChangedMembershipHaveDistinctCues() {
+        let waiting = RoomSecurity(level: .pending)
+        let changed = RoomSecurity(level: .pending, rosterChanged: true)
+        #expect(waiting.title == "正在确认核验状态")
+        #expect(waiting.symbol == "clock")
+        #expect(waiting.tone.background == T.surfaceSubtle)
+        #expect(changed.title == "名单已变，正在确认")
+        #expect(changed.symbol == "exclamationmark.shield.fill")
+        #expect(changed.tone.background == T.warning.background)
+        #expect(waiting.explanation != changed.explanation)
+    }
+
+    @Test func appearanceSelectionUsesTheCurrentSystemSettingUnlessOverridden() {
+        #expect(AppAppearance.system.colorScheme == nil)
+        #expect(AppAppearance.light.colorScheme == .light)
+        #expect(AppAppearance.dark.colorScheme == .dark)
+        #expect(AppAppearance(rawValue: "unknown") == nil)
+    }
+
     private struct RGB {
         let red, green, blue, alpha: Double
 

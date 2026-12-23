@@ -41,6 +41,18 @@ class Queue : public webrtc::TransformedFrameCallback {
 
 int main() {
   @autoreleasepool {
+    // Only unambiguous single frames without a redundant previous packet
+    // may distinguish a new packet from the encoder's continuous lookback.
+    auto single = [](uint8_t toc, uint8_t flags) {
+      const uint8_t packet[] = {toc, flags, 0};
+      return SingleFrameWithoutFec(packet);
+    };
+    CHECK(single(0xf8, 0xff) && single(0xf0, 0xff));  // CELT 20/10 ms
+    CHECK(single(0x48, 0x80) && !single(0x48, 0xc0));  // SILK, mono
+    CHECK(single(0x74, 0xa0) && !single(0x74, 0x10) && !single(0x74, 0x40));  // hybrid, both channels
+    CHECK(!single(0xf9, 0) && !single(0xfa, 0) && !single(0xfb, 0));
+    CHECK(!single(0x50, 0) && !single(0x58, 0) && !single(0xe8, 0));
+    CHECK(!SingleFrameWithoutFec({}));
     Cookie cookie{42};
     auto stamp = webrtc::make_ref_counted<CaptureStamp>(cookie);
     auto queue = webrtc::make_ref_counted<Queue>();
@@ -51,10 +63,16 @@ int main() {
     // Fixed synthetic timestamps precede the current uptime. Move only the
     // grant boundary while a tagged frame remains in the worker queue.
     uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1'000'000 - 2000;
-    struct Grant { uint64_t opening, observed; unsigned checks; bool revokeOnCopy; } grant{t - 1, 0, 0, false};
+    struct Grant {
+      uint64_t opening, observed, source;
+      unsigned checks;
+      bool revokeOnCopy;
+    } grant{t - 1, 0, 0, 0, false};
     Grant *state = &grant;
-    auto sender = webrtc::make_ref_counted<VoiceSender>(cookie, ^ChirpAudioOutput *(NSData *opus, uint64_t earliest) {
+    auto sender = webrtc::make_ref_counted<VoiceSender>(cookie, ^ChirpAudioOutput *(NSData *opus, uint64_t earliest,
+                                                                                uint64_t source) {
       state->observed = earliest;
+      state->source = source;
       if (earliest <= state->opening || opus.length != 3) return nil;
       NSMutableData *wire = [opus mutableCopy];
       [wire increaseLengthBy:kOverhead];
@@ -72,14 +90,14 @@ int main() {
     };
     capture(t, 1); capture(t + 20, 2); capture(t + 40, 3);
     CHECK(queue->frames.size() == 1 && seal(queue->frames[0]->GetData()) == 33);
-    CHECK(state->observed == t && state->checks == 2 && output[0] == 0xf8 && output[1] == 3);
+    CHECK(state->observed == t && state->source == t + 40 && state->checks == 2 && output[0] == 0xf8 && output[1] == 3);
     auto dtx = std::make_unique<webrtc::MockTransformableAudioFrame>(t + 50, 3360, 1, 0);
     dtx->SetData({});
     stamp->Transform(std::move(dtx));
     CHECK(queue->frames.size() == 2 && queue->frames.back()->GetData().empty());
     queue->frames.pop_back();
     state->opening = t + 50;
-    CHECK(seal(queue->frames[0]->GetData()) == 0);
+    CHECK(seal(queue->frames[0]->GetData()) == 0 && state->source == t + 40);
     capture(t + 60, 4); capture(t + 80, 5); capture(t + 100, 6);
     CHECK(queue->frames.size() == 4);
     CHECK(seal(queue->frames[1]->GetData()) == 0 && seal(queue->frames[2]->GetData()) == 0);
@@ -106,8 +124,13 @@ int main() {
       if (i < 4) { CHECK(queue->frames.empty()); continue; }
       CHECK(queue->frames.size() == i - 3);
       CHECK(seal(queue->frames.back()->GetData()) == (i == 9 ? 33 : 0));
-      CHECK(state->observed == t + 10 * (i - 4));
+      CHECK(state->observed == t + 10 * (i - 4) && state->source == t + 10 * i);
     }
+    auto previous = std::make_unique<webrtc::MockTransformableAudioFrame>(t + 100, 4800, 3, 10);
+    const uint8_t redundant[] = {0x40, 0x40, 1};
+    previous->SetData(redundant);
+    stamp->Transform(std::move(previous));
+    CHECK(seal(queue->frames.back()->GetData()) == 33 && state->source == t + 60 && state->observed == t + 60);
     puts("PASS queued origin, codec history, source resets and final handoff");
   }
 }

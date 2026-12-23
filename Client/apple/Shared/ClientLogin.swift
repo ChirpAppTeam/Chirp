@@ -20,32 +20,42 @@ extension APIClient {
 
     // An approval or rejection can commit before a lost response is retried.
     func checkReceipt(_ receipt: CBOR, for local: LocalDevice) throws -> Enrollment.Receipt {
-        let fingerprint = try native.verify(local.bundle).fingerprint.hexString
-        guard let id = local.pendingRequest, try receipt.field("request").string == id,
-              try receipt.field("account").blob == local.bundle.account,
-              try receipt.field("kind").string == (local.activating ? "register" : "recover"),
-              try receipt.field("fingerprint").string == fingerprint else { throw MLSError.rejected }
-        let state = try receipt.field("state").string
-        switch state {
-        case "approved", "pending": return Enrollment.Receipt(id: id, fingerprint: fingerprint, approved: state == "approved")
-        case "rejected": throw ClientFailure(.registrationRejected)
-        default: throw MLSError.invalid
+        try checkReceipt(receipt, for: LoginIdentity(local, core: native, pending: true))
+    }
+
+    private func checkReceipt(_ receipt: CBOR, for identity: LoginIdentity) throws -> Enrollment.Receipt {
+        let fingerprint = identity.pin.fingerprint.hexString
+        guard case .map(let fields) = receipt, fields.count == 6,
+              identity.pending, let id = identity.request, try receipt.field("request").string == id,
+              let name = try fields["name"]?.string, NicknameInput.value(name) == name,
+              identity.name.map({ $0 == name }) ?? true,
+              try receipt.field("account").blob == identity.pin.account,
+              try receipt.field("kind").string == (identity.registering ? "register" : "recover"),
+              try receipt.field("fingerprint").string == fingerprint,
+              let state = try Enrollment.Receipt.State(rawValue: receipt.field("state").string)
+        else { throw MLSError.rejected }
+        return Enrollment.Receipt(id: id, fingerprint: fingerprint, state: state)
+    }
+
+    func applicationStatus(_ identity: LoginIdentity) async throws -> Enrollment.Receipt {
+        guard identity.pending, let id = identity.request else { throw ClientFailure(.loginIncomplete) }
+        let response: CBOR
+        do { response = try await post("/request", ["request": .text(id)]) }
+        catch let error as ClientFailure where error == ClientFailure(.notFound, httpStatus: 404) {
+            // A later 404 from activation or login says nothing about submission.
+            throw ClientFailure(.applicationNotReceived)
         }
+        return try checkReceipt(response, for: identity)
     }
 
     func loginChallenge(_ local: LocalDevice, onReceipt: (Enrollment.Receipt) throws -> Void = { _ in }) async throws -> Data {
         try await networkClock.verify()
         let cert = try native.verify(local.bundle)
         let ids: [String: CBOR] = ["account": .bytes(local.bundle.account), "device": .bytes(cert.id)]
-        if let id = local.pendingRequest {
-            let response: CBOR
-            do { response = try await post("/request", ["request": .text(id)]) }
-            catch let error as ClientFailure where error == ClientFailure(.notFound, httpStatus: 404) {
-                // A later 404 from activation or login says nothing about submission.
-                throw ClientFailure(.applicationNotReceived)
-            }
-            let receipt = try checkReceipt(response, for: local)
+        if local.pendingRequest != nil {
+            let receipt = try await applicationStatus(LoginIdentity(local, core: native, pending: true))
             try onReceipt(receipt)
+            if receipt.rejected { throw ClientFailure(.registrationRejected) }
             guard receipt.approved else { throw ClientFailure(.registrationPending) }
         }
         if local.activating {

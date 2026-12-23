@@ -15,8 +15,10 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT BOOL ChirpInstallVoiceReceiver(LKRTCRtpReceiver *receiver,
     ChirpAudioOutput * _Nullable (^openFrame)(NSData *encryptedFrame));
 
-/// Drops every frame for which no authorized ciphertext is available.
+/// Both times come from the same local frame, in monotonic uptime milliseconds.
+/// historyMS covers the whole encoder lookback. sourceMS also includes any
+/// possible packet redundancy. Neither field is sent on the wire.
 FOUNDATION_EXPORT BOOL ChirpInstallVoiceSender(LKRTCRtpSender *sender,
-    ChirpAudioOutput * _Nullable (^sealFrame)(NSData *opus, uint64_t earliestCaptureMS));
+    ChirpAudioOutput * _Nullable (^sealFrame)(NSData *opus, uint64_t historyMS, uint64_t sourceMS));
 
 NS_ASSUME_NONNULL_END

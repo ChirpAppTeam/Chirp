@@ -9,6 +9,21 @@ struct PreparedAvatar: Sendable {
     let image: CGImage
 }
 
+// Only a small, freshly encoded preview is kept beside the last local
+// sign-in choice. The revision identifies the verified server PNG, never
+// the lossy preview. No source file, metadata or other member is persisted.
+struct SignInPortrait: Equatable, Sendable {
+    static let limit = 3_072
+    let revision: Data
+    let jpeg: Data
+
+    init?(revision: Data, jpeg: Data) {
+        guard revision.count == 48, (1...Self.limit).contains(jpeg.count) else { return nil }
+        self.revision = revision
+        self.jpeg = jpeg
+    }
+}
+
 enum AvatarImage {
     static let fileLimit = 5_000_000
     // Covers the 78 pt preview at 3×. Even uncompressed RGBA fits the tunnel.
@@ -77,6 +92,35 @@ enum AvatarImage {
         let (source, width, height) = try inspect(data, allowed: [.png])
         guard width == size, height == size else { throw ClientFailure(.avatarInvalid) }
         return try thumbnail(source, limit: limit)
+    }
+
+    @concurrent static func portrait(from verifiedImage: CGImage, revision: Data) async -> SignInPortrait? {
+        for side in [96, 64, 48] {
+            guard let rgb = CGColorSpace(name: CGColorSpace.sRGB),
+                  let bitmap = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                                         space: rgb, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+            else { return nil }
+            let bounds = CGRect(x: 0, y: 0, width: side, height: side)
+            bitmap.setFillColor(gray: 1, alpha: 1)
+            bitmap.fill(bounds)
+            bitmap.interpolationQuality = .high
+            bitmap.draw(verifiedImage, in: bounds)
+            let data = NSMutableData()
+            guard let image = bitmap.makeImage(),
+                  let writer = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
+            else { return nil }
+            CGImageDestinationAddImage(writer, image, [kCGImageDestinationLossyCompressionQuality: 0.76] as CFDictionary)
+            if CGImageDestinationFinalize(writer), let portrait = SignInPortrait(revision: revision, jpeg: data as Data) {
+                return portrait
+            }
+        }
+        return nil
+    }
+
+    @concurrent static func openPortrait(_ portrait: SignInPortrait) async throws -> CGImage {
+        let (source, width, height) = try inspect(portrait.jpeg, allowed: [.jpeg])
+        guard width == height, [48, 64, 96].contains(width) else { throw ClientFailure(.avatarInvalid) }
+        return try thumbnail(source, limit: width)
     }
 
     private static func inspect(_ data: Data, allowed: [UTType]) throws -> (CGImageSource, Int, Int) {

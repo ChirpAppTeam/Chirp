@@ -41,6 +41,12 @@ struct VoiceActivationReading: Equatable, Sendable {
 final class VoiceActivationControl: Sendable {
     private let configuration: Atomic<UInt32>
     private let meter = Atomic<UInt32>(0)
+    private let inputLevel = Atomic<Int>(100)
+    var inputPercent: Int { inputLevel.load(ordering: .relaxed) }
+
+    func setInputPercent(_ percent: Int) {
+        inputLevel.store(min(200, max(0, percent)), ordering: .relaxed)
+    }
 
     init(settings: VoiceActivationSettings = VoiceActivationSettings()) {
         configuration = Atomic(Self.encode(settings))

@@ -61,7 +61,7 @@ struct MacMuteCommand: ViewModifier {
     @ObservedObject var call: CallController
 
     func body(content: Content) -> some View {
-        let target: CallController? = call.isMuted || !call.canToggleMicrophone ? nil : call
+        let target: CallController? = !call.wantsMicrophone || !call.canToggleMicrophone ? nil : call
         return content.focusedSceneValue(\.chirpMute, target)
     }
 }
@@ -123,12 +123,13 @@ struct MacCallSection: View {
 
 /// Follow the system selection when keyboard focus moves to a different pane.
 struct MacSidebarLabel: LabelStyle {
+    var iconWidth: CGFloat = 22
     @Environment(\.backgroundProminence) private var prominence
 
     func makeBody(configuration: Configuration) -> some View {
         let highlighted = prominence == .increased
         HStack(spacing: 11) {
-            configuration.icon.font(.system(size: 16, weight: .medium)).frame(width: 22)
+            configuration.icon.font(.system(size: 16, weight: .medium)).frame(width: iconWidth)
                 .foregroundStyle(highlighted ? ChirpTheme.onAccent : ChirpTheme.icon)
             configuration.title
                 // The list supplies selection prominence to the label style. Resolve

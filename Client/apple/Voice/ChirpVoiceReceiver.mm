@@ -35,7 +35,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 namespace {
 using OpenFrame = ChirpAudioOutput * _Nullable (^)(NSData *);
-using SealFrame = ChirpAudioOutput * _Nullable (^)(NSData *, uint64_t);
+using SealFrame = ChirpAudioOutput * _Nullable (^)(NSData *, uint64_t, uint64_t);
 constexpr size_t kMaxOpus = 4096;
 constexpr size_t kOverhead = 30;
 
@@ -60,7 +60,21 @@ size_t Deliver(ChirpAudioOutput * _Nullable result, std::span<uint8_t> output, s
 // bytes. Carry the source time in that very frame, across the worker queue.
 // The per-installation cookie rejects untagged input and other senders.
 using Cookie = std::array<uint8_t, 16>;
-constexpr size_t kPrefix = sizeof(Cookie) + sizeof(uint64_t);
+struct CaptureTimes { uint64_t historyMS, sourceMS; };
+constexpr size_t kPrefix = sizeof(Cookie) + sizeof(CaptureTimes);
+
+// Locally encoded Opus only. RFC 6716 sections 3.1 and 4.2.3, as in the
+// pinned WebRTC WebRtcOpus_PacketHasFec. Restrict the fast path to one
+// 10/20 ms frame. For SILK and hybrid this means exactly one VAD and one
+// LBRR bit per channel. Anything else keeps the full history fence.
+bool SingleFrameWithoutFec(std::span<const uint8_t> opus) {
+  if (opus.size() < 2 || (opus[0] & 3) != 0) return false;
+  const unsigned config = opus[0] >> 3;
+  if (config >= 16) return (config & 3) >= 2;  // CELT has no LBRR.
+  if (config < 12 && (config & 3) >= 2) return false;
+  const uint8_t lbrr = (opus[0] & 4) ? 0x50 : 0x40;
+  return (opus[1] & lbrr) == 0;
+}
 
 class CaptureStamp : public webrtc::FrameTransformerInterface {
  public:
@@ -121,7 +135,10 @@ class CaptureStamp : public webrtc::FrameTransformerInterface {
     if (!earliest || !sink) return;
     std::array<uint8_t, kPrefix + kMaxOpus> tagged;
     memcpy(tagged.data(), cookie_.data(), cookie_.size());
-    memcpy(tagged.data() + cookie_.size(), &earliest, sizeof(earliest));
+    // Keep the first PCM timestamp separate from the conservative history
+    // stamp. A queued old frame must never acquire a new source on dequeue.
+    const CaptureTimes times{earliest, SingleFrameWithoutFec(opus) ? captured : earliest};
+    memcpy(tagged.data() + cookie_.size(), &times, sizeof(times));
     memcpy(tagged.data() + kPrefix, opus.data(), opus.size());
     const size_t size = kPrefix + opus.size();
     frame->SetData(std::span(tagged).first(size));
@@ -153,11 +170,12 @@ class VoiceSender : public webrtc::FrameEncryptorInterface {
     *written = 0;
     size_t expected = GetMaxCiphertextByteSize(type, input.size());
     if (!expected || output.size() < expected || memcmp(input.data(), cookie_.data(), cookie_.size())) return -1;
-    uint64_t earliest;
-    memcpy(&earliest, input.data() + cookie_.size(), sizeof(earliest));
+    CaptureTimes times;
+    memcpy(&times, input.data() + cookie_.size(), sizeof(times));
+    if (!times.historyMS || times.sourceMS < times.historyMS) return -1;
     @autoreleasepool {
       NSData *opus = [NSData dataWithBytes:input.data() + kPrefix length:input.size() - kPrefix];
-      *written = Deliver(seal_(opus, earliest), output, expected);
+      *written = Deliver(seal_(opus, times.historyMS, times.sourceMS), output, expected);
       return *written ? 0 : -1;
     }
   }

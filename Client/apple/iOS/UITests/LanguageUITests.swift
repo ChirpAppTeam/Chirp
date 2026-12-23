@@ -1,4 +1,3 @@
-import Network
 import XCTest
 
 @MainActor
@@ -17,43 +16,21 @@ final class LanguageUITests: XCTestCase {
         return "chirp://connect?v=6&origin=https://fixture.test:443&sid=\(sid)&root=\(root)"
     }
 
-    func testSlowLaunchOffersManualSignInWithoutLosingTheServer() throws {
-        // Hold discovery on loopback so the real welcome screen stays visible.
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        let listener = try NWListener(using: parameters)
-        defer { listener.cancel() }
-        let ready = expectation(description: "Loopback listener ready")
-        listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
-        listener.newConnectionHandler = { connection in
-            connection.start(queue: .global())
-            connection.receive(minimumIncompleteLength: 65536, maximumLength: 65536) { _, _, _, _ in connection.cancel() }
-        }
-        listener.start(queue: .global())
-        wait(for: [ready], timeout: 5)
-        let authority = "127.0.0.1:" + String(try XCTUnwrap(listener.port).rawValue)
+    func testSavedSiteAloneNeverAuthorizesAutomaticLogin() {
         let app = XCUIApplication()
-        app.launchArguments = ["-appLanguage", "zh-Hans", "-v6-selected-invitation",
-                               link.replacingOccurrences(of: "fixture.test:443", with: authority)]
+        app.launchArguments = ["-appLanguage", "zh-Hans", "-room-security-v1-selected-invitation", link]
         app.launch()
-        XCTAssertTrue(app.staticTexts["phone-welcome"].waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertFalse(app.buttons["connect-server"].exists)
-        let manual = app.buttons["manual-sign-in"]
-        XCTAssertTrue(manual.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertEqual(manual.label, "手动登录")
-        XCTAssertGreaterThanOrEqual(manual.frame.height, 44)
-        let screenshot = XCTAttachment(screenshot: app.screenshot())
-        screenshot.lifetime = .keepAlways
-        add(screenshot)
-        manual.tap()
-        XCTAssertTrue(app.buttons["connect-server"].waitForExistence(timeout: 5))
-        XCTAssertEqual(app.staticTexts["connection-destination"].label, authority)
-        XCTAssertFalse(manual.exists)
+        let connect = app.buttons["connect-server"]
+        XCTAssertTrue(connect.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(app.staticTexts["connection-destination"].label, "fixture.test:443")
+        XCTAssertTrue(connect.isEnabled)
+        XCTAssertFalse(app.buttons["continue-saved-login"].exists)
+        XCTAssertFalse(app.buttons["manual-sign-in"].exists)
     }
 
     func testManualEntryCanBeClearedAndCancelled() {
         let app = XCUIApplication()
-        app.launchArguments = ["-v6-selected-invitation", "", "-appLanguage", "en"]
+        app.launchArguments = ["-room-security-v1-selected-invitation", "", "-appLanguage", "en"]
         app.launch()
         let manual = app.buttons["manual-invite"]
         let image = app.buttons["import-code"]
@@ -100,7 +77,7 @@ final class LanguageUITests: XCTestCase {
 
     func testConnectionLinkNeedsAnExplicitChoiceAndCanBeReplaced() {
         let app = XCUIApplication()
-        app.launchArguments = ["-v6-selected-invitation", "", "-appLanguage", "en"]
+        app.launchArguments = ["-room-security-v1-selected-invitation", "", "-appLanguage", "en"]
         app.launch()
         let manual = app.buttons["manual-invite"]
         let field = app.textFields["server-invite"]
@@ -131,7 +108,7 @@ final class LanguageUITests: XCTestCase {
 
     func testExternalLinkOpensServerPreviewDuringManualEntry() throws {
         let app = XCUIApplication()
-        app.launchArguments = ["-v6-selected-invitation", "", "-appLanguage", "en"]
+        app.launchArguments = ["-room-security-v1-selected-invitation", "", "-appLanguage", "en"]
         app.launch()
         app.buttons["manual-invite"].tap()
         let field = app.textFields["server-invite"]
@@ -142,9 +119,49 @@ final class LanguageUITests: XCTestCase {
         XCTAssertTrue(app.buttons["connect-server"].isEnabled)
     }
 
+    func testAppearanceSwitchPersistsWithoutClearingTheInvitation() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-room-security-v1-selected-invitation", "", "-appLanguage", "en"]
+        app.launch()
+        let settings = app.buttons["login-settings"]
+        let done = app.buttons["close-login-settings"]
+        let appearance = app.buttons["app-appearance-picker"]
+        let manual = app.buttons["manual-invite"]
+        XCTAssertTrue(manual.waitForExistence(timeout: 8))
+        manual.tap()
+        let editor = app.textFields["server-invite"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.typeText(link)
+        app.buttons["submit-invite"].tap()
+        let destination = app.staticTexts["connection-destination"]
+        XCTAssertTrue(destination.waitForExistence(timeout: 5))
+        func checkAppearance(_ name: String) {
+            // UIKit exposes the menu selection as part of the button label.
+            XCTAssertTrue(appearance.wait(for: \.label, toEqual: "Appearance, \(name)", timeout: 5))
+        }
+        settings.tap()
+        XCTAssertTrue(appearance.waitForExistence(timeout: 5))
+        appearance.tap()
+        app.buttons["Dark"].tap()
+        checkAppearance("Dark")
+        done.tap()
+        XCTAssertEqual(destination.label, "fixture.test:443")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(settings.waitForExistence(timeout: 8))
+        settings.tap()
+        checkAppearance("Dark")
+        appearance.tap()
+        app.buttons["Light"].tap()
+        checkAppearance("Light")
+        appearance.tap()
+        app.buttons["Follow system"].tap()
+        done.tap()
+    }
+
     func testLanguageSwitchKeepsTheInvitationForm() {
         let app = XCUIApplication()
-        app.launchArguments = ["-v6-selected-invitation", ""]
+        app.launchArguments = ["-room-security-v1-selected-invitation", ""]
         app.launch()
         let manual = app.buttons["manual-invite"]
         XCTAssertTrue(manual.waitForExistence(timeout: 5))
@@ -175,9 +192,37 @@ final class LanguageUITests: XCTestCase {
         XCTAssertEqual(manual.label, "Enter Link Manually")
     }
 
+    func testLicenseReaderWorksOfflineBeforeLogin() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-appLanguage", "en", "-room-security-v1-selected-invitation", ""]
+        app.launch()
+        let settings = app.buttons["login-settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        settings.tap()
+        let notices = app.buttons["about-licenses"]
+        XCTAssertTrue(notices.waitForExistence(timeout: 5))
+        if !notices.isHittable { app.swipeUp() }
+        notices.tap()
+        let text = app.staticTexts["license-text"]
+        XCTAssertTrue(text.waitForExistence(timeout: 5))
+        XCTAssertTrue(text.label.contains("ChirpMLS"))
+        let next = app.buttons["license-next"], previous = app.buttons["license-previous"]
+        XCTAssertFalse(previous.isEnabled)
+        next.tap()
+        XCTAssertTrue(previous.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        previous.tap()
+        XCTAssertTrue(previous.wait(for: \.isEnabled, toEqual: false, timeout: 5))
+        let search = app.textFields["license-search"]
+        search.tap()
+        search.typeText("not-in-document-54321")
+        XCTAssertTrue(text.waitForNonExistence(timeout: 5))
+        app.buttons["close-licenses"].tap()
+        XCTAssertTrue(app.buttons["close-login-settings"].waitForExistence(timeout: 5))
+    }
+
     func testLoginSettingsRecordBeforeConnectingAndCancelKeepsTheSite() throws {
         let app = XCUIApplication()
-        app.launchArguments = ["-v6-selected-invitation", "", "-appLanguage", "en"]
+        app.launchArguments = ["-room-security-v1-selected-invitation", "", "-appLanguage", "en"]
         app.launch()
         XCUIDevice.shared.system.open(try XCTUnwrap(URL(string: link)))
         let destination = app.staticTexts["connection-destination"]

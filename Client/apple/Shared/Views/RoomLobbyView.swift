@@ -88,21 +88,26 @@ struct RoomSidebarRow: View {
                 }.lineLimit(1)
                 Spacer(minLength: 0)
                 if active {
-                    Image(systemName: unreadCount > 0 ? "bubble.left.fill" : "phone.fill").accessibilityLabel("当前通话")
+                    if unreadCount > 0 {
+                        ChirpStatusPill(verbatim: "\(unreadCount)", symbol: "bubble.left.fill", tone: ChirpTheme.info)
+                    } else {
+                        ChirpStatusPill("当前", tone: ChirpTheme.success)
+                    }
                 } else if !room.canRequestPlace {
-                    MessageText(room.fullLabel).font(.callout.weight(.medium)).fixedSize()
+                    ChirpStatusPill(message: room.fullLabel, tone: ChirpTheme.warning).fixedSize()
                 } else if room.occupiedCount > 0 {
                     Text(verbatim: room.occupiedCount.formatted())
-                        .font(.callout.monospacedDigit().weight(.medium))
-                        .padding(.trailing, 3)
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(ChirpTheme.selectedForeground)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(ChirpTheme.accentSubtle, in: .capsule)
                         .messageAccessibilityLabel(room.occupancyLabel)
                 }
             }.frame(minHeight: 46)
         } icon: {
-            Image(systemName: active ? "waveform.circle.fill" : room.passwordRequired ? "lock" : "waveform")
-                .symbolVariant(room.occupiedCount == 0 ? .none : .fill)
-                .accessibilityLabel(room.passwordRequired ? "需要密码" : "房间")
+            RoomThumbnail(room: room, active: active, size: 36)
         }
+        .labelStyle(MacSidebarLabel(iconWidth: 36))
         .help(Text(verbatim: room.name + (active || names.isEmpty ? "" : "\n" + names)))
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("voice-room-\(room.id)")
@@ -167,57 +172,67 @@ struct RoomOverview: View {
     private var roomBanner: some View {
         MacRoomHeadingLayout {
             VStack(alignment: .leading, spacing: 12) {
-                RoomOccupancy(room: room)
+                ChirpCoverBadge(room.isDefault ? "默认房间" : "语音房间",
+                                symbol: room.isDefault ? "house.fill" : "waveform")
                 Text(verbatim: room.name)
-                    .font(.system(size: 29, weight: .semibold))
+                    .font(.system(size: 29, weight: .semibold, design: .rounded))
                     .accessibilityAddTraits(.isHeader)
                 if !room.description.isEmpty {
                     Text(verbatim: room.description).font(.body).lineSpacing(3)
                 }
+                RoomOccupancy(room: room)
             }
             .foregroundStyle(.white).textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
             .padding(24)
-            TidePanorama(placement: .roomCover)
+            RoomArtwork(roomID: room.id)
                 .zIndex(-1)
         }
         .background(ChirpTheme.sea)
     }
 
     @ViewBuilder private var joinActions: some View {
-        if let progress {
-            progress
-        } else if maintenance {
-            Label("维护中，暂停加入房间。", systemImage: "wrench.and.screwdriver")
-        } else if inAnotherRoom && !canSwitch {
-            Label("请先退出当前房间或取消入房申请。", systemImage: "phone.fill")
-        } else if !room.canRequestPlace {
-            Label("房间已满，有空位后即可加入。", systemImage: "person.2.fill")
-                .foregroundStyle(ChirpTheme.warning.foreground)
-        } else {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 14) {
-                    joinHint.fixedSize()
-                    Spacer(minLength: 0)
-                    joinButton
+        VStack(alignment: .leading, spacing: 14) {
+            if progress == nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("房间容量").font(.caption.weight(.semibold)).foregroundStyle(ChirpTheme.secondary)
+                        Spacer(minLength: 0)
+                        Text(verbatim: "\(room.occupiedCount) / \(LobbyRoom.capacity)")
+                            .font(.caption.weight(.semibold)).monospacedDigit()
+                            .foregroundStyle(room.isFull ? ChirpTheme.warning.foreground : ChirpTheme.ink)
+                    }
+                    RoomOccupancyBar(room: room)
                 }
-                VStack(alignment: .leading, spacing: 12) {
-                    joinHint
-                    joinButton.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            if let progress {
+                progress
+            } else if maintenance {
+                Label("维护中，暂停加入房间。", systemImage: "wrench.and.screwdriver")
+            } else if inAnotherRoom && !canSwitch {
+                Label("请先退出当前房间或取消入房申请。", systemImage: "phone.fill")
+            } else if !room.canRequestPlace {
+                Label("房间已满，有空位后即可加入。", systemImage: "person.2.fill")
+                    .foregroundStyle(ChirpTheme.warning.foreground)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) {
+                        joinHint.fixedSize()
+                        Spacer(minLength: 0)
+                        joinButton
+                    }
+                    VStack(alignment: .leading, spacing: 12) {
+                        joinHint
+                        joinButton.frame(maxWidth: .infinity, alignment: .trailing)
+                    }
                 }
             }
         }
     }
 
     private var joinHint: some View {
-        Group {
-            if room.passwordRequired || canSwitch {
-                Label("加入房间时默认静音", systemImage: "mic.slash")
-            } else {
-                Label("语音和消息端到端加密", systemImage: "lock.shield")
-            }
-        }
-        .font(.body).foregroundStyle(ChirpTheme.secondary)
+        Label("接通后默认开麦，候场时不会采集声音。", systemImage: "mic")
+            .font(.body).foregroundStyle(ChirpTheme.secondary)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -226,7 +241,7 @@ struct RoomOverview: View {
             Group {
                 if room.passwordRequired { Label("输入房间密码", systemImage: "lock") }
                 else if canSwitch { Label("切换到此房间", systemImage: "arrow.left.arrow.right") }
-                else { Label("静音加入", systemImage: "mic.slash.fill") }
+                else { Label("加入房间", systemImage: "phone.fill") }
             }
             .frame(minWidth: 108, minHeight: 24)
         }
@@ -241,9 +256,7 @@ struct RoomOverview: View {
             Text("房间成员").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
             if room.members.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "person.2")
-                        .font(.system(size: 28, weight: .regular)).foregroundStyle(ChirpTheme.icon)
-                        .accessibilityHidden(true)
+                    GullArtwork(pose: .friends, size: 126)
                     Text("暂无已加入的成员").font(.headline)
                     if !maintenance && !inAnotherRoom && progress == nil && room.waitingCount == 0 {
                         Text("你可以先加入，等朋友进来。").foregroundStyle(ChirpTheme.secondary)
@@ -264,9 +277,6 @@ struct RoomOverview: View {
                         .macPanel()
                     }
                 }.privacySensitive()
-                Label("昵称和头像由服务器提供。请核对安全码确认身份。", systemImage: "info.circle")
-                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }.foregroundStyle(ChirpTheme.ink)
     }
@@ -343,7 +353,7 @@ struct RoomPasswordView: View {
     private var joinButton: some View {
         Button(action: submit) {
             if canSwitch { Label("切换到此房间", systemImage: "arrow.left.arrow.right") }
-            else { Label("静音加入", systemImage: "mic.slash") }
+            else { Label("加入房间", systemImage: "phone.fill") }
         }
         .chirpPrimaryAction().controlSize(.large)
         .disabled(!canJoin)
@@ -356,6 +366,11 @@ struct MacCallReturnButton: View {
     var unreadCount = 0
     var joining = false
     let action: () -> Void
+
+    private var isAttention: Bool {
+        if case .attention = status { return true }
+        return false
+    }
 
     var body: some View {
         Button(action: action) {
@@ -380,9 +395,9 @@ struct MacCallReturnButton: View {
                 Image(systemName: "arrow.uturn.backward").font(.body.weight(.semibold))
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
-            .foregroundStyle(ChirpTheme.accent)
+            .foregroundStyle(isAttention ? ChirpTheme.warning.foreground : ChirpTheme.accent)
         }
-        .buttonStyle(MacCardButtonStyle(surface: .callShortcut))
+        .buttonStyle(MacCardButtonStyle(surface: isAttention ? .notice(ChirpTheme.warning) : .callShortcut))
         .messageHelp(joining ? "返回入房进度" : "返回通话")
         .messageAccessibilityLabel(joining ? "返回入房进度" : "返回通话")
         .messageAccessibilityValue(unreadCount > 0
@@ -407,9 +422,6 @@ struct MacCallReturnButton: View {
         case .attention(let message):
             MessageLabel(message, systemImage: "exclamationmark.triangle.fill")
                 .labelStyle(.titleAndIcon).foregroundStyle(ChirpTheme.warning.foreground)
-        case .verification(let status):
-            MessageLabel(status.title, systemImage: status.symbol)
-                .labelStyle(.titleAndIcon).foregroundStyle(status.tone.foreground)
         }
     }
 }
@@ -418,13 +430,11 @@ struct MacCallReturnButton: View {
 enum CallShortcutStatus {
     case connecting(LocalizedMessage)
     case attention(LocalizedMessage)
-    case verification(RoomVerificationStatus)
     case connected(muted: Bool)
 
     var message: LocalizedMessage {
         switch self {
         case .connecting(let message), .attention(let message): message
-        case .verification(let status): status.title
         case .connected(let muted): muted ? "麦克风已静音" : "麦克风已开启"
         }
     }
@@ -444,7 +454,10 @@ struct ReturnToCall: View {
         if let interruption = call.audioInterruption {
             return call.canResumeAudio ? .attention(interruption.status) : .connecting(interruption.status)
         }
-        if let verification = call.verificationStatus(in: app) { return .verification(verification) }
+        if app.pairing?.request != nil { return .attention("继续核验") }
+        if !call.verificationOptions(in: app).incoming.isEmpty { return .attention("收到核验邀请") }
+        if [.limited, .pending, .unsafe].contains(call.security.level) { return .attention(call.security.title) }
+        if call.openingOnEntry { return .connecting("正在准备开麦") }
         if !call.isConnected { return .connecting(call.status) }
         return .connected(muted: call.isMuted)
     }
@@ -458,8 +471,6 @@ struct ReturnToCall: View {
     #else
     private func indicator(for status: CallShortcutStatus) -> (symbol: String, ink: Color, fill: Color) {
         switch status {
-        case .verification(let verification):
-            (verification.symbol, verification.tone.foreground, verification.tone.background)
         case .attention:
             ("exclamationmark.triangle.fill", ChirpTheme.warning.foreground, ChirpTheme.warning.background)
         case .connecting:
@@ -473,7 +484,7 @@ struct ReturnToCall: View {
     var body: some View {
         HStack(spacing: 0) {
             returnButton
-            if !call.isMuted {
+            if call.wantsMicrophone {
                 Divider().frame(height: 24).accessibilityHidden(true)
                 // Keep this independent of navigation. A late tap may only mute.
                 CallMuteButton(call: call)

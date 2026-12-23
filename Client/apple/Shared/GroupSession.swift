@@ -5,7 +5,7 @@ import Foundation
 /// The event stream owns membership and cutover. A request can suspend at any
 /// step, so a removal invalidates keys synchronously, before waiting for I/O.
 @MainActor final class GroupSession {
-    private final class Candidate {
+    @MainActor private final class Candidate {
         let id: String
         let session: Data
         let revision: UInt64
@@ -14,18 +14,24 @@ import Foundation
         let target: [RoomMember]
         var entries: [Data] { target.map(\.entry) }
         var deadline: ContinuousClock.Instant?
-        var accepting: Bool { acceptAttempts > 0 }
+        let confirmation = RoundConfirmation()
+        var accepting: Bool { confirmation.possible }
         var worker: Task<Void, Never>?
         var dirty = false
         var newLinks = Set<Data>()
         var incoming = [Data: (flight: Int, data: Data)]()
-        var acceptAttempts = 0
+        let baseHash: Data?
+        var scope: ReportScope?
+        var mask: UInt16?
+        var trustBoxes: CBOR?
+        var exchange = RotationExchange()
+        var acceptBody: CBOR?
         var offer: (offer: Data, package: Data)?
         var offered = false
         var consent: Data?
-        var accepted = false
         var consented = false
         var built: (welcome: Data, hash: Data, ready: Data)?
+        var persisted = false
         var published = false
         var ready = false
         var tags: Data?
@@ -35,6 +41,7 @@ import Foundation
             revision = snapshot.revision
             self.kind = kind
             base = snapshot.active
+            baseHash = snapshot.hash
             target = snapshot.target
         }
 
@@ -44,13 +51,14 @@ import Foundation
 
         func preparing(in state: GroupSnapshot) -> Bool {
             session == state.session && revision == state.revision && kind == state.kind &&
-                base == state.active && matches(state.target) && (!accepting || state.verifyReady)
+                base == state.active && baseHash == state.hash && matches(state.target) &&
+                (state.verifyReady || (tags == nil && exchange.challenge == nil && !accepting))
         }
 
         var applicant: Data? { target.first { !$0.admitted }?.entry }
 
         func committing(in state: GroupSnapshot, local: Data, active: String?, current: [Data]) -> Bool {
-            guard accepting, tags != nil, id == state.active, built?.hash == state.hash,
+            guard accepting, acceptBody != nil, trustBoxes != nil, tags != nil, id == state.active, built?.hash == state.hash,
                   session == state.session, base == (active ?? ""), matches(state.members) else { return false }
             switch kind {
             case .first: return current.isEmpty && revision < UInt64.max && state.revision == revision + 1
@@ -82,7 +90,10 @@ import Foundation
     private var trusted: [Data: VerifiedFriend] { trust.verified }
     private var authDeadline: ContinuousClock.Instant { trust.expires }
     private var senders = [Data: WaitingReports]()
-    private var pendingSaves = [Data: Data]() // peer entry → exchange awaiting a verified save
+    var pinBuilt: (@MainActor ([TrustedDevice], () throws -> Void) async throws -> Void)?
+    var refreshDirectory: (() async throws -> Void)?
+    private var refreshing: Task<Void, Never>?
+    private var refreshAfter = ContinuousClock.now
     private var withdrawn = Set<Data>()
     private var snapshot: GroupSnapshot?
     private var candidate: Candidate?
@@ -96,7 +107,26 @@ import Foundation
     private(set) var retryingRequest: Data?
     private var stream: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
-    private var renewal: Task<Void, Never>?
+    private var renewal: PermitLoop?
+    private var activeScope: ReportScope?
+    private var activeMask: UInt16?
+    private var tracker = RoomSecurityTracker()
+    private var evidenceBound: ContinuousClock.Instant?
+    var security: RoomSecurity {
+        if stopped { return RoomSecurity() }
+        if permitDenied || awaitingRemoval != nil { return RoomSecurity(level: .unsafe) }
+        if awaitingSwitch { return RoomSecurity(level: .pending) }
+        if active != nil && (!authorizedMediaRound || lease.map({ $0 <= .now }) == true) {
+            return RoomSecurity(level: .unsafe)
+        }
+        return tracker.view(at: .now)
+    }
+    var memberName: (Data) -> String? = { _ in nil }
+    var securityChanged: (RoomSecurity.Level) -> Void = { _ in }
+    private(set) var continuousFrom: String?
+    private(set) var gracePeers = Set<Data>()
+    private(set) var cutover = ContinuousClock.now
+    func audioChanged() { renewal?.notifyChange() }
     private var expiry: Task<Void, Never>?
     // A permanent denial or a state read can overtake the ordered room stream.
     // No candidate work can cross this barrier.
@@ -127,11 +157,18 @@ import Foundation
     }
     var changed: () throws -> Void = {}
     var localAudio: () -> RoomAudioStatus? = { nil }
-    private var reports = [String: (status: RoomAudioStatus, expires: ContinuousClock.Instant)]()
-    var memberAudio: [String: RoomAudioStatus]? {
-        guard permitted else { return nil }
+    typealias AudioReport = (status: RoomAudioStatus, expires: ContinuousClock.Instant)
+    private var reports = [String: AudioReport]()
+    var audioReports: [String: AudioReport]? {
+        guard permitted, let lease else { return nil }
         let now = ContinuousClock.now
-        return reports.compactMapValues { $0.expires > now ? $0.status : nil }
+        return reports.compactMapValues { report in
+            let expiry = min(report.expires, lease)
+            return expiry > now ? (report.status, expiry) : nil
+        }
+    }
+    var memberAudio: [String: RoomAudioStatus]? {
+        audioReports?.mapValues(\.status)
     }
     var failed: (Error) -> Void = { _ in }
     var received: (RoomMember, Bool, Data) throws -> Void = { _, _, _ in }
@@ -159,58 +196,28 @@ import Foundation
         let now = ContinuousClock.now
         return snapshot?.requests.filter { !withdrawn.contains($0.id) && $0.expires > now } ?? []
     }
-    var verificationPeers: [RoomMember] {
-        requests.flatMap { request in
-            request.pairs.filter(\.needsVerification).map { request.id == admission.entry ? $0.member : request.applicant }
-        }
+    var protectedDevices: Set<Data> {
+        Set(members.map(\.device) + (candidate?.target.map(\.device) ?? []))
     }
+
     var verificationTargets: [RoomVerification] {
-        guard let snapshot else { return [] }
-        return verificationPeers.compactMap { member in
-            guard let peer = trust.authorized(member) else { return nil }
-            return RoomVerification(session: snapshot.session, revision: snapshot.revision, localEntry: admission.entry,
-                                    peerEntry: member.entry, peer: peer)
+        guard !stopped, let snapshot, members.contains(where: { $0.entry == admission.entry }) else { return [] }
+        return members.compactMap { member in
+            guard member.entry != admission.entry, awaitingRemoval?.contains(member.entry) != true,
+                  let credential = trust.credential(member), pinned[member.entry] == credential.bundle else { return nil }
+            return RoomVerification(login: api.loginID, roomID: admission.roomID, session: snapshot.session,
+                                    localEntry: admission.entry, peerEntry: member.entry, own: own, peer: credential.peer)
         }
     }
 
-    // One end may have saved this device earlier. Before releasing our tag,
-    // retire that positive answer for this request. A failed save or an
-    // unrelated sync must not let it combine with the other end's new answer.
-    func requireSave(_ target: RoomVerification, exchange: Data) async throws {
-        guard verificationTargets.contains(target),
-              let sender = senders[target.peerEntry] ?? senders[admission.entry] else {
-            throw ClientFailure(.groupStateChanged)
-        }
-        pendingSaves[target.peerEntry] = exchange
-        try updateReports(retry: true)
-        try checkAdditionTrust()
-        try await sender.requireMissing(target.peerEntry)
-        guard verificationTargets.contains(target), pendingSaves[target.peerEntry] == exchange else {
-            throw ClientFailure(.groupStateChanged)
-        }
-    }
-
-    func saved(_ target: RoomVerification, exchange: Data) throws {
-        guard verificationTargets.contains(target), pendingSaves[target.peerEntry] == exchange,
-              trusted[target.peer.id]?.peer.device == target.peer else { throw ClientFailure(.groupStateChanged) }
-        pendingSaves[target.peerEntry] = nil
-        try updateReports()
-    }
-
-    var awaitingVerification: Bool {
-        requests.contains { $0.id == admission.entry && $0.status == .verification }
-    }
     func identity(for member: RoomMember) -> RoomIdentity {
-        if member.entry == admission.entry { return .own }
-        guard activeMembers.contains(member) else {
-            return .pending(account: member.account, needsVerification: verificationPeers.contains(member))
-        }
-        return member.identity(localEntry: admission.entry, confirmed: true, trusted: trusted)
+        trust.identity(for: member, localEntry: admission.entry,
+                       pinned: activeMembers.contains(member) ? pinned[member.entry] : nil, name: memberName(member.account))
     }
 
     private func trusts(_ member: RoomMember) -> Bool {
         if member.entry == admission.entry { return member.device == ownID && member.account == own.account }
-        guard let peer = member.friend(in: trusted) else { return false }
+        guard let peer = trust.credential(member) else { return false }
         return pinned[member.entry].map { $0 == peer.bundle } ?? true
     }
 
@@ -226,6 +233,20 @@ import Foundation
         guard let snapshot, matchesActiveRoster else { return nil }
         return RoomAudience(sid: api.site.sid, session: snapshot.session, members: activeMembers)
     }
+    func chatScope(sender: Data) throws -> ChatScope {
+        guard let audience else { throw MLSError.rejected }
+        let people = try members.map { member in
+            let identity = identity(for: member)
+            guard let fingerprint = identity == .own ? own.fingerprint : identity.fingerprint else {
+                throw MLSError.rejected
+            }
+            return ChatParticipant(entry: member.entry, account: member.account, device: member.device,
+                                   identity: identity, fingerprint: fingerprint, platform: member.platform)
+        }
+        guard let author = people.first(where: { $0.entry == sender }) else { throw MLSError.rejected }
+        return ChatScope(audience: audience, author: author, recipients: people.filter { $0.entry != sender })
+    }
+
     private var authorizedMediaRound: Bool {
         guard !stopped, api.isOpen, media?.hasFailed == false, matchesActiveRoster, let hardDeadline else { return false }
         return ContinuousClock.now < min(hardDeadline, authDeadline)
@@ -240,7 +261,7 @@ import Foundation
     var waitingForMediaPermit: Bool { active != nil && lease == nil && !permitDenied }
     var rotationStatus: RoomRotationStatus {
         guard !stopped, awaitingRemoval == nil, !awaitingSwitch, let snapshot else { return .unavailable }
-        if active == nil { return awaitingVerification ? .verifying : .establishing }
+        if active == nil { return .establishing }
         guard permitted, let rotation else { return .unavailable }
         return rotation.status(at: .now, candidate: snapshot.candidate, kind: snapshot.kind,
                                verifyReady: snapshot.verifyReady, members: members.count)
@@ -272,12 +293,56 @@ import Foundation
             if media != nil { try core.authorize(until: authDeadline) }
             if let lease { self.lease = min(lease, authDeadline) }
             graceUntil = min(graceUntil, authDeadline)
-            try updateReports()
             try checkAdditionTrust()
+            var edited = false
+            if let active, !awaitingSwitch {
+                let mask = try reportMask(members)
+                if activeMask != mask {
+                    try core.setTrust(round: Data(hex: active, count: 32), mask: mask)
+                    activeMask = mask
+                    edited = true
+                }
+            }
+            // Never regenerate an already submitted trust or rotation box.
+            if let c = candidate, c.mask != nil, trustsTarget(c) { try setCandidateMask(c) }
+            try sampleSecurity()
+            if edited { renewal?.notifyChange() }
+            try updateReports()
             armExpiry()
             try changed()
             schedule()
         } catch { fail(error) }
+    }
+
+    private func reportMask(_ roster: [RoomMember]) throws -> UInt16 {
+        guard (1...10).contains(roster.count) else { throw MLSError.invalid }
+        var mask: UInt16 = 0
+        for (index, member) in roster.enumerated() where member.entry != admission.entry {
+            guard let peer = trust.credential(member), pinned[member.entry] == peer.bundle
+            else { throw ClientFailure(.identityChanged) }
+            if member.friend(in: trusted)?.bundle == peer.bundle { mask |= 1 << index }
+        }
+        return mask
+    }
+
+    private func setCandidateMask(_ c: Candidate) throws {
+        let mask = try reportMask(c.target)
+        if mask != c.mask {
+            try core.setTrust(round: Data(hex: c.id, count: 32), mask: mask)
+            c.mask = mask
+        }
+    }
+
+    private func sampleSecurity() throws {
+        guard let active, let scope = activeScope, !awaitingSwitch else { return }
+        guard authorizedMediaRound, let mask = activeMask, try reportMask(members) == mask,
+              let hardDeadline else { throw ClientFailure(.groupStateChanged) }
+        let start = ContinuousClock.now
+        let view = try core.trustView(round: Data(hex: active, count: 32))
+        let cap = min(authDeadline, hardDeadline, lease ?? hardDeadline, evidenceBound ?? hardDeadline)
+        let rows = try scope.rows(view, mask: mask, at: start, until: cap)
+        try checkDeadlines()
+        if let change = tracker.update(scope: scope, rows: rows, at: .now) { securityChanged(change) }
     }
 
     private func requireFormalTrust() throws {
@@ -290,13 +355,21 @@ import Foundation
     private func updateReports(retry: Bool = false) throws {
         guard let snapshot, !stopped else { return }
         let visible = requests
-        if !pendingSaves.isEmpty {
-            let peers = snapshot.reservations.contains { $0.entry == admission.entry } ? snapshot.members : snapshot.reservations
-            pendingSaves = pendingSaves.filter { entry, _ in
-                !withdrawn.contains(entry) && peers.contains { $0.entry == entry }
+        if let refreshDirectory, refreshing == nil, .now >= refreshAfter,
+           visible.contains(where: { request in
+               let peers = request.id == admission.entry ? request.pairs.map(\.member) : [request.applicant]
+               return peers.contains { trust.result(for: $0) == .unavailable }
+           }) {
+            refreshAfter = .now + .seconds(2)
+            refreshing = Task { [weak self] in
+                defer { self?.refreshing = nil }
+                do { try await refreshDirectory() }
+                catch {
+                    guard !Task.isCancelled, !ClientFailure.capture(error).isTransientRoomFailure else { return }
+                    self?.fail(error)
+                }
             }
         }
-        let saving = Set(pendingSaves.keys)
         for (entry, sender) in senders {
             if sender.session != snapshot.session || sender.revision != snapshot.revision ||
                 !snapshot.requests.contains(where: { $0.id == entry }) || withdrawn.contains(entry) {
@@ -312,7 +385,7 @@ import Foundation
             let sender = senders[request.id] ?? WaitingReports(snapshot)
             senders[request.id] = sender
             try sender.update(request, api: api, admission: admission, trust: trust,
-                              pendingSaves: saving, retryPending: retry) { [weak self] in
+                              retryPending: retry) { [weak self] in
                 self?.fail($0)
             }
         }
@@ -322,6 +395,11 @@ import Foundation
         guard stream == nil, !stopped else { return }
         // An admin reply or verified revocation may arrive before /room/events.
         // It can withdraw entries immediately, never authorize a replacement.
+        api.onRoomRemoval = { [weak self] room, entry in
+            guard let self, !stopped, admission.roomID == room else { return }
+            if let entry { api.onMemberRemoval? { $0.entry == entry } }
+            else { fail(ClientFailure(.groupStateChanged)) }
+        }
         api.onMemberRemoval = { [weak self] matches in
             guard let self, !stopped else { return }
             let removed = Set(members.filter(matches).map(\.entry))
@@ -344,10 +422,10 @@ import Foundation
         armExpiry()
         // The stream and heartbeat can outlive the last owner of this session.
         // Only hold the session while handling a result, never while waiting.
-        let fields = admission.fields
+        let fields = admission.fields, eventFields = admission.eventFields
         stream = Task { [weak self, api] in
             do {
-                let (status, value) = try await api.request("/room/events", .map(fields), onStreamEnd: { [weak self] error in
+                let (status, value) = try await api.request("/room/events", .map(eventFields), onStreamEnd: { [weak self] error in
                     self?.fail(error ?? ClientFailure(.groupUnavailable))
                 }, onEvent: { [weak self] event in
                     guard let self, !stopped else { return }
@@ -396,7 +474,7 @@ import Foundation
         heartbeat = nil
         senders.values.forEach { $0.cancel() }
         senders.removeAll()
-        pendingSaves.removeAll()
+        refreshing?.cancel(); refreshing = nil
         candidate?.worker?.cancel()
         expiry?.cancel()
         revoke()
@@ -434,7 +512,8 @@ import Foundation
     private func armExpiry() {
         expiry?.cancel()
         let hard = [authDeadline, keyDeadline, candidate?.deadline].compactMap { $0 }.min() ?? authDeadline
-        let deadline = min(hard, reports.values.map(\.expires).min() ?? hard, requests.map(\.expires).min() ?? hard)
+        let deadline = min(hard, reports.values.map(\.expires).min() ?? hard,
+                           requests.map(\.expires).min() ?? hard, tracker.expires ?? hard)
         expiry = Task { [weak self] in
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             guard !Task.isCancelled, let self else { return }
@@ -444,6 +523,7 @@ import Foundation
                 // Never move a media or authorization deadline when it does.
                 reports = reports.filter { $0.value.expires > .now }
                 expiry = nil
+                try sampleSecurity()
                 try updateReports()
                 armExpiry()
                 try changed()
@@ -458,11 +538,22 @@ import Foundation
             try apply(GroupSnapshot(event.field("state")))
         case "switch":
             let receivedAt = ContinuousClock.now
-            let digest = SHA256.hash(data: event.data)
-            guard !decisions.contains(digest) else { return }
-            guard let snapshot else { throw MLSError.rejected }
-            try apply(GroupSnapshot(switchEvent: event, after: snapshot), receivedAt: receivedAt)
-            decisions.insert(digest)
+            func install() throws {
+                let digest = SHA256.hash(data: event.data)
+                guard !decisions.contains(digest) else { return }
+                guard let snapshot else { throw MLSError.rejected }
+                try apply(GroupSnapshot(switchEvent: event, after: snapshot), receivedAt: receivedAt)
+                decisions.insert(digest)
+            }
+            // The ordered decision is already here. Coordinate only an accepted
+            // same-roster candidate, never a network wait or a membership change.
+            // Validation and activation remain inside the same reducer.
+            if let c = candidate, c.accepting, sameBase(c), permitted, !awaitingSwitch,
+               !permitDenied, awaitingRemoval == nil, let media, try event.field("round").string == c.id {
+                try media.switchingRosterKeys(install)
+            } else {
+                try install()
+            }
         case "pair":
             guard try event.field("session").blob == snapshot?.session else { throw MLSError.rejected }
             let round = try event.field("round").string
@@ -511,7 +602,7 @@ import Foundation
     }
 
     private func trustsTarget(_ c: Candidate) -> Bool {
-        c.target.allSatisfy { trusts($0) && !withdrawn.contains($0.entry) && pendingSaves[$0.entry] == nil }
+        c.target.allSatisfy { trusts($0) && !withdrawn.contains($0.entry) }
     }
 
     private func checkAdditionTrust() throws {
@@ -661,6 +752,10 @@ import Foundation
                 }
             }
         } else if me.admitted { throw ClientFailure(.groupStateChanged) }
+        // These predicates refer to the old ordered roster. They cannot be
+        // recovered after the new snapshot replaces it, even for a rotation.
+        let continuous = permitted && !awaitingSwitch
+        let baseMatches = candidate.map(sameBase) ?? false
         snapshot = next
         if !next.requests.contains(where: { $0.id == retryingRequest && ($0.status == .queued || $0.status == .preparing) }) {
             retryingRequest = nil
@@ -696,22 +791,55 @@ import Foundation
                   c.committing(in: next, local: admission.entry, active: active, current: entries),
                   trustsTarget(c), linksReady(c), let hash = c.built?.hash, let tags = c.tags,
                   let deadline = c.deadline, deadline > .now, authDeadline > .now else { throw MLSError.rejected }
+            guard let scope = c.scope, scope.revision == next.revision, scope.entries == next.members.map(\.entry),
+                  c.kind != .rotate || baseMatches else { throw MLSError.rejected }
             measured("commitSeen")
-            let oldGrant = awaitingSwitch ? graceUntil : lease ?? .now
-            graceUntil = active == nil ? .now : min(receivedAt + grace, oldGrant, hardDeadline ?? .now, authDeadline)
-            try core.activate(round: Data(hex: c.id, count: 32), hash: hash, tags: tags, graceUntil: graceUntil)
-            measured("activated")
+            let previous = active
+            let oldGrant = awaitingSwitch ? graceUntil : (continuous && entries.count > 1 ? lease ?? .now : .now)
+            if !awaitingSwitch { gracePeers = Set(entries).subtracting([admission.entry]) }
+            graceUntil = min(receivedAt + grace, oldGrant, hardDeadline ?? .now, authDeadline, deadline)
+            if graceUntil <= .now { gracePeers.removeAll() }
             c.worker?.cancel()
-            if let active { retiredChatRound = active }
+            renewal?.cancel()
+            renewal = nil
+            try setCandidateMask(c)
+            let round = try Data(hex: c.id, count: 32)
+            let first: FirstPermit?
+            cutover = .now
+            if c.kind == .rotate {
+                guard let decision = next.rotationInit, let keyDeadline else { throw MLSError.rejected }
+                first = try c.exchange.activate(core, round: round, hash: hash, tags: tags, entry: admission.entry,
+                                                decision: decision, received: receivedAt, grace: graceUntil,
+                                                deadline: min(authDeadline, deadline), baseEnd: keyDeadline,
+                                                continuous: continuous)
+            } else {
+                try core.activate(round: round, hash: hash, tags: tags, graceUntil: graceUntil)
+                first = nil
+            }
+            try checkDeadlines()
+            measured("activated")
+            if let previous { retiredChatRound = previous }
             active = c.id
+            activeScope = scope
+            activeMask = c.mask
             awaitingSwitch = false
             confirmation = hash
             entries = c.entries
             hardDeadline = deadline
-            lease = nil
-            if c.kind != .rotate { rotation = nil }
+            lease = first?.lease
+            continuousFrom = lease == nil ? nil : previous
+            if c.kind != .rotate || lease != nil { rotation = first?.rotation }
             reports.removeAll()
+            evidenceBound = first.map { $0.proof ?? .now }
+            if let first, let proof = first.proof {
+                let peers = entries.filter { $0 != admission.entry }
+                for (peer, state) in zip(peers, first.states) {
+                    if let state { reports[peer.hexString] = (state, proof) }
+                }
+            }
             candidate = nil
+            retryingRequest = nil
+            try sampleSecurity()
             renew(c.id)
         } else {
             throw MLSError.rejected
@@ -722,7 +850,12 @@ import Foundation
                 candidate = Candidate(next, kind: kind)
             }
         }
-        if let candidate, !candidate.preparing(in: next) { throw MLSError.rejected }
+        if let c = candidate {
+            guard c.preparing(in: next), let index = c.entries.firstIndex(of: admission.entry) else {
+                throw MLSError.rejected
+            }
+            if c.kind == .rotate { try c.exchange.observe(next.challenges, at: index) }
+        }
         try updateReports()
         try checkAdditionTrust()
         armExpiry()
@@ -750,6 +883,13 @@ import Foundation
 
     private func revoke() {
         renewal?.cancel()
+        renewal = nil
+        continuousFrom = nil
+        activeScope = nil
+        activeMask = nil
+        evidenceBound = nil
+        gracePeers.removeAll()
+        tracker.retire()
         reports.removeAll()
         awaitingSwitch = false
         permitDenied = false
@@ -775,8 +915,16 @@ import Foundation
     // transmission now. Only the ordered stream may actually install keys.
     private func suspendSending(_ round: String, keepReceiving: Bool) throws {
         try core.suspend(round: Data(hex: round, count: 32), keepReceiving: keepReceiving)
-        if !awaitingSwitch { graceUntil = lease ?? .now }
-        if !keepReceiving { graceUntil = .now }
+        if !awaitingSwitch {
+            graceUntil = lease ?? .now
+            gracePeers = Set(entries).subtracting([admission.entry])
+        }
+        if !keepReceiving {
+            graceUntil = .now
+            gracePeers.removeAll()
+        }
+        continuousFrom = nil
+        tracker.retire()
         awaitingSwitch = true
         // Keep ordered chat readable while the switch is in flight, but
         // clearing the grant must not extend the lifetime of the old keys.
@@ -807,69 +955,116 @@ import Foundation
               c.committing(in: state, local: admission.entry, active: round, current: entries) else { throw failure }
     }
 
+    private func sameBase(_ c: Candidate) -> Bool {
+        c.kind == .rotate && c.base == active && c.baseHash == confirmation &&
+            snapshot?.hash == confirmation && c.scope != nil && c.scope == activeScope &&
+            authorizedMediaRound && c.entries == entries
+    }
+
+    // Join one early renewal. A healthy base never waits indefinitely for
+    // the network, but a short base must actually renew before confirmation.
+    private func beforeAccept(_ c: Candidate) async throws {
+        guard let loop = renewal, sameBase(c) else { throw ClientFailure(.groupStateChanged) }
+        let now = ContinuousClock.now
+        guard loop.dueSoon(at: now, lease: lease) else { return }
+        let prior = loop.completions
+        if !loop.inFlight { loop.notifyChange() }
+        while true {
+            try requireCurrent(c)
+            guard renewal === loop, sameBase(c) else { throw ClientFailure(.groupStateChanged) }
+            if prior != loop.completions || .now >= now + .milliseconds(300) {
+                if lease.map({ $0 > .now + .seconds(1) }) ?? true { return }
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
     private func renew(_ round: String) {
         renewal?.cancel()
-        renewal = Task { [weak self, api, admission] in
+        let loop = PermitLoop(continuous: continuousFrom != nil, peers: entries.count - 1)
+        renewal = loop
+        loop.job = Task { [weak self, api, admission, weak loop] in
+            guard let loop else { return }
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && self?.renewal === loop && self?.active == round && self?.awaitingSwitch == false
+            }
             do {
                 let id = try Data(hex: round, count: 32)
-                while self?.active == round, !Task.isCancelled {
+                while current() {
                     try self?.checkDeadlines()
+                    guard self?.matchesActiveRoster == true, let session = self?.snapshot?.session else {
+                        throw ClientFailure(.groupStateChanged)
+                    }
+                    loop.begin()
                     let started = ContinuousClock.now
-                    let wake = started + .milliseconds(MediaPermit.refreshMS)
                     self?.measured("request")
-                    guard let session = self?.snapshot?.session,
-                          let request = try self?.core.beginPermit(round: id, state: self?.localAudio()?.code ?? 0) else { return }
-                    let grant: MediaPermit
-                    do { grant = try await api.permit(admission, session: session, round: round, boxes: request.boxes, requested: started) }
-                    catch let replacement as RoundReplacement {
-                        guard let self, active == round, !Task.isCancelled else { return }
-                        guard matchesActiveRoster, let c = candidate, trustsTarget(c), linksReady(c),
-                              c.accepting, c.session == session, c.base == round,
-                              c.id == replacement.round, c.built?.hash == replacement.hash, c.tags != nil
+                    let code = self?.permitted == true ? self?.localAudio()?.code ?? 0 : 0
+                    guard current(), let request = try self?.core.beginPermit(round: id, state: code) else { return }
+                    guard try request.boxes.items.count + 1 == self?.entries.count else { throw MLSError.invalid }
+                    let grant: MediaPermit?
+                    do {
+                        grant = try await api.permit(admission, session: session, round: round, boxes: request.boxes,
+                                                     trustBoxes: request.trustBoxes, requested: started)
+                    } catch let replacement as RoundReplacement {
+                        guard current(), let self else { return }
+                        try checkDeadlines()
+                        guard matchesActiveRoster, let c = candidate, let snapshot, c.preparing(in: snapshot),
+                              c.kind == .rotate || c.kind == .add, trustsTarget(c), linksReady(c),
+                              c.accepting, c.session == session, c.base == round, c.baseHash == confirmation,
+                              c.id == replacement.round, c.built?.hash == replacement.hash,
+                              c.tags != nil, c.acceptBody != nil, c.trustBoxes != nil
                         else { throw ClientFailure(.invalidMediaLease) }
                         try suspendSending(round, keepReceiving: true)
                         return
                     } catch let e as ClientFailure where e == ClientFailure(.denied, httpStatus: 403) {
-                        guard self?.active == round, !Task.isCancelled else { return }
+                        guard current() else { return }
                         try await self?.requireSuperseded(round, otherwise: e, allowReplacement: false)
                         return
                     } catch {
-                        guard self?.active == round, !Task.isCancelled else { return }
+                        guard current() else { return }
                         guard ClientFailure.capture(error).canRetryPermit else { throw error }
                         try self?.checkDeadlines()
-                        try await Task.sleep(until: wake, clock: .continuous)
-                        continue
+                        grant = nil
                     }
-                    guard !Task.isCancelled, self?.snapshot?.session == session, self?.active == round,
-                          self?.awaitingSwitch == false else { return }
-                    try self?.install(grant, round: id, ticket: request.ticket)
-                    try await Task.sleep(until: wake, clock: .continuous)
+                    guard current(), self?.snapshot?.session == session else { return }
+                    var success = false
+                    if let grant { success = try self?.install(grant, round: id, ticket: request.ticket) == true }
+                    guard current() else { return }
+                    let evidence = [self?.security.expires, self?.reports.values.map(\.expires).min()].compactMap { $0 }.min()
+                    loop.complete(start: started, done: .now, success: success, evidence: evidence)
+                    await loop.pause()
                 }
-            } catch { if !Task.isCancelled && self?.active == round { self?.fail(error) } }
+            } catch { if !Task.isCancelled, self?.renewal === loop, self?.active == round { self?.fail(error) } }
         }
     }
 
-    private func install(_ grant: MediaPermit, round: Data, ticket: Data) throws {
+    private func install(_ grant: MediaPermit, round: Data, ticket: Data) throws -> Bool {
         try checkDeadlines()
         let peers = entries.filter { $0 != admission.entry }
-        guard matchesActiveRoster, let hardDeadline, try grant.boxes.items.count == peers.count else {
+        guard matchesActiveRoster, let hardDeadline, try grant.boxes.items.count == peers.count,
+              grant.trustBoxes.validBoxes(count: peers.count, size: 42, optional: true) else {
             throw ClientFailure(.invalidMediaLease)
         }
-        // Main-actor dispatch and sleep after parsing also consume the ticket.
-        guard grant.deadline > .now else { return }
+        guard grant.deadline > .now else { return false }
         let result = try core.finishPermit(round: round, ticket: ticket, ttl: grant.ttl,
-                                           refresh: MediaPermit.refreshMS, boxes: grant.boxes)
-        lease = min(grant.deadline, hardDeadline, authDeadline)
+                                           refresh: MediaPermit.refreshMS, boxes: grant.boxes, trustBoxes: grant.trustBoxes)
+        try checkDeadlines()
+        let until = min(grant.deadline, hardDeadline, authDeadline)
+        guard until > .now else { throw ClientFailure(.groupLeaseExpired) }
+        lease = until
+        evidenceBound = nil
         measured("grant")
         rotation = grant.rotation
         reports.removeAll()
         for (peer, item) in zip(peers, result) {
             if let item, let status = RoomAudioStatus(code: item.state) {
-                reports[peer.hexString] = (status, item.expires)
+                reports[peer.hexString] = (status, min(item.expires, until))
             }
         }
+        try sampleSecurity()
         armExpiry()
         try changed()
+        return true
     }
 
     // Select in frozen roster order. Other cached links contribute neither
@@ -878,7 +1073,7 @@ import Foundation
         let peers = c.target.filter { $0.entry != admission.entry }
         let matched = peers.compactMap { peer -> Data? in
             guard let link = links[peer.entry], link.established, link.outbound == nil,
-                  link.bundle == pinned[peer.entry], link.bundle == peer.friend(in: trusted)?.bundle else { return nil }
+                  link.bundle == pinned[peer.entry], link.bundle == trust.credential(peer)?.bundle else { return nil }
             return peer.entry
         }
         return c.incoming.isEmpty && peers.count == c.entries.count - 1 && matched == peers.map(\.entry)
@@ -915,7 +1110,8 @@ import Foundation
         try checkDeadlines()
         guard candidate === c else { return }
         let failure = ClientFailure.capture(error)
-        let transient = failure.isTransientRoomFailure
+        let transient = failure.isTransientRoomFailure || failure == ClientFailure(.trustChanged)
+            || failure == ClientFailure(.trustStoreFull)
         // A lost accept reply can hide a commit. Keep the verified slot and
         // retry only the identical confirmation, once. The stream decides.
         if c.accepting && transient { return }
@@ -962,32 +1158,40 @@ import Foundation
             try requireCurrent(c)
             return c.kind == .add && hasPlace()
         }
-        guard hasPlace(), !c.accepted else { return }
+        guard hasPlace(), !c.confirmation.finished else { return }
         let round = try Data(hex: c.id, count: 32)
         if c.deadline == nil {
             c.deadline = .now + .seconds(120)
             armExpiry()
             let identities = try target.map { member -> (RoomMember, DeviceBundle, Data) in
                 if member.entry == admission.entry { return (member, local.bundle, own.fingerprint) }
-                guard let peer = member.friend(in: trusted) else { throw ClientFailure(.identityChanged) }
+                guard let peer = trust.credential(member) else { throw ClientFailure(.identityChanged) }
                 pinned[member.entry] = peer.bundle
-                return (member, peer.bundle, peer.peer.device.fingerprint)
+                return (member, peer.bundle, peer.peer.fingerprint)
             }
-            try await prepare(c) { core in
+            let promoted = c.kind == .first || c.kind == .add
+            guard !promoted || c.revision < .max,
+                  c.kind != .add || c.revision >= c.target.count else { throw MLSError.invalid }
+            let revision = c.revision + (promoted ? 1 : 0)
+            let base = c.kind == .rotate ? try Data(hex: c.base, count: 32) : nil
+            let kind = c.kind.rawValue, site = api.site, admission = admission
+            c.scope = try await prepare(c) { core in
                 let roster = try identities.map { member, bundle, fingerprint in
                     let device = try core.verify(bundle)
                     guard bundle.account == member.account, device.id == member.device, device.fingerprint == fingerprint
                     else { throw ClientFailure(.identityChanged) }
                     return (member.entry, device)
                 }
-                try core.startRound(round, members: roster)
+                let scope = try ReportScope(site: site, admission: admission, session: session, revision: revision, roster: roster)
+                try core.startRound(round, members: roster, kind: kind, base: base, revision: revision)
+                return scope
             }
             measured("verified")
         }
         let keys = local.keys
         for peer in target where peer.entry != admission.entry {
             let e = peer.entry
-            guard let bundle = pinned[e], peer.friend(in: trusted)?.bundle == bundle,
+            guard let bundle = pinned[e], trust.credential(peer)?.bundle == bundle,
                   links[e].map({ $0.bundle == bundle }) ?? true else { throw ClientFailure(.identityChanged) }
             let initiate = ownID.lexicographicallyPrecedes(peer.device)
             if let (flight, bytes) = c.incoming[e] {
@@ -1029,11 +1233,6 @@ import Foundation
         func request(_ op: String, _ fields: [String: CBOR] = [:]) async throws -> CBOR {
             try requireCurrent(c)
             guard hasPlace() else { throw WaitingForState() }
-            if op == "accept" {
-                guard c.tags != nil, snapshot?.verifyReady == true, linksReady(c) else { throw MLSError.rejected }
-                c.acceptAttempts += 1
-                measured("accept")
-            }
             let v: CBOR
             do {
                 v = try await Self.retryBusy(whileCurrent: retryAddition) {
@@ -1046,6 +1245,7 @@ import Foundation
                 throw WaitingForState()
             }
             try requireCurrent(c)
+            if ["offer", "consent", "publish", "ready"].contains(op), v != .map([:]) { throw MLSError.invalid }
             return v
         }
         let creator = c.entries[0]
@@ -1086,22 +1286,75 @@ import Foundation
             do { try changed() } catch { fail(error); return }
         }
         guard let built = c.built else { throw MLSError.invalid }
+        if !c.persisted {
+            let peers = try c.target.filter { $0.entry != admission.entry }.map { member -> TrustedDevice in
+                guard let credential = trust.credential(member), pinned[member.entry] == credential.bundle
+                else { throw ClientFailure(.identityChanged) }
+                return credential.peer
+            }
+            if !peers.isEmpty {
+                guard let pinBuilt else { throw ClientFailure(.trustChanged) }
+                try await pinBuilt(peers) { try self.requireCurrent(c) }
+                try requireCurrent(c)
+            }
+            guard linksReady(c), hasPlace(), built.hash.count == 48, built.ready.count == 32 * (c.entries.count - 1)
+            else { throw MLSError.rejected }
+            try setCandidateMask(c)
+            c.trustBoxes = try await prepare(c) { try $0.trustReady(round: round) }
+            c.persisted = true
+        }
+        let peers = c.entries.count - 1
+        guard let boxes = c.trustBoxes, boxes.validBoxes(count: peers, size: 26) else { throw MLSError.invalid }
         if admission.entry == creator && !c.published {
             _ = try await request("publish", ["data": .bytes(built.welcome)])
             c.published = true
         }
         if !c.ready {
-            _ = try await request("ready", ["hash": .bytes(built.hash), "data": .bytes(built.ready)])
+            _ = try await request("ready", ["hash": .bytes(built.hash), "data": .bytes(built.ready), "trust_boxes": boxes])
             c.ready = true
         }
         if snapshot?.verifyReady == true && c.tags == nil {
-            let tags = try await request("readies").blob
-            try await prepare(c) { try $0.verifyReady(round: round, hash: built.hash, tags: tags) }
+            var query = [String: CBOR]()
+            if c.kind == .rotate { query["challenge"] = .bytes(try c.exchange.request(core, round: round)) }
+            let reply: CBOR
+            do { reply = try await request("readies", query) }
+            catch {
+                let failure = ClientFailure.capture(error)
+                guard c.kind == .rotate, failure.isTransientRoomFailure, failure.httpStatus != 429 else { throw error }
+                reply = try await request("readies", query)
+            }
+            guard case .map(let inbox) = reply, inbox.count == 2, case .bytes(let tags) = inbox["data"],
+                  tags.count == 32 * peers, let rows = inbox["trust_boxes"], rows.validBoxes(count: peers, size: 26)
+            else { throw MLSError.invalid }
+            try await prepare(c) { try $0.verifyReady(round: round, hash: built.hash, tags: tags, trustBoxes: rows) }
             c.tags = tags
         }
-        if c.tags != nil && c.acceptAttempts < 2 {
-            _ = try await request("accept", ["hash": .bytes(built.hash)])
-            c.accepted = true
+        guard c.tags != nil, c.kind != .rotate || c.exchange.challenges != nil else { return }
+        if c.kind == .rotate && c.acceptBody == nil { try await beforeAccept(c) }
+        try await c.confirmation.confirm {
+            try requireCurrent(c)
+            guard snapshot?.verifyReady == true, c.ready, hasPlace(), linksReady(c),
+                  c.kind != .rotate || sameBase(c) else { throw MLSError.rejected }
+            try setCandidateMask(c)
+            try core.checkTrust(round: round)
+            if c.acceptBody == nil {
+                var payload = admission.fields
+                payload["round"] = .text(c.id)
+                payload["hash"] = .bytes(built.hash)
+                if c.kind == .rotate {
+                    let code = permitted ? localAudio()?.code ?? 0 : 0
+                    guard sameBase(c) else { throw MLSError.rejected }
+                    payload["rotate_boxes"] = try c.exchange.report(core, round: round, state: code)
+                }
+                c.acceptBody = .map(payload)
+            }
+        } send: { written in
+            guard let body = c.acceptBody else { throw MLSError.rejected }
+            measured("accept")
+            let (status, value) = try await api.request("/room/group/accept", body, deadline: .now + .seconds(5), written: written)
+            try requireCurrent(c)
+            guard status == 200 else { throw api.failure(status, value) }
+            guard value == .map([:]) else { throw MLSError.invalid }
         }
     }
 }

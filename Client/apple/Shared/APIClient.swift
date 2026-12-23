@@ -9,13 +9,18 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
 /// One WebSocket, one rustls context and one multiplexed HTTP/2 connection.
 /// No credentials, room IDs or application requests are sent to the outer HTTP server.
 @MainActor final class APIClient {
+    let loginID = UUID()
     let site: ServerConnection
     let native: MLSClient
     let generation: UInt64
     let networkClock: NetworkClock
     // Only a guard against replacing a newer login. Never saved or used
     // instead of a fresh, tunnel-bound challenge.
-    var loginContinuity: Data?
+    var loginContinuity: Data? {
+        didSet { latestAdminReview = nil }
+    }
+    var latestAdminReview: UUID?
+    var onRoomRemoval: ((String, Data?) -> Void)?
     var onAuthorizationChange: ((Result<Void, Error>) -> Void)?
     var onProfileChange: ((MemberChoice) -> Void)?
     var onMemberRemoval: ((_ matches: (RoomMember) -> Bool) -> Void)?
@@ -25,13 +30,20 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
     private let h2: TunnelHTTP2
     private var reader: Task<Void, Never>?
     private var writer: Task<Void, Never>?
-    private var outgoing = [Data]()
+    private struct Outgoing {
+        let bytes: Data
+        var written = [() -> Void]()
+    }
+    private var outgoing = [Outgoing]()
     private enum State { case open, interrupted, closed }
     private var state = State.open
     var isOpen: Bool { state == .open }
     private var closed: Bool { !isOpen }
     var interrupted: Bool { state == .interrupted }
     private final class Response {
+        let path: String
+        var expected: Int?
+        var received = 0
         var status: Int?
         var body = Data()
         var events = HTTPEventStream()
@@ -39,8 +51,11 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
         let onStreamEnd: ((Error?) -> Void)?
         let done: CheckedContinuation<(Int, CBOR), any Error>
         var timeout: Task<Void, Never>?
-        init(_ onEvent: ((CBOR) throws -> Void)?, _ onStreamEnd: ((Error?) -> Void)?,
+        var pendingWrite: (TunnelHTTP2.BodyWrite, () -> Void)?
+        init(_ path: String, _ onEvent: ((CBOR) throws -> Void)?, _ onStreamEnd: ((Error?) -> Void)?,
              _ done: CheckedContinuation<(Int, CBOR), any Error>) {
+            self.path = path
+            if path == ChirpProtocol.directoryPath { events.itemLimit = 4096 }
             self.onEvent = onEvent
             self.onStreamEnd = onStreamEnd
             self.done = done
@@ -122,6 +137,7 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
             }
             try Task.checkCancellation()
         } onCancel: { ws.cancel(with: .goingAway, reason: nil) }
+        deadline.cancel()
         let api = try APIClient(site, native, g, clock, session, ws)
         try api.flush()
         if !firstPlain.isEmpty { try api.accept(firstPlain) }
@@ -136,11 +152,30 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
                 }
             } catch { api?.close(error) }
         }
+        // The only reference remains here until the complete, exact echo arrives.
         owned = false
-        return api
+        do {
+            try await api.declareProfile()
+            try Task.checkCancellation()
+            guard api.isOpen else { throw ClientFailure(.networkFailure) }
+            return api
+        } catch {
+            api.close(error)
+            if error is MLSError { throw ClientFailure(.profileMismatch) }
+            throw error
+        }
+    }
+
+    func declareProfile() async throws {
+        let (status, echo) = try await request(ChirpProtocol.profilePath, ChirpProtocol.declaration,
+                                               deadline: .now + .seconds(10))
+        guard status == 200, echo.data == ChirpProtocol.declaration.data else {
+            throw ClientFailure(.profileMismatch, httpStatus: status)
+        }
     }
     func close(_ error: any Error = CancellationError()) {
         guard !closed else { return }
+        latestAdminReview = nil
         state = error is CancellationError ? .closed : .interrupted
         reader?.cancel(); writer?.cancel()
         socket.cancel(with: .goingAway, reason: nil); session.invalidateAndCancel()
@@ -158,7 +193,16 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
             var rest = plain
             while !rest.isEmpty {
                 let n = min(rest.count, 48 * 1024)
-                outgoing.append(try native.sendTLS(rest.prefix(n))); rest = rest.dropFirst(n)
+                outgoing.append(Outgoing(bytes: try native.sendTLS(rest.prefix(n))))
+                rest = rest.dropFirst(n)
+            }
+            // Acknowledge at the end of this flush, after every TLS fragment
+            // covering the request body has actually left the socket queue.
+            for response in streams.values {
+                if let (marker, acknowledge) = response.pendingWrite, marker.drained {
+                    response.pendingWrite = nil
+                    outgoing[outgoing.count - 1].written.append(acknowledge)
+                }
             }
         }
         guard outgoing.count <= 256 else { throw MLSError.invalid }
@@ -166,7 +210,12 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
             writer = Task { [weak self] in
                 guard let self else { return }
                 do {
-                    while !outgoing.isEmpty { let data = outgoing.removeFirst(); try await socket.send(.data(data)) }
+                    while !outgoing.isEmpty {
+                        let item = outgoing.removeFirst()
+                        try await socket.send(.data(item.bytes))
+                        guard isOpen else { return }
+                        for written in item.written { written() }
+                    }
                     writer = nil
                 } catch { close(ClientFailure(.networkFailure)) }
             }
@@ -175,13 +224,13 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
     private func receive(_ data: Data) throws {
         let plain = try native.feedTLS(data)
         let tls = try native.drainTLS()
-        if !tls.isEmpty { outgoing.append(tls) }
+        if !tls.isEmpty { outgoing.append(Outgoing(bytes: tls)) }
         try accept(plain)
     }
     private func accept(_ plain: Data) throws {
         for event in try h2.receive(plain) {
             switch event {
-            case let .headers(id, status, type, end):
+            case let .headers(id, status, type, length, end):
                 if let signal = signals[id] {
                     guard status == 200, type == TunnelHTTP2.signalType, !end, !signal.ready else {
                         closeSignal(id, ClientFailure(.voiceConnectionFailed), reset: !end)
@@ -191,7 +240,19 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
                     continue
                 }
                 guard let s = streams[id] else { continue }
-                if s.onEvent != nil && status != 200 {
+                let directory = s.path == ChirpProtocol.directoryPath
+                if s.path == ChirpProtocol.profilePath {
+                    switch status {
+                    case 408: throw URLError(.timedOut)
+                    case 429: throw ClientFailure(.tunnelBusy, httpStatus: status)
+                    case 500...599 where status != 501: throw ClientFailure(.httpFailure, httpStatus: status)
+                    case 200 where length == nil || length == 32: break
+                    default: throw ClientFailure(.profileMismatch, httpStatus: status)
+                    }
+                }
+                if directory, let length, length > 8 * 1024 * 1024 { throw ClientFailure(.directoryLimit) }
+                s.expected = length
+                if s.onEvent != nil && status != 200 && !directory {
                     abort(id, ClientFailure(.httpFailure, httpStatus: status), reset: !end)
                     continue
                 }
@@ -209,6 +270,9 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
                 }
                 guard let s = streams[id] else { continue }
                 guard let status = s.status else { throw MLSError.invalid }
+                s.received += body.count
+                if s.path == ChirpProtocol.profilePath, s.received > 32 { throw ClientFailure(.profileMismatch) }
+                if s.path == ChirpProtocol.directoryPath, s.received > 8 * 1024 * 1024 { throw ClientFailure(.directoryLimit) }
                 if let deliver = s.onEvent, status == 200 {
                     do { try s.events.receive(body, ended: end, deliver: deliver) }
                     catch { abort(id, error, reset: !end); continue }
@@ -226,6 +290,10 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
     }
     private func finish(_ id: Int, _ s: Response) throws {
         guard let status = s.status else { throw MLSError.invalid }
+        guard s.expected == nil || s.received == s.expected else { throw MLSError.invalid }
+        if s.path == ChirpProtocol.profilePath, s.body != ChirpProtocol.declaration.data {
+            throw ClientFailure(.profileMismatch)
+        }
         let v: CBOR = s.onEvent != nil && status == 200 ? .null : try CBOR.decode(s.body)
         guard streams.removeValue(forKey: id) != nil else { return }
         s.finish(.success((status, v)))
@@ -237,19 +305,25 @@ final class TunnelURLDelegate: NSObject, URLSessionTaskDelegate {
     }
     func request(_ path: String, _ body: CBOR = .map([:]), intent: String? = nil,
                  deadline: ContinuousClock.Instant? = nil,
+                 written: (() -> Void)? = nil,
                  onStreamEnd: ((Error?) -> Void)? = nil,
                  onEvent: ((CBOR) throws -> Void)? = nil) async throws -> (Int, CBOR) {
         guard !closed, streams.count < 32 else { throw ClientFailure(closed ? .networkFailure : .tunnelBusy) }
         try Task.checkCancellation()
         if let deadline, deadline <= .now { throw URLError(.timedOut) }
         #if DEBUG
-        if let testRequest { return try await testRequest(path, body, onEvent) }
+        if let testRequest {
+            written?()
+            return try await testRequest(path, body, onEvent)
+        }
         #endif
-        let id = try h2.request(authority: site.authority, path: path, body: body.data, intent: intent)
+        let marker = written.map { _ in TunnelHTTP2.BodyWrite() }
+        let id = try h2.request(authority: site.authority, path: path, body: body.data, intent: intent, marker: marker)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let s = Response(onEvent, onStreamEnd, continuation); streams[id] = s
-                if onEvent == nil {
+                let s = Response(path, onEvent, onStreamEnd, continuation); streams[id] = s
+                if let marker, let written { s.pendingWrite = (marker, written) }
+                if onEvent == nil || deadline != nil {
                     let end = deadline ?? .now + .seconds(30)
                     s.timeout = Task { [weak self] in
                         do { try await Task.sleep(until: end, clock: .continuous) } catch { return }

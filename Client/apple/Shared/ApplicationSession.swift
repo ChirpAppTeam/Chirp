@@ -9,6 +9,7 @@ import Observation
     private(set) var device: LocalDevice?
     private(set) var signedIn = false
     private(set) var isAdmin = false
+    private(set) var certificateExpiry: Date?
     private(set) var certificateReminder: OnlineCertificateReminder?
     var ownProfile: MemberChoice? { profiles.first { $0.id == device?.bundle.account } }
     var name: String { ownProfile?.name ?? "" }
@@ -17,10 +18,20 @@ import Observation
     private var directory = MemberDirectory()
     var profiles: [MemberChoice] { directory.members }
     let avatars = MemberAvatars()
+    private(set) var book = TrustBook()
+    private var removed = [Data: Data]()
+    @ObservationIgnored private let trustUpdates = TrustUpdates()
     private(set) var trust = FriendList(version: 0, devices: [])
-    private(set) var invitations = [FriendInvitation]()
+    private(set) var invitations = [FriendInvitation]() {
+        didSet { updateInvitationSounds() }
+    }
     private(set) var revoked = Set<Data>()
-    private(set) var receipt: Enrollment.Receipt?
+    private(set) var receipts = Enrollment.Receipts()
+    var receipt: Enrollment.Receipt? {
+        guard !signedIn, let site = api?.site, let index = try? DeviceIdentityStore.accountIndex(site),
+              let account = index.selected, let identity = index.account(account)?.pending else { return nil }
+        return receipts[site, identity]
+    }
     private(set) var pairingAttempt: PairingAttempt?
     private(set) var pairingSaved: Bool?
     private(set) var replacingFingerprint: Data?
@@ -34,6 +45,7 @@ import Observation
     @ObservationIgnored private var joining: UUID?
     @ObservationIgnored private var leaving: Task<Void, Never>?
     private var authorization: AuthorizationRefresh?
+    var ownDevice: TrustedDevice? { authorization?.own }
     var draft: Enrollment? { didSet { replacingFingerprint = nil } }
     private(set) var pairing: DevicePairingSession?
     var pairingCollapsed = false
@@ -53,12 +65,25 @@ import Observation
     // Only the untouched link loaded at process launch can resume automatically.
     // Editing, scanning or opening a URL always requires an explicit connection.
     private var mayResume = true
+    private(set) var savedLogin: SavedSignIn?
+    private(set) var automaticLogin = true
+    private let launchDeadline = ContinuousClock.now + .seconds(10)
+    private static let disarmedKey = "room-security-v1-manual-login"
+    @ObservationIgnored private var launchContext: LAContext?
     private var openingSavedSite = false
     var resumingLaunch: Bool { openingSavedSite || (mayResume && !invite.isEmpty) }
     private(set) var needsManualSignIn = false
-    var invite: String { didSet { mayResume = false; needsManualSignIn = false } }
+    var invite: String {
+        didSet {
+            if openingSavedSite { signInManually() }
+            mayResume = false
+            needsManualSignIn = false
+            savedLogin = nil
+            automaticLogin = true
+        }
+    }
 
-    private static let invitationKey = "v6-selected-invitation"
+    private static let invitationKey = "room-security-v1-selected-invitation"
     private let defaults: UserDefaults
     private let log: ClientLog
 
@@ -81,10 +106,87 @@ import Observation
         openingSavedSite = true
         run {
             defer { self.openingSavedSite = false }
-            guard self.invite == saved else { return }
-            try await self.connect()
-            if let api = self.api, try DeviceIdentityStore.selected(api.site) != nil { try await self.login() }
+            guard self.invite == saved, !self.inactive else { return }
+            let site = try ServerConnection(invite: saved)
+            guard try DeviceIdentityStore.recentServers().entries.first?.site == site else { return }
+            try self.loadSignInChoice(site)
+            guard self.automaticLogin, let choice = self.savedLogin else { return }
+            try await self.networkClock.verify()
+            guard !self.inactive, self.invite == saved, .now < self.launchDeadline else { return }
+            try await self.continueSaved(site, choice: choice)
         }
+    }
+
+    private func loadSignInChoice(_ site: ServerConnection) throws {
+        savedLogin = try DeviceIdentityStore.lastSignIn(for: site)
+        automaticLogin = savedLogin.map { $0.enabled && !defaults.bool(forKey: Self.disarmedKey) } ?? true
+    }
+
+    /// Returning from the chooser restores the card only. It never rearms
+    /// the launch prompt, opens a tunnel or unlocks an identity.
+    func showSavedSignIn() throws {
+        guard !signedIn, !busy, api == nil, invite.isEmpty,
+              let known = try DeviceIdentityStore.recentServers().entries.first,
+              let last = defaults.string(forKey: Self.invitationKey), try ServerConnection(invite: last) == known.site,
+              try DeviceIdentityStore.lastSignIn(for: known.site) != nil
+        else { throw ClientFailure(.identityChanged) }
+        invite = known.code
+        try loadSignInChoice(known.site)
+        failure = nil
+    }
+
+    func connect(to known: RecentServers.Entry) async throws {
+        guard !signedIn, api == nil, invite.isEmpty,
+              try DeviceIdentityStore.recentServers().entries.contains(known),
+              try DeviceIdentityStore.generation(known.site) > 0 else { throw ClientFailure(.serverConfigurationChanged) }
+        invite = known.code
+        try await connect()
+    }
+
+    func continueSaved(_ site: ServerConnection, choice: SavedSignIn) async throws {
+        guard !signedIn, !inactive, api == nil, savedLogin == choice, try ServerConnection(invite: invite) == site,
+              try DeviceIdentityStore.lastSignIn(for: site) == choice else { throw ClientFailure(.identityChanged) }
+        try await networkClock.verify()
+        let connection = try await open(site)
+        do {
+            try current(connection)
+            guard !inactive, try DeviceIdentityStore.lastSignIn(for: site) == choice else { throw ClientFailure(.identityChanged) }
+            let context = LAContext()
+            launchContext = context
+            defer { context.invalidate(); launchContext = nil }
+            _ = try await DeviceIdentityStore.authorize(context)
+            try current(connection)
+            context.interactionNotAllowed = true
+            let account = choice.pin.account
+            guard try DeviceIdentityStore.pending(site, account: account, context: context) == nil,
+                  let local = try DeviceIdentityStore.saved(site, account: account, context: context),
+                  local.application == nil, try PeerPin(local, core: connection.native) == choice.pin,
+                  try DeviceIdentityStore.lastSignIn(for: site) == choice else { throw ClientFailure(.identityChanged) }
+            try networkClock.requireReady()
+            let previous = try DeviceIdentityStore.loginMarker(choice, site: site, context: context)
+            try await resumeUnlocked(connection, local, previous: previous, context: context, choice: choice)
+        } catch {
+            guard api === connection else { throw error }
+            let denied = (error as? ClientFailure) == ClientFailure(.denied, httpStatus: 403)
+            signInManually(denied ? ClientFailure(.savedLoginDenied) : .capture(error))
+        }
+    }
+
+    func setAutomaticLogin(_ enabled: Bool) async throws {
+        guard signedIn, let api, let own = authorization?.own, savedLogin?.pin == PeerPin(own) else { throw ClientFailure(.identityChanged) }
+        if enabled {
+            let auth = try await DeviceIdentityStore.authorize()
+            auth.invalidate()
+        }
+        try current(api)
+        guard authorization?.own == own, var choice = savedLogin, choice.pin == PeerPin(own),
+              try DeviceIdentityStore.recentSignIn(for: api.site) == choice
+        else { throw ClientFailure(.identityChanged) }
+        choice.enabled = enabled
+        try DeviceIdentityStore.rememberSignIn(choice)
+        defaults.set(!enabled, forKey: Self.disarmedKey)
+        savedLogin = choice
+        automaticLogin = enabled
     }
 
     @ObservationIgnored private var operation: Task<Void, Never>?
@@ -163,9 +265,11 @@ import Observation
         let span = log.begin(.network, "connect")
         do {
             let input = invite.trimmingCharacters(in: .whitespacesAndNewlines)
-            let site = try ServerConnection(invite: input)
-            _ = try await open(site)
-            loadPairingReminder(site)
+            let server = try RecentServers.Entry(input)
+            _ = try await open(server.site)
+            loadPairingReminder(server.site)
+            try loadSignInChoice(server.site)
+            try DeviceIdentityStore.rememberServer(server)
             defaults.set(input, forKey: Self.invitationKey)
             log.finish(span, .network, "connect")
         } catch {
@@ -188,7 +292,7 @@ import Observation
             try DeviceIdentityStore.remember(site, generation: connection.generation)
         } catch { connection.close(); throw error }
         api?.close(); api = connection
-        certificateReminder = nil
+        certificateExpiry = nil; certificateReminder = nil
         connection.onProfileChange = { [weak self, weak connection] profile in
             guard let self, let connection, self.api === connection else { return }
             self.applyProfile(profile)
@@ -215,6 +319,8 @@ import Observation
     }
     func requestDevicePairing() async throws {
         guard let api else { throw ClientFailure(.loginIncomplete) }
+        guard !signedIn, pairing == nil, pairingAttempt == nil, try DeviceIdentityStore.pairingAttempt(api.site) == nil
+        else { throw ClientFailure(.pickupPending) }
         let connection = try await loginConnection(api)
         try await begin(DevicePairingSession.requestDevice(connection))
     }
@@ -223,7 +329,7 @@ import Observation
             throw CancellationError()
         }
         try DeviceIdentityStore.select(account, site: connection.site)
-        receipt = nil
+        try loadSignInChoice(connection.site)
         failure = nil
     }
     func disconnect() {
@@ -242,6 +348,7 @@ import Observation
         invite = ""
         failure = nil
         defaults.removeObject(forKey: Self.invitationKey)
+        defaults.removeObject(forKey: Self.disarmedKey)
         busy = true
         defer { busy = false }
         try await Task.detached(priority: .userInitiated) {
@@ -254,6 +361,7 @@ import Observation
         epoch = UUID(); operation?.cancel(); operation = nil; busy = false
         roomJoin = nil; cancellingJoin = false
         openingSavedSite = false; needsManualSignIn = false
+        launchContext?.invalidate(); launchContext = nil
         recovery?.cancel(); recovery = nil; interruptedLogin = nil
         recoveryContext?.invalidate(); recoveryContext = nil
         wakeCheck?.cancel(); wakeCheck = nil; checkingOnWake = false
@@ -263,10 +371,12 @@ import Observation
         call?.leave()
         authorization = nil
         signedIn = false; isAdmin = false; device = nil; draft = nil
-        certificateReminder = nil
+        certificateExpiry = nil; certificateReminder = nil
         expiry = nil; wallExpiry = nil; rooms = []; maintenance = nil; directory = MemberDirectory(); invitations = []
         avatars.reset()
-        revoked = []; trust = FriendList(version: 0, devices: []); receipt = nil
+        book = TrustBook()
+        removed.removeAll()
+        revoked = []; trust = FriendList(version: 0, devices: []); receipts = .init()
         pairingAttempt = nil; pairingSaved = nil
     }
     private func canStage(_ api: APIClient, account: Data, incoming: LocalDevice? = nil,
@@ -279,10 +389,93 @@ import Observation
         } catch let error as ClientFailure where error == ClientFailure(.activationRequired) {
             // Make the original registration easy to find after leaving setup.
             try DeviceIdentityStore.select(account, site: api.site)
-            receipt = nil
             throw error
         }
     }
+    private func checkPending(_ target: LoginTarget, _ api: APIClient) throws {
+        try current(api)
+        guard !signedIn, target.identity.pending else { throw ClientFailure(.identityChanged) }
+        try target.requireCurrent(site: api.site, index: DeviceIdentityStore.accountIndex(api.site), paired: nil)
+    }
+
+    private func unlockedPending(_ target: LoginTarget, _ api: APIClient, _ auth: LAContext) throws -> LocalDevice {
+        try checkPending(target, api)
+        guard let local = try DeviceIdentityStore.pending(api.site, account: target.id.account, context: auth)
+        else { throw ClientFailure(.deviceIdentityRequired) }
+        try target.identity.requireMatch(local, core: api.native)
+        return local
+    }
+
+    /// A status read uses only public receipt fields. Opening the original keys
+    /// for resubmission, removal or login is a separate user-presence check.
+    private func latestReceipt(_ target: LoginTarget, _ api: APIClient) async throws -> Enrollment.Receipt? {
+        try checkPending(target, api)
+        let result: Enrollment.Receipt?
+        do { result = try await api.applicationStatus(target.identity) }
+        catch let error as ClientFailure where error == ClientFailure(.applicationNotReceived) { result = nil }
+        try checkPending(target, api)
+        try receipts.update(result, for: target.identity, on: api.site)
+        return result
+    }
+
+    func checkApplication(_ selected: LoginTarget? = nil) async throws {
+        guard let previous = api else { throw ClientFailure(.deviceIdentityRequired) }
+        let target: LoginTarget
+        if let selected { target = selected }
+        else {
+            let index = try DeviceIdentityStore.accountIndex(previous.site)
+            guard let account = index.selected, let slot = index.account(account)?.target(site: previous.site, pending: true)
+            else { throw ClientFailure(.deviceIdentityRequired) }
+            if let draft { try slot.identity.requireMatch(draft.device, core: previous.native) }
+            target = slot
+        }
+        let api = try await loginConnection(previous)
+        if try await latestReceipt(target, api) != nil {
+            draft = nil
+            return
+        }
+        let auth = try await DeviceIdentityStore.authorize()
+        defer { auth.invalidate() }
+        draft = try Enrollment(resumingUnsent: unlockedPending(target, api, auth))
+        throw ClientFailure(.applicationNotReceived)
+    }
+
+    func reviewRemoval(_ target: LoginTarget) async throws -> Enrollment.Removal? {
+        guard let previous = api else { throw ClientFailure(.deviceIdentityRequired) }
+        try checkPending(target, previous)
+        guard target.identity.registering else { return .init(target: target, registration: nil) }
+        let api = try await loginConnection(previous)
+        let latest = try await latestReceipt(target, api)
+        guard latest?.approved != true else { return nil }
+        return .init(target: target, registration: latest?.state)
+    }
+
+    func discardPending(_ review: Enrollment.Removal) async throws {
+        guard let previous = api else { throw ClientFailure(.deviceIdentityRequired) }
+        let target = review.target
+        try checkPending(target, previous)
+        let auth = try await DeviceIdentityStore.authorize()
+        defer { auth.invalidate() }
+        let local = try unlockedPending(target, previous, auth)
+        let site = previous.site
+        // Approval can arrive while a confirmation dialog or system lock
+        // screen is visible. An unknown response must leave the keys intact.
+        var latest: Enrollment.Receipt?
+        if target.identity.registering {
+            let connection = try await loginConnection(previous)
+            latest = try await latestReceipt(target, connection)
+            if latest?.approved == true { return }
+        }
+        guard review.permits(latest) else { throw ClientFailure(.activationRequired) }
+        try DeviceIdentityStore.finishPending(site, device: local, context: auth)
+        draft = nil
+        try receipts.update(nil, for: target.identity, on: site)
+        if target.identity.pairing, pairingAttempt == PairingAttempt(account: target.id.account, device: target.id.device) {
+            pairingSaved = false
+        }
+        try loadSignInChoice(site)
+    }
+
     func submit(replacing: Data? = nil) async throws {
         guard let previous = api, let draft else { throw ClientFailure(.loginIncomplete) }
         let submission = try draft.prepared()
@@ -294,21 +487,17 @@ import Observation
         // neither proves acceptance nor releases the name for a different body.
         try DeviceIdentityStore.stage(local, site: api.site, context: auth)
         if pairingAttempt?.account == account { pairingSaved = nil }
-        receipt = nil
+        let pending = try LoginIdentity(local, core: api.native, pending: true)
+        try receipts.update(nil, for: pending, on: api.site)
         self.draft = submission
         do {
             let confirmed = try await submission.submit(api)
             try current(api)
-            receipt = confirmed
+            try receipts.update(confirmed, for: pending, on: api.site)
             self.draft = nil
         } catch let error as ClientFailure {
             try current(api)
-            if error == ClientFailure(.registrationRejected) {
-                try DeviceIdentityStore.finishPending(api.site, device: local, context: auth)
-                self.draft = nil
-            } else {
-                self.draft?.handleFormRejection(error)
-            }
+            self.draft?.handleFormRejection(error)
             throw error
         }
     }
@@ -316,84 +505,170 @@ import Observation
         try Task.checkCancellation()
         guard api === connection else { throw CancellationError() }
     }
-    func login(paired: PairingAttempt? = nil) async throws {
+    func login(_ target: LoginTarget? = nil, paired: PairingAttempt? = nil, automatic: Bool? = nil) async throws {
         let span = log.begin(.account, "login")
         do {
-            try await signIn(paired: paired)
-            // A missing pairing candidate returns to the reminder without signing in.
+            try await signIn(target, paired: paired, automatic: automatic)
             log.finish(span, .account, "login", error: signedIn ? nil : ClientFailure(.deviceIdentityRequired))
         } catch {
             log.finish(span, .account, "login", error: error)
             throw error
         }
     }
-    private func signIn(paired: PairingAttempt?) async throws {
-        guard let previous = api, let account = try paired?.account ?? DeviceIdentityStore.selected(previous.site) else { throw ClientFailure(.deviceIdentityRequired) }
-        try await networkClock.verify()
+
+    enum PairingAction { case check, collect, discard, dismiss }
+
+    /// The public account list and the protected item are separate Keychain
+    /// writes. Repair an exact, already saved child before retrying or discarding.
+    func reviewPairing(_ attempt: PairingAttempt, action: PairingAction = .check) async throws {
+        guard let previous = api, !signedIn, pairing == nil, pairingAttempt == attempt,
+              attempt.awaitingPickup == (action == .collect || action == .discard),
+              action != .dismiss || pairingSaved == false else { throw ClientFailure(.identityChanged) }
+        if action == .collect { try await networkClock.verify() }
         try current(previous)
+        let auth = try await DeviceIdentityStore.authorize()
+        defer { auth.invalidate() }
+        try current(previous)
+        let site = previous.site
+        guard !signedIn, pairing == nil, pairingAttempt == attempt, try DeviceIdentityStore.pairingAttempt(site) == attempt
+        else { throw ClientFailure(.identityChanged) }
+        if let child = try DeviceIdentityStore.pending(site, account: attempt.account, context: auth),
+           child.application == nil, try previous.native.verify(child.bundle).id == attempt.device {
+            try DeviceIdentityStore.stage(child, site: site, context: auth)
+        } else if let device = try DeviceIdentityStore.saved(site, account: attempt.account, context: auth),
+                  try previous.native.verify(device.bundle).id == attempt.device {
+            try DeviceIdentityStore.save(device, site: site, context: auth)
+        } else if action == .discard {
+            try finishPickup(attempt, site: site, auth: auth, saved: false)
+            return
+        } else if let ticket = try DeviceIdentityStore.pickup(attempt, site: site, context: auth) {
+            pairingAttempt = ticket.attempt
+            pairingSaved = nil
+            guard action == .collect else { return }
+            let connection = try await loginConnection(previous)
+            try await collect(ticket, api: connection, auth: auth)
+            return
+        } else {
+            if action == .dismiss {
+                try finishPickup(attempt, site: site, auth: auth, saved: false)
+            } else {
+                if attempt.awaitingPickup {
+                    try DeviceIdentityStore.finishPickup(attempt, site: site, context: auth, keepReminder: true)
+                    pairingAttempt = attempt.reminder
+                }
+                pairingSaved = false
+            }
+            return
+        }
+        try finishPickup(attempt, site: site, auth: auth, saved: true)
+    }
+
+    private func finishPickup(_ attempt: PairingAttempt, site: ServerConnection, auth: LAContext, saved: Bool) throws {
+        try DeviceIdentityStore.finishPickup(attempt, site: site, context: auth, keepReminder: saved)
+        pairingAttempt = saved ? attempt.reminder : nil
+        pairingSaved = saved ? true : nil
+        try loadSignInChoice(site)
+    }
+
+    private func collect(_ ticket: PairingPickup, api: APIClient, auth: LAContext) async throws {
+        let attempt = ticket.attempt, site = api.site
+        func check() throws {
+            try current(api)
+            guard !signedIn, pairing == nil, pairingAttempt == attempt, try DeviceIdentityStore.pairingAttempt(site) == attempt
+            else { throw ClientFailure(.identityChanged) }
+            try DeviceIdentityStore.history(site, attempt.account).requireAllowed(attempt.device)
+            try ticket.replacing.requireCurrent(DeviceIdentityStore.pairingSlots(attempt, site: site, context: auth))
+        }
+        try check()
+        let child = try await ticket.collect(api)
+        try check()
+        // Only the checked child is staged. The active device survives until
+        // successful login and verification of a fresh authorization snapshot.
+        try DeviceIdentityStore.stage(child, site: site, context: auth)
+        try finishPickup(attempt, site: site, auth: auth, saved: true)
+    }
+
+    private func signIn(_ selection: LoginTarget?, paired: PairingAttempt?, automatic: Bool?) async throws {
+        guard !signedIn, let previous = api else { throw ClientFailure(.deviceIdentityRequired) }
+        let site = previous.site
+        let index = try DeviceIdentityStore.accountIndex(site)
+        let target: LoginTarget
+        if let selection {
+            target = selection
+        } else {
+            // There is no implicit fallback from an application to an existing
+            // device. Multiple identities always require an explicit choice.
+            guard let id = index.selected, let row = index.account(id),
+                  (row.saved == nil) != (row.pending == nil),
+                  let sole = row.target(site: site, pending: row.pending != nil)
+            else { throw ClientFailure(.deviceIdentityRequired) }
+            target = sole
+        }
+        let account = target.id.account
+        func check(_ client: APIClient) throws {
+            try current(client)
+            if let paired, pairingAttempt != paired { throw ClientFailure(.identityChanged) }
+            try target.requireCurrent(site: client.site, index: DeviceIdentityStore.accountIndex(client.site), paired: paired)
+        }
+        try check(previous)
+        try await networkClock.verify()
+        try check(previous)
         let auth = try await DeviceIdentityStore.authorize(); defer { auth.invalidate() }
         try networkClock.requireReady()
         let api = try await loginConnection(previous)
-        let pending = try DeviceIdentityStore.pending(api.site, account: account, context: auth)
+        try check(api)
         var d: LocalDevice
-        if let paired {
-            // A crash between staging and updating the selected account can
-            // leave complete keys. Never report a different login as this pair.
-            guard pairingAttempt == paired else { throw ClientFailure(.identityChanged) }
-            if let pending, try api.native.verify(pending.bundle).id == paired.device { d = pending }
-            else if let saved = try DeviceIdentityStore.saved(api.site, account: account, context: auth),
-                    try api.native.verify(saved.bundle).id == paired.device { d = saved }
-            else { pairingSaved = false; return }
-            pairingSaved = true
+        if target.identity.pending {
+            guard let pending = try DeviceIdentityStore.pending(site, account: account, context: auth)
+            else { throw ClientFailure(.deviceIdentityRequired) }
+            d = pending
+            if let replacing = target.replacing {
+                let saved = try DeviceIdentityStore.load(site, account: account, context: auth)
+                try replacing.requireMatch(saved, core: api.native)
+            }
         } else {
-            d = try pending ?? DeviceIdentityStore.load(api.site, account: account, context: auth)
+            d = try DeviceIdentityStore.load(site, account: account, context: auth)
         }
-        receipt = nil
-        func challengeFor(_ local: LocalDevice) async throws -> Data {
-            let id = try api.native.verify(local.bundle).id
-            try DeviceIdentityStore.history(api.site, account).requireAllowed(id)
-            return try await api.loginChallenge(local) { confirmed in
-                try current(api)
-                receipt = confirmed
-            }
-        }
+        try target.identity.requireMatch(d, core: api.native)
+        if paired != nil { pairingSaved = true }
+        try DeviceIdentityStore.history(site, account).requireAllowed(target.id.device)
         let challenge: Data
-        do { challenge = try await challengeFor(d) }
-        catch let error as ClientFailure {
-            try current(api)
-            guard paired == nil, let pending else { throw error }
-            let rejected = error == ClientFailure(.registrationRejected)
-            let unsent = error == ClientFailure(.applicationNotReceived)
-            if rejected { try DeviceIdentityStore.finishPending(api.site, device: pending, context: auth) }
-            // A denial for a staged identity need not affect the saved device.
-            // Its own history and fresh KEM challenge still have to pass.
-            let denied = pending.pendingRequest == nil && error == ClientFailure(.denied, httpStatus: 403)
-            let revokedChild = pending.bundle.chain.count > 1 && error == ClientFailure(.identityBlacklisted)
-            guard !pending.activating, rejected || unsent || error == ClientFailure(.registrationPending) || denied || revokedChild,
-                  let original = try DeviceIdentityStore.saved(api.site, account: account, context: auth) else {
-                if unsent { draft = try Enrollment(resumingUnsent: pending) }
-                throw error
+        do {
+            challenge = try await api.loginChallenge(d) { confirmed in
+                try check(api)
+                try receipts.update(confirmed, for: target.identity, on: site)
             }
-            d = original
-            challenge = try await challengeFor(d)
+        } catch let error as ClientFailure {
+            try check(api)
+            if target.identity.request != nil, error == ClientFailure(.applicationNotReceived) {
+                try receipts.update(nil, for: target.identity, on: site)
+                draft = try Enrollment(resumingUnsent: d)
+            }
+            throw error
         }
-        try current(api)
+        try check(api)
         let cert = try api.native.verify(d.bundle)
         do {
-            try DeviceIdentityStore.history(api.site, account).requireAllowed(cert.id)
+            try DeviceIdentityStore.history(site, account).requireAllowed(cert.id)
             let me = try await api.finishLogin(d, challenge: challenge)
             let own = TrustedDevice(d.bundle, cert)
             try await verifyAuthorization(api, own: own)
+            try check(api)
+            let candidate = d
             d.application = nil
-            if pending?.bundle == d.bundle {
-                try DeviceIdentityStore.save(d, site: api.site, context: auth)
-                try DeviceIdentityStore.finishPending(api.site, device: d, context: auth)
+            if target.identity.pending {
+                try DeviceIdentityStore.save(d, site: site, context: auth)
+                try DeviceIdentityStore.finishPending(site, device: candidate, context: auth)
             } else if paired != nil {
-                try DeviceIdentityStore.select(account, site: api.site)
+                try DeviceIdentityStore.select(account, site: site)
             }
-            try await loadSession(api, d, own: own, me: me)
-            if pairingAttempt == PairingAttempt(account: account, device: cert.id) {
-                do { try dismissPairingAttempt() } catch { failure = .capture(error) }
+            let enabled = automatic ?? (savedLogin?.pin == PeerPin(own) ? automaticLogin : true)
+            try await loadSession(api, d, own: own, me: me, unlock: auth, automatic: enabled)
+            if let attempt = pairingAttempt, attempt.reminder == PairingAttempt(account: account, device: cert.id) {
+                do {
+                    try DeviceIdentityStore.finishPickup(attempt, site: site, context: auth, keepReminder: false)
+                    pairingAttempt = nil; pairingSaved = nil
+                } catch { failure = .capture(error) }
             }
         } catch {
             if self.api === api { disconnect(); failure = .capture(error) }
@@ -408,22 +683,39 @@ import Observation
         try acceptDeadline(status.expires, started: started)
     }
     private func loadSession(_ api: APIClient, _ local: LocalDevice, own: TrustedDevice,
-                             me: (name: String, admin: Bool)) async throws {
+                             me: (name: String, admin: Bool), unlock: LAContext? = nil, automatic: Bool? = nil) async throws {
         try await refreshTrust(api, local, own: own)
         try await refreshProfiles(api, account: local.bundle.account)
         let snapshot = try await LobbySnapshot(api.post("/state"))
         try current(api); try checkDeadline()
         try networkClock.requireReady()
-        try applyLobby(snapshot, account: local.bundle.account)
+        try applyLobby(snapshot, own: own)
+        if let unlock {
+            // Recheck the promoted identity after the final network wait.
+            // A cancelled or superseded unlock must not replace a newer choice.
+            guard try DeviceIdentityStore.selected(api.site) == own.account,
+                  try DeviceIdentityStore.saved(api.site, account: own.account, context: unlock)?.bundle == local.bundle,
+                  let marker = api.loginContinuity else { throw ClientFailure(.identityChanged) }
+            let enabled = automatic ?? automaticLogin
+            var choice = SavedSignIn(site: api.site, own: own, name: snapshot.profile.name, enabled: enabled)
+            if let previous = savedLogin, previous.scope == choice.scope, previous.pin == choice.pin,
+               previous.portrait?.revision == snapshot.profile.avatarRevision {
+                choice.portrait = previous.portrait
+            }
+            try DeviceIdentityStore.rememberLogin(choice, marker: marker, context: unlock)
+            defaults.set(!enabled, forKey: Self.disarmedKey)
+            savedLogin = choice
+            automaticLogin = enabled
+        }
         isAdmin = me.admin
-        signedIn = true; device = local; receipt = nil
+        signedIn = true; device = local; receipts = .init()
         interruptedLogin = nil; recovery = nil; needsManualSignIn = false
         recoveryContext?.invalidate(); recoveryContext = nil
         startMonitors(api, local, own: own)
         syncAvatars()
     }
-    private func applyLobby(_ snapshot: LobbySnapshot, account: Data) throws {
-        guard snapshot.profile.id == account else { throw ClientFailure(.invalidResponse) }
+    private func applyLobby(_ snapshot: LobbySnapshot, own: TrustedDevice) throws {
+        try snapshot.validateRecipient(own)
         if let maintenance {
             guard snapshot.maintenance.revision > maintenance.revision || snapshot.maintenance == maintenance else {
                 throw ClientFailure(.invalidResponse)
@@ -438,11 +730,6 @@ import Observation
         if rooms != snapshot.rooms { rooms = snapshot.rooms }
         if invitations != snapshot.invitations { invitations = snapshot.invitations }
     }
-    func dismissPairingAttempt() throws {
-        guard let api else { throw ClientFailure(.loginIncomplete) }
-        try DeviceIdentityStore.rememberAttempt(nil, site: api.site)
-        pairingAttempt = nil; pairingSaved = nil
-    }
     private func acceptDeadline(_ expires: UInt64, started: ContinuousClock.Instant) throws {
         let now = Date().timeIntervalSince1970
         let limit = started + .seconds(60)
@@ -450,7 +737,42 @@ import Observation
         wallExpiry = expires
         expiry = min(limit, .now + .seconds(min(60, Double(expires) - now)))
     }
-    private var authorizationCurrent: Bool {
+    func administrator(on connection: APIClient) throws -> TrustedDevice {
+        guard api === connection, connection.isOpen, signedIn, isAdmin, let own = authorization?.own
+        else { throw ClientFailure(.adminTargetChanged) }
+        try checkDeadline()
+        return own
+    }
+
+    func revokeDevice(_ row: AdminDevice, from expected: DeviceBundle, on connection: APIClient) async throws {
+        let signer = try TrustedDevice(expected, connection.native.verify(expected))
+        func checkSession() throws {
+            try current(connection)
+            guard connection.isOpen, signedIn, device?.bundle == expected, authorization?.own == signer,
+                  row.account == signer.account, row.id != signer.id, !row.blocked else {
+                throw ClientFailure(.identityChanged)
+            }
+            try checkDeadline()
+        }
+        try checkSession()
+        let auth = try await DeviceIdentityStore.authorize()
+        defer { auth.invalidate() }
+        try checkSession()
+        // The list may include a new child. Bind the reviewed fingerprint to
+        // a fresh signed status under the current account's root.
+        let target = try await connection.requireCurrent(account: signer.account, device: row.id,
+                                                         root: signer.root, fingerprint: row.fingerprint)
+        try checkSession()
+        let issuer = try DeviceIdentityStore.load(connection.site, account: signer.account, context: auth)
+        guard issuer.bundle == expected else { throw ClientFailure(.identityChanged) }
+        let statement = try connection.native.revoke(signer: expected, keys: issuer.keys, target: target.bundle)
+        try checkSession()
+        guard Date().timeIntervalSince1970 < Double(target.expires) else { throw ClientFailure(.authorizationStale) }
+        try await connection.post("/revoke", ["device": .bytes(row.id), "statement": .bytes(statement)])
+        try connection.recordAuthorization(account: row.account, device: row.id, revision: nil, banned: false, revoked: true)
+    }
+
+    var authorizationCurrent: Bool {
         guard let expiry, let wallExpiry else { return false }
         return ContinuousClock.now < expiry && Date().timeIntervalSince1970 < Double(wallExpiry)
     }
@@ -469,7 +791,8 @@ import Observation
 
     func enteredBackground() {
         becameInactive()
-        if unlockingForRecovery {
+        call?.cancelPendingMicrophone()
+        if unlockingForRecovery || launchContext != nil || openingSavedSite {
             signInManually(ClientFailure(.localUnlockFailed))
         }
         // Keep controls available on an uninterrupted call. A normal wake
@@ -591,7 +914,8 @@ import Observation
 
     private func restore(_ site: ServerConnection, _ local: LocalDevice, previous: Data) async throws {
         let connection = try await open(site)
-        try await recoverLogin(connection, local, mode: .resume(previous))
+        let me = try await conditionalLogin(connection, local, mode: .resume(previous), check: {})
+        try await acceptRestoredSession(connection, local, me: me)
     }
 
     private func unlockAndRestore(_ site: ServerConnection, expected: DeviceBundle, previous: Data?) async throws {
@@ -614,7 +938,6 @@ import Observation
             context.interactionNotAllowed = true
             local = try DeviceIdentityStore.load(connection.site, account: expected.account, context: context)
             guard local.bundle == expected, !local.activating, local.pendingRequest == nil else { throw ClientFailure(.identityChanged) }
-            context.invalidate()
         } catch {
             try current(connection)
             // The pinned tunnel is still unauthenticated. Keep it so
@@ -625,24 +948,52 @@ import Observation
             failure = .capture(error)
             return
         }
+        defer { context.invalidate() }
         try await Self.withRecoveryTimeout(.seconds(15)) {
-            // Even after Face ID, never take over another device's login.
-            if let previous {
-                do { return try await self.recoverLogin(connection, local, mode: .resume(previous)) }
-                catch is APIClient.ForgottenLogin { /* Recheck that the account is still idle below. */ }
-            }
-            try await self.recoverLogin(connection, local, mode: .onlyIfIdle)
+            try await self.resumeUnlocked(connection, local, previous: previous, context: context, choice: nil)
         }
     }
 
-    private func recoverLogin(_ connection: APIClient, _ local: LocalDevice, mode: APIClient.LoginMode) async throws {
+    /// Never retry a denial or take over someone else's session. Only an
+    /// expired marker from /login itself permits a fresh idle-only challenge.
+    private func resumeUnlocked(_ connection: APIClient, _ local: LocalDevice, previous: Data?,
+                                context: LAContext, choice: SavedSignIn?) async throws {
+        func check() throws {
+            try current(connection)
+            guard try DeviceIdentityStore.selected(connection.site) == local.bundle.account else {
+                throw ClientFailure(.identityChanged)
+            }
+            if let choice, try DeviceIdentityStore.lastSignIn(for: connection.site) != choice {
+                throw ClientFailure(.identityChanged)
+            }
+        }
+        try check()
+        let me: (name: String, admin: Bool)
+        if let previous {
+            do {
+                me = try await conditionalLogin(connection, local, mode: .resume(previous), check: check)
+            } catch is APIClient.ForgottenLogin {
+                try check()
+                me = try await conditionalLogin(connection, local, mode: .onlyIfIdle, check: check)
+            }
+        } else {
+            me = try await conditionalLogin(connection, local, mode: .onlyIfIdle, check: check)
+        }
+        try check()
+        let own = try TrustedDevice(local.bundle, connection.native.verify(local.bundle))
+        try await verifyAuthorization(connection, own: own)
+        try await loadSession(connection, local, own: own, me: me, unlock: context, automatic: choice?.enabled)
+    }
+
+    private func conditionalLogin(_ connection: APIClient, _ local: LocalDevice, mode: APIClient.LoginMode,
+                                  check: () throws -> Void) async throws -> (name: String, admin: Bool) {
         try current(connection)
         let id = try connection.native.verify(local.bundle).id
         try DeviceIdentityStore.history(connection.site, local.bundle.account).requireAllowed(id)
         let challenge = try await connection.loginChallenge(local)
         try current(connection)
-        let me = try await connection.finishLogin(local, challenge: challenge, mode: mode)
-        try await acceptRestoredSession(connection, local, me: me)
+        try check()
+        return try await connection.finishLogin(local, challenge: challenge, mode: mode)
     }
 
     private func acceptRestoredSession(_ connection: APIClient, _ local: LocalDevice, me: (name: String, admin: Bool)) async throws {
@@ -652,17 +1003,32 @@ import Observation
         try await loadSession(connection, local, own: own, me: me)
     }
     private func refreshTrust(_ api: APIClient, _ device: LocalDevice, own: TrustedDevice) async throws {
+        await trustUpdates.begin()
+        defer { trustUpdates.end() }
+        try current(api)
         let started = ContinuousClock.now
-        var result = try await AuthorizationRefresh.read(own: own, core: api.native,
-                                                        targets: { try await api.post("/status/targets") }, status: api.checkedStatus)
-        // A signed denial takes effect before ancillary profile and sync I/O.
-        try current(api); try checkDeadline(); try acceptDeadline(result.expires, started: started)
+        let targets = try await api.statusTargets(own: own)
+        try current(api)
+        let baseline: TrustBook
+        if authorization == nil {
+            let response = try await api.post("/sync/get")
+            try current(api)
+            baseline = try DeviceIdentityStore.acceptBook(response, site: api.site, own: own, key: device.syncKey)
+            removed = try DeviceIdentityStore.removals(api.site, own: own)
+        } else { baseline = book }
+        var result = try await AuthorizationRefresh.read(own: own, core: api.native, pins: baseline,
+                                                        targets: { targets }, status: api.checkedStatus)
+        try current(api)
+        guard result.allowed[own.id]?.bundle == device.bundle else { throw ClientFailure(.identityChanged) }
+        let response = try await api.post("/sync/get")
+        try current(api); try checkDeadline()
+        let fresh = try DeviceIdentityStore.acceptBook(response, site: api.site, own: own, key: device.syncKey)
+        try fresh.validate(previous: baseline, identities: result.identities)
         try result.enforceHistory(api.site)
+        try acceptDeadline(result.expires, started: started)
         authorization = result
+        book = fresh
         updateCallTrust()
-        let requestedVersion = trust.version
-        let contacts = try await api.post("/sync/get")
-        try acceptFriends(contacts, api: api, local: device, requestedVersion: requestedVersion)
     }
 
     // Only the optional directory read can fall back to a previous snapshot.
@@ -689,9 +1055,29 @@ import Observation
         if directory.update(profile) { syncAvatars() }
     }
 
+    private func refreshSavedProfile(_ portrait: SignInPortrait? = nil) {
+        guard signedIn, let profile = ownProfile, let api, let own = authorization?.own,
+              var choice = savedLogin, choice.scope == DeviceIdentityStore.accountScope(api.site),
+              choice.pin == PeerPin(own), choice.pin.account == profile.id else { return }
+        choice.refresh(profile)
+        if let portrait, profile.avatarRevision == portrait.revision { choice.portrait = portrait }
+        guard choice != savedLogin else { return }
+        do {
+            try DeviceIdentityStore.rememberSignIn(choice)
+            savedLogin = choice
+        } catch {
+            // The directory and sign-in session remain usable without a preview.
+            log.record(.account, "savedProfile", outcome: .failed)
+        }
+    }
+
     private func syncAvatars() {
         guard signedIn, let api, let device else { return }
-        avatars.sync(profiles, own: device.bundle.account) { [weak self] ref in
+        refreshSavedProfile()
+        avatars.sync(profiles, own: device.bundle.account, savePortrait: { [weak self, weak api] portrait in
+            guard let self, let api, self.api === api else { return }
+            self.refreshSavedProfile(portrait)
+        }) { [weak self] ref in
             guard let self, self.signedIn else { throw CancellationError() }
             try self.current(api)
             try self.checkDeadline()
@@ -716,30 +1102,51 @@ import Observation
         applyProfile(profile)
     }
 
-    // Check the active connection, persist the accepted version and update
-    // room trust together on the main actor, without another suspension.
-    private func acceptFriends(_ response: CBOR, api: APIClient, local: LocalDevice, requestedVersion: UInt64) throws {
-        try current(api); try checkDeadline()
-        do {
-            let version = try response.field("version").number
-            // A later read/edit may already have installed a higher verified
-            // version. Still reject a rollback below the floor at request time.
-            guard version >= requestedVersion else { throw ClientFailure(.authorizationStale) }
-            if version < trust.version { return }
-            trust = try DeviceIdentityStore.acceptFriends(response, site: api.site, local: local)
-        } catch {
-            // An edit must fail closed just like a refresh if the new list
-            // cannot be verified or persisted. The cached list may grant more.
-            ended(api, error: error)
-            throw error
-        }
-        updateCallTrust()
-    }
-
     private func updateCallTrust() {
         guard let authorization, let expiry else { return }
+        trust = book.friends(identities: authorization.identities, removed: removed)
         revoked = authorization.revoked(in: trust)
-        call?.updateTrust(RoomTrust(authorization, friends: trust, expires: expiry))
+        call?.updateTrust(RoomTrust(authorization, friends: trust, pins: book, expires: expiry))
+    }
+
+    private func changeBook(version: UInt64? = nil, validate: () throws -> Void,
+                            edit: (inout TrustBook) throws -> Void) async throws {
+        guard let api, let device, let own = authorization?.own else { throw ClientFailure(.loginIncomplete) }
+        await trustUpdates.begin()
+        defer { trustUpdates.end() }
+        try await api.changeBook(own: own, key: device.syncKey, version: version, check: {
+            try self.current(api)
+            try self.checkDeadline()
+            try validate()
+        }, accept: { response in
+            guard self.api === api, let directory = self.authorization else { throw CancellationError() }
+            do {
+                try self.checkDeadline()
+                let next = try DeviceIdentityStore.acceptBook(response, site: api.site, own: own, key: device.syncKey)
+                try next.validate(previous: self.book, identities: directory.identities)
+                if self.book != next {
+                    self.book = next
+                    self.updateCallTrust()
+                }
+                return next
+            } catch {
+                self.ended(api, error: error)
+                throw error
+            }
+        }, edit: edit)
+    }
+
+    private func pinBuilt(_ peers: [TrustedDevice], whileCurrent validate: () throws -> Void) async throws {
+        func check() throws {
+            try validate()
+            guard let authorization, peers.allSatisfy({ authorization.allowed[$0.id]?.peer == $0 && book.matches($0) })
+            else { throw ClientFailure(.identityChanged) }
+        }
+        try check()
+        if peers.allSatisfy({ book.records[$0.id] != nil }) { return }
+        try await changeBook(validate: check) { try $0.pin(peers) }
+        try check()
+        guard peers.allSatisfy({ book.records[$0.id] != nil }) else { throw ClientFailure(.trustChanged) }
     }
 
     @discardableResult
@@ -793,7 +1200,18 @@ import Observation
             try checkDeadline()
             guard joining == attempt, call == nil, let authorization, let expiry else { throw ClientFailure(.groupStateChanged) }
             let session = try GroupSession(api: api, admission: entry, local: device,
-                                           trust: RoomTrust(authorization, friends: trust, expires: expiry))
+                                           trust: RoomTrust(authorization, friends: trust, pins: book, expires: expiry))
+            session.memberName = { [weak self] account in
+                self?.directory.members.first { $0.id == account }?.name
+            }
+            session.refreshDirectory = { [weak self, weak api] in
+                guard let self, let api else { throw CancellationError() }
+                try await self.refreshTrust(api, device, own: authorization.own)
+            }
+            session.pinBuilt = { [weak self] peers, check in
+                guard let self else { throw CancellationError() }
+                try await self.pinBuilt(peers, whileCurrent: check)
+            }
             let controller = makeController()
             controller.attachments.setMaintenance(maintenance?.active == true)
             call = controller
@@ -811,14 +1229,13 @@ import Observation
                 checkRoomVerification()
                 if let error { failure = error }
             }
-            controller.start(session)
+            controller.start(session, openMicrophone: !inactive)
         } catch {
             _ = try await Task { try await api.leaveRoom(entry) }.value
             throw error
         }
     }
     private func startMonitors(_ api: APIClient, _ device: LocalDevice, own: TrustedDevice) {
-        let certificateExpiry: Date?
         do {
             certificateExpiry = isAdmin ? try api.native.onlineCertificateExpiry() : nil
         } catch {
@@ -827,7 +1244,7 @@ import Observation
         }
 
         func updateCertificateReminder(_ session: ApplicationSession) {
-            let reminder = OnlineCertificateReminder(isAdmin: session.isAdmin, expires: certificateExpiry, now: .now)
+            let reminder = OnlineCertificateReminder(isAdmin: session.isAdmin, expires: session.certificateExpiry, now: .now)
             if session.certificateReminder != reminder { session.certificateReminder = reminder }
         }
         updateCertificateReminder(self)
@@ -837,7 +1254,7 @@ import Observation
                 let (s, v) = try await api.request("/events", onEvent: { [weak self] event in
                     guard let self else { throw CancellationError() }
                     try self.current(api)
-                    try self.applyLobby(LobbySnapshot(event), account: device.bundle.account)
+                    try self.applyLobby(LobbySnapshot(event), own: own)
                 })
                 throw s == 200 ? ClientFailure(.networkFailure) : api.failure(s, v)
             } catch { self?.ended(api, error: error) }
@@ -868,7 +1285,12 @@ import Observation
         })
     }
 
+    private func updateInvitationSounds() {
+        call?.updateInvitations(activeInvitations.compactMap(\.invitationID))
+    }
+
     private func checkRoomVerification() {
+        updateInvitationSounds()
         if let target = busyInvitation?.original.room, call?.verificationTargets.contains(target) != true {
             busyInvitation = nil
         }
@@ -887,7 +1309,8 @@ import Observation
         let update = lobbyUpdate
         let state = try await LobbySnapshot(api.post("/state"))
         try current(api)
-        guard state.profile.id == own.bundle.account else { throw ClientFailure(.invalidResponse) }
+        guard let recipient = authorization?.own, recipient.account == own.bundle.account else { throw ClientFailure(.identityChanged) }
+        try state.validateRecipient(recipient)
         // Don't roll back a newer stream update (or any room/profile fields)
         // when the single read returns late. Join/decline still checks the ID.
         if update == lobbyUpdate { invitations = state.invitations }
@@ -900,15 +1323,18 @@ import Observation
         openingFriend = token
         defer { if openingFriend == token { openingFriend = nil } }
         busyInvitation = nil
-        // Directory and QR actions can also complete a waiting pair.
-        var request = selection
-        if selection.room == nil, let target = call?.verificationTargets.first(where: { selection.matches($0.peer) }) {
-            request = .init(account: selection.account, pin: selection.pin, room: target, invitationID: selection.invitationID)
-        }
+        let request = selection
+        let target = request.room
+        guard call?.canVerify == true else { throw ClientFailure(.groupStateChanged) }
+        let initialLabel = book.label(request.account)
+        guard let initialRecord = book.records[target.peer.id], book.matches(target.peer),
+              let bundle = authorization?.allowed[target.peer.id]?.bundle else { throw ClientFailure(.identityChanged) }
         func check() throws {
             try current(api)
             guard openingFriend == token, pairing == nil else { throw CancellationError() }
-            try requireCurrent(request.room)
+            try requireCurrent(target)
+            guard book.records[target.peer.id] == initialRecord, book.label(request.account) == initialLabel,
+                  authorization?.allowed[target.peer.id]?.bundle == bundle else { throw ClientFailure(.trustChanged) }
         }
         try check()
         if request.invitationID != nil {
@@ -927,6 +1353,10 @@ import Observation
             let p = try await DevicePairingSession.verifyFriend(api, own: device, request: request)
             do {
                 try check()
+                p.initialLabel = initialLabel
+                p.initialRecord = initialRecord
+                p.roomLabelDraft = trust.devices.first { $0.device.account == target.peer.account }?.label
+                p.peerBundle = bundle
                 try begin(p)
             } catch { p.cancel(); throw error }
         } catch let error as ClientFailure where request.invitationID == nil && error == ClientFailure(.verificationPeerBusy, httpStatus: 409) {
@@ -981,76 +1411,130 @@ import Observation
         let auth = p.candidateID != nil ? try await DeviceIdentityStore.authorize(candidateContext) : nil
         defer { auth?.invalidate() }
         try current(api); guard pairing === p else { throw CancellationError() }
+        var approved = PairingSlots()
         if let attempt = try p.checkedCandidate() {
             try networkClock.requireReady()
             guard let auth else { throw ClientFailure(.localUnlockFailed) }
             guard try canStage(api, account: attempt.account, replacing: replacing, auth: auth) else { return }
+            approved = try DeviceIdentityStore.pairingSlots(attempt, site: api.site, context: auth)
             try DeviceIdentityStore.rememberAttempt(attempt, site: api.site)
             pairingAttempt = attempt; pairingSaved = nil
         }
-        let target = p.request?.room ?? p.friend.flatMap { peer in call?.verificationTargets.first { $0.peer == peer } }
+        let target = p.request?.room
         if let target {
             try requireCurrent(target)
-            guard let call, p.friend == target.peer else { throw ClientFailure(.groupStateChanged) }
-            try await call.requireSave(target, exchange: p.id)
-            try current(api)
-            guard pairing === p else { throw CancellationError() }
+            guard p.friend == target.peer else { throw ClientFailure(.groupStateChanged) }
         }
         // Confirmation resumes normal message reads, which also observe cancellation.
         handshake?.cancel(); handshake = nil
-        let result = try await p.confirm()
+        let result = try await p.confirm(replacing: approved)
         try current(api); guard pairing === p else { throw CancellationError() }
         switch result {
         case .issued: break
         case .trusted(let verified):
-            guard let namedFriend, namedFriend.device == verified else { throw MLSError.rejected }
-            try requireCurrent(target)
-            try await updateFriend(.verify(namedFriend), pairing: p, target: target)
-            try current(api); guard pairing === p else { throw CancellationError() }
-            if let target {
-                guard let call else { throw ClientFailure(.groupStateChanged) }
-                try call.saved(target, exchange: p.id)
+            guard let target, let namedFriend, namedFriend.device == verified, let own = authorization?.own else {
+                throw MLSError.rejected
             }
-        case .child(let d):
+            let friend = try FriendDevice(verified, label: namedFriend.label, platform: call?.platform(target.peerEntry) ?? "")
+            func check() throws {
+                try current(api)
+                guard pairing === p, p.deadline > .now, authorization?.allowed[verified.id]?.bundle == p.peerBundle
+                else { throw ClientFailure(.verificationEnded) }
+                try requireCurrent(target)
+            }
+            try await changeBook(validate: check) { next in
+                guard next.records[verified.id] == p.initialRecord else { throw ClientFailure(.trustChanged) }
+                try next.verify(friend, previousLabel: p.initialLabel)
+            }
+            try check()
+            guard let saved = book.records[verified.id], saved.label == friend.label, saved.platform == friend.platform
+            else { throw ClientFailure(.trustChanged) }
+            if removed[verified.id] == verified.fingerprint {
+                removed = try DeviceIdentityStore.setRemoved(false, peer: verified, site: api.site, own: own)
+                updateCallTrust()
+            }
+        case .pickup(let ticket):
             guard let auth else { throw ClientFailure(.localUnlockFailed) }
-            // Only a fully verified and opened bundle is eligible for login.
-            // Keep the previous working identity until login and status succeed.
-            // The exchange above suspended. Do not replace a different pending
-            // identity that appeared after the user confirmed this fingerprint.
-            guard try canStage(api, account: d.bundle.account, incoming: d, replacing: replacing, auth: auth) else {
-                throw ClientFailure(.identityChanged)
-            }
-            try DeviceIdentityStore.stage(d, site: api.site, context: auth)
-            receipt = nil
-            pairingSaved = true
+            // The bearer claim has a separate lifetime from the SAS exchange.
+            // Make it recoverable before the first request, even on process exit.
+            try DeviceIdentityStore.hold(ticket, site: api.site, context: auth)
+            pairingAttempt = ticket.attempt
+            stopPairing(p)
+            try await collect(ticket, api: api, auth: auth)
+            return
         }
-        stopPairing()
+        stopPairing(p)
     }
     func forget(_ peer: TrustedDevice) async throws {
-        try await updateFriend(.remove(peer))
-    }
-    func rename(_ peer: FriendDevice, to label: String) async throws {
-        try await updateFriend(.rename(peer, label))
-    }
-    private func updateFriend(_ edit: FriendList.Edit, pairing expected: DevicePairingSession? = nil,
-                              target: RoomVerification? = nil) async throws {
-        guard let api, let device else { throw MLSError.rejected }
-        // A fresh read may already remove a peer. Apply it even if the
-        // subsequent edit conflicts, fails validation or loses its reply.
-        let requestedVersion = trust.version
-        let response = try await api.post("/sync/get")
-        try acceptFriends(response, api: api, local: device, requestedVersion: requestedVersion)
-        if let expected {
-            guard pairing === expected else { throw CancellationError() }
-            try requireCurrent(target)
+        guard let api else { throw ClientFailure(.loginIncomplete) }
+        await trustUpdates.begin()
+        defer { trustUpdates.end() }
+        try current(api)
+        try checkDeadline()
+        guard let own = authorization?.own, trust.devices.contains(where: { $0.device == peer }) else {
+            throw ClientFailure(.trustChanged)
         }
-        let base = trust
-        let updated = try await api.putFriend(edit, local: device, base: base)
-        try acceptFriends(updated, api: api, local: device, requestedVersion: base.version + 1)
+        removed = try DeviceIdentityStore.setRemoved(true, peer: peer, site: api.site, own: own)
+        if pairing?.request?.room.peer == peer { stopPairing() }
+        openingFriend = nil
+        updateCallTrust()
     }
+
+    func rename(_ peer: FriendDevice, to label: String) async throws {
+        try await changeBook(validate: {
+            // This runs again after the verified read-back, when the label
+            // has changed. TrustBook.rename checks the old label before PUT.
+            guard self.trust.devices.contains(where: { $0.device == peer.device }) else {
+                throw ClientFailure(.trustChanged)
+            }
+        }) { try $0.rename(peer, to: label) }
+    }
+
+    var cleanupCandidates: [TrustedDevice] {
+        guard let authorization, authorizationCurrent else { return [] }
+        let protected = protectedDevices
+        return book.records.compactMap { id, record in
+            guard !record.verified, !protected.contains(id), let peer = authorization.allowed[id]?.peer,
+                  book.matches(peer) else { return nil }
+            return peer
+        }.sorted { $0.id.lexicographicallyPrecedes($1.id) }
+    }
+
+    private var protectedDevices: Set<Data> {
+        var result = call?.protectedDevices ?? []
+        result.formUnion(removed.keys)
+        if let peer = pairing?.request?.room.peer { result.insert(peer.id) }
+        return result
+    }
+
+    var blacklisted: [TrustedDevice] { authorization.map { Array($0.denied.values) } ?? [] }
+    func isBanned(_ peer: TrustedDevice) -> Bool { authorization?.bannedAccounts.contains(peer.account) == true }
+    func isRevoked(_ peer: TrustedDevice) -> Bool { authorization?.revokedDevices.contains(peer.id) == true }
+
+    func previewCleanup(_ peers: [TrustedDevice]) -> TrustBook.Cleanup? {
+        guard authorizationCurrent, peers.allSatisfy({ authorization?.allowed[$0.id]?.peer == $0 }) else { return nil }
+        return book.cleanup(peers, protected: protectedDevices)
+    }
+
+    func forgetSeen(_ preview: TrustBook.Cleanup) async throws {
+        try await changeBook(version: preview.version, validate: {
+            let protected = self.protectedDevices
+            guard preview.peers.allSatisfy({ self.authorization?.allowed[$0.id]?.peer == $0 && !protected.contains($0.id) })
+            else { throw ClientFailure(.trustChanged) }
+        }) { try $0.forget(preview, protected: self.protectedDevices) }
+    }
+
     func logout() async {
         // Retire the local session first. A simultaneous stream failure or
         // wake must not start recovery while the logout reply is in flight.
+        defaults.set(true, forKey: Self.disarmedKey)
+        try? DeviceIdentityStore.discardLoginMarker()
+        if var choice = savedLogin {
+            choice.enabled = false
+            try? DeviceIdentityStore.rememberSignIn(choice)
+            savedLogin = choice
+        }
+        automaticLogin = false
         let connection = api
         api = nil
         disconnect()

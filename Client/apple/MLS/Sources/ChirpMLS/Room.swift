@@ -13,11 +13,14 @@ extension MLSClient {
         guard d.seconds >= 0, d.seconds < 18_446_744_073 else { return 0 }
         return UInt64(max(0, d.seconds * 1000 + d.attoseconds / 1_000_000_000_000_000))
     }
-    public func startRound(_ round: Data, members: [(Data, DeviceCertificate)]) throws {
+    public func startRound(_ round: Data, members: [(Data, DeviceCertificate)], kind: String,
+                           base: Data?, revision: UInt64) throws {
+        guard (kind == "rotate") == (base != nil) else { throw MLSError.invalid }
         let roster = CBOR.array(members.map { entry, device in
-            .array([.bytes(entry), .bytes(device.id), .bytes(device.fingerprint)])
+            .array([.bytes(entry), .bytes(device.account), .bytes(device.id), .bytes(device.fingerprint)])
         })
-        _ = try call(CHIRP_ROUND_START, [round, roster.data])
+        let target = CBOR.array([.text(kind), base.map(CBOR.bytes) ?? .null, .uint(revision)])
+        _ = try call(CHIRP_ROUND_START, [round, roster.data, target.data])
     }
     public func startPair(_ entry: Data, round: Data, peer: DeviceBundle, keys: DeviceKeys) throws -> Data {
         try call(CHIRP_PAIR_START, [round, entry, peer.cbor.data, keys.peer])
@@ -39,7 +42,33 @@ extension MLSClient {
         guard v.count == 3 else { throw MLSError.invalid }
         return try (v[0].blob, v[1].blob, v[2].blob)
     }
-    public func verifyReady(round: Data, hash: Data, tags: Data) throws { _ = try call(CHIRP_VERIFY_READY, [round, hash, tags]) }
+    @discardableResult public func setTrust(round: Data, mask: UInt16) throws -> UInt64 {
+        let value = try call(CHIRP_TRUST_SET, [round, Data(UInt64(mask).bigEndianBytes.suffix(2))])
+        guard value.count == 8, value.contains(where: { $0 != 0 }) else { throw MLSError.invalid }
+        return value.reduce(0) { ($0 << 8) | UInt64($1) }
+    }
+    public func trustReady(round: Data) throws -> CBOR { try CBOR.decode(call(CHIRP_TRUST_READY, [round])) }
+    public func verifyReady(round: Data, hash: Data, tags: Data, trustBoxes: CBOR) throws {
+        _ = try call(CHIRP_VERIFY_READY, [round, hash, tags, trustBoxes.data])
+    }
+    public func checkTrust(round: Data) throws { _ = try call(CHIRP_TRUST_CHECK, [round]) }
+    public func trustView(round: Data) throws -> CBOR { try CBOR.decode(call(CHIRP_TRUST_VIEW, [round])) }
+    public func rotationChallenge(round: Data) throws -> Data {
+        let challenge = try call(CHIRP_ROTATE_CHALLENGE, [round])
+        guard challenge.count == 32 else { throw MLSError.invalid }
+        return challenge
+    }
+    public func rotationReport(round: Data, challenges: [Data], state: UInt8) throws -> CBOR {
+        guard state <= 4 else { throw MLSError.invalid }
+        return try CBOR.decode(call(CHIRP_ROTATE_REPORT, [round, CBOR.array(challenges.map(CBOR.bytes)).data, Data([state])]))
+    }
+    public func activateRotation(round: Data, hash: Data, tags: Data, graceUntil: ContinuousClock.Instant,
+                                 parameters: (ContinuousClock.Instant) throws -> CBOR) throws -> CBOR {
+        _ = try call(CHIRP_SWITCH_BEGIN, [round])
+        let initData = try parameters(.now)
+        return try CBOR.decode(call(CHIRP_ROTATE_ACTIVATE, [round, hash, tags,
+                                  min(1000, Self.remaining(graceUntil)).bigEndianBytes, initData.data]))
+    }
     public func activate(round: Data, hash: Data, tags: Data, graceUntil: ContinuousClock.Instant = .now) throws {
         _ = try call(CHIRP_SWITCH_BEGIN, [round])
         _ = try call(CHIRP_ACTIVATE, [round, hash, tags, min(1000, Self.remaining(graceUntil)).bigEndianBytes])
@@ -50,16 +79,16 @@ extension MLSClient {
         _ = try call(CHIRP_SUSPEND, [round, Data([keepReceiving ? 1 : 0])])
     }
     public func sealText(_ text: String) throws -> Data { try call(CHIRP_CHAT_TEXT, [Data(text.utf8)]) }
-    public func beginPermit(round: Data, state: UInt8) throws -> (ticket: Data, boxes: CBOR) {
+    public func beginPermit(round: Data, state: UInt8) throws -> (ticket: Data, boxes: CBOR, trustBoxes: CBOR) {
         guard state <= 4 else { throw MLSError.invalid }
         let v = try CBOR.decode(call(CHIRP_PERMIT_BEGIN, [round, Data([state])])).items
-        guard v.count == 2 else { throw MLSError.invalid }
-        return (try v[0].blob, v[1])
+        guard v.count == 3, try v[0].blob.count == 32 else { throw MLSError.invalid }
+        return (try v[0].blob, v[1], v[2])
     }
-    public func finishPermit(round: Data, ticket: Data, ttl: UInt64, refresh: UInt64, boxes: CBOR) throws
+    public func finishPermit(round: Data, ticket: Data, ttl: UInt64, refresh: UInt64, boxes: CBOR, trustBoxes: CBOR) throws
         -> [(state: UInt8, expires: ContinuousClock.Instant)?] {
         let start = ContinuousClock.now
-        let v = try CBOR.decode(call(CHIRP_PERMIT_FINISH, [round, ticket, ttl.bigEndianBytes, refresh.bigEndianBytes, boxes.data])).items
+        let v = try CBOR.decode(call(CHIRP_PERMIT_FINISH, [round, ticket, ttl.bigEndianBytes, refresh.bigEndianBytes, boxes.data, trustBoxes.data])).items
         // The permit response reserves both trailing fields. Rust applies authenticated
         // progress even when the echo is too old to show a UI report.
         guard v.count == 3, v[1] == .bool(false), v[2] == .array([]),

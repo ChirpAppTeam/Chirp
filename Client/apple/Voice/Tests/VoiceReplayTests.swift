@@ -136,7 +136,7 @@ private final class Call: Sendable {
     let late = try c.send(f.id)
     try f.rotate(grant: false) { next in
         let request = try f.a.beginPermit(round: next, state: 0)
-        _ = try f.a.finishPermit(round: next, ticket: request.ticket, ttl: 3000, refresh: 1000, boxes: .array([.null]))
+        _ = try f.a.finishPermit(round: next, ticket: request.ticket, ttl: 3000, refresh: 1000, boxes: .array([.null]), trustBoxes: .array([.null]))
         #expect(try !c.receives(c.send(next)))
         #expect(c.rx.takeVoiceStats(generation: 1) == nil)
         for _ in 0..<3 { #expect(try !c.receives(c.send(next))) }
@@ -156,6 +156,52 @@ private final class Call: Sendable {
     #expect(valid())
     try f.b.removePeer(f.x)
     #expect(!valid() && !c.rx.permitsPlayout(for: "speaker"))
+}
+
+@Test func localPermitEditsDoNotGrantAccessOrReplayFrames() throws {
+    let f = try VoiceFixture()
+    defer { f.close() }
+    let c = try Call(f), receiver = try f.b.mediaSession()
+    c.enable()
+    let packet = try c.send(f.id)
+    // A throwing writer must always release its coordination scope.
+    #expect(throws: MLSError.self) {
+        try receiver.switchingRosterKeys {
+            try receiver.withPermitUpdate { throw MLSError.rejected }
+        }
+    }
+    #expect(c.receives(packet))
+    #expect(!c.receives(packet))
+
+    let next = try c.send(f.id)
+    guard case let .audio(_, valid) = c.rx.process(next, from: "speaker", track: c.receiver) else {
+        throw MLSError.rejected
+    }
+    #expect(valid())
+    receiver.withPermitUpdate {
+        c.rx.restrict(microphone: false, listening: false)
+        #expect(!valid())
+    }
+    c.enable()
+    #expect(!valid() && !c.receives(next))
+}
+
+@Test func incomingSwitchWaitIsBoundedAndCannotAuthorizeStagedKeys() throws {
+    let f = try VoiceFixture()
+    defer { f.close() }
+    let c = try Call(f), receiver = try f.b.mediaSession()
+    c.enable()
+    let old = try c.send(f.id)
+    try f.rotate { next in
+        let early = try c.send(next)
+        receiver.switchingRosterKeys {
+            // Model a slow install. No queue, fallback key or retry.
+            #expect(!c.receives(early))
+            #expect(c.receives(old))
+        }
+    }
+    #expect(!c.receives(old))
+    #expect(try c.receives(c.send(f.id)))
 }
 
 @Test func reinstallAfterPausePreservesBothDirections() throws {
@@ -320,7 +366,7 @@ private final class Call: Sendable {
     let report = try f.a.beginPermit(round: f.id, state: 4)
     #expect(try report.boxes.items[0].blob.count == 37)
     let request = try f.b.beginPermit(round: f.id, state: 0)
-    let visible = try f.b.finishPermit(round: f.id, ticket: request.ticket, ttl: 3000, refresh: 1000, boxes: report.boxes)
+    let visible = try f.b.finishPermit(round: f.id, ticket: request.ticket, ttl: 3000, refresh: 1000, boxes: report.boxes, trustBoxes: report.trustBoxes)
     #expect(visible.count == 1 && visible[0] == nil)
     c.enable()
     #expect(!c.receives(first))

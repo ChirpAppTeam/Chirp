@@ -59,7 +59,8 @@ struct ContentView: View {
             }
             Button("返回", role: .cancel) {}
         } message: { conflict in
-            if let existing = conflict.continuation, let id = existing.invitationID, let pin = existing.pin {
+            if let existing = conflict.continuation, let id = existing.invitationID {
+                let pin = existing.pin
                 Text("对方也发来了邀请。接受后，请通过独立渠道核对三组安全码。\n设备指纹 \(String(pin.fingerprint.hexString.prefix(12)))\n邀请编号 \(String(id.hexString.prefix(12)))")
             } else if conflict.matches.isEmpty {
                 Text("对方正忙，没有找到匹配的邀请。请稍后重试。")
@@ -74,7 +75,9 @@ struct ContentView: View {
         }
         .task {
             ClientLog.shared.startRetention()
-            app.resumeOnLaunch()
+        }
+        .task(id: phase) {
+            if phase == .active { app.resumeOnLaunch() }
         }
         .task(id: monitorLoginTime) {
             if monitorLoginTime { await app.networkClock.monitor() }
@@ -106,8 +109,10 @@ struct ContentView: View {
         .onOpenURL { url in
             // Only the disconnected link form may accept a URL. Never discard an in-progress
             // registration, recovery or connected identity in response to an external link.
-            guard app.api == nil, !app.signedIn, !app.reconnecting, !app.busy, app.pairing == nil, app.draft == nil,
-                  (try? ServerConnection(invite: url.absoluteString)) != nil else { return }
+            guard (try? ServerConnection(invite: url.absoluteString)) != nil, !app.signedIn,
+                  !app.reconnecting, app.pairing == nil, app.draft == nil else { return }
+            if app.resumingLaunch { app.signInManually() }
+            guard app.api == nil, !app.busy else { return }
             app.failure = nil
             app.invite = url.absoluteString
         }
@@ -171,7 +176,8 @@ struct PhoneWelcomeView: View {
                     VStack(spacing: 18) {
                         ProgressView().tint(ChirpTheme.accent).accessibilityHidden(true)
                         Button("手动登录", action: signInManually)
-                            .phoneAction()
+                            .buttonStyle(.glass)
+                            .controlSize(.large)
                             .accessibilityIdentifier("manual-sign-in")
                     }.padding(.bottom, 20)
                 }
@@ -334,7 +340,13 @@ private struct SignedInView: View {
                     lockedRoom = nil
                 }
             }
-            .onChange(of: selection) { abandonSwitchPreview() }
+            .onChange(of: selection) {
+                // The sidebar's Join action selects its target and starts
+                // the read-only check during the very same update.
+                if let request = roomSwitch.checking ?? roomSwitch.confirmation,
+                   selection == .room(request.target.id) { return }
+                abandonSwitchPreview()
+            }
             #else
             .modifier(RoomSwitchConfirmation(request: $roomSwitch.confirmation, confirm: confirmSwitch))
             .onChange(of: app.call?.chat.admission, initial: true) { _, admission in
@@ -398,8 +410,6 @@ private struct SignedInView: View {
                 #if os(iOS)
                 .environment(\.phoneChatVisible, selection == .rooms && showingCall && !app.showingPairing)
                 #endif
-        } else if id == activeID, let call = app.call, call.entry.screen == .verifying {
-            ApplicantWaitingView(call: call, title: activeTitle, app: app).id(ObjectIdentifier(call))
         } else if let room = app.rooms.first(where: { $0.id == id }) {
             let elsewhere = returnRoomID != nil && returnRoomID != id
             #if os(macOS)
@@ -419,7 +429,7 @@ private struct SignedInView: View {
 
     @ViewBuilder private var administration: some View {
         if app.isAdmin, let api = app.api {
-            NativeAdminView(api: api, lobby: app.rooms, certificateReminder: app.certificateReminder, own: app.device)
+            NativeAdminView(api: api, app: app)
         }
     }
 
@@ -428,6 +438,19 @@ private struct SignedInView: View {
         Binding(get: { (lockedRoom != nil) == inPasswordSheet ? roomSwitch.confirmation : nil }, set: { value in
             if (lockedRoom != nil) == inPasswordSheet { roomSwitch.confirmation = value }
         })
+    }
+
+    private func quickJoin(_ room: LobbyRoom) {
+        if room.id == returnRoomID { returnToCall(); return }
+        guard lockedRoom == nil, roomSwitch.confirmation == nil, !app.busy,
+              app.call == nil || app.call?.canSwitchRooms == true,
+              app.rooms.first(where: { $0.id == room.id }) == room else { return }
+        if let pending = roomSwitch.checking {
+            guard pending.target.id != room.id else { return }
+            roomSwitch.cancel()
+        }
+        selection = .room(room.id)
+        requestJoin(room)
     }
 
     private func requestJoin(_ room: LobbyRoom) {
@@ -518,7 +541,7 @@ private struct SignedInView: View {
             List(selection: $selection) {
                 Section {
                     Label("好友", systemImage: "person.2")
-                        .font(.body.weight(.medium)).padding(.vertical, 6).badge(app.invitations.count)
+                        .font(.body.weight(.medium)).padding(.vertical, 6)
                         .help("好友")
                         .macSidebarItem(.friends, selection: selection)
                         .accessibilityIdentifier("main-friends")
@@ -539,6 +562,16 @@ private struct SignedInView: View {
                             }
                         }
                         .macSidebarItem(.room(room.id), selection: selection)
+                        .simultaneousGesture(TapGesture(count: 2).onEnded { quickJoin(room) })
+                        .contextMenu {
+                            if room.id == returnRoomID {
+                                Button("返回房间", action: returnToCall)
+                            } else {
+                                Button("加入房间") { quickJoin(room) }
+                                    .disabled(app.busy || !room.canRequestPlace || app.maintenance?.active == true ||
+                                              (app.call != nil && app.call?.canSwitchRooms != true))
+                            }
+                        }
                     }
                     if matches.isEmpty {
                         Text(app.rooms.isEmpty ? "暂无房间" : "未找到房间").foregroundStyle(ChirpTheme.secondary)
@@ -623,7 +656,7 @@ private struct SignedInView: View {
 
     @ViewBuilder private var detail: some View {
         switch selection {
-        case .friends: FriendsView(app: app)
+        case .friends: FriendsView(app: app) { search = ""; selection = nil; selectAvailableRoom() }
         case .account: AccountView(app: app, audio: audio)
         case .admin: administration
         case .room(let id): roomDestination(id)
@@ -646,15 +679,16 @@ private struct SignedInView: View {
                     directory
                         .navigationTitle("房间")
                         .navigationSubtitle(Text(verbatim: app.api?.site.authority ?? ""))
-                        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
-                                    prompt: "搜索房间或成员")
                         .navigationDestination(for: String.self, destination: roomDestination)
                 }
                 .sessionNotice(app, visible: selection == .rooms)
-            }
+            }.badge(app.activeInvitations.count)
             Tab("好友", systemImage: "person.2", value: .friends) {
-                FriendsView(app: app).sessionNotice(app, visible: selection == .friends)
-            }.badge(app.invitations.count)
+                FriendsView(app: app) {
+                    selection = .rooms
+                    roomPath = returnRoomID.map { [$0] } ?? []
+                }.sessionNotice(app, visible: selection == .friends)
+            }
             Tab("我的", systemImage: "person.crop.circle", value: .account) {
                 AccountView(app: app, audio: audio).sessionNotice(app, visible: selection == .account)
             }
@@ -695,7 +729,7 @@ private struct SignedInView: View {
     @ViewBuilder private var emptyDirectory: some View {
         if app.rooms.isEmpty {
             ContentUnavailableView {
-                Label("暂无房间", systemImage: "waveform")
+                VStack { GullArtwork(pose: .friends); Text("暂无房间").font(.title3.bold()) }
             } description: {
                 if app.isAdmin {
                     Text("在「空间管理」中创建第一个房间，邀请朋友加入通话。")

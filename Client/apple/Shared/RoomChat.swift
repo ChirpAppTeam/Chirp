@@ -1,6 +1,37 @@
 import Foundation
 import ChirpMLS
 
+/// Captured from the authenticated roster while sealing or opening a message.
+/// No later rename, verification, or readmission can change the byline.
+struct ChatParticipant: Sendable, Equatable, Identifiable {
+    let entry: Data
+    let account: Data
+    let device: Data
+    let identity: RoomIdentity
+    let fingerprint: Data
+    let platform: String
+    var id: String { entry.hexString }
+
+    func matches(_ member: RoomMember) -> Bool {
+        member.entry == entry && member.account == account && member.device == device
+    }
+}
+
+struct ChatScope: Sendable, Equatable {
+    let audience: RoomAudience
+    let author: ChatParticipant
+    let recipients: [ChatParticipant]
+}
+
+struct DraftReview: Identifiable, Sendable {
+    let id = UUID()
+    let text: String
+    let audience: RoomAudience
+    func matches(_ draft: String, audience: RoomAudience?) -> Bool {
+        self.audience == audience && text.utf8.elementsEqual(draft.utf8)
+    }
+}
+
 struct ChatMessage: Identifiable, Sendable, Equatable {
     enum Delivery: Sendable, Equatable { case sending, sent, failed, received }
     let messageID: UUID
@@ -10,6 +41,7 @@ struct ChatMessage: Identifiable, Sendable, Equatable {
     let time: Date
     var attachment: AttachmentInfo? = nil
     var delivery: Delivery
+    var scope: ChatScope? = nil
     var id: String { sender + ":" + messageID.uuidString }
 }
 
@@ -24,6 +56,7 @@ struct RoomChat {
     private var sendError: ClientFailure?
     var error: ClientFailure? { rejectedEdit ? ClientFailure(.chatTextTooLong) : sendError }
     private(set) var draft = ""
+    private(set) var draftAudience: RoomAudience?
     var isVisible: Bool { admission != nil }
 
     // Keep this per admission, including while the chat view is closed. Track
@@ -49,13 +82,16 @@ struct RoomChat {
             }
     }
 
-    mutating func setDraft(_ text: String, entryID: String) {
+    mutating func setDraft(_ text: String, entryID: String, audience: RoomAudience? = nil) {
         guard isVisible, admission?.entryID == entryID else { return }
         if draft.isEmpty && !text.isEmpty { ClientLog.shared.record(.chat, "compose") }
         if !draft.isEmpty && text.isEmpty { ClientLog.shared.record(.chat, "discardDraft") }
         // Also bound pasted input; do not hold an arbitrarily large draft.
         rejectedEdit = text.utf8.count > Self.maxTextBytes
-        if !rejectedEdit { draft = text; sendError = nil }
+        guard !rejectedEdit else { return }
+        if draft.isEmpty || text.isEmpty { draftAudience = text.isEmpty ? nil : audience }
+        draft = text
+        sendError = nil
     }
 
     func canRestoreFailed(_ id: UUID, entryID: String) -> Bool {
@@ -69,6 +105,7 @@ struct RoomChat {
         guard canRestoreFailed(id, entryID: entryID),
               let message = messages.first(where: { $0.messageID == id && $0.sender == admission?.entryID }) else { return false }
         ClientLog.shared.record(.chat, "restoreDraft")
+        draftAudience = message.scope?.audience
         draft = message.text; rejectedEdit = false; sendError = nil
         return true
     }
@@ -92,7 +129,7 @@ struct RoomChat {
         if message.delivery == .received { unreadCount += 1 }
     }
 
-    mutating func prepare(core: MLSClient, file: AttachmentDescriptor? = nil) throws -> (UUID, Data) {
+    mutating func prepare(core: MLSClient, file: AttachmentDescriptor? = nil, scope: ChatScope? = nil) throws -> (UUID, Data) {
         guard isReady, pendingID == nil, let admission else { throw ClientFailure(.chatNotReady) }
         let packet: Data
         let text: String
@@ -105,10 +142,11 @@ struct RoomChat {
             text = draft
             packet = try core.sealText(text)
             draft = ""
+            draftAudience = nil
         }
         let id = UUID()
         append(ChatMessage(messageID: id, sender: admission.entryID, identity: .own, text: text,
-                           time: Date(), attachment: file?.info, delivery: .sending))
+                           time: Date(), attachment: file?.info, delivery: .sending, scope: scope))
         pendingID = id
         sendError = nil
         return (id, packet)
@@ -125,11 +163,11 @@ struct RoomChat {
         if !succeeded { sendError = ClientFailure(.chatSendFailed) }
     }
 
-    mutating func receive(sender: String, identity: RoomIdentity, text: String, attachment: AttachmentInfo?) throws {
-        guard case .friend = identity, let admission, sender != admission.entryID,
+    mutating func receive(sender: String, identity: RoomIdentity, text: String, attachment: AttachmentInfo?, scope: ChatScope? = nil) throws {
+        guard identity.isPeer, let admission, sender != admission.entryID,
               attachment == nil ? Self.validText(text) : (text.isEmpty && attachment?.sender == sender && attachment?.roomID == admission.roomID)
         else { throw MLSError.invalid }
         append(ChatMessage(messageID: UUID(), sender: sender, identity: identity, text: text,
-                           time: Date(), attachment: attachment, delivery: .received))
+                           time: Date(), attachment: attachment, delivery: .received, scope: scope))
     }
 }

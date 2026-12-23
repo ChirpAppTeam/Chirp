@@ -2,7 +2,7 @@ import ChirpMLS
 import Foundation
 
 enum RoomRotationStatus: Equatable {
-    case verifying, establishing, unavailable
+    case establishing, unavailable
     case current(RoomRotation, seconds: Int)
     // Presentation only. Reports are unconfirmed. With no countdown the
     // schedule is historical, pending the first permit of the new round.
@@ -63,7 +63,7 @@ struct RoomRotation: Equatable {
         let server = try value.field("server_time_ms").number
         let interval = try value.field("interval_ms").number
         let remaining = try value.field("next_in_ms").number
-        guard case .map(let fields) = value, let members = try Int(exactly: value.field("members").number),
+        guard case .map(let fields) = value, fields.count == (fields["candidate"] == nil ? 8 : 15), let members = try Int(exactly: value.field("members").number),
               (1...10).contains(members) else { throw MLSError.invalid }
         if let id = try fields["candidate"]?.string {
             _ = try Data(hex: id, count: 32)

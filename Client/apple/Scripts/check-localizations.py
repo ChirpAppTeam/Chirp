@@ -44,6 +44,8 @@ def swift_key(value):
                 end += 1
             expression = value[index + 2:end - 1]
             numeric = re.search(r'\b(count|unreadCount|occupiedCount|waitingCount|capacity|number|index|retryAfter)\b', expression)
+            # These values also come from Int arguments to LocalizedMessage.
+            numeric = numeric or expression in {"used", "TrustBook.limit", "preview.released", "remaining", "missing", "pending"}
             result += "%lld" if numeric else "%@"
             index = end
         else:
@@ -81,6 +83,9 @@ for source in sorted(SHARED.rglob("*.swift")):
             prefix = line[:match.start()]
             # These values are user content in fixtures, or native language names.
             if re.search(r'\b(name|displayName|senderName|text):\s*$', prefix):
+                continue
+            # The server supplies the default description verbatim in every locale.
+            if source.name == "NativeAdministration.swift" and prefix.strip() == "static let defaultDescription =":
                 continue
             if prefix.endswith('Text(verbatim: '):
                 continue

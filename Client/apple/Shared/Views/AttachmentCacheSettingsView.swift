@@ -12,26 +12,43 @@ struct AttachmentCacheSettingsView: View {
     var body: some View {
         ChirpForm {
             Section {
-                VStack(alignment: .leading, spacing: 10) {
-                    #if os(macOS)
-                    MacPageHeading(title: "附件缓存占用", symbol: "internaldrive")
-                    #else
-                    Label("附件缓存占用", systemImage: "internaldrive")
-                        .labelStyle(PhoneSectionIcon(colors: ChirpTheme.sand))
-                    #endif
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 14) {
+                        GullArtwork(pose: .folder, size: 64)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("附件缓存占用")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ChirpTheme.secondary)
+                            if let bytes {
+                                Text(bytes, format: .byteCount(style: .file, spellsOutZero: false))
+                                    .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(ChirpTheme.ink)
+                            } else {
+                                ProgressView()
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
                     if let bytes {
-                        #if os(macOS)
-                        Text(bytes, format: .byteCount(style: .file, spellsOutZero: false))
-                            .font(.system(.largeTitle, design: .rounded, weight: .semibold)).monospacedDigit()
-                            .foregroundStyle(ChirpTheme.ink).padding(.leading, 36)
-                        #else
-                        Text(bytes, format: .byteCount(style: .file, spellsOutZero: false))
-                            .font(.system(.largeTitle, design: .rounded, weight: .semibold)).monospacedDigit()
-                            .foregroundStyle(ChirpTheme.ink)
-                            .padding(.leading, 2)
-                        #endif
-                    } else { ProgressView() }
-                }.padding(.vertical, 8).accessibilityElement(children: .combine)
+                        let limit: Int64 = 512 * 1024 * 1024
+                        let fraction = min(1.0, max(0.0, Double(bytes) / Double(limit)))
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: fraction)
+                                .tint(fraction >= 0.85 ? ChirpTheme.warning.foreground : ChirpTheme.accent)
+                            HStack {
+                                Text("临时缓存上限 512 MB")
+                                Spacer(minLength: 0)
+                                Text(fraction, format: .percent.precision(.fractionLength(0)))
+                                    .monospacedDigit()
+                            }
+                            .font(.caption)
+                            .foregroundStyle(ChirpTheme.secondary)
+                        }
+                    }
+                }
+                .padding(.vertical, 8)
+                .accessibilityElement(children: .combine)
             } footer: {
                 #if os(iOS)
                 MessageText("离开房间时会清空缓存。如果应用意外退出，缓存会在下次打开时清空。")

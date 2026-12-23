@@ -24,18 +24,94 @@ func v6Device(_ n: MLSClient) throws -> LocalDevice {
 
 @Test func accountIndexTracksBothIdentitiesAndRejectsInvalidSelections() throws {
     let first = Data(repeating: 1, count: 32), second = Data(repeating: 2, count: 32)
+    func row(_ account: Data) -> CBOR {
+        .array([.bytes(account), .bytes(second), .bytes(Data(count: 48)), .null, .null])
+    }
     func index(_ selected: Data?, saved: [Data], pending: [Data]) throws -> DeviceIdentityStore.AccountIndex {
-        let bytes = CBOR.array([selected.map(CBOR.bytes) ?? .null, .array(saved.map(CBOR.bytes)), .array(pending.map(CBOR.bytes))]).data
+        let bytes = CBOR.array([selected.map(CBOR.bytes) ?? .null, .array(saved.map(row)), .array(pending.map(row))]).data
         return try DeviceIdentityStore.AccountIndex(bytes)
     }
     let both = try index(first, saved: [second, first], pending: [first])
     let restored = try DeviceIdentityStore.AccountIndex(both.data)
     #expect(restored.selected == first)
-    #expect(restored.choices == [.init(id: first, hasPendingIdentity: true), .init(id: second, hasPendingIdentity: false)])
+    #expect(restored.choices.map(\.id) == [first, second])
+    #expect(restored.account(first)?.pending?.pairing == true && restored.account(second)?.pending == nil)
+    #expect(restored.account(first)?.saved?.pin.device == second)
     #expect(try index(nil, saved: [second], pending: []).selected == nil)
     #expect(throws: MLSError.invalid) { try index(first, saved: [second], pending: []) }
     #expect(throws: MLSError.invalid) { try index(nil, saved: [first, first], pending: []) }
     #expect(throws: MLSError.invalid) { try index(nil, saved: [], pending: [Data([1])]) }
+}
+
+@Test func loginChoiceBindsTheDeviceRequestAndIdentityBeingReplaced() throws {
+    let site = try ServerConnection(invite: v6Invite())
+    let core = try MLSClient(sid: site.sid, origin: site.origin)
+    let secret = try core.newAccount()
+    func device() throws -> LocalDevice {
+        let keys = try secret.issueDevice()
+        return try LocalDevice(bundle: keys.bundle, keys: keys.keys, syncKey: secret.syncKey)
+    }
+    let original = try device()
+    var recovered = try device()
+    recovered.application = .init(id: try MLSClient.randomID().hexString, name: nil)
+    let old = try LoginIdentity(original, core: core, pending: false)
+    let fresh = try LoginIdentity(recovered, core: core, pending: true)
+    let account = old.pin.account
+    func index(_ active: LoginIdentity, _ pending: LoginIdentity) throws -> DeviceIdentityStore.AccountIndex {
+        try DeviceIdentityStore.AccountIndex(CBOR.array([.bytes(account), .array([active.cbor]), .array([pending.cbor])]).data)
+    }
+    let both = try index(old, fresh)
+    let row = try #require(both.account(account))
+    let first = try #require(row.target(site: site, pending: false))
+    let next = try #require(row.target(site: site, pending: true))
+    #expect(first.replacing == nil && first.id == old.pin)
+    #expect(next.replacing == old && next.id == fresh.pin && next.identity.request == recovered.pendingRequest)
+    #expect(!next.identity.registering && !next.identity.pairing)
+    try first.requireCurrent(site: site, index: both, paired: nil)
+    try next.requireCurrent(site: site, index: both, paired: nil)
+    try next.identity.requireMatch(recovered, core: core)
+    #expect(throws: ClientFailure(.identityChanged)) { try first.identity.requireMatch(recovered, core: core) }
+    let replacement = try LoginIdentity(device(), core: core, pending: false)
+    #expect(throws: ClientFailure(.identityChanged)) {
+        try next.requireCurrent(site: site, index: index(replacement, fresh), paired: nil)
+    }
+    #expect(throws: ClientFailure(.identityChanged)) {
+        try next.requireCurrent(site: site, index: both, paired: PairingAttempt(account: account, device: fresh.pin.device))
+    }
+    recovered.application = .init(id: try MLSClient.randomID().hexString, name: nil)
+    #expect(throws: ClientFailure(.identityChanged)) { try next.identity.requireMatch(recovered, core: core) }
+    let retried = try LoginIdentity(recovered, core: core, pending: true)
+    #expect(throws: ClientFailure(.identityChanged)) {
+        try next.requireCurrent(site: site, index: index(old, retried), paired: nil)
+    }
+    #expect(throws: MLSError.invalid) { try LoginIdentity(fresh.cbor, pending: false) }
+    #expect(!both.data.contains(original.keys.raw) && !both.data.contains(original.syncKey))
+}
+
+@Test func receiptProgressBelongsToOneSiteAccountDeviceAndRequest() throws {
+    let site = try ServerConnection(invite: v6Invite())
+    let other = try ServerConnection(invite: v6Invite().replacingOccurrences(of: "fixture.test", with: "other.test"))
+    let core = try v6Core()
+    var a = try v6Device(core), b = try v6Device(core)
+    a.application = .init(id: try MLSClient.randomID().hexString, name: "Sparrow")
+    b.application = .init(id: try MLSClient.randomID().hexString, name: "Robin")
+    let first = try LoginIdentity(a, core: core, pending: true)
+    let second = try LoginIdentity(b, core: core, pending: true)
+    let pending = try Enrollment.Receipt(id: #require(first.request), fingerprint: first.pin.fingerprint.hexString, state: .pending)
+    let approved = try Enrollment.Receipt(id: #require(second.request), fingerprint: second.pin.fingerprint.hexString, state: .approved)
+    var results = Enrollment.Receipts()
+    try results.update(pending, for: first, on: site)
+    try results.update(approved, for: second, on: site)
+    #expect(results[site, first] == pending && results[site, second] == approved)
+    #expect(results[other, second] == nil)
+    #expect(throws: ClientFailure(.identityChanged)) { try results.update(approved, for: first, on: site) }
+    b.application = .init(id: try MLSClient.randomID().hexString, name: "Robin")
+    let retry = try LoginIdentity(b, core: core, pending: true)
+    #expect(results[site, retry] == nil)
+    try results.update(nil, for: retry, on: site)
+    #expect(results[site, second] == approved)
+    try results.update(nil, for: second, on: site)
+    #expect(results[site, second] == nil && results[site, first] == pending)
 }
 
 @Test func permanentAuthorizationSurvivesRefreshAndReload() throws {
@@ -98,7 +174,7 @@ func pendingSelectionDoesNotRequireAnUnlockedKeychainItem() throws {
                      "pending/" + scope + "/" + first.bundle.account.hexString,
                      "keys/" + scope + "/" + second.bundle.account.hexString] {
             let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                        kSecAttrService as String: "cn.youzifeile.chirp.identity.v6",
+                                        kSecAttrService as String: DeviceIdentityStore.identityService,
                                         kSecAttrAccount as String: name, kSecAttrSynchronizable as String: false,
                                         kSecUseDataProtectionKeychain as String: true,
                                         kSecUseAuthenticationContext as String: blocked]
@@ -114,8 +190,8 @@ func pendingSelectionDoesNotRequireAnUnlockedKeychainItem() throws {
     #expect(try DeviceIdentityStore.selected(other) == nil)
     let choices = try DeviceIdentityStore.accountIndex(site).choices
     #expect(choices.count == 2)
-    #expect(choices.contains(.init(id: first.bundle.account, hasPendingIdentity: true)))
-    #expect(choices.contains(.init(id: second.bundle.account, hasPendingIdentity: false)))
+    #expect(choices.first { $0.id == first.bundle.account }?.pending?.name == "Robin")
+    #expect(choices.first { $0.id == second.bundle.account }?.saved?.pin.account == second.bundle.account)
     try DeviceIdentityStore.select(first.bundle.account, site: site)
     #expect(try DeviceIdentityStore.selected(site) == first.bundle.account)
     #if os(macOS)
@@ -257,12 +333,12 @@ private func checkCachedAuthorization(_ site: ServerConnection) throws {
     try DeviceIdentityStore.remember(second, generation: 1)
     #expect(try DeviceIdentityStore.accountIndex(second).choices.isEmpty)
     #expect(throws: ClientFailure(.deviceIdentityRequired)) { try DeviceIdentityStore.select(local.bundle.account, site: second) }
-    #expect(try DeviceIdentityStore.accountIndex(site).choices == [.init(id: local.bundle.account, hasPendingIdentity: false)])
+    #expect(try DeviceIdentityStore.accountIndex(site).choices == [.init(id: local.bundle.account, saved: LoginIdentity(local, core: n, pending: false), pending: nil)])
     let replacementKeys = try n.newDevice()
     let leaf = try n.issueChild(parent: local.bundle, keys: local.keys, device: MLSClient.randomID(), publicKeys: n.publicKeys(replacementKeys))
     let candidate = try LocalDevice(bundle: leaf, keys: replacementKeys, syncKey: local.syncKey)
     try DeviceIdentityStore.stage(candidate, site: site, context: auth)
-    #expect(try DeviceIdentityStore.accountIndex(site).choices == [.init(id: local.bundle.account, hasPendingIdentity: true)])
+    #expect(try DeviceIdentityStore.accountIndex(site).account(local.bundle.account)?.pending?.pin == PeerPin(candidate, core: n))
     #expect(try DeviceIdentityStore.load(site, account: local.bundle.account, context: auth).bundle == local.bundle)
     #expect(try DeviceIdentityStore.pending(site, account: local.bundle.account, context: auth)?.bundle == leaf)
     try DeviceIdentityStore.finishPending(site, device: candidate, context: auth)
@@ -275,9 +351,9 @@ private func checkCachedAuthorization(_ site: ServerConnection) throws {
     try DeviceIdentityStore.save(otherDevice, site: second, context: auth)
     auth.invalidate()
     let choices = try DeviceIdentityStore.accountIndex(site).choices
-    #expect(choices.count == 2 && choices.contains(.init(id: alternate.bundle.account, hasPendingIdentity: true)))
+    #expect(choices.count == 2 && choices.contains { $0.id == alternate.bundle.account && $0.pending != nil })
     try DeviceIdentityStore.select(local.bundle.account, site: site)
-    #expect(try DeviceIdentityStore.accountIndex(second).choices == [.init(id: otherDevice.bundle.account, hasPendingIdentity: false)])
+    #expect(try DeviceIdentityStore.accountIndex(second).account(otherDevice.bundle.account)?.saved?.pin.account == otherDevice.bundle.account)
     #expect(try DeviceIdentityStore.selected(second) == otherDevice.bundle.account)
     let fresh = try await DeviceIdentityStore.authorize()
     defer { fresh.invalidate() }
@@ -287,11 +363,11 @@ private func checkCachedAuthorization(_ site: ServerConnection) throws {
     try DeviceIdentityStore.stage(alternate, site: site, context: fresh)
     try DeviceIdentityStore.finishPending(site, device: alternate, context: fresh)
     #expect(try DeviceIdentityStore.selected(site) == nil)
-    #expect(try DeviceIdentityStore.accountIndex(site).choices == [.init(id: local.bundle.account, hasPendingIdentity: false)])
+    #expect(try DeviceIdentityStore.accountIndex(site).choices == [.init(id: local.bundle.account, saved: LoginIdentity(local, core: n, pending: false), pending: nil)])
     let loaded = try DeviceIdentityStore.load(site, account: local.bundle.account, context: fresh)
     #expect(loaded.keys.raw == local.keys.raw && loaded.syncKey == local.syncKey)
     let item: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "cn.youzifeile.chirp.identity.v6",
+        kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: DeviceIdentityStore.identityService,
         kSecAttrAccount as String: "keys/" + DeviceIdentityStore.accountScope(site) + "/" + local.bundle.account.hexString,
         kSecAttrSynchronizable as String: false, kSecUseAuthenticationContext as String: fresh,
         kSecUseDataProtectionKeychain as String: true, kSecReturnAttributes as String: true]
