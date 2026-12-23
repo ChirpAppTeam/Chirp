@@ -49,6 +49,7 @@ func TestTunnelProfileRequired(t *testing.T) {
 	tunnel := (&Server{}).Open(nil)
 	for _, path := range []string{
 		"/register", "/recover", "/request", "/activate/challenge", "/activate", "/login/challenge", "/login", "/logout",
+		"/account/delete/challenge", "/account/delete",
 		"/pair/pickup", "/sas/open", "/sync/get", "/sync/put", "/status/targets", "/admin/settings", "/room/group/state",
 		"/events", "/room/events", "/files/events", "/room/signal",
 	} {

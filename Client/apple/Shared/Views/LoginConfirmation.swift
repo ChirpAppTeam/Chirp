@@ -3,17 +3,22 @@ import SwiftUI
 #if os(macOS)
 private struct LoginReviewHeader: View {
     let title: LocalizedStringKey
-    let cancel: LocalizedStringKey
-    @Environment(\.dismiss) private var dismiss
+    var approved = false
 
     var body: some View {
-        HStack(spacing: 12) {
-            Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 8)
-            Button(cancel) { dismiss() }.macStandardAction().keyboardShortcut(.cancelAction)
+        Group {
+            if approved {
+                Label(title, systemImage: "checkmark.seal.fill")
+                    .foregroundStyle(ChirpTheme.success.foreground)
+            } else {
+                Text(title).foregroundStyle(ChirpTheme.ink)
+            }
         }
-        .padding(.horizontal, 22).padding(.vertical, 12)
-        .background(ChirpTheme.raised)
+        .font(.title2.bold())
+        .accessibilityAddTraits(.isHeader)
+        .padding(.horizontal, 22)
+        .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
+        .background { MacCoastalCover(daylight: .sail, textWidth: 224) }
     }
 }
 #endif
@@ -71,18 +76,19 @@ struct LoginIdentitySummary: View {
 /// Keep the chosen credential and the identity it will replace immutable
 /// while the user reviews them. Login checks both again after local unlock.
 struct LoginConfirmation: View {
+    let app: ApplicationSession
     let target: LoginTarget
     let recent: SavedSignIn?
-    let canLogin: Bool
-    let submit: (Bool) -> Void
+    let paired: PairingAttempt?
     @State private var automatic: Bool
     @Environment(\.dismiss) private var dismiss
 
-    init(target: LoginTarget, recent: SavedSignIn?, automatic: Bool, canLogin: Bool, submit: @escaping (Bool) -> Void) {
+    init(app: ApplicationSession, target: LoginTarget, recent: SavedSignIn?, paired: PairingAttempt? = nil) {
+        self.app = app
         self.target = target
         self.recent = recent
-        self.canLogin = canLogin
-        self.submit = submit
+        self.paired = paired
+        let automatic = recent?.pin == target.id ? (recent?.enabled == true && app.automaticLogin) : true
         _automatic = State(initialValue: automatic)
     }
 
@@ -96,6 +102,22 @@ struct LoginConfirmation: View {
         else if target.identity.pairing { Text("已配对的设备") }
         else if target.identity.pending { Text("恢复账号") }
         else { Text("已保存的身份") }
+    }
+
+    private var login: some View {
+        Button {
+            let enabled = automatic
+            dismiss()
+            app.run { try await app.login(target, paired: paired, automatic: enabled) }
+        } label: {
+            Label(target.identity.registering ? "激活并登录" : "登录", systemImage: "lock.open.fill")
+                #if os(iOS)
+                .frame(maxWidth: .infinity)
+                #endif
+        }
+        .controlSize(.large)
+        .accessibilityIdentifier("confirm-device-login")
+        .disabled(app.busy || app.networkClock.status != .ready)
     }
 
     var body: some View {
@@ -138,6 +160,17 @@ struct LoginConfirmation: View {
                     .frame(maxWidth: .infinity)
                     .padding(.top, 4)
 
+                    #if os(macOS)
+                    if target.identity.request != nil {
+                        NetworkClockNotice(clock: app.networkClock)
+                        if target.identity.registering, app.networkClock.status == .ready {
+                            Text("请在本机解锁并登录，完成设备验证。")
+                                .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    #endif
                     if let old = target.replacing {
                         VStack(alignment: .leading, spacing: 10) {
                             Label("登录成功后将替换本机原有身份", systemImage: "exclamationmark.triangle.fill")
@@ -153,11 +186,19 @@ struct LoginConfirmation: View {
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: .infinity)
                     }
-                    Toggle("下次自动登录", isOn: $automatic)
-                        .font(.body.weight(.medium))
-                        .accessibilityIdentifier("auto-sign-in")
-                        .padding(.horizontal, 16).padding(.vertical, 13)
-                        .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 14, style: .continuous))
+                    Toggle(isOn: $automatic) {
+                        Text("下次自动登录")
+                            #if os(macOS)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            #endif
+                    }
+                    #if os(macOS)
+                    .toggleStyle(.switch)
+                    #endif
+                    .font(.body.weight(.medium))
+                    .accessibilityIdentifier("auto-sign-in")
+                    .padding(.horizontal, 16).padding(.vertical, 13)
+                    .background(ChirpTheme.surfaceSubtle, in: .rect(cornerRadius: 14, style: .continuous))
                     DisclosureGroup("身份详情") {
                         VStack(alignment: .leading, spacing: 12) {
                             if let request = target.identity.request {
@@ -176,35 +217,38 @@ struct LoginConfirmation: View {
                 .padding(22)
                 .privacySensitive()
             }
-            .safeAreaInset(edge: .bottom) {
-                Button {
-                    dismiss()
-                    submit(automatic)
-                } label: {
-                    Label(target.identity.registering ? "激活并登录" : "登录", systemImage: "lock.open.fill")
-                        .frame(maxWidth: .infinity)
+            #if os(macOS)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if target.identity.request != nil {
+                    LoginReviewHeader(title: "申请已通过", approved: true)
+                } else {
+                    LoginReviewHeader(title: "确认登录")
                 }
-                .controlSize(.large)
-                .chirpPrimaryAction()
-                .accessibilityIdentifier("confirm-device-login")
-                .disabled(!canLogin)
-                .padding(.horizontal, 22).padding(.vertical, 12)
-                .background(ChirpTheme.raised)
             }
-            #if os(iOS)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                MacLoginActions {
+                    Button(target.identity.request != nil ? "稍后登录" : "取消", role: .cancel) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                    login.macAction(.teal)
+                }
+                .macSheetFooter()
+            }
+            #else
+            .safeAreaInset(edge: .bottom) {
+                login.chirpPrimaryAction()
+                    .padding(.horizontal, 22).padding(.vertical, 12)
+                    .background(ChirpTheme.raised)
+            }
             .navigationTitle("确认登录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
             }
-            #else
-            .safeAreaInset(edge: .top, spacing: 0) {
-                LoginReviewHeader(title: "确认登录", cancel: "取消")
-            }
             #endif
         }
         #if os(macOS)
         .frame(width: 440, height: 472)
+        .withPresentationPreferences()
         #endif
         .chirpSheet()
     }
@@ -236,6 +280,20 @@ struct PendingRemovalConfirmation: View {
         }
     }
 
+    private var remove: some View {
+        Button(role: .destructive) {
+            dismiss()
+            confirm()
+        } label: {
+            Label("删除本机暂存身份", systemImage: "trash")
+                #if os(iOS)
+                .frame(maxWidth: .infinity)
+                #endif
+        }
+        .controlSize(.large)
+        .disabled(review.registration == .approved)
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -256,29 +314,29 @@ struct PendingRemovalConfirmation: View {
                 .frame(maxWidth: .infinity, alignment: .leading).padding(22)
                 .privacySensitive()
             }
-            .safeAreaInset(edge: .bottom) {
-                Button(role: .destructive) {
-                    dismiss()
-                    confirm()
-                } label: {
-                    Label("删除本机暂存身份", systemImage: "trash").frame(maxWidth: .infinity)
-                }
-                .controlSize(.large)
-                .chirpPrimaryAction(destructive: true)
-                .disabled(review.registration == .approved)
-                .padding(.horizontal, 22).padding(.vertical, 12).background(ChirpTheme.raised)
+            #if os(macOS)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                LoginReviewHeader(title: title)
             }
-            #if os(iOS)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                MacLoginActions {
+                    Button(review.target.identity.pairing ? "保留暂存身份" : "保留申请", role: .cancel) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                    remove.macDestructiveAction()
+                }
+                .macSheetFooter()
+            }
+            #else
+            .safeAreaInset(edge: .bottom) {
+                remove.chirpPrimaryAction(destructive: true)
+                    .padding(.horizontal, 22).padding(.vertical, 12).background(ChirpTheme.raised)
+            }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(review.target.identity.pairing ? "保留暂存身份" : "保留申请") { dismiss() }
                 }
-            }
-            #else
-            .safeAreaInset(edge: .top, spacing: 0) {
-                LoginReviewHeader(title: title, cancel: review.target.identity.pairing ? "保留暂存身份" : "保留申请")
             }
             #endif
         }

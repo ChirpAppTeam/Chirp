@@ -80,7 +80,8 @@ struct DevicePairingCameraView: View {
                             Text("请检查摄像头是否已连接，或是否被其他应用占用。")
                                 .foregroundStyle(ChirpTheme.secondary)
                         }
-                        Button("重试") { retry += 1 }.macAction(denied ? .neutral : .primary)
+                        Button("重试", systemImage: "arrow.clockwise") { retry += 1 }
+                            .macAction(denied ? .neutral : .secondary)
                         #endif
                     } else {
                         ProgressView("正在准备摄像头…")
@@ -102,9 +103,9 @@ struct DevicePairingCameraView: View {
             .messageNavigationTitle("扫描二维码")
             #if os(macOS)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                HStack {
-                    MacSheetMute()
-                    Spacer(minLength: 8)
+                MacLoginActions {
+                    Button("取消", role: .cancel) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                     Button(action: {
                         guard !delivered else { return }
                         delivered = true
@@ -113,9 +114,8 @@ struct DevicePairingCameraView: View {
                     }) {
                         Label("导入二维码图片", systemImage: "photo")
                     }
-                    .macSecondaryAction()
+                    .macAction(.teal)
                     .accessibilityIdentifier("camera-import-code")
-                    Button("取消", role: .cancel) { dismiss() }
                 }.macSheetFooter()
             }
             #else

@@ -1,6 +1,11 @@
 import LiveKit
 import SwiftUI
 
+enum ChirpProject {
+    static let repositoryURL = URL(string: "https://github.com/YouZiFeiLe/Chirp")!
+    static let privacyURL = repositoryURL.appending(path: "blob/main/PRIVACY.md")
+}
+
 #if os(macOS)
 import AppKit
 import Darwin
@@ -12,15 +17,14 @@ extension FocusedValues {
     @Entry var chirpLoginSettings: Binding<Bool>?
     @Entry var chirpReturnRoomID: String?
     @Entry var chirpChatVisible: Binding<Bool>?
-    @Entry var chirpMute: CallController?
 }
 
 private struct WorkspaceCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
     @FocusedValue(\.chirpDestination) private var destination
     @FocusedValue(\.chirpLoginSettings) private var loginSettings
     @FocusedValue(\.chirpReturnRoomID) private var returnRoomID
     @FocusedValue(\.chirpChatVisible) private var chatVisible
-    @FocusedValue(\.chirpMute) private var muteTarget
     @AppStorage(AppLanguage.preferenceKey) private var language = AppLanguage.defaultLanguage
 
     private func title(_ message: LocalizedMessage) -> String {
@@ -28,6 +32,9 @@ private struct WorkspaceCommands: Commands {
     }
 
     var body: some Commands {
+        CommandGroup(replacing: .appInfo) {
+            Button(title("关于 Chirp")) { openWindow(id: MacAppInstance.aboutID) }
+        }
         CommandGroup(replacing: .appSettings) {
             Button(title("设置…")) {
                 if let destination { destination.wrappedValue = .account }
@@ -48,23 +55,28 @@ private struct WorkspaceCommands: Commands {
                 chatVisible?.wrappedValue.toggle()
             }
             .disabled(chatVisible == nil)
-            Divider()
-            Button(title("关闭麦克风")) { muteTarget?.muteIfNeeded() }
-                .disabled(muteTarget == nil)
+        }
+        CommandGroup(replacing: .help) {
+            Button(title("Chirp 帮助")) {
+                NSWorkspace.shared.open(ChirpProject.repositoryURL)
+            }
+            .keyboardShortcut("?")
+            Link(title("隐私政策与联系方式"), destination: ChirpProject.privacyURL)
         }
     }
 }
 
 /// Observe only the main window. Closing a sheet or switching pages must leave audio alone.
 private struct MainWindowCloseObserver: NSViewRepresentable {
-    let session: ApplicationSession
+    let delegate: ChirpAppDelegate
 
     final class Observer: NSView {
-        weak var session: ApplicationSession?
+        weak var delegate: ChirpAppDelegate?
 
         override func viewWillMove(toWindow next: NSWindow?) {
             NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
             if let next {
+                delegate?.mainWindow = next
                 NotificationCenter.default.addObserver(self, selector: #selector(closing),
                                                        name: NSWindow.willCloseNotification, object: next)
             }
@@ -72,16 +84,21 @@ private struct MainWindowCloseObserver: NSViewRepresentable {
         }
 
         @objc private func closing(_ notification: Notification) {
-            session?.call?.muteForWindowClose()
+            delegate?.session?.mainWindowClosed()
         }
     }
 
-    func makeNSView(context: Context) -> Observer { Observer() }
-    func updateNSView(_ view: Observer, context: Context) { view.session = session }
+    func makeNSView(context: Context) -> Observer {
+        let observer = Observer()
+        observer.delegate = delegate
+        return observer
+    }
+    func updateNSView(_ view: Observer, context: Context) {}
 }
 
 enum MacAppInstance {
     static let windowID = "main"
+    static let aboutID = "about"
     private static let identifier = Bundle.main.bundleIdentifier ?? "cn.youzifeile.chirp"
     static let reopenNotification = Notification.Name(identifier + ".reopenMainWindow")
 
@@ -126,10 +143,52 @@ enum MacAppInstance {
 }
 
 @MainActor final class ChirpAppDelegate: NSObject, NSApplicationDelegate {
-    var openWindow: OpenWindowAction?
+    let navigation = MacWindowNavigation()
+    private var menuBar: MacMenuBar?
+    private var openWindow: OpenWindowAction?
+    weak var mainWindow: NSWindow?
     weak var session: ApplicationSession?
     weak var audio: CallAudioController?
     private var quitDeadline: Task<Void, Never>?
+
+    func connect(session: ApplicationSession, audio: CallAudioController, openWindow: OpenWindowAction) {
+        self.session = session
+        self.audio = audio
+        self.openWindow = openWindow
+        if menuBar == nil {
+            menuBar = MacMenuBar(app: session) { [weak self] action in self?.perform(action) }
+        }
+    }
+
+    private func perform(_ action: MacMenuAction) {
+        switch action {
+        case .quit:
+            NSApp.terminate(nil)
+        case .about:
+            openWindow?(id: MacAppInstance.aboutID)
+            NSApp.activate()
+        case .open:
+            showMainWindow()
+        case .settings:
+            showMainWindow(destination: .account)
+        case .call, .progress:
+            let room = session?.call?.chat.admission?.roomID ?? session?.roomJoin?.roomID
+            showMainWindow(destination: room.map(MacDestination.room))
+        }
+    }
+
+    private func showMainWindow(destination: MacDestination? = nil) {
+        // Raise an existing sheet without navigating away underneath it.
+        if mainWindow?.attachedSheet == nil { navigation.pending = destination }
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if let window = mainWindow, window.isMiniaturized {
+            window.deminiaturize(nil)
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow?(id: MacAppInstance.windowID)
+        }
+        NSApp.activate()
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         prepareToQuit { sender.reply(toApplicationShouldTerminate: true) }
@@ -167,8 +226,7 @@ enum MacAppInstance {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) { ClientLog.shared.flushAtExit() }
     @objc private func reopenMainWindow(_ note: Notification) {
-        openWindow?(id: MacAppInstance.windowID)
-        NSApp.activate()
+        showMainWindow()
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         DistributedNotificationCenter.default().addObserver(
@@ -201,15 +259,26 @@ enum MacAppInstance {
     var body: some Scene {
         #if os(macOS)
         Window("Chirp", id: MacAppInstance.windowID) {
-            root.background(MainWindowCloseObserver(session: application))
+            root.environment(delegate.navigation)
+                .background(MainWindowCloseObserver(delegate: delegate))
                 .onAppear {
-                    delegate.session = application
-                    delegate.audio = audio
-                    delegate.openWindow = openWindow
+                    delegate.connect(session: application, audio: audio, openWindow: openWindow)
                 }
         }
             .defaultSize(width: 1120, height: 700)
             .commands { WorkspaceCommands() }
+        Window("关于 Chirp", id: MacAppInstance.aboutID) {
+            MacAboutView().withPresentationPreferences()
+                .windowMinimizeBehavior(.disabled)
+                .windowFullScreenBehavior(.disabled)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentSize)
+        .windowBackgroundDragBehavior(.enabled)
+        .defaultPosition(.center)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .commandsRemoved()
         #else
         WindowGroup { root }
         #endif

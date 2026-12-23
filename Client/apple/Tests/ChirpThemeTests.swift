@@ -77,12 +77,14 @@ struct ChirpThemeTests {
         }
 
         #if os(macOS)
-        let roomSurfaces = [T.memberCanvas, T.chatCanvas, T.roomDetailCanvas]
+        let roomSurfaces = [T.memberCanvas, T.memberTile, T.chatCanvas, T.roomDetailCanvas]
         let members = try resolve(T.memberCanvas, dark: dark)
         let chat = try resolve(T.chatCanvas, dark: dark)
-        let cards = try resolve(T.surface, dark: dark)
-        #expect(members.luminance < chat.luminance)
-        #expect(chat.luminance < cards.luminance)
+        let tile = try resolve(T.memberTile, dark: dark)
+        let bubble = try resolve(T.surface, dark: dark)
+        #expect(dark ? members.luminance < chat.luminance : members.luminance > chat.luminance)
+        #expect(dark ? members.luminance < tile.luminance : members.luminance > tile.luminance)
+        #expect(chat.luminance < bubble.luminance)
         #else
         let roomSurfaces = [T.chatCanvas]
         try check(T.onAccent, T.chatOwnBubble)
@@ -119,6 +121,19 @@ struct ChirpThemeTests {
     @Test(arguments: [false, true])
     func compositedSurfaces(dark: Bool) throws {
         let canvas = try resolve(T.canvas, dark: dark)
+        #if os(macOS)
+        // Login actions sit on the form, an account card, or a sheet footer.
+        for swatch in [T.teal, T.violet] {
+            let ink = try resolve(swatch.ink, dark: dark)
+            let fill = try resolve(swatch.fill, dark: dark)
+            for background in [T.canvas, T.surface, T.raised] {
+                let base = try resolve(background, dark: dark)
+                for opacity in [0.65, 0.94, 1] {
+                    #expect(ink.contrast(fill.over(base, fraction: opacity)) >= 4.5)
+                }
+            }
+        }
+        #endif
         let hero = try resolve(T.hero, dark: dark)
         for step in 0...100 {
             let gradient = hero.over(canvas, fraction: Double(step) / 100)
@@ -144,6 +159,52 @@ struct ChirpThemeTests {
         }
     }
 
+    #if os(macOS)
+    @Test func loginPaintingBalancesWaterOnBothSidesOfTheGull() {
+        let windows = [
+            CGSize(width: 820, height: 900),
+            CGSize(width: 1000, height: 780),
+            CGSize(width: 1120, height: 700),
+            CGSize(width: 1440, height: 650),
+            CGSize(width: 1920, height: 552),
+        ]
+        for window in windows {
+            let width = WelcomePainting.panelWidth(in: window)
+            #expect(window.width - width >= 460)
+            if window.width == 1120 { #expect(width == 560) }
+            let frame = WelcomePainting.imageFrame(in: CGSize(width: width, height: window.height))
+            #expect(frame.width == frame.height)
+            #expect(frame.minX <= 0.01 && frame.maxX >= width)
+            // Painted tips in Welcome.png, measured independently of the panel layout.
+            let left = frame.minX + frame.width * 210 / 1254
+            let right = width - (frame.minX + frame.width * 847 / 1254)
+            #expect(abs(left - right) < 1)
+            #expect(left > width * 0.16)
+            #expect(frame.minY + frame.height * 325 / 1254 > 0)
+            #expect(frame.minY + frame.height * 727 / 1254 < window.height - 160)
+        }
+    }
+
+    @Test func callCoverKeepsEachSubjectInsideTheBanner() {
+        // Visible vertical bounds within each 3:1 painting, taken from the source artwork.
+        let subjects: [(CoastScene, ClosedRange<CGFloat>)] = [
+            (.beacon, 0.13...0.66), (.sail, 0.24...0.74), (.moon, 0.05...0.77), (.tide, 0.29...0.64)
+        ]
+        for (scene, bounds) in subjects {
+            for banner in [CGSize(width: 515, height: 142), CGSize(width: 915, height: 119),
+                           CGSize(width: 1920, height: 98)] {
+                let size = MacRoomCover.artworkSize(for: scene, in: banner)
+                let image = MacRoomCover.imageFrame(for: scene, in: size)
+                let row = scene == .tide ? 0 : CGFloat(scene.rawValue)
+                let top = image.minY + (row + bounds.lowerBound) * image.width / 3
+                let bottom = image.minY + (row + bounds.upperBound) * image.width / 3
+                #expect(top > 0 && bottom < banner.height)
+                #expect(size.width <= banner.width && image.width >= size.width)
+            }
+        }
+    }
+    #endif
+
     @Test func panoramaKeepsBothWingtipsVisible() {
         let samples: [(TidePanorama.Placement, CGSize)] = [
             (.roomCard, CGSize(width: 284, height: 108)),
@@ -154,6 +215,8 @@ struct ChirpThemeTests {
             (.roomCover, CGSize(width: 360, height: 208)),
             (.roomCover, CGSize(width: 416, height: 134)),
             (.roomCover, CGSize(width: 820, height: 208)),
+            (.menuBar, CGSize(width: 308, height: 96)),
+            (.menuBar, CGSize(width: 308, height: 109)),
             (.rotation, CGSize(width: 350, height: 108)),
             (.rotation, CGSize(width: 384, height: 94)),
         ]
@@ -165,7 +228,7 @@ struct ChirpThemeTests {
             let wings = CGRect(x: frame.minX + frame.width * 0.595, y: frame.minY + frame.height * 0.295,
                                width: frame.width * 0.168, height: frame.height * 0.333)
             #expect(viewport.contains(wings))
-            if placement == .roomCover { #expect(wings.minX > size.width * 0.61) }
+            if placement == .roomCover || placement == .menuBar { #expect(wings.minX > size.width * 0.61) }
             if placement == .welcomePanel { #expect(abs(wings.midX - viewport.midX) < size.width * 0.01) }
             if placement == .rotation { #expect(wings.minX > size.width / 2) }
         }
@@ -181,6 +244,9 @@ struct ChirpThemeTests {
         #expect(abs(system.blue - primary.blue) < 0.005)
         #if os(macOS)
         #expect(NSImage(named: "ChirpBrandMark") != nil)
+        let menuIcon = NSImage(resource: .chirpStatusTemplate)
+        #expect(menuIcon.isTemplate)
+        #expect(menuIcon.size == NSSize(width: 18, height: 18))
         #else
         #expect(UIImage(named: "ChirpBrandMark") != nil)
         #endif

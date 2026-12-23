@@ -9,18 +9,17 @@ struct PreparedAvatar: Sendable {
     let image: CGImage
 }
 
-// Only a small, freshly encoded preview is kept beside the last local
-// sign-in choice. The revision identifies the verified server PNG, never
-// the lossy preview. No source file, metadata or other member is persisted.
+// New sign-ins reference the normalized PNG by its revision. Keep accepting
+// inline JPEGs until the next verified download replaces the old preview.
 struct SignInPortrait: Equatable, Sendable {
-    static let limit = 3_072
     let revision: Data
-    let jpeg: Data
+    let legacyJPEG: Data?
 
-    init?(revision: Data, jpeg: Data) {
-        guard revision.count == 48, (1...Self.limit).contains(jpeg.count) else { return nil }
+    init?(revision: Data, legacyJPEG: Data? = nil) {
+        guard revision.count == 48 else { return nil }
+        if let legacyJPEG, !(1...3_072).contains(legacyJPEG.count) { return nil }
         self.revision = revision
-        self.jpeg = jpeg
+        self.legacyJPEG = legacyJPEG
     }
 }
 
@@ -73,17 +72,21 @@ enum AvatarImage {
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: (edge - w) / 2, y: (edge - h) / 2, width: w, height: h))
 
-        let output = NSMutableData()
-        guard let preview = context.makeImage(),
-              let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
-            throw ClientFailure(.avatarInvalid)
-        }
-        CGImageDestinationAddImage(destination, preview, nil)
-        guard CGImageDestinationFinalize(destination), output.length <= byteLimit else { throw ClientFailure(.avatarInvalid) }
-        return PreparedAvatar(data: output as Data, image: preview)
+        guard let preview = context.makeImage() else { throw ClientFailure(.avatarInvalid) }
+        return try PreparedAvatar(data: encodePNG(preview), image: preview)
     }
 
-    @concurrent static func downloaded(_ data: Data, revision: Data, limit: Int) async throws -> CGImage {
+    private static func encodePNG(_ image: CGImage) throws -> Data {
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
+            throw ClientFailure(.avatarInvalid)
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination), output.length <= byteLimit else { throw ClientFailure(.avatarInvalid) }
+        return output as Data
+    }
+
+    @concurrent static func downloaded(_ data: Data, revision: Data, limit: Int, cachePixels: Bool = true) async throws -> CGImage {
         guard data.count <= byteLimit else { throw ClientFailure(.avatarInvalid) }
         guard Data(SHA384.hash(data: data)) == revision else {
             throw ClientFailure(.invalidResponse)
@@ -91,36 +94,27 @@ enum AvatarImage {
         // Once the digest matches, a malformed image cannot improve on retry.
         let (source, width, height) = try inspect(data, allowed: [.png])
         guard width == size, height == size else { throw ClientFailure(.avatarInvalid) }
-        return try thumbnail(source, limit: limit)
-    }
+        let image = try thumbnail(source, limit: limit)
+        if cachePixels { return image }
 
-    @concurrent static func portrait(from verifiedImage: CGImage, revision: Data) async -> SignInPortrait? {
-        for side in [96, 64, 48] {
-            guard let rgb = CGColorSpace(name: CGColorSpace.sRGB),
-                  let bitmap = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
-                                         space: rgb, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
-            else { return nil }
-            let bounds = CGRect(x: 0, y: 0, width: side, height: side)
-            bitmap.setFillColor(gray: 1, alpha: 1)
-            bitmap.fill(bounds)
-            bitmap.interpolationQuality = .high
-            bitmap.draw(verifiedImage, in: bounds)
-            let data = NSMutableData()
-            guard let image = bitmap.makeImage(),
-                  let writer = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
-            else { return nil }
-            CGImageDestinationAddImage(writer, image, [kCGImageDestinationLossyCompressionQuality: 0.76] as CFDictionary)
-            if CGImageDestinationFinalize(writer), let portrait = SignInPortrait(revision: revision, jpeg: data as Data) {
-                return portrait
-            }
+        // For very large directories keep just a lossless, display-sized PNG
+        // in memory. ImageIO can decode it on demand without another download.
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let compact = CGImageSourceCreateWithData(try encodePNG(image) as CFData, options),
+              let deferred = CGImageSourceCreateImageAtIndex(compact, 0, options) else {
+            throw ClientFailure(.avatarInvalid)
         }
-        return nil
+        return deferred
     }
 
-    @concurrent static func openPortrait(_ portrait: SignInPortrait) async throws -> CGImage {
-        let (source, width, height) = try inspect(portrait.jpeg, allowed: [.jpeg])
-        guard width == height, [48, 64, 96].contains(width) else { throw ClientFailure(.avatarInvalid) }
-        return try thumbnail(source, limit: width)
+    @concurrent static func openPortrait(_ portrait: SignInPortrait, png: Data?) async throws -> CGImage {
+        if let jpeg = portrait.legacyJPEG {
+            let (source, width, height) = try inspect(jpeg, allowed: [.jpeg])
+            guard width == height, [48, 64, 96].contains(width) else { throw ClientFailure(.avatarInvalid) }
+            return try thumbnail(source, limit: width)
+        }
+        guard let png else { throw ClientFailure(.avatarInvalid) }
+        return try await downloaded(png, revision: portrait.revision, limit: size)
     }
 
     private static func inspect(_ data: Data, allowed: [UTType]) throws -> (CGImageSource, Int, Int) {

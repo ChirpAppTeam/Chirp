@@ -48,7 +48,6 @@ struct ReviewDraftSheet: View {
             .listStyle(.inset)
             .safeAreaInset(edge: .bottom) {
                 HStack {
-                    CallMuteButton(call: call)
                     Spacer()
                     Button("取消", role: .cancel) { dismiss() }
                     send
@@ -106,7 +105,6 @@ struct ChatDetails: View {
             .listStyle(.inset)
             .safeAreaInset(edge: .bottom) {
                 HStack {
-                    CallMuteButton(call: call)
                     Spacer()
                     Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
                 }.macSheetFooter()

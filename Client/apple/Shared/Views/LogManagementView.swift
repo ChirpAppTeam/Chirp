@@ -75,8 +75,8 @@ struct LogManagementSections: View {
                 .containerValue(\.macFormRole, .plain)
                 #else
                 actions
-                #endif
                 if busy { ProgressView("正在处理，请稍候…") }
+                #endif
                 if let status {
                     MessageLabel(status.text, systemImage: status.failed ? "exclamationmark.circle" : "checkmark.circle")
                         .foregroundStyle(status.failed ? ChirpTheme.danger.foreground : ChirpTheme.success.foreground)

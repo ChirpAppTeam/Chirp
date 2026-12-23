@@ -59,6 +59,19 @@ struct MemberVolumeLabel: View {
     }
 }
 
+#if os(macOS)
+struct MacRoomDetailLabelStyle: LabelStyle {
+    var tint = ChirpTheme.icon
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 9) {
+            configuration.icon.foregroundStyle(tint).frame(width: 18)
+            configuration.title
+        }
+    }
+}
+#endif
+
 struct MemberVolumeControls: View {
     let volume: MemberVolume
     let listening: Bool
@@ -67,6 +80,17 @@ struct MemberVolumeControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            #if os(macOS)
+            let slider = MacVolumeSlider(channel: .member, percent: volume.percent, set: setVolume)
+            HStack(spacing: 6) {
+                Label(slider.label, systemImage: "headphones")
+                    .labelStyle(MacRoomDetailLabelStyle(tint: ChirpTheme.violet.ink))
+                    .font(.headline)
+                Spacer(minLength: 0)
+                actions
+            }
+            slider
+            #else
             HStack {
                 Text("本机收听音量").font(.headline)
                 Spacer()
@@ -87,17 +111,15 @@ struct MemberVolumeControls: View {
             .dynamicTypeSize(...DynamicTypeSize.xxLarge)
             .accessibilityValue(Text(volume.gain, format: .percent))
             .accessibilityIdentifier("member-playback-volume")
-            #if os(iOS)
             PhoneGridLayout { actions }
-            #else
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) { actions }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 10) { actions }
-            }
-            .chirpBorderedButtons()
             #endif
             MessageText(listening ? "只调整你在本机听到的声音，不影响麦克风。" : "全房收听已暂停。恢复收听后会使用这里的音量。")
-                .font(.footnote).foregroundStyle(ChirpTheme.secondary)
+                #if os(macOS)
+                .font(.callout)
+                #else
+                .font(.footnote)
+                #endif
+                .foregroundStyle(ChirpTheme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -118,14 +140,11 @@ struct MemberVolumeControls: View {
         }
         #else
         Button { setVolume(volume.muteTogglePercent) } label: {
-            MessageText(volume.isMuted ? "恢复声音（\(percent)）" : "本机静音").frame(minHeight: 32)
+            MessageLabel(volume.isMuted ? "恢复声音（\(percent)）" : "本机静音",
+                         systemImage: volume.isMuted ? "speaker.wave.2.fill" : "speaker.slash")
         }
+        .macAction(.violet, compact: true)
         .accessibilityIdentifier("member-local-mute")
-        Button { setVolume(100) } label: {
-            Text("恢复 100%").frame(minHeight: 32)
-        }
-        .disabled(volume.percent == 100)
-        .accessibilityIdentifier("member-volume-reset")
         #endif
     }
 }
@@ -144,11 +163,15 @@ struct MemberPlaybackPanel: View {
                 }
                 if call.audioDelayed(for: member) {
                     Button("重试接收语音") { call.retryAudio(for: entryID) }
+                        #if os(macOS)
+                        .macAction(.violet, compact: true)
+                        #else
                         .chirpBorderedButtons()
+                        #endif
                         .accessibilityIdentifier("retry-member-audio")
                 }
                 Divider()
-                DisclosureGroup("本机语音接收") {
+                DisclosureGroup {
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
                         let tracks = call.receivedTracks(for: entryID)
                         let nowNS = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
@@ -164,6 +187,13 @@ struct MemberPlaybackPanel: View {
                         .font(.callout).padding(.top, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                } label: {
+                    #if os(macOS)
+                    Label("本机语音接收", systemImage: "waveform")
+                        .labelStyle(MacRoomDetailLabelStyle(tint: ChirpTheme.violet.ink))
+                    #else
+                    Text("本机语音接收")
+                    #endif
                 }
                 #if os(macOS)
                 .disclosureGroupStyle(MacFormDisclosureStyle())
@@ -211,16 +241,13 @@ private struct MemberTrackDetails: View {
     }
 }
 
-#if os(macOS)
-#endif
-
+#if os(iOS)
 struct CallMuteButton: View {
     @ObservedObject var call: CallController
 
     var body: some View {
         if call.wantsMicrophone {
             Button(action: call.muteIfNeeded) {
-                #if os(iOS)
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 5) {
                         Image(systemName: "mic.slash.fill")
@@ -231,19 +258,14 @@ struct CallMuteButton: View {
                 .dynamicTypeSize(...DynamicTypeSize.xLarge)
                 .foregroundStyle(ChirpTheme.accent)
                 .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
-                #else
-                Label(call.openingOnEntry ? "取消开麦" : "静音", systemImage: "mic.slash.fill")
-                #endif
             }
             .disabled(!call.canToggleMicrophone)
-            #if os(macOS)
-            .modifier(MacMuteCommand(call: call))
-            #endif
             .messageHelp(call.openingOnEntry ? "取消开麦" : "关闭麦克风")
             .messageAccessibilityLabel(call.openingOnEntry ? "取消开麦" : "关闭麦克风")
         }
     }
 }
+#endif
 
 private extension RoomIdentity {
     /// The fingerprint is already printed beside or below this title. Never
@@ -370,7 +392,7 @@ struct IdentityAvatar: View {
         Group {
             if let account = identity.avatarAccount(own: app?.device?.bundle.account),
                let image = app?.avatars.image(for: account) {
-                Image(decorative: image, scale: 1).resizable().privacySensitive()
+                AvatarPhoto(image: image)
             } else {
                 switch identity {
                 case .own:

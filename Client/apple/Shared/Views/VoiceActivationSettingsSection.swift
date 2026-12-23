@@ -14,14 +14,59 @@ struct VoiceActivationSettingsSection: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: Binding(get: { activation.settings.enabled }, set: activation.setEnabled)) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 10) {
+                        Text("语音激活").font(.title3.weight(.semibold))
+                        if activation.settings.enabled {
+                            let open = capturing && !muted && activation.reading.isProcessing && activation.reading.isOpen
+                            MessageText(status).font(.callout.weight(.medium))
+                                .foregroundStyle(open ? ChirpTheme.success.foreground : ChirpTheme.secondary)
+                                .accessibilityIdentifier("voice-activation-status")
+                        }
+                    }
+                    Text("声音超过阈值时才会激活。等待时麦克风仍在采集。")
+                        .font(.callout).foregroundStyle(ChirpTheme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .accessibilityLabel("启用语音激活")
+            .messageAccessibilityHint(status)
+            .accessibilityIdentifier("voice-activation-enabled")
+            if activation.settings.enabled {
+                let value = Text(verbatim: "\(Int(activation.settings.thresholdDBFS)) dBFS")
+                HStack(spacing: 10) {
+                    Text("阈值").font(.callout).frame(width: 86, alignment: .leading)
+                    // Match the meter's -80…0 dBFS scale while retaining the -10 dBFS upper limit.
+                    Slider(value: Binding(get: { activation.settings.thresholdDBFS }, set: activation.setThreshold),
+                           in: -80.0...0, enabledBounds: VoiceActivationSettings.thresholdRange) {
+                        MessageText("激活阈值")
+                    } onEditingChanged: { editing in
+                        if !editing { ClientLog.shared.record(.audio, "changeActivationThreshold") }
+                    }
+                    .labelsHidden().accessibilityValue(value)
+                    .accessibilityIdentifier("voice-activation-threshold")
+                    value.font(.callout.monospacedDigit()).foregroundStyle(ChirpTheme.accent)
+                        .frame(width: 77, alignment: .trailing)
+                }
+            }
+            if !testing && (capturing || activation.settings.enabled) {
+                VoiceInputMeter(activation: activation, capturing: capturing, identifier: "voice-activation-level")
+            }
+            if activation.settings.enabled {
+                Text("声音较小时向左调，环境声容易触发时向右调。")
+                    .font(.callout).foregroundStyle(ChirpTheme.secondary)
+            }
+        }
+        .soundPanel()
+        #else
         Section {
             Toggle(isOn: Binding(get: { activation.settings.enabled }, set: activation.setEnabled)) {
-                #if os(iOS)
                 MessageLabel("启用语音激活", systemImage: "waveform")
                     .labelStyle(PhoneSectionIcon(colors: ChirpTheme.teal))
-                #else
-                MessageText("启用语音激活")
-                #endif
             }
             .accessibilityIdentifier("voice-activation-enabled")
             if activation.settings.enabled {
@@ -37,9 +82,7 @@ struct VoiceActivationSettingsSection: View {
                         if !editing { ClientLog.shared.record(.audio, "changeActivationThreshold") }
                     }
                     .labelsHidden()
-                    #if os(iOS)
                     .frame(minHeight: 44)
-                    #endif
                     .accessibilityValue(Text(verbatim: "\(Int(activation.settings.thresholdDBFS)) dBFS"))
                     .accessibilityIdentifier("voice-activation-threshold")
                     HStack {
@@ -64,13 +107,10 @@ struct VoiceActivationSettingsSection: View {
                     .accessibilityIdentifier("voice-activation-status")
             }
         } footer: {
-            #if os(iOS)
             Text("声音超过阈值时才会激活。等待时麦克风仍在采集，如需静音，请手动关闭麦克风。")
                 .foregroundStyle(ChirpTheme.secondary)
-            #else
-            Text("开启后，声音超过阈值才会激活。等待时麦克风仍在采集。通话中要确保对方听不到声音，请手动静音。").foregroundStyle(ChirpTheme.secondary)
-            #endif
         }
+        #endif
     }
 }
 
@@ -78,29 +118,43 @@ struct VoiceInputMeter: View {
     @ObservedObject var activation: VoiceActivationController
     let capturing: Bool
     let identifier: String
+    #if os(macOS)
+    var compact = false
+    #endif
 
     var body: some View {
         let reading = activation.reading
         let hasInput = capturing && reading.isProcessing
         let value = hasInput ? "\(Int(reading.inputDBFS.rounded())) dBFS" : "—"
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Text("输入音量")
-                Spacer(minLength: 0)
-                if hasInput && activation.settings.enabled {
-                    ChirpStatusPill(reading.isOpen ? "已激活" : "未触发",
-                                    tone: reading.isOpen ? ChirpTheme.success : .init(foreground: ChirpTheme.secondary, background: ChirpTheme.surfaceSubtle, border: ChirpTheme.separator))
-                }
-                Text(verbatim: value).monospacedDigit().foregroundStyle(ChirpTheme.secondary)
+        Group {
+            #if os(macOS)
+            HStack(spacing: 10) {
+                if !compact { Text("输入电平").frame(width: 86, alignment: .leading) }
+                AudioInputLevelMeter(level: hasInput ? reading.level : 0,
+                                     isOpen: hasInput && activation.settings.enabled && reading.isOpen,
+                                     thresholdDBFS: activation.settings.enabled ? activation.settings.thresholdDBFS : nil)
+                Text(verbatim: value).monospacedDigit().frame(width: compact ? 62 : 77, alignment: .trailing)
             }
-            AudioInputLevelMeter(level: hasInput ? reading.level : 0,
-                                 isOpen: hasInput && activation.settings.enabled && reading.isOpen,
-                                 thresholdDBFS: activation.settings.enabled ? activation.settings.thresholdDBFS : nil)
+            .font(.callout).foregroundStyle(ChirpTheme.secondary)
+            #else
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("输入音量")
+                    Spacer(minLength: 0)
+                    if hasInput && activation.settings.enabled {
+                        ChirpStatusPill(reading.isOpen ? "已激活" : "未触发",
+                                        tone: reading.isOpen ? ChirpTheme.success : .init(foreground: ChirpTheme.secondary, background: ChirpTheme.surfaceSubtle, border: ChirpTheme.separator))
+                    }
+                    Text(verbatim: value).monospacedDigit().foregroundStyle(ChirpTheme.secondary)
+                }
+                AudioInputLevelMeter(level: hasInput ? reading.level : 0,
+                                     isOpen: hasInput && activation.settings.enabled && reading.isOpen,
+                                     thresholdDBFS: activation.settings.enabled ? activation.settings.thresholdDBFS : nil)
+            }
+            .font(.subheadline.weight(.medium)).foregroundStyle(ChirpTheme.ink)
+            .padding(.vertical, 3)
+            #endif
         }
-        #if os(iOS)
-        .font(.subheadline.weight(.medium)).foregroundStyle(ChirpTheme.ink)
-        .padding(.vertical, 3)
-        #endif
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("输入音量")
         .accessibilityValue(Text(verbatim: value))
@@ -125,6 +179,26 @@ struct AudioInputLevelMeter: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
+                #if os(macOS)
+                // Segments and a distinct tint keep the read-only meter separate from the volume slider.
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(ChirpTheme.surfaceSubtle)
+                    Rectangle()
+                        .fill(thresholdDBFS != nil && !isOpen ? ChirpTheme.border : ChirpTheme.success.border)
+                        .frame(width: max(0, geometry.size.width * level))
+                }
+                .frame(height: 9)
+                .mask {
+                    Canvas { context, size in
+                        let count = max(1, Int(size.width / 8))
+                        let pitch = size.width / CGFloat(count)
+                        for index in 0..<count {
+                            let bar = CGRect(x: CGFloat(index) * pitch, y: 0, width: max(1, pitch - 2), height: size.height)
+                            context.fill(Path(roundedRect: bar, cornerRadius: 2), with: .color(.white))
+                        }
+                    }
+                }
+                #else
                 Capsule()
                     .fill(ChirpTheme.surfaceSubtle)
                     .overlay {
@@ -136,6 +210,7 @@ struct AudioInputLevelMeter: View {
                 Capsule()
                     .fill(fillStyle)
                     .frame(width: max(0, geometry.size.width * level), height: 10)
+                #endif
                 if let thresholdDBFS {
                     Capsule()
                         .fill(ChirpTheme.ink)

@@ -60,7 +60,6 @@ struct LicenseView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 #if os(macOS)
                 HStack {
-                    MacSheetMute()
                     navigation(index, count: visible.count)
                     Spacer()
                     Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)

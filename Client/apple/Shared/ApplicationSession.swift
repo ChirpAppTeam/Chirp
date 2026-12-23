@@ -39,6 +39,10 @@ import Observation
     struct RoomJoin: Equatable {
         let roomID: String
         private let id = UUID()
+        fileprivate(set) var startMuted = false
+
+        // Cancelling a request must still work after the main window closes.
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     }
     private(set) var roomJoin: RoomJoin?
     private(set) var cancellingJoin = false
@@ -62,6 +66,12 @@ import Observation
         return failure
     }
     private(set) var busy = false
+    #if os(macOS)
+    enum AccountDeletionNotice { case deleted, localCleanupIncomplete, uncertain }
+    var accountDeletionNotice: AccountDeletionNotice?
+    @ObservationIgnored private var deletingOn: APIClient?
+    @ObservationIgnored private var deletionStreamFailure: ClientFailure?
+    #endif
     // Only the untouched link loaded at process launch can resume automatically.
     // Editing, scanning or opening a URL always requires an explicit connection.
     private var mayResume = true
@@ -234,6 +244,14 @@ import Observation
             }
         }
     }
+
+    #if os(macOS)
+    func mainWindowClosed() {
+        // A reservation can finish after close, before a call controller even exists.
+        roomJoin?.startMuted = true
+        call?.muteForWindowClose()
+    }
+    #endif
 
     // Keep the join exclusive until a reservation write in flight has returned
     // its exact receipt and released it. Never cancel an unrelated action.
@@ -418,7 +436,11 @@ import Observation
         return result
     }
 
-    func checkApplication(_ selected: LoginTarget? = nil) async throws {
+    /// Keep the verified result paired with the exact identity that was checked.
+    typealias ApplicationStatus = (target: LoginTarget, state: Enrollment.Receipt.State)
+
+    @discardableResult
+    func checkApplication(_ selected: LoginTarget? = nil) async throws -> ApplicationStatus {
         guard let previous = api else { throw ClientFailure(.deviceIdentityRequired) }
         let target: LoginTarget
         if let selected { target = selected }
@@ -430,9 +452,9 @@ import Observation
             target = slot
         }
         let api = try await loginConnection(previous)
-        if try await latestReceipt(target, api) != nil {
+        if let receipt = try await latestReceipt(target, api) {
             draft = nil
-            return
+            return (target, receipt.state)
         }
         let auth = try await DeviceIdentityStore.authorize()
         defer { auth.invalidate() }
@@ -842,6 +864,14 @@ import Observation
 
     private func ended(_ connection: APIClient, error: any Error) {
         guard api === connection, !Task.isCancelled else { return }
+        #if os(macOS)
+        // Deletion closes /events as part of the commit. Leave its HTTP/2
+        // sibling alive long enough to receive the final response.
+        if deletingOn === connection {
+            deletionStreamFailure = .capture(error)
+            return
+        }
+        #endif
         #if os(iOS)
         let expired = (error as? ClientFailure) == ClientFailure(.authorizationStale) && !authorizationCurrent
         if signedIn, let device, let previous = connection.loginContinuity, expired || Self.transportInterrupted(error) {
@@ -1055,15 +1085,18 @@ import Observation
         if directory.update(profile) { syncAvatars() }
     }
 
-    private func refreshSavedProfile(_ portrait: SignInPortrait? = nil) {
+    private func refreshSavedProfile(_ download: (portrait: SignInPortrait, png: Data)? = nil) {
         guard signedIn, let profile = ownProfile, let api, let own = authorization?.own,
               var choice = savedLogin, choice.scope == DeviceIdentityStore.accountScope(api.site),
               choice.pin == PeerPin(own), choice.pin.account == profile.id else { return }
         choice.refresh(profile)
-        if let portrait, profile.avatarRevision == portrait.revision { choice.portrait = portrait }
-        guard choice != savedLogin else { return }
+        if let download {
+            guard profile.avatarRevision == download.portrait.revision else { return }
+            choice.portrait = download.portrait
+        }
+        guard choice != savedLogin || download != nil else { return }
         do {
-            try DeviceIdentityStore.rememberSignIn(choice)
+            try DeviceIdentityStore.rememberSignIn(choice, portraitPNG: download?.png)
             savedLogin = choice
         } catch {
             // The directory and sign-in session remain usable without a preview.
@@ -1074,9 +1107,9 @@ import Observation
     private func syncAvatars() {
         guard signedIn, let api, let device else { return }
         refreshSavedProfile()
-        avatars.sync(profiles, own: device.bundle.account, savePortrait: { [weak self, weak api] portrait in
+        avatars.sync(profiles, own: device.bundle.account, savePortrait: { [weak self, weak api] portrait, png in
             guard let self, let api, self.api === api else { return }
-            self.refreshSavedProfile(portrait)
+            self.refreshSavedProfile((portrait, png))
         }) { [weak self] ref in
             guard let self, self.signedIn else { throw CancellationError() }
             try self.current(api)
@@ -1229,7 +1262,7 @@ import Observation
                 checkRoomVerification()
                 if let error { failure = error }
             }
-            controller.start(session, openMicrophone: !inactive)
+            controller.start(session, openMicrophone: !inactive && roomJoin?.startMuted != true)
         } catch {
             _ = try await Task { try await api.leaveRoom(entry) }.value
             throw error
@@ -1523,6 +1556,59 @@ import Observation
             else { throw ClientFailure(.trustChanged) }
         }) { try $0.forget(preview, protected: self.protectedDevices) }
     }
+
+    #if os(macOS)
+    func deleteAccount(_ own: TrustedDevice, on connection: APIClient) async throws {
+        func checkSession() throws {
+            try current(connection)
+            guard signedIn, connection.isOpen, ownDevice == own, device?.bundle.account == own.account,
+                  pairing == nil else { throw ClientFailure(.identityChanged) }
+            try checkDeadline()
+        }
+        guard !busy else { throw ClientFailure(.tunnelBusy) }
+        try checkSession()
+        busy = true
+        defer {
+            if api === connection { busy = false }
+            if deletingOn === connection {
+                deletingOn = nil
+                if api === connection, let error = deletionStreamFailure { signInManually(error) }
+                deletionStreamFailure = nil
+            }
+        }
+        let context = try await DeviceIdentityStore.authorize(purpose: "验证身份以永久删除当前站点账号")
+        defer { context.invalidate() }
+        try checkSession()
+        let local = try DeviceIdentityStore.load(connection.site, account: own.account, context: context)
+        guard local.bundle == device?.bundle else { throw ClientFailure(.identityChanged) }
+        let challenge = try await connection.accountDeletionChallenge()
+        try checkSession()
+        let mac = try connection.native.loginMAC(bundle: local.bundle, keys: local.keys, challenge: challenge)
+        deletingOn = connection
+        do {
+            try await connection.submitAccountDeletion(mac: mac)
+        } catch let error as ClientFailure where error == ClientFailure(.accountDeletionUncertain) {
+            guard api === connection else { return }
+            defaults.set(true, forKey: Self.disarmedKey)
+            automaticLogin = false
+            signInManually()
+            accountDeletionNotice = .uncertain
+            return
+        }
+        guard api === connection else { return }
+        defaults.set(true, forKey: Self.disarmedKey)
+        defaults.removeObject(forKey: Self.invitationKey)
+        disconnect()
+        invite = ""
+        failure = nil
+        do {
+            try DeviceIdentityStore.removeDeletedAccount(own, site: connection.site, context: context)
+            accountDeletionNotice = .deleted
+        } catch {
+            accountDeletionNotice = .localCleanupIncomplete
+        }
+    }
+    #endif
 
     func logout() async {
         // Retire the local session first. A simultaneous stream failure or

@@ -160,6 +160,19 @@ func (f *AttachmentStorage) connect(ctx context.Context, identity string) (func(
 	return unregister, nil
 }
 
+func (f *AttachmentStorage) removeAccount(ctx context.Context, work *store.AccountDeletion) error {
+	// Invalidate unused downloads on all logins, including tickets issued
+	// while another device held the account's previous login.
+	f.mu.Lock()
+	for token, ticket := range f.tickets {
+		if ticket.member.ID == work.MemberID {
+			delete(f.tickets, token)
+		}
+	}
+	f.mu.Unlock()
+	return f.applyDeliveryChanges(ctx, work.Transfers)
+}
+
 func (f *AttachmentStorage) applyDeliveryChanges(ctx context.Context, changed []store.Attachment) error {
 	rooms := make([]string, 0, len(changed))
 	for _, a := range changed {

@@ -20,7 +20,7 @@ import (
 )
 
 const SQLiteVersion = "3.54.1"
-const SchemaVersion = 101
+const SchemaVersion = 102
 const DefaultRoomID = "friends"
 const DefaultRoomDescription = "一个房间，几个朋友，随时聊聊。"
 
@@ -86,7 +86,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	params := url.Values{
-		"_pragma": {"busy_timeout(10000)", "foreign_keys(ON)", "synchronous(FULL)", fmt.Sprintf("journal_size_limit(%d)", walRetentionBytes)},
+		"_pragma": {"busy_timeout(10000)", "foreign_keys(ON)", "secure_delete(ON)", "synchronous(FULL)", fmt.Sprintf("journal_size_limit(%d)", walRetentionBytes)},
 		"_txlock": {"immediate"},
 		"cache":   {"private"},
 	}

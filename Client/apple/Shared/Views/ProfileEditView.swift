@@ -18,6 +18,9 @@ struct ProfileEditView: View {
     @State private var showPhotos = false
     @State private var photo: PhotosPickerItem?
     @State private var showFiles = false
+    #if os(macOS)
+    @State private var showingAvatarOptions = false
+    #endif
     @State private var preparing: Task<Void, Never>?
     @State private var discard = false
     @State private var selectionError: ClientFailure?
@@ -42,7 +45,7 @@ struct ProfileEditView: View {
                         FailureText(selectionError).foregroundStyle(ChirpTheme.danger.foreground)
                     }
                     #if os(macOS)
-                    Text("请选择小于 5 MB 的 JPEG、PNG 或 HEIC 图片。上传内容是居中裁剪的方图，包含圆形外的四角。")
+                    Text("请选择小于 5 MB 的 JPEG、PNG 或 HEIC 图片。")
                         .font(.callout).foregroundStyle(ChirpTheme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     #endif
@@ -129,48 +132,85 @@ struct ProfileEditView: View {
     }
 
     private var picker: some View {
-        Menu {
-            Button("从照片选择", systemImage: "photo") { showPhotos = true }
-                .accessibilityIdentifier("choose-avatar-photo")
-            Button("选择图片文件", systemImage: "folder") { showFiles = true }
-                .accessibilityIdentifier("choose-avatar-file")
-            if app.ownProfile?.avatarRevision != nil && !draft.avatar.removing {
-                Button("移除头像", systemImage: "trash", role: .destructive) { stage(.remove) }
-                    .accessibilityIdentifier("remove-profile-avatar")
-            }
-        } label: {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 18) { preview; previewLabel }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 12) { preview; previewLabel }
-            }
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background { TidePanorama(placement: .roomCover) }
-            .background(ChirpTheme.sea)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        Group {
+            #if os(macOS)
+            Button { showingAvatarOptions = true } label: { profilePreview }
+                .buttonStyle(.plain)
+                .help("更换头像")
+            #else
+            Menu { avatarActions } label: { profilePreview }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+            #endif
         }
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-        .accessibilityLabel("更换头像")
         #if os(macOS)
-        .help("更换头像")
         .containerValue(\.macFormRole, .plain)
-        #else
-        .listRowInsets(EdgeInsets())
-        .listRowBackground(Color.clear)
         #endif
+        .accessibilityLabel("更换头像")
         .accessibilityValue(Text(verbatim: name ?? app.name))
         .accessibilityIdentifier("change-profile-avatar")
         .disabled(busy)
     }
 
+    @ViewBuilder private var avatarActions: some View {
+        #if os(macOS)
+        let fileTitle: LocalizedStringKey = "从文件选择"
+        #else
+        let fileTitle: LocalizedStringKey = "选择图片文件"
+        #endif
+        avatarAction("从照片选择", symbol: "photo") { showPhotos = true }
+            .accessibilityIdentifier("choose-avatar-photo")
+        avatarAction(fileTitle, symbol: "folder") { showFiles = true }
+            .accessibilityIdentifier("choose-avatar-file")
+        if app.ownProfile?.avatarRevision != nil && !draft.avatar.removing {
+            #if os(macOS)
+            Divider().padding(.horizontal, 10)
+            #endif
+            avatarAction("移除头像", symbol: "trash", role: .destructive) { stage(.remove) }
+                .accessibilityIdentifier("remove-profile-avatar")
+        }
+    }
+
+    private func avatarAction(_ title: LocalizedStringKey, symbol: String, role: ButtonRole? = nil,
+                              action: @escaping () -> Void) -> some View {
+        Button(title, systemImage: symbol, role: role) {
+            #if os(macOS)
+            showingAvatarOptions = false
+            #endif
+            action()
+        }
+    }
+
+    private var profilePreview: some View {
+        Group {
+            #if os(macOS)
+            HStack(spacing: 18) { preview; previewLabel }
+            #else
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 18) { preview; previewLabel }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 12) { preview; previewLabel }
+            }
+            #endif
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background { TidePanorama(placement: .roomCover) }
+        .background(ChirpTheme.sea)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
     @ViewBuilder private var preview: some View {
         let account = app.device?.bundle.account
         if let image = draft.avatar.preview(saved: account.flatMap { app.avatars.image(for: $0) }) {
-            Image(decorative: image, scale: 1).resizable().frame(width: 78, height: 78)
+            AvatarPhoto(image: image).frame(width: 78, height: 78)
+                #if os(macOS)
+                .clipShape(.circle)
+                #else
                 .mask { ZStack { Rectangle().opacity(0.45); Circle() } }
+                #endif
                 .overlay { Circle().strokeBorder(.white.opacity(0.85), lineWidth: 1.5) }
-                .privacySensitive()
         } else {
             ChirpInitial(name: name ?? app.name, key: account?.hexString ?? app.name, size: 78)
                 .padding(3)
@@ -184,6 +224,16 @@ struct ProfileEditView: View {
                 .font(.system(.title2, design: .rounded, weight: .bold))
                 .foregroundStyle(.white).lineLimit(2).privacySensitive()
             ChirpCoverBadge("更换头像", symbol: "photo")
+                #if os(macOS)
+                .popover(isPresented: $showingAvatarOptions, arrowEdge: .bottom) {
+                    VStack(spacing: 1) { avatarActions }
+                        .environment(\.locale, locale)
+                        .buttonStyle(MacAvatarOptionStyle())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(5)
+                        .onExitCommand { showingAvatarOptions = false }
+                }
+                #endif
         }
     }
 
@@ -256,8 +306,12 @@ struct ProfileEditView: View {
                 }
             }
         } label: {
+            #if os(macOS)
+            Text(app.busy ? "正在保存…" : "保存")
+            #else
             if app.busy { ProgressView().accessibilityLabel("正在保存…") }
             else { Text("保存") }
+            #endif
         }
         .disabled(!canSave)
         .accessibilityIdentifier("save-profile")
@@ -288,3 +342,25 @@ struct ProfileEditView: View {
         selectionError = .capture(error, fallback: .avatarInvalid)
     }
 }
+
+#if os(macOS)
+private struct MacAvatarOptionStyle: ButtonStyle {
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let destructive = configuration.role == .destructive
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let highlight = destructive ? ChirpTheme.danger.background : ChirpTheme.hover
+        configuration.label
+            .labelStyle(.titleAndIcon)
+            .labelReservedIconWidth(18).labelIconToTitleSpacing(8)
+            .font(.body.weight(.medium))
+            .foregroundStyle(destructive ? ChirpTheme.danger.foreground : ChirpTheme.ink)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+            .background(hovered || configuration.isPressed ? highlight : .clear, in: shape)
+            .contentShape([.interaction, .focusEffect], shape)
+            .onHover { hovered = $0 }
+    }
+}
+#endif

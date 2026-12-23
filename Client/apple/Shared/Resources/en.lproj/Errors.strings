@@ -41,6 +41,9 @@
 "CLIENT_ADMIN_TARGET_CHANGED" = "The item you reviewed changed. Refresh and check it again.";
 "CLIENT_ADMIN_RESULT_UNCERTAIN" = "The result is uncertain. Refresh and check before trying again.";
 "CLIENT_ADMIN_BAN_DENIED" = "The server declined the ban. Check your permissions and make sure an administrator will still have access.";
+"CLIENT_ACCOUNT_DELETION_UNAVAILABLE" = "This server does not support account deletion yet. Contact its administrator.";
+"LAST_ADMIN" = "The server must keep at least one active administrator account.";
+"CLIENT_ACCOUNT_DELETION_UNCERTAIN" = "Deletion was not confirmed. Check your account status before trying again.";
 "CLIENT_INVALID_RESPONSE" = "The server returned an invalid response.";
 "CLIENT_HTTP_FAILURE" = "The request could not be completed. Please try again.";
 "CLIENT_NETWORK_UNAVAILABLE" = "You are offline. Check your internet connection.";

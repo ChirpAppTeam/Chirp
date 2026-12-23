@@ -10,7 +10,7 @@ import Observation
         case issuer(LocalDevice, candidate: Data)
     }
     enum Outcome { case trusted(TrustedDevice), pickup(PairingPickup), issued }
-    enum Phase { case waiting, comparing, confirming, finished, cancelled }
+    enum Phase { case waiting, comparing, confirming, finalizing, finished, cancelled }
     private(set) var phase = Phase.waiting
     var roomLabelDraft: String?
     var initialLabel: String?
@@ -184,6 +184,8 @@ import Observation
             switch purpose {
             case .friend:
                 guard let friend, proof == friend.fingerprint else { throw MLSError.rejected }
+                // Both confirmations are in. The other device can already be saving its result.
+                phase = .finalizing
                 let current = try await api.requireCurrent(account: friend.account, device: friend.id, root: friend.root, fingerprint: proof)
                 guard current.bundle == peerBundle else { throw ClientFailure(.identityChanged) }
                 outcome = .trusted(friend)

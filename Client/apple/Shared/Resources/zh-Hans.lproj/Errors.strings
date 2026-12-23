@@ -41,6 +41,9 @@
 "CLIENT_ADMIN_TARGET_CHANGED" = "管理对象已变化。请刷新后重新核对。";
 "CLIENT_ADMIN_RESULT_UNCERTAIN" = "无法确认操作结果。请先刷新核对，避免重复操作。";
 "CLIENT_ADMIN_BAN_DENIED" = "服务器拒绝封禁。请核对管理权限，并确认仍有可用的管理员。";
+"CLIENT_ACCOUNT_DELETION_UNAVAILABLE" = "这个站点暂不支持删除账号，请联系站点管理员。";
+"LAST_ADMIN" = "无法删除站点最后一个可用的管理员账号。";
+"CLIENT_ACCOUNT_DELETION_UNCERTAIN" = "未收到删除确认。请先核对账号状态，再决定是否重试。";
 "CLIENT_INVALID_RESPONSE" = "服务器没有返回有效响应";
 "CLIENT_HTTP_FAILURE" = "请求未完成，请稍后重试";
 "CLIENT_NETWORK_UNAVAILABLE" = "网络不可用，请检查网络连接";

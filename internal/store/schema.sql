@@ -23,6 +23,12 @@ CREATE TABLE instance (
  generation INTEGER NOT NULL CHECK(generation>0)
 ) STRICT;
 
+-- Irreversible, unlinked fingerprints only. Never store names, account IDs,
+-- timestamps or a mapping between the identifiers of a deleted account.
+CREATE TABLE retired_identifiers (
+    digest BLOB PRIMARY KEY CHECK(length(digest)=48)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE members (
  id TEXT PRIMARY KEY CHECK(length(id)=64),
  root BLOB UNIQUE NOT NULL CHECK(length(root)=2592),
@@ -43,7 +49,7 @@ CREATE TABLE members (
 CREATE UNIQUE INDEX one_account_per_connection ON members(login_id) WHERE login_id<>'';
 
 CREATE TABLE devices (
- member_id TEXT NOT NULL REFERENCES members(id),
+ member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
  id BLOB NOT NULL UNIQUE CHECK(length(id)=32),
  cert BLOB UNIQUE NOT NULL,
  parent BLOB,
@@ -56,7 +62,7 @@ CREATE TABLE devices (
 -- Prevent a revoked key from being reintroduced under another ID or role.
 CREATE TABLE registered_keys (
  public_key BLOB PRIMARY KEY,
- member_id TEXT NOT NULL REFERENCES members(id)
+ member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE
 ) STRICT;
 CREATE TABLE requests (
  id TEXT PRIMARY KEY,
@@ -71,7 +77,7 @@ CREATE UNIQUE INDEX pending_certificate ON requests(cert) WHERE state='pending';
 
 -- NULL device denotes a permanent account ban. Only owner revocations carry user signatures.
 CREATE TABLE revocations (
- member_id TEXT NOT NULL REFERENCES members(id),
+ member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
  device BLOB,
  revision INTEGER NOT NULL,
  statement BLOB,
@@ -80,11 +86,17 @@ CREATE TABLE revocations (
 ) STRICT;
 CREATE UNIQUE INDEX revoked_device ON revocations(device) WHERE device IS NOT NULL;
 CREATE UNIQUE INDEX revoked_account ON revocations(member_id) WHERE device IS NULL;
-CREATE TRIGGER no_unrevoke BEFORE DELETE ON revocations BEGIN SELECT RAISE(ABORT,'permanent revocation'); END;
+-- A live or banned account can never have a revocation undone. The final
+-- parent deletion below is the only point at which the owner no longer exists.
+CREATE TRIGGER no_unrevoke BEFORE DELETE ON revocations
+WHEN EXISTS (SELECT 1 FROM members WHERE id=OLD.member_id)
+BEGIN
+    SELECT RAISE(ABORT,'permanent revocation');
+END;
 CREATE TRIGGER no_rewrite BEFORE UPDATE ON revocations BEGIN SELECT RAISE(ABORT,'permanent revocation'); END;
 
 CREATE TABLE account_sync (
- member_id TEXT PRIMARY KEY REFERENCES members(id),
+ member_id TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
  version INTEGER NOT NULL CHECK(version>0),
  sealed BLOB NOT NULL CHECK(length(sealed)>=28)
 ) STRICT;
@@ -184,3 +196,11 @@ CREATE TABLE attachment_chunks (
     sha384 TEXT NOT NULL CHECK (length(sha384) = 96),
     PRIMARY KEY (attachment_id, chunk_index)
 ) STRICT;
+
+CREATE TRIGGER erase_member AFTER DELETE ON members BEGIN
+    DELETE FROM requests WHERE member_id=OLD.id;
+    DELETE FROM room_attachments WHERE substr(owner_identity,1,65)=OLD.id||'.';
+    DELETE FROM attachment_recipients WHERE substr(identity,1,65)=OLD.id||'.';
+    -- The media worker needs only the room, entry and random SFU alias.
+    UPDATE session_cleanup SET member_id='',login_id='' WHERE member_id=OLD.id;
+END;

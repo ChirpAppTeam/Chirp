@@ -262,14 +262,18 @@ struct RoomChatComposer: View {
     }
     @State private var showsAttachmentPicker = false
     @State private var filePicker: AttachmentSelection?
-    @State private var pending: PendingAttachment?
     @State private var review: DraftReview?
     @State private var selectionError: ClientFailure?
     @State private var selectionExpired = false
     @State private var showsRecipients = false
-    #if os(iOS)
+    #if os(macOS)
+    @State private var showsSoloHint = false
+    @Environment(\.locale) private var locale
+    @ScaledMetric(relativeTo: .body) private var editorFontSize: CGFloat = 14
+    #else
     @State private var photoPicker: AttachmentSelection?
     @State private var pickedPhoto: PendingAttachment?
+    @State private var pending: PendingAttachment?
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.phoneChatVisible) private var visible
@@ -305,6 +309,17 @@ struct RoomChatComposer: View {
         }
         return .handled
     }
+
+    static func sendPickedFile(_ url: URL, selection: AttachmentSelection, in call: CallController, expired: () -> Void) {
+        // The picker is the send action. Never retarget a file to a new roster.
+        let attachments = call.attachments
+        guard selection.isCurrent(revision: attachments.selectionRevision, audience: call.chatAudience),
+              call.canSendAttachment else {
+            expired()
+            return
+        }
+        attachments.send(source: url, selection: selection)
+    }
     #endif
 
     private var invalidDraft: Bool {
@@ -339,6 +354,13 @@ struct RoomChatComposer: View {
                 Text("发送前请核对当前房间成员。").font(.footnote).foregroundStyle(ChirpTheme.warning.foreground)
             }
             AttachmentComposerStatus(attachments: attachments)
+            #if os(macOS)
+            if let sendingNotice {
+                MessageText(sendingNotice)
+                    .font(.callout).foregroundStyle(ChirpTheme.muted)
+                    .padding(.horizontal, 4)
+            }
+            #endif
         }
     }
 
@@ -359,7 +381,12 @@ struct RoomChatComposer: View {
             self.filePicker = nil
             switch result {
             case .success(let urls):
-                if let url = urls.first { stage(.file(url), for: filePicker) }
+                guard let url = urls.first else { return }
+                #if os(macOS)
+                Self.sendPickedFile(url, selection: filePicker, in: call) { selectionExpired = true }
+                #else
+                stage(.file(url), for: filePicker)
+                #endif
             case .failure(let error):
                 if (error as? CocoaError)?.code != .userCancelled {
                     selectionError = .capture(error, fallback: .attachmentTransferFailed)
@@ -368,7 +395,9 @@ struct RoomChatComposer: View {
         } onCancellation: {
             filePicker = nil
         }
-        #if os(iOS)
+        #if os(macOS)
+        .fileDialogConfirmationLabel(LocalizedMessage("发送").localized(in: locale))
+        #else
         .sheet(item: $photoPicker, onDismiss: {
             // Present the review only after the system photo picker has closed.
             guard let pickedPhoto else { return }
@@ -383,29 +412,37 @@ struct RoomChatComposer: View {
         .sheet(item: $review) { item in
             ReviewDraftSheet(call: call, review: item).chirpSheet()
         }
+        #if os(iOS)
         .sheet(item: $pending) { item in
             AttachmentReview(call: call, attachments: attachments, item: item,
                              cancel: { pending = nil }, send: { send(item) }).chirpSheet()
-        }
-        .onChange(of: call.chat.admission?.entryID) {
-            review = nil
-            draftFocused = false
-            dismissPickers()
-        }
-        .onChange(of: call.chatAudience) { showsRecipients = false }
-        .onChange(of: attachments.selectionRevision) {
-            let needsReselection = pending != nil || choosingAttachment || selectionExpired
-            dismissPickers()
-            selectionExpired = needsReselection
         }
         .onChange(of: pending == nil ? nil : call.chatAudience) { _, audience in
             guard let audience, let pending, pending.context.audience != audience else { return }
             self.pending = nil
             selectionExpired = true
         }
+        #endif
+        .onChange(of: call.chat.admission?.entryID) {
+            #if os(macOS)
+            showsSoloHint = false
+            #endif
+            review = nil
+            draftFocused = false
+            dismissPickers()
+        }
+        .onChange(of: call.chatAudience) { showsRecipients = false }
+        #if os(macOS)
+        .onChange(of: call.members.count) { showsSoloHint = false }
+        #endif
+        .onChange(of: attachments.selectionRevision) {
+            let needsReselection = choosingAttachment || selectionExpired
+            dismissPickers()
+            selectionExpired = needsReselection
+        }
         .background { AttachmentPreviewPresenter(attachments: call.attachments) }
         #if os(iOS)
-        .preference(key: PhoneChatCover.self, value: showsRecipients || choosingAttachment || pending != nil || review != nil || attachments.preview != nil)
+        .preference(key: PhoneChatCover.self, value: showsRecipients || choosingAttachment || review != nil || attachments.preview != nil)
         #endif
         .privacySensitive()
     }
@@ -422,18 +459,30 @@ struct RoomChatComposer: View {
             }, chooseFile: chooseFile)
             .disabled(attachments.maintenanceActive)
             #else
-            Button(action: chooseFile) {
+            Button {
+                if call.members.count == 1 { showsSoloHint = true }
+                else { chooseFile() }
+            } label: {
                 MessageLabel("发送图片或文件", systemImage: "paperclip")
                     .font(.system(size: 17, weight: .medium))
                     .frame(width: 34, height: 34).contentShape(.circle)
             }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.plain)
-                .background { MacHoverHighlight(shape: Circle(), fill: ChirpTheme.hover) }
-                .foregroundStyle(ChirpTheme.icon)
-                .messageHelp("发送图片或文件")
-                .accessibilityIdentifier("room-chat-attach")
-                .disabled(attachments.maintenanceActive)
+            .labelStyle(.iconOnly)
+            .buttonStyle(.plain)
+            .background { MacHoverHighlight(shape: Circle(), fill: ChirpTheme.hover) }
+            .foregroundStyle(ChirpTheme.icon)
+            .messageHelp("发送图片或文件")
+            .accessibilityIdentifier("room-chat-attach")
+            .disabled(attachments.maintenanceActive || attachments.isSending || (call.members.count != 1 && !call.canSendAttachment))
+            .popover(isPresented: $showsSoloHint, arrowEdge: .top) {
+                Text("目前只有你。其他成员加入后才能发送附件。")
+                    .environment(\.locale, locale)
+                    .font(.callout).foregroundStyle(ChirpTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 250, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .accessibilityIdentifier("room-chat-solo-hint")
+            }
             #endif
             TextField(prompt, text: Binding(
                 get: { call.chat.admission?.entryID == entryID ? call.chat.draft : "" },
@@ -444,11 +493,13 @@ struct RoomChatComposer: View {
                 .lineLimit(1...(compact ? 2 : 4))
                 .textFieldStyle(.plain)
                 .foregroundStyle(canEdit ? ChirpTheme.ink : ChirpTheme.disabledForeground)
-                .font(.body)
                 #if os(macOS)
+                // A 13 pt field clips the last line of an unfocused multiline Chinese draft.
+                .font(.system(size: editorFontSize))
                 .padding(.vertical, 8)
                 .frame(minHeight: 34)
                 #else
+                .font(.body)
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .frame(minHeight: 44)
                 #endif
@@ -511,18 +562,12 @@ struct RoomChatComposer: View {
             .accessibilityIdentifier("room-chat-send")
         }
         #if os(macOS)
-        .padding(6)
+        .padding(5)
         .background(canEdit ? ChirpTheme.surface : ChirpTheme.disabledBackground, in: .rect(cornerRadius: 14))
         .chirpInputOutline(radius: 14, focused: draftFocused && canEdit, invalid: invalid && canEdit)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: draftFocused)
         #endif
-        #if os(macOS)
-        if let sendingNotice {
-            MessageText(sendingNotice)
-                .font(.callout).foregroundStyle(ChirpTheme.muted)
-                .padding(.horizontal, 4)
-        }
-        #else
+        #if os(iOS)
         if !draftFocused, let sendingNotice {
             MessageText(sendingNotice)
                 .font(.footnote).foregroundStyle(ChirpTheme.secondary)
@@ -547,7 +592,9 @@ struct RoomChatComposer: View {
     private var sendingNotice: LocalizedMessage? {
         if call.showsConnectionWarning { return "安全连接就绪后即可发送消息。" }
         if attachments.maintenanceActive { return "维护中，暂停发送新附件。" }
+        #if os(iOS)
         if call.members.count == 1 { return "目前只有你。其他成员加入后才能发送附件。" }
+        #endif
         return nil
     }
 
@@ -572,6 +619,7 @@ struct RoomChatComposer: View {
         showsAttachmentPicker = true
     }
 
+    #if os(iOS)
     private func stage(_ source: PendingAttachment.Source, for context: AttachmentSelection) {
         guard context.isCurrent(revision: attachments.selectionRevision, audience: call.chatAudience) else {
             selectionExpired = true
@@ -592,16 +640,15 @@ struct RoomChatComposer: View {
         guard call.canSendAttachment else { return }
         let accepted = switch item.source {
         case .file(let url): attachments.send(source: url, selection: item.context)
-        #if os(iOS)
         case .photo(let photo): attachments.send(photo: photo, selection: item.context)
-        #endif
         }
         if accepted { pending = nil }
     }
+    #endif
 
     private var choosingAttachment: Bool {
         #if os(iOS)
-        filePicker != nil || photoPicker != nil || pickedPhoto != nil
+        filePicker != nil || photoPicker != nil || pickedPhoto != nil || pending != nil
         #else
         filePicker != nil
         #endif
@@ -610,22 +657,21 @@ struct RoomChatComposer: View {
     private func dismissPickers() {
         showsAttachmentPicker = false
         filePicker = nil
-        pending = nil
         selectionError = nil
         selectionExpired = false
         #if os(iOS)
+        pending = nil
         photoPicker = nil
         pickedPhoto = nil
         #endif
     }
 }
 
+#if os(iOS)
 private struct PendingAttachment: Identifiable {
     enum Source {
         case file(URL)
-        #if os(iOS)
         case photo(AttachmentPhotoSource)
-        #endif
     }
     let source: Source
     let context: AttachmentSelection
@@ -635,11 +681,9 @@ private struct PendingAttachment: Identifiable {
         Label {
             switch source {
             case .file(let url): Text(verbatim: url.lastPathComponent)
-            #if os(iOS)
             case .photo(let photo):
                 if let name = photo.suggestedName { Text(verbatim: name) }
                 else { Text("所选照片") }
-            #endif
             }
         } icon: { Image(systemName: "paperclip") }
         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
@@ -659,16 +703,7 @@ private struct AttachmentReview: View {
         NavigationStack {
             List {
                 Section {
-                    #if os(macOS)
-                    MacPageHeading(title: "发送附件", symbol: "paperplane")
-                        .listRowSeparator(.hidden)
-                    #endif
                     item.name.font(.headline).chirpSectionIcon()
-                        #if os(macOS)
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .macPanel().listRowSeparator(.hidden)
-                        #endif
                 }
                 if current && !recipients.isEmpty {
                     Section {
@@ -677,9 +712,6 @@ private struct AttachmentReview: View {
                                 IdentityAvatar(identity: member.identity)
                                 RoomIdentityLabel(identity: member.identity)
                             }
-                            #if os(macOS)
-                            .padding(.vertical, 7)
-                            #endif
                         }
                     } header: {
                         Text("附件接收人").foregroundStyle(ChirpTheme.secondary)
@@ -699,19 +731,6 @@ private struct AttachmentReview: View {
                 if let error = attachments.error { ChirpFailureNotice(error, dismiss: attachments.dismissError) }
             }
             .chirpForm().privacySensitive()
-            #if os(macOS)
-            .listStyle(.inset)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                HStack(spacing: 12) {
-                    CallMuteButton(call: call)
-                    Spacer(minLength: 0)
-                    Button("取消", role: .cancel, action: cancel)
-                        .accessibilityIdentifier("room-chat-cancel-attachment")
-                    sendButton(recipients, current: current)
-                }.macSheetFooter()
-            }
-            .frame(minWidth: 480, idealWidth: 520, minHeight: 360, idealHeight: 460)
-            #else
             .navigationTitle("发送附件")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -723,7 +742,6 @@ private struct AttachmentReview: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 sendButton(recipients, current: current).phoneFooter()
             }
-            #endif
         }
     }
 
@@ -742,7 +760,6 @@ private struct AttachmentReview: View {
     }
 }
 
-#if os(iOS)
 struct RoomAttachmentMenu: View {
     let choosePhoto: () -> Void
     let chooseFile: () -> Void
@@ -807,17 +824,17 @@ struct PhoneChatCover: PreferenceKey {
 
 struct RoomChatPanel: View {
     @ObservedObject var call: CallController
-    let showsTitle: Bool
     @State private var inspected: ChatMessage?
+    #if os(iOS)
+    let showsTitle: Bool
     let compact: Bool
     @FocusState.Binding var draftFocused: Bool
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {
+            #if os(iOS)
             if showsTitle {
-                #if os(macOS)
-                MacCallSection(title: "房间聊天", symbol: "bubble.left.and.bubble.right")
-                #else
                 MessageLabel("房间聊天", systemImage: "bubble.left.and.bubble.right")
                     .font(.system(.headline, design: .rounded))
                     .foregroundStyle(ChirpTheme.ink)
@@ -825,8 +842,8 @@ struct RoomChatPanel: View {
                     .padding(.horizontal, 18).frame(minHeight: 48)
                     .accessibilityAddTraits(.isHeader)
                 Divider()
-                #endif
             }
+            #endif
             RoomChatTranscript(messages: call.chat.messages, localIdentity: call.chat.admission?.entryID, attachments: call.attachments,
                 draftIsEmpty: call.chat.draft.isEmpty, unreadCount: call.chat.unreadCount, markRead: call.markChatRead, restore: { id in
                     if let entryID = call.chat.admission?.entryID { call.restoreFailedChat(id, entryID: entryID) }
@@ -843,15 +860,15 @@ struct RoomChatPanel: View {
                 #endif
             #if os(iOS)
             Divider().overlay(ChirpTheme.separator)
-            #endif
             RoomChatComposer(call: call, compact: compact, draftFocused: $draftFocused)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                #if os(iOS)
                 .background(ChirpTheme.surface)
-                #endif
+            #endif
         }
+        #if os(iOS)
         .background(ChirpTheme.chatCanvas)
+        #endif
     }
 }
 
@@ -1058,8 +1075,18 @@ private struct MacChatHistoryFooter: ViewModifier {
 struct RoomChatEmptyState: View {
     var body: some View {
         VStack(spacing: 12) {
+            #if os(macOS)
+            GullArtwork(pose: .mail)
+            #else
             GullArtwork(pose: .music)
-            MessageText("聊点什么吧").font(.headline).foregroundStyle(ChirpTheme.ink)
+            #endif
+            MessageText("聊点什么吧")
+                #if os(macOS)
+                .font(.system(.title3, design: .rounded, weight: .bold))
+                #else
+                .font(.headline)
+                #endif
+                .foregroundStyle(ChirpTheme.ink)
             MessageText("这里只显示你本次加入后收到和发出的消息。")
                 .font(.callout).foregroundStyle(ChirpTheme.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -11,16 +11,27 @@ import Observation
         let revision: Data
     }
     typealias Fetch = @MainActor (Reference) async throws -> Data
+    typealias SavePortrait = (SignInPortrait, Data) -> Void
     enum Failure { case retry, invalid }
 
-    private var images = [Data: (revision: Data, image: CGImage)]()
+    // The largest other-member portrait is the 60 pt room tile.
+    #if os(macOS)
+    private static let peerSize = 60 * 2
+    #else
+    private static let peerSize = 60 * 3
+    #endif
+    // Always reserve one full-sized image for the account and profile editor.
+    private static let pixelBudget = 4_194_304
+    private static let fullSizePixels = AvatarImage.size * AvatarImage.size
+
+    private var images = [Data: (revision: Data, image: CGImage, cachedPixels: Int)]()
     private var failures = [Reference: Failure]()
-    @ObservationIgnored private var savePortrait: ((SignInPortrait) -> Void)?
+    @ObservationIgnored private var savePortrait: SavePortrait?
     @ObservationIgnored private var local: Reference?
     @ObservationIgnored private var pending = [Reference]()
     @ObservationIgnored private var active: Reference?
     @ObservationIgnored private var worker: Task<Void, Never>?
-    @ObservationIgnored private var edge = AvatarImage.size
+    @ObservationIgnored private var peerPixels = 0
 
     func image(for account: Data) -> CGImage? { images[account]?.image }
     func failure(for account: Data) -> Failure? { failures.first { $0.key.account == account }?.value }
@@ -32,12 +43,12 @@ import Observation
         pending = []
         images = [:]
         failures = [:]
-        edge = AvatarImage.size
+        peerPixels = 0
         savePortrait = nil
         local = nil
     }
 
-    func sync(_ profiles: [MemberChoice], own: Data, savePortrait: ((SignInPortrait) -> Void)? = nil,
+    func sync(_ profiles: [MemberChoice], own: Data, savePortrait: SavePortrait? = nil,
               fetch: @escaping Fetch) {
         let wanted = profiles.compactMap { profile in
             profile.avatarRevision.map { Reference(account: profile.id, revision: $0) }
@@ -45,16 +56,8 @@ import Observation
         let valid = Set(wanted)
         local = wanted.first { $0.account == own }
         self.savePortrait = savePortrait
-        // Bound decoded thumbnail pixels across large directories. Only shrink
-        // within a login so small changes around a threshold don't churn the cache.
-        let previousEdge = edge
-        while wanted.count * edge * edge > 4_194_304 && edge > 1 { edge /= 2 }
-        if edge != previousEdge {
-            images = [:]
-            worker?.cancel()
-            active = nil
-        }
         for (account, cached) in images where !valid.contains(Reference(account: account, revision: cached.revision)) {
+            peerPixels -= cached.cachedPixels
             images[account] = nil
         }
         failures = failures.filter { valid.contains($0.key) }
@@ -72,19 +75,25 @@ import Observation
     private func startNext(_ fetch: @escaping Fetch) {
         active = pending.popLast()
         guard let ref = active else { worker = nil; return }
-        worker = Task { [weak self, edge] in
+        // As the directory grows, adjust new downloads without discarding
+        // existing images or fetching them a second time.
+        let fullSize = (images.count + pending.count + 1) * Self.fullSizePixels <= Self.pixelBudget
+        let limit = ref == local || fullSize ? AvatarImage.size : Self.peerSize
+        let cost = ref == local ? 0 : limit * limit
+        let cachePixels = Self.fullSizePixels + peerPixels + cost <= Self.pixelBudget
+        worker = Task { [weak self] in
             do {
                 try Task.checkCancellation()
                 let bytes = try await fetch(ref)
                 try Task.checkCancellation()
-                let image = try await AvatarImage.downloaded(bytes, revision: ref.revision, limit: edge)
+                let image = try await AvatarImage.downloaded(bytes, revision: ref.revision, limit: limit, cachePixels: cachePixels)
                 guard !Task.isCancelled else { return }
-                self?.images[ref.account] = (ref.revision, image)
+                let cachedPixels = cachePixels ? cost : 0
+                self?.peerPixels += cachedPixels
+                self?.images[ref.account] = (ref.revision, image, cachedPixels)
                 self?.failures[ref] = nil
-                if self?.local == ref, self?.savePortrait != nil,
-                   let preview = await AvatarImage.portrait(from: image, revision: ref.revision) {
-                    guard !Task.isCancelled else { return }
-                    if self?.local == ref { self?.savePortrait?(preview) }
+                if self?.local == ref, let portrait = SignInPortrait(revision: ref.revision) {
+                    self?.savePortrait?(portrait, bytes)
                 }
             } catch {
                 guard !Task.isCancelled else { return }

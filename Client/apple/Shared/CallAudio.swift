@@ -100,9 +100,9 @@ final class CallAudioController: ObservableObject {
     var onPlaybackChange: ((Int) -> Void)?
 
     var volumeNotice: LocalizedMessage? {
-        if inputPercent == 0 && playbackPercent == 0 { return "麦克风和播放音量均为零。点按调整音量。" }
-        if inputPercent == 0 { return "麦克风音量为零。点按调整音量。" }
-        if playbackPercent == 0 { return "播放音量为零。点按调整音量。" }
+        if inputPercent == 0 && playbackPercent == 0 { return "麦克风和播放音量均为零。请在「声音与麦克风」中调整。" }
+        if inputPercent == 0 { return "麦克风音量为零。请在「声音与麦克风」中调整。" }
+        if playbackPercent == 0 { return "播放音量为零。请在「声音与麦克风」中调整。" }
         return nil
     }
 

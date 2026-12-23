@@ -48,6 +48,9 @@ extension View {
     func chirpSheet() -> some View {
         tint(ChirpTheme.link)
             .presentationBackground(ChirpTheme.raised)
+            #if os(macOS)
+            .macWindowSurface()
+            #endif
     }
 
     /// The padding focuses the native editor without intercepting text selection.
@@ -136,7 +139,7 @@ struct ChirpButtonStyle<S: InsettableShape>: ButtonStyle {
     enum Tone {
         case primary, danger, secondary, neutral, quietDanger
         #if os(macOS)
-        case link
+        case link, teal, violet
         #endif
     }
 
@@ -164,6 +167,11 @@ struct ChirpButtonStyle<S: InsettableShape>: ButtonStyle {
         }
         switch tone {
         #if os(macOS)
+        case .teal, .violet:
+            let swatch = tone == .teal ? ChirpTheme.teal : ChirpTheme.violet
+            let fill = swatch.fill.opacity(pressed ? 1 : hovered ? 0.94 : 0.65)
+            let outline = swatch.ink.opacity(contrast == .increased ? 1 : pressed ? 0.8 : hovered ? 0.5 : 0.18)
+            return (swatch.ink, fill, outline)
         case .link:
             let fill = pressed ? ChirpTheme.selectedBackground : hovered ? ChirpTheme.hover : .clear
             return (ChirpTheme.accent, fill, hovered && contrast == .increased ? ChirpTheme.focusRing : .clear)
@@ -316,7 +324,7 @@ struct MacCardButtonStyle: ButtonStyle {
         case .notice(let tone):
             return (tone.background, pressed || hover ? tone.border : tone.border.opacity(0.34), pressed ? 2 : 1)
         case .signIn:
-            let fill = pressed ? ChirpTheme.selectedBackground : hover ? ChirpTheme.hover : ChirpTheme.canvas
+            let fill = pressed ? ChirpTheme.selectedBackground : hover ? ChirpTheme.hover : ChirpTheme.surface
             return (fill, hover || pressed ? border : ChirpTheme.separator, 1)
         case .navigation(let selected):
             if pressed { return (ChirpTheme.selectedBackground, ChirpTheme.accent.opacity(0.5), 1) }
